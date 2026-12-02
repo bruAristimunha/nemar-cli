@@ -26,7 +26,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Miniflare } from "miniflare";
 import { __limits } from "../src/middleware/rateLimit";
 import { applyMigrations, migrationFiles } from "./helpers/miniflare-d1";
-import { bundleWorker, wranglerCompatibility } from "./helpers/worker-bundle";
+import { bundleWorkerModules, wranglerCompatibility } from "./helpers/worker-bundle";
 
 /** The callee that reports what reached it: no limiter, no app. */
 const REPORTER = `export default {
@@ -103,7 +103,7 @@ beforeAll(async () => {
     workers: [
       {
         name: "nemar-api",
-        modules: [{ type: "ESModule", path: "worker.js", contents: bundleWorker() }],
+        modules: bundleWorkerModules(),
         compatibilityDate: date,
         compatibilityFlags: flags,
         d1Databases: { DB: "nemar-db-site-binding-test" },

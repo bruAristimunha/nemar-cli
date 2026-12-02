@@ -21,6 +21,9 @@ export const PUBLICATION_STEPS = [
   "doi_create",
   "update_metadata",
   "update_readme",
+  // Before the tag, so the published version (and its version DOI's manifest) holds the file
+  // (ADR 0142, owner amendment of 2026-11-28). Not identity-exposing, so an anonymous release runs it.
+  "add_license",
   "create_tag",
   "create_release",
   "upload_to_zenodo",
@@ -228,6 +231,7 @@ export const PUBLICATION_STEP_LABELS: Record<PublicationStep, string> = {
   doi_create: "Create DOI",
   update_metadata: "Update metadata",
   update_readme: "Update README",
+  add_license: "Add LICENSE",
   create_tag: "Create version tag",
   create_release: "Create GitHub release",
   upload_to_zenodo: "Upload to Zenodo (no-op)",

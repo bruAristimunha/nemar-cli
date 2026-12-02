@@ -29,12 +29,14 @@ import {
   type ScreenState,
   screenGate,
 } from "../../../shared/identifier-screen-report.js";
+import { STORED_CONFIRMING_MODELS } from "../../../shared/publication-auto-deny.js";
 import {
   PUBLICATION_REVIEW_DEADLINE_MINUTES,
   type PublicationReviewReport,
   PublicationReviewReportError,
   REVIEW_OVERDUE_VIEW_MINUTES,
   type ReviewRowView,
+  STORED_REVIEW_MODELS,
   isPublicationDeclineDetail,
   isPublicationOutcome,
   isPublicationReviewState,
@@ -61,19 +63,72 @@ export interface PublicationReviewRow {
   detail: string | null;
   report: string | null;
   claimedAt: string | null;
+  /** When the Worker first served the job its inputs; no model is called before (ADR 0139, decision 6). */
+  inputsServedAt: string | null;
   attempts: number;
   overrideBy: number | null;
   overrideAt: string | null;
   overrideReasons: string | null;
   createdAt: string;
   decidedAt: string | null;
+  /**
+   * The reproducibility record (migration 0152; ADR 0139, decision 9), as stored: text the Worker
+   * wrote, read back unparsed. `readers` and `models` are JSON. All null on a row that has none.
+   */
+  scannerId: string | null;
+  readerVersions: string | null;
+  resolverVersion: string | null;
+  models: string | null;
+  promptVersion: string | null;
+  inputDigest: string | null;
+  enrichmentSource: string | null;
+  /** The license matcher of a version-3 report (migration 0162), or null. */
+  licenseMatcher: string | null;
+  /**
+   * The first run this row confirms (migration 0153; ADR 0139, decision 1), or null for a first
+   * run. A confirming row is never the review in force: {@link readReviewByKey} and
+   * {@link readReviewsByKeys} read first runs only.
+   */
+  confirmOf: number | null;
+  /** What the automatic denial made of a first run, as stored (`AUTO_DENY_STATES`); `none` on a confirming row. */
+  autoDenyState: string;
+  /** When `autoDenyState` was written; null for `none`. */
+  autoDenyAt: string | null;
+  /**
+   * The codes an agreement named (migration 0164; `autoDenyCodesOf` reads them), unparsed; null
+   * for every row that recorded no agreement, and for one recorded before the column.
+   */
+  autoDenyCodes: string | null;
+  /**
+   * The lineage the Worker served the review's job, as the license permission rule reads it
+   * (migration 0154; `parsePermissionBasis`), unparsed; null when none was stored.
+   */
+  lineageBasis: string | null;
+  /**
+   * When an administrator's re-review took this row's place (migration 0161; ADR 0102, amendment
+   * of 2026-11-27), or null. A superseded row is history only: never the review in force, and
+   * {@link readReviewByKey} and {@link readReviewsByKeys} never return it.
+   */
+  supersededAt: string | null;
+  /** The row that replaced it; set only with `supersededAt` (the column's CHECK). */
+  supersededBy: number | null;
+  /**
+   * Why a capped first run was not denied when the limit had room (migration 0167), unparsed;
+   * null otherwise.
+   */
+  autoDenyResumeWhy: string | null;
+  /** The mode a `capped` first run was capped in (migration 0167), unparsed; null otherwise. */
+  autoDenyCappedMode: string | null;
 }
 
 /** Every column but `nonce`, which never leaves the callback module. */
 export const ROW_COLUMNS =
   "id, request_id, dataset_id, head_sha, anonymous, requested_by, started_by, state, verdict, " +
   "detail, report, claimed_at, attempts, override_by, override_at, override_reasons, " +
-  "created_at, decided_at";
+  "created_at, decided_at, scanner_id, reader_versions, resolver_version, models, " +
+  "prompt_version, input_digest, enrichment_source, confirm_of, auto_deny_state, auto_deny_at, " +
+  "lineage_basis, superseded_at, superseded_by, license_matcher, auto_deny_codes, " +
+  "auto_deny_resume_why, auto_deny_capped_mode, inputs_served_at";
 
 const num = (v: unknown): number => Number(v);
 const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
@@ -94,12 +149,30 @@ export function toRow(raw: Record<string, unknown>): PublicationReviewRow {
     detail: strOrNull(raw.detail),
     report: strOrNull(raw.report),
     claimedAt: strOrNull(raw.claimed_at),
+    inputsServedAt: strOrNull(raw.inputs_served_at),
     attempts: num(raw.attempts),
     overrideBy: numOrNull(raw.override_by),
     overrideAt: strOrNull(raw.override_at),
     overrideReasons: strOrNull(raw.override_reasons),
     createdAt: String(raw.created_at),
     decidedAt: strOrNull(raw.decided_at),
+    scannerId: strOrNull(raw.scanner_id),
+    readerVersions: strOrNull(raw.reader_versions),
+    resolverVersion: strOrNull(raw.resolver_version),
+    models: strOrNull(raw.models),
+    promptVersion: strOrNull(raw.prompt_version),
+    inputDigest: strOrNull(raw.input_digest),
+    enrichmentSource: strOrNull(raw.enrichment_source),
+    licenseMatcher: strOrNull(raw.license_matcher),
+    confirmOf: numOrNull(raw.confirm_of),
+    autoDenyState: typeof raw.auto_deny_state === "string" ? raw.auto_deny_state : "none",
+    autoDenyAt: strOrNull(raw.auto_deny_at),
+    autoDenyCodes: strOrNull(raw.auto_deny_codes),
+    lineageBasis: strOrNull(raw.lineage_basis),
+    supersededAt: strOrNull(raw.superseded_at),
+    supersededBy: numOrNull(raw.superseded_by),
+    autoDenyResumeWhy: strOrNull(raw.auto_deny_resume_why),
+    autoDenyCappedMode: strOrNull(raw.auto_deny_capped_mode),
   };
 }
 
@@ -111,7 +184,12 @@ export async function readReview(db: D1Database, id: number): Promise<Publicatio
   return r ? toRow(r) : null;
 }
 
-/** The row of one (request, screened commit, kind of release): the review in force when they are the request's. */
+/**
+ * The first run of one (request, screened commit, kind of release): the review in force when they
+ * are the request's. A confirming row (`confirm_of` set) is never it, and neither is a row an
+ * administrator's re-review superseded (`superseded_at` set): the partial unique index of
+ * migration 0161 allows exactly one such row.
+ */
 export async function readReviewByKey(
   db: D1Database,
   requestId: number,
@@ -121,7 +199,8 @@ export async function readReviewByKey(
   const r = await db
     .prepare(
       `SELECT ${ROW_COLUMNS} FROM publication_reviews
-        WHERE request_id = ? AND head_sha = ? AND anonymous = ?`,
+        WHERE request_id = ? AND head_sha = ? AND anonymous = ? AND confirm_of IS NULL
+          AND superseded_at IS NULL`,
     )
     .bind(requestId, headSha, anonymous ? 1 : 0)
     .first<Record<string, unknown>>();
@@ -167,7 +246,8 @@ export async function readReviewsByKeys(
   const { results } = await db
     .prepare(
       `SELECT ${ROW_COLUMNS} FROM publication_reviews
-        WHERE request_id IN (${marks(ids.length)}) AND head_sha IN (${marks(heads.length)})`,
+        WHERE request_id IN (${marks(ids.length)}) AND head_sha IN (${marks(heads.length)})
+          AND confirm_of IS NULL AND superseded_at IS NULL`,
     )
     .bind(...ids, ...heads)
     .all<Record<string, unknown>>();
@@ -181,7 +261,11 @@ export async function readReviewsByKeys(
 /** The most rows one history read returns. */
 export const MAX_HISTORY_ROWS = 200;
 
-/** A request's reviews, newest first, at most `limit` (clamped to 1 to {@link MAX_HISTORY_ROWS}). */
+/**
+ * A request's reviews, newest first, at most `limit` (clamped to 1 to {@link MAX_HISTORY_ROWS}).
+ * A history: superseded rows are listed (the row says so), because they are what the review in
+ * force replaced.
+ */
 export async function listReviewsOfRequest(
   db: D1Database,
   requestId: number,
@@ -270,6 +354,7 @@ export function reviewInFlightSql(name: string, atMs?: number): string {
          WHERE r.request_id = ${a}.id
            AND r.anonymous = ${a}.anonymous
            AND r.head_sha = ${screenedHeadSql(a)}
+           AND r.superseded_at IS NULL
            AND r.state = 'dispatched'
            AND r.created_at >= datetime(${now}, '-${PUBLICATION_REVIEW_DEADLINE_MINUTES} minutes'))`;
 }
@@ -296,7 +381,11 @@ function sqliteTimeMs(text: string): number {
  */
 function storedReport(row: PublicationReviewRow): PublicationReviewReport | null {
   try {
-    const report = parsePublicationReviewReport(JSON.parse(row.report ?? "null"));
+    // Read back against every model a stored report of its kind may name, retired ones included,
+    // so a record made before a model was retired still reads.
+    const report = parsePublicationReviewReport(JSON.parse(row.report ?? "null"), {
+      models: row.confirmOf === null ? STORED_REVIEW_MODELS : STORED_CONFIRMING_MODELS,
+    });
     if (report.evidence.head !== row.headSha || report.evidence.anonymous !== row.anonymous) {
       console.warn(
         `[publication-review] review ${row.id}: stored report refused (evidence_mismatch)`,

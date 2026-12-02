@@ -66,6 +66,8 @@ const EXPECTED_ENTRIES: Record<string, number> = {
   // middleware is the whole gate.
   "POST /compute/jobs/:id/cancel": 1,
   "POST /compute/jobs/:id/advance": 1,
+  // Phase D4 (#2025): the owner moves the charge of a job that skipped the reservation to a person.
+  "POST /compute/jobs/:id/move-charge": 2,
   // Epic #2005 phase A6 (ADR 0118): NEMAR's own pipelines. Admin-only through the router's middleware;
   // one handler each.
   // Epic #2005 phase A7 (ADR 0118): reporting, legal holds, the observer's token and the ACCESS report
@@ -75,6 +77,9 @@ const EXPECTED_ENTRIES: Record<string, number> = {
   "GET /compute/records/:ref": 1,
   "POST /compute/records/:ref/read": 2,
   "GET /compute/report": 1,
+  // Portable compute, card S6: every runner's usage in a date range. Admin-only through the router's
+  // middleware; one handler.
+  "GET /compute/reports/runners": 1,
   "GET /compute/access-report": 1,
   "GET /compute/holds": 1,
   "POST /compute/holds": 2,
@@ -84,6 +89,39 @@ const EXPECTED_ENTRIES: Record<string, number> = {
   "POST /compute/observer-runs": 1,
   "POST /compute/pipeline/run": 1,
   "GET /compute/pipeline/status": 1,
+  // Epic #2324 phase 4a (ADR 0134 decision 5): the grid, the coverage card and a run's drill-down; read only.
+  "GET /compute/pipeline/grid": 1,
+  "GET /compute/pipeline/coverage": 1,
+  "GET /compute/pipeline/runs/:stamp": 1,
+  // Epic #2324 phase B3: a run's quality (its derivative's word and its succeeded recordings).
+  "GET /compute/pipeline/runs/:stamp/quality": 1,
+  // Epic #2324 phase B3b: a run's quality record and files by stamp, canaries included. One handler: the
+  // router's middleware is the whole gate, and it must stay after the run's quality page.
+  "GET /compute/pipeline/runs/:stamp/quality/*": 1,
+  // Portable compute, card DM-05: the owner's runner registry. `requireOwner` then the handler, each.
+  "POST /compute/runners": 2,
+  "GET /compute/runners": 2,
+  "POST /compute/runners/:id/revoke": 2,
+  // Portable compute, card V1b: the derivative store. Admin-only through the router's middleware, one
+  // handler each: `published` is the owner's alone, and that check is the service's (`promoteDerivative`),
+  // so no route carries an owner middleware.
+  "GET /compute/derivatives": 1,
+  "GET /compute/derivatives/:key": 1,
+  "POST /compute/derivatives/sync": 1,
+  "POST /compute/derivatives/:key/retention": 1,
+
+  // Epic #2021 phase D1 (ADR 0118, the compute-access addendum): a person's compute access. One
+  // handler each (the router's admin middleware is the only gate; the decisions are an administrator's,
+  // not only an owner's). The by-id twins exist for an account with no username.
+  "GET /compute/access": 1,
+  "POST /compute/access/grant/:username": 1,
+  "POST /compute/access/grant/by-id/:id": 1,
+  "POST /compute/access/deny/:username": 1,
+  "POST /compute/access/deny/by-id/:id": 1,
+  "POST /compute/access/suspend/:username": 1,
+  "POST /compute/access/suspend/by-id/:id": 1,
+  "POST /compute/access/revoke/:username": 1,
+  "POST /compute/access/revoke/by-id/:id": 1,
 
   // Users / accounts
   "GET /users": 1,
@@ -138,13 +176,18 @@ const EXPECTED_ENTRIES: Record<string, number> = {
   "POST /datasets/:id/doi/concept": 2,
   "POST /datasets/:id/doi/publish": 2,
   "GET /datasets/:id/doi": 1,
+  // Epic #2182 card D1 (ADR 0139 decision 7): the upstream license lineage, read-only.
+  "GET /datasets/:id/license-lineage": 1,
   "POST /datasets/:id/doi/update": 2,
   "POST /datasets/:id/enrichment": 2,
   "GET /datasets/:id/files": 1,
   "DELETE /zenodo/deposition/:id": 1,
 
   // Fleet governance / visibility / CI
-  "PATCH /datasets/:id/visibility": 2,
+  // Retired to a bare refusal (409): one handler, no validator.
+  "PATCH /datasets/:id/visibility": 1,
+  // ADR 0125: the one way a published dataset goes back to private. zValidator + handler.
+  "POST /datasets/:id/unpublish": 2,
   "GET /fleet/drift": 1,
   "POST /datasets/:id/enforce": 2,
   "POST /datasets/:id/revalidate": 1,
@@ -167,12 +210,24 @@ const EXPECTED_ENTRIES: Record<string, number> = {
   // ADR 0102: mail the depositor an administrator's typed message and leave the request open; the
   // body is parsed by hand, so there is one handler and no validator.
   "POST /publish/:id/comment": 1,
+  // ADR 0086 amendment of 2026-11-25: a paced re-screen. Create takes a validated body (a validator
+  // and a handler); close is one handler. The re-run route, `POST /publish/:id/identifier-screen`,
+  // takes its optional `{ batch_id }` body by hand, so its entry count is unchanged.
+  "POST /publish/screen-batches": 2,
+  "POST /publish/screen-batches/:batch/close": 1,
   "POST /publish/:id/deny": 2,
+  // ADR 0139, decision 4: restore a denied request; a validated body (a validator and a handler).
+  "POST /publish/:id/restore": 2,
+  // ADR 0139, decision 7 (amendment of 2026-11-25): record license permission evidence; a
+  // validated body (a validator and a handler).
+  "POST /publish/:id/license-permission": 2,
   "POST /publish/:id/approve": 2,
   // ADR 0080: launch an approval from the web by dispatching it to an executor.
   "POST /publish/:id/approve-dispatch": 1,
   // Epic #1610 phase 4: re-run the identifier screen of an active request.
   "POST /publish/:id/identifier-screen": 1,
+  // Epic #2182 card D3: batch acknowledgment on a public upstream; the body is parsed by hand.
+  "POST /publish/acknowledge-batch": 1,
   "POST /datasets/:id/s3-lock": 1,
 
   // Dataset lifecycle (sweeps, doctor, deletion, reindex, manifests)
@@ -368,8 +423,15 @@ describe("admin route inventory", () => {
     expect(dispatches).toBeLessThan(byId);
   });
 
+  test("a run's quality views sit behind the router middleware, after the run's quality page", () => {
+    const paths = adminRoutes.routes.map((r) => `${r.method} ${r.path}`);
+    const views = paths.indexOf("GET /compute/pipeline/runs/:stamp/quality/*");
+    expect(views).toBeGreaterThan(paths.indexOf("GET /compute/pipeline/runs/:stamp/quality"));
+    expect(views).toBeGreaterThan(paths.lastIndexOf("ALL /*"));
+  });
+
   test("entry total is pinned", () => {
-    expect(adminRoutes.routes.length).toBe(247);
+    expect(adminRoutes.routes.length).toBe(284);
   });
 
   // The count pin above can't see a SWAP of the router-level middleware

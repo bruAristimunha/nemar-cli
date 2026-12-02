@@ -6,7 +6,8 @@
  * THE ORDER IS THE POINT. No upload address is issued before every check has passed:
  *  1. the request is a valid `OutputsRequest` (closed, the contract's own path predicate, each launcher
  *     file named once, no path twice);
- *  2. the number of outputs is within the policy's `resultLimits.maxFiles` (`too_many_outputs`);
+ *  2. the number of outputs is within the policy's `resultLimits.maxFiles`, or a pipeline job's recipe's own
+ *     (`resultMaxFilesFor`) (`too_many_outputs`);
  *  3. no file is over `RESULT_MAX_FILE_BYTES` (5 GB, until presigned multipart is verified on R2) and
  *     the whole is within the job limit `resultLimits.maxJobBytes` (`results_too_large`);
  *  4. the bytes are CLAIMED in ONE conditional UPDATE of `results_bytes` whose WHERE holds the person's
@@ -57,7 +58,7 @@ import {
 import type { Bindings } from "../types/bindings.js";
 import { type ComputeJobRow, TERMINAL_STATES_SQL, getJob } from "./compute-jobs.js";
 import { getPolicy } from "./compute-policy.js";
-import { outputsBodyLimitBytes } from "./compute-records.js";
+import { outputsBodyLimitBytes, resultMaxFilesFor } from "./compute-records.js";
 import { COMPUTE_UPLOAD_SECONDS, computeS3, objectKeyProblem, presignPut } from "./compute-s3.js";
 import { declaredKey, declaredText, firstIncomplete, readDeclared } from "./compute-verify.js";
 
@@ -73,10 +74,15 @@ import { declaredKey, declaredText, firstIncomplete, readDeclared } from "./comp
  * (round 1 of #2041): a follow-up claim is bytes in the bucket like any other, and a launcher that could
  * declare any size there would not be held to the platform's limit at all. Each launcher file is also
  * capped on its own (`launcherFileCap`).
+ *
+ * `?7` and `?8` are the LEASE a runner job's caller proved (ADR 0121, at most once acceptance): `?7` is 1 for
+ * a job that is not a Tapis job and `?8` the lease id the route checked against the header; the row must
+ * STILL hold that lease (`IS`, so a cleared one is no match), so a request that passed the route's check
+ * before the lease was released or revoked changes nothing. A Tapis job binds 0 and NULL.
  */
 export const CLAIM_RESULTS_BYTES_SQL = `UPDATE compute_jobs SET results_bytes = ?2
   WHERE id = ?1 AND results_bytes IS NULL AND outputs_completed_at IS NULL
-    AND state NOT IN (${TERMINAL_STATES_SQL})
+    AND state NOT IN (${TERMINAL_STATES_SQL}) AND (?7 = 0 OR lease_id IS ?8)
     AND (?3 = 1 OR account_id IS NULL OR (SELECT COALESCE(SUM(o.results_bytes), 0) FROM compute_jobs o
          WHERE o.account_id = compute_jobs.account_id AND o.id <> compute_jobs.id
            AND o.results_bytes IS NOT NULL
@@ -85,13 +91,27 @@ export const CLAIM_RESULTS_BYTES_SQL = `UPDATE compute_jobs SET results_bytes = 
           WHERE o.id <> compute_jobs.id AND o.results_bytes IS NOT NULL
             AND (o.ended_at IS NULL OR o.ended_at > datetime('now', ?4))) + ?2 <= ?6`;
 
-/** A refusal records itself as the job's `failure_detail`, once: `?1` the job, `?2` the word. */
+/**
+ * A refusal records itself as the job's `failure_detail`, once: `?1` the job, `?2` the word, `?3` and `?4` the
+ * lease of a runner job as in {@link CLAIM_RESULTS_BYTES_SQL} (`?3` 1 for a non-Tapis job, `?4` the lease).
+ */
 export const RECORD_REFUSAL_SQL = `UPDATE compute_jobs SET failure_detail = ?2
-  WHERE id = ?1 AND failure_detail IS NULL AND state NOT IN (${TERMINAL_STATES_SQL})`;
+  WHERE id = ?1 AND failure_detail IS NULL AND state NOT IN (${TERMINAL_STATES_SQL})
+    AND (?3 = 0 OR lease_id IS ?4)`;
 
-/** The launcher completed: once, and only while the job is live. `?1` the job. */
+/**
+ * The launcher completed: once, and only while the job is live. `?1` the job, `?2` and `?3` the lease of a
+ * runner job as in {@link CLAIM_RESULTS_BYTES_SQL} (`?2` 1 for a non-Tapis job, `?3` the lease).
+ */
 export const COMPLETE_OUTPUTS_SQL = `UPDATE compute_jobs SET outputs_completed_at = datetime('now')
-  WHERE id = ?1 AND outputs_completed_at IS NULL AND state NOT IN (${TERMINAL_STATES_SQL})`;
+  WHERE id = ?1 AND outputs_completed_at IS NULL AND state NOT IN (${TERMINAL_STATES_SQL})
+    AND (?2 = 0 OR lease_id IS ?3)`;
+
+/** The lease a runner job's caller proved, as the two binds of the statements above: `[flag, lease]`. */
+const leaseBinds = (job: Pick<ComputeJobRow, "executor" | "lease_id">): [number, string | null] => [
+  job.executor === "tapis" ? 0 : 1,
+  job.lease_id ?? null,
+];
 
 /**
  * The most bytes the launcher's log may declare: 16 MiB. The records keep the first 5 MiB of it
@@ -164,7 +184,9 @@ async function refuseAndRecord(
   job: ComputeJobRow,
   code: "too_many_outputs" | "results_too_large" | "results_quota_exceeded",
 ): Promise<OutputsResult> {
-  await env.DB.prepare(RECORD_REFUSAL_SQL).bind(job.id, code).run();
+  await env.DB.prepare(RECORD_REFUSAL_SQL)
+    .bind(job.id, code, ...leaseBinds(job))
+    .run();
   console.warn(`[compute-outputs] refused job=${job.id} code=${code}`);
   const launcher = await presignLauncher(env, job.id);
   return launcher === null
@@ -184,8 +206,10 @@ export async function handleOutputs(
   const bucket = env.COMPUTE_RESULTS;
   if (!bucket || !computeS3(env)) return refuse("compute_disabled");
   let policy: Awaited<ReturnType<typeof getPolicy>>["policy"];
+  let maxFiles: number;
   try {
     policy = (await getPolicy(env.DB)).policy;
+    maxFiles = await resultMaxFilesFor(env.DB, job, policy.resultLimits.maxFiles);
   } catch {
     return refuse("compute_disabled");
   }
@@ -221,14 +245,14 @@ export async function handleOutputs(
   // files and is accepted; a request that names outputs is refused again with the recorded word.
   if (recorded !== null && outputs.length > 0) return refuseAndRecord(env, job, recorded);
 
-  if (outputs.length > policy.resultLimits.maxFiles) {
+  if (outputs.length > maxFiles) {
     return refuseAndRecord(env, job, "too_many_outputs");
   }
   const sizes = [...outputs.map((o) => o.size), ...launcher.map((f) => f.size)];
   const total = sizes.reduce((sum, n) => sum + n, 0);
   if (
     sizes.some((n) => n > RESULT_MAX_FILE_BYTES) ||
-    launcher.some((f) => f.size > launcherFileCap(f.name, policy.resultLimits.maxFiles)) ||
+    launcher.some((f) => f.size > launcherFileCap(f.name, maxFiles)) ||
     total > policy.resultLimits.maxJobBytes
   ) {
     return refuseAndRecord(env, job, "results_too_large");
@@ -244,12 +268,17 @@ export async function handleOutputs(
       `-${policy.retention.resultsDays} days`,
       policy.resultLimits.maxStoredBytesPerPerson,
       policy.resultLimits.maxStoredBytesTotal,
+      ...leaseBinds(job),
     )
     .run();
   const text = declaredText(job.id, outputs, launcher);
   if ((claimed.meta?.changes ?? 0) !== 1) {
     const now = await getJob(env.DB, job.id);
     if (!now || TERMINAL_COMPUTE_STATES.includes(now.state as never)) return refuse("bad_state");
+    // A runner job whose lease is no longer the one this request proved belongs to another holder: this
+    // request is stale. It records nothing (a refusal written here would land under the NEW lease and count
+    // against the new holder's job) and presigns nothing.
+    if (job.executor !== "tapis" && now.lease_id !== job.lease_id) return refuse("bad_state");
     if (now.results_bytes === null) return refuseAndRecord(env, now, "results_quota_exceeded");
     // Claimed already: a replay is the same declaration, and only that.
     const same = now.results_bytes === total && (await declaredMatches(bucket, job.id, text));
@@ -320,15 +349,23 @@ export async function handleComplete(env: Bindings, job: ComputeJobRow): Promise
       code: "results_incomplete",
     };
   }
-  const wrote = await env.DB.prepare(COMPLETE_OUTPUTS_SQL).bind(job.id).run();
+  const wrote = await env.DB.prepare(COMPLETE_OUTPUTS_SQL)
+    .bind(job.id, ...leaseBinds(job))
+    .run();
   if ((wrote.meta?.changes ?? 0) === 1) return { ok: true, status: 200, replayed: false };
   const now = await getJob(env.DB, job.id);
   if (now?.outputs_completed_at != null) return { ok: true, status: 200, replayed: true };
   return { ok: false, status: COMPUTE_REFUSAL_STATUS.bad_state, code: "bad_state" };
 }
 
-/** The body cap of the outputs route for the owner's current policy: derived from `maxFiles`, never under 1 MiB. */
-export async function outputsBodyCap(env: Bindings): Promise<number> {
+/**
+ * The body cap of the outputs route for a job: derived from the `maxFiles` it is held to (the owner's policy,
+ * or its pipeline recipe's own, `resultMaxFilesFor`), never under 1 MiB.
+ */
+export async function outputsBodyCap(
+  env: Bindings,
+  job: { id: string; source: string },
+): Promise<number> {
   const { policy } = await getPolicy(env.DB);
-  return outputsBodyLimitBytes(policy.resultLimits.maxFiles);
+  return outputsBodyLimitBytes(await resultMaxFilesFor(env.DB, job, policy.resultLimits.maxFiles));
 }

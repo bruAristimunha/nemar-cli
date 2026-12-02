@@ -12,9 +12,10 @@
  * applied, real Hono dispatch, real zod validation, real HMAC code hashing via
  * the production `hashAuthCode`, real API-key hashing via `hashApiKey`, real
  * session issuance via `issueSession`, real ORCID state signing via
- * `signCliState`. The two external boundaries -- ORCID and GitHub -- are a
- * local `Bun.serve()` reached through the bindings production already uses to
- * point at a mirror, and Resend is redirected to another local server by
+ * `signCliState`. The two external boundaries are reached through the
+ * bindings production already uses to point at a mirror: ORCID is orcid-mock,
+ * which issues a real authorization code per callback, and GitHub is a local
+ * `Bun.serve()`. Resend is redirected to another local server by
  * `withFakeResend`, so services/email.ts runs unchanged including its
  * non-production delivery fence. No mocks.
  */
@@ -33,6 +34,7 @@ import { hashApiKey } from "../src/services/token";
 import { issueSession } from "../src/services/web-session";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { useOrcidMock } from "./helpers/orcid-mock";
 import { type CapturedEmail, asSend, sendsTo, withFakeResend } from "./helpers/resend";
 
 const APP = "https://app.nemar.org";
@@ -42,15 +44,19 @@ const ENCRYPTION_KEY = "cli-self-service-test-encryption-key-0123";
 const ADA_KEY = "cli-self-service-ada-key-0123456789abcdef";
 const BOB_KEY = "cli-self-service-bob-key-0123456789abcdef";
 
-const ADA_ORCID = "0000-0002-1825-0097";
-const BOB_ORCID = "0000-0002-1974-1293";
-
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
-let external: Server;
-let externalBase: string;
-/** Which iD the local ORCID token endpoint hands back for the next callback. */
-let tokenOrcid = ADA_ORCID;
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
+});
+/** Ada's and Bob's ORCID records, minted once: the cases only sign them in. */
+let adaOrcid: string;
+let bobOrcid: string;
+/** Which iD the next callback signs in as. */
+let tokenOrcid: string;
+let github: Server;
 /** GitHub logins the local mirror should answer 404 for. */
 let missingGithubLogins = new Set<string>();
 /** GitHub logins the local mirror should answer 502 for -- an OUTAGE, which
@@ -69,19 +75,13 @@ let failingGithubLogins = new Set<string>();
  */
 let githubCalls = 0;
 
-beforeAll(() => {
-  external = Bun.serve({
+beforeAll(async () => {
+  adaOrcid = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
+  bobOrcid = await orcid.mintUser({ given: "Bob", family: "Builder" });
+  github = Bun.serve({
     port: 0,
     fetch(req) {
       const url = new URL(req.url);
-      if (url.pathname === "/oauth/token") {
-        return Response.json({ orcid: tokenOrcid, name: "Ada Lovelace", access_token: "unused" });
-      }
-      if (url.pathname.endsWith("/personal-details")) {
-        return Response.json({
-          name: { "given-names": { value: "Ada" }, "family-name": { value: "Lovelace" } },
-        });
-      }
       const gh = url.pathname.match(/^\/users\/(.+)$/);
       if (gh) {
         githubCalls += 1;
@@ -92,13 +92,13 @@ beforeAll(() => {
       return new Response("not found", { status: 404 });
     },
   });
-  externalBase = `http://localhost:${external.port}`;
-  (globalThis as { NEMAR_GITHUB_API_URL?: string }).NEMAR_GITHUB_API_URL = externalBase;
+  (globalThis as { NEMAR_GITHUB_API_URL?: string }).NEMAR_GITHUB_API_URL =
+    `http://localhost:${github.port}`;
 });
 
 afterAll(() => {
   (globalThis as { NEMAR_GITHUB_API_URL?: string }).NEMAR_GITHUB_API_URL = undefined;
-  external.stop(true);
+  github.stop(true);
 });
 
 /**
@@ -117,8 +117,8 @@ function env(allowlist = "@nemar.test"): Bindings {
     DEV_EMAIL_ALLOWLIST: allowlist,
     ORCID_CLIENT_ID: "APP-TEST",
     ORCID_CLIENT_SECRET: "test-secret",
-    ORCID_API_BASE: externalBase,
-    ORCID_PUB_API_BASE: externalBase,
+    ORCID_API_BASE: orcid.url,
+    ORCID_PUB_API_BASE: orcid.url,
     APP_BASE_URL: APP,
     WEB_SESSION_COOKIE_DOMAIN: "",
     GITHUB_ADMIN_PAT: "test-pat-not-used-against-a-real-host",
@@ -137,6 +137,9 @@ interface SeedOpts {
   familyName?: string | null;
   city?: string | null;
   country?: string | null;
+  /** Epic #2021 phase D1: a blank affiliation is the one gap that stops compute access alone, so a
+   *  test about a row that must be gap-free sets it. */
+  affiliation?: string | null;
 }
 
 async function seedUser(
@@ -147,8 +150,8 @@ async function seedUser(
   db.run(
     `INSERT INTO users (username, email, password_hash, status, role, signup_source,
                         email_verified, orcid, orcid_verified, github_username,
-                        given_name, family_name, city, country)
-     VALUES (?, ?, 'x', ?, 'member', 'cli', 1, ?, ?, ?, ?, ?, ?, ?)`,
+                        given_name, family_name, city, country, affiliation)
+     VALUES (?, ?, 'x', ?, 'member', 'cli', 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       opts.username ?? null,
       email,
@@ -160,6 +163,7 @@ async function seedUser(
       opts.familyName ?? null,
       opts.city ?? null,
       opts.country ?? null,
+      opts.affiliation ?? null,
     ],
   );
   const row = db.query<{ id: number }, [string]>("SELECT id FROM users WHERE email = ?").get(email);
@@ -230,7 +234,7 @@ function usersMeFor(apiKey: string): Promise<Response> {
 
 beforeEach(() => {
   db = freshDb();
-  tokenOrcid = ADA_ORCID;
+  tokenOrcid = adaOrcid;
   missingGithubLogins = new Set();
   failingGithubLogins = new Set();
   githubCalls = 0;
@@ -590,7 +594,7 @@ describe("PATCH /auth/profile with a bearer token", () => {
 
   test("refuses a name edit while a verified ORCID iD is linked", async () => {
     const ada = await seedUser("ada@nemar.test", ADA_KEY, {
-      orcid: ADA_ORCID,
+      orcid: adaOrcid,
       orcidVerified: true,
       givenName: "Ada",
       familyName: "Lovelace",
@@ -713,9 +717,9 @@ async function walkHandoff(
   return { cookie, csrf };
 }
 
-function callback(csrf: string, cookies: string[]): Promise<Response> {
+async function callback(csrf: string, cookies: string[]): Promise<Response> {
   return app.request(
-    `https://app.nemar.org/auth/orcid/callback?code=orcid-code&state=${encodeURIComponent(csrf)}`,
+    `https://app.nemar.org/auth/orcid/callback?code=${await orcid.code(tokenOrcid)}&state=${encodeURIComponent(csrf)}`,
     { headers: { Cookie: cookies.join("; ") } },
     env(),
   );
@@ -724,7 +728,7 @@ function callback(csrf: string, cookies: string[]): Promise<Response> {
 describe("POST /auth/orcid/cli-start", () => {
   test("mints a handoff a browser with no session can complete", async () => {
     const ada = await seedUser("ada@nemar.test", ADA_KEY);
-    tokenOrcid = ADA_ORCID;
+    tokenOrcid = adaOrcid;
 
     const started = await withToken("/auth/orcid/cli-start", ADA_KEY, { mode: "link" });
     expect(started.status).toBe(200);
@@ -745,7 +749,7 @@ describe("POST /auth/orcid/cli-start", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe(`${APP}/settings`);
     const row = userRow(ada);
-    expect(row?.orcid).toBe(ADA_ORCID);
+    expect(row?.orcid).toBe(adaOrcid);
     expect(row?.orcid_verified).toBe(1);
     expect(
       db
@@ -771,8 +775,9 @@ describe("POST /auth/orcid/cli-start", () => {
       github: "alovelace",
       city: "London",
       country: "United Kingdom",
+      affiliation: "University College London",
     });
-    tokenOrcid = ADA_ORCID;
+    tokenOrcid = adaOrcid;
 
     const before = userMeResponseSchema.parse(await (await usersMeFor(ADA_KEY)).json());
     expect(before.user.profile_gaps?.map((g) => g.field)).toEqual(["orcid_verified"]);
@@ -840,7 +845,7 @@ describe("POST /auth/orcid/cli-start", () => {
     // do with the disagreement.
     const ada = await seedUser("ada@nemar.test", ADA_KEY);
     const bob = await seedUser("bob@nemar.test", BOB_KEY);
-    tokenOrcid = ADA_ORCID;
+    tokenOrcid = adaOrcid;
 
     const started = await withToken("/auth/orcid/cli-start", ADA_KEY, { mode: "link" });
     const { authorize_url } = (await started.json()) as { authorize_url: string };
@@ -877,7 +882,7 @@ describe("POST /auth/orcid/cli-start", () => {
     // a session: someone who happens to be signed in on the same account is
     // exactly who the intent is for.
     const ada = await seedUser("ada@nemar.test", ADA_KEY);
-    tokenOrcid = ADA_ORCID;
+    tokenOrcid = adaOrcid;
 
     const started = await withToken("/auth/orcid/cli-start", ADA_KEY, { mode: "link" });
     const { authorize_url } = (await started.json()) as { authorize_url: string };
@@ -888,7 +893,7 @@ describe("POST /auth/orcid/cli-start", () => {
     const res = await callback(csrf, [cookie, session]);
 
     expect(res.status).toBe(302);
-    expect(userRow(ada)?.orcid).toBe(ADA_ORCID);
+    expect(userRow(ada)?.orcid).toBe(adaOrcid);
   });
 
   test("an intent is single-use: a replay links nothing", async () => {
@@ -896,14 +901,14 @@ describe("POST /auth/orcid/cli-start", () => {
     // signature makes it unforgeable; the nonce row (migration 0078) makes it
     // unrepeatable.
     const ada = await seedUser("ada@nemar.test", ADA_KEY);
-    tokenOrcid = ADA_ORCID;
+    tokenOrcid = adaOrcid;
 
     const started = await withToken("/auth/orcid/cli-start", ADA_KEY, { mode: "link" });
     const { authorize_url } = (await started.json()) as { authorize_url: string };
     const token = handoffToken(authorize_url);
     const { cookie, csrf } = await walkHandoff(token);
     expect((await callback(csrf, [cookie])).status).toBe(302);
-    expect(userRow(ada)?.orcid).toBe(ADA_ORCID);
+    expect(userRow(ada)?.orcid).toBe(adaOrcid);
 
     // Same URL, same cookie, second time. The iD would be re-linkable to this
     // very account, so the assertion that bites is the refusal itself.
@@ -1028,7 +1033,7 @@ describe("POST /auth/orcid/cli-start", () => {
 
   test("relink swaps the iD; a plain link on a linked account is refused early", async () => {
     const ada = await seedUser("ada@nemar.test", ADA_KEY, {
-      orcid: ADA_ORCID,
+      orcid: adaOrcid,
       orcidVerified: true,
       identityBacked: true,
     });
@@ -1039,7 +1044,7 @@ describe("POST /auth/orcid/cli-start", () => {
     expect(refusal.error).toBe("orcid_already_have");
     expect(refusal.message).toContain("orcid relink");
 
-    tokenOrcid = BOB_ORCID;
+    tokenOrcid = bobOrcid;
     const started = await withToken("/auth/orcid/cli-start", ADA_KEY, { mode: "relink" });
     expect(started.status).toBe(200);
     const { authorize_url } = (await started.json()) as { authorize_url: string };
@@ -1047,20 +1052,20 @@ describe("POST /auth/orcid/cli-start", () => {
     const res = await callback(csrf, [cookie]);
 
     expect(res.status).toBe(302);
-    expect(userRow(ada)?.orcid).toBe(BOB_ORCID);
+    expect(userRow(ada)?.orcid).toBe(bobOrcid);
     const subjects = db
       .query<{ provider_subject: string }, [number]>(
         "SELECT provider_subject FROM oauth_identities WHERE user_id = ?",
       )
       .all(ada)
       .map((r) => r.provider_subject);
-    expect(subjects).toEqual([BOB_ORCID]);
+    expect(subjects).toEqual([bobOrcid]);
   });
 
   test("refuses an iD another live account already holds", async () => {
     const ada = await seedUser("ada@nemar.test", ADA_KEY);
-    await seedUser("holder@nemar.test", null, { orcid: BOB_ORCID });
-    tokenOrcid = BOB_ORCID;
+    await seedUser("holder@nemar.test", null, { orcid: bobOrcid });
+    tokenOrcid = bobOrcid;
 
     const started = await withToken("/auth/orcid/cli-start", ADA_KEY, { mode: "link" });
     const { authorize_url } = (await started.json()) as { authorize_url: string };
@@ -1103,7 +1108,7 @@ describe("POST /auth/orcid/cli-start", () => {
 describe("POST /auth/orcid/unlink with a bearer token", () => {
   test("drops the identity row and the claim on the iD", async () => {
     const ada = await seedUser("ada@nemar.test", ADA_KEY, {
-      orcid: ADA_ORCID,
+      orcid: adaOrcid,
       orcidVerified: true,
       identityBacked: true,
     });
@@ -1125,12 +1130,12 @@ describe("POST /auth/orcid/unlink with a bearer token", () => {
 
   test("unlinks only the acting account", async () => {
     const ada = await seedUser("ada@nemar.test", ADA_KEY, {
-      orcid: ADA_ORCID,
+      orcid: adaOrcid,
       orcidVerified: true,
       identityBacked: true,
     });
     await seedUser("bob@nemar.test", BOB_KEY, {
-      orcid: BOB_ORCID,
+      orcid: bobOrcid,
       orcidVerified: true,
       identityBacked: true,
     });
@@ -1138,7 +1143,7 @@ describe("POST /auth/orcid/unlink with a bearer token", () => {
     const res = await withToken("/auth/orcid/unlink", BOB_KEY, {});
 
     expect(res.status).toBe(200);
-    expect(userRow(ada)?.orcid).toBe(ADA_ORCID);
+    expect(userRow(ada)?.orcid).toBe(adaOrcid);
   });
 });
 

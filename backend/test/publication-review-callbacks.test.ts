@@ -13,11 +13,18 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { LICENSE_MATCHER_VERSION } from "../../shared/license-file";
 import {
   NEVER_REACHED_MODEL,
+  PLATFORM_DAILY_CAP,
+  PUBLICATION_REPORT_VERSION,
   PUBLICATION_RUN_ERRORS,
   WORKER_ONLY_RUN_ERRORS,
+  answersOf,
   parsePublicationCallbackOutcome,
+  parsePublicationReviewReport,
+  reportReasons,
+  verdictOf,
 } from "../../shared/publication-review";
 import { MINIMUM_FAILURES, minimumFailureSentence } from "../../shared/submission-minimums";
 import { sanitizeNote } from "../../shared/untrusted-text";
@@ -49,6 +56,7 @@ import {
   evidenceFor,
   seedPublicationReview,
   seedScreenedRequest,
+  v3PublicationReport,
 } from "./helpers/publication-review";
 import {
   CALLBACK_SECRET,
@@ -112,6 +120,8 @@ function dispatched(
     mailed?: boolean;
     /** The job took its claim, as every real run does before it reports. */
     claimed?: boolean;
+    /** The Worker served its inputs (default: when claimed); `false` for a job that stopped before. */
+    served?: boolean;
   } = {},
 ) {
   const datasetId = o.dataset ?? PROD_DATASET;
@@ -127,6 +137,7 @@ function dispatched(
     state: o.state ?? "dispatched",
     createdMinutesAgo: o.minutesAgo,
     claimed: o.claimed,
+    served: o.served,
   });
   return { requestId, reviewId, datasetId };
 }
@@ -682,39 +693,71 @@ describe("the result", () => {
     }
   });
 
-  test("stale_head from a run that took its claim is workflow_failed, so it still costs its call", async () => {
-    // `stale_head` is the Worker's word for an attempt that never reached a model, and the claim
-    // is the point a model may be called from. A job that posts it AFTER its claim has spent (or
-    // may have spent) a call, and the word would give the slot back: free calls through the
-    // callback. The claimed row is recorded as `workflow_failed` and counts; an unclaimed row
-    // keeps the word and stays free.
+  test("stale_head after the inputs were served is workflow_failed and costs its call; before, it stays free (#2554)", async () => {
+    // `stale_head` is the word for an attempt that never reached a model. No model is called
+    // before the Worker serves the job its inputs (ADR 0139, decision 6), and the job checks the
+    // head before it asks for them, after its claim. So a claimed row whose inputs were never served
+    // keeps the word and costs nothing (87 moved branches spent 87 slots on 2026-11-29); a row the
+    // Worker served may have called the model, and the word would make that call free, so it is
+    // recorded as `workflow_failed` and counts. An unclaimed row keeps the word and stays free.
     const costOf = (id: number) =>
       (
         h.db
           .query(`SELECT ${CAP_CALLS_SQL} AS n FROM publication_reviews WHERE id = ?`)
           .get(id) as { n: number }
       ).n;
-    const claimed = dispatched({ claimed: true, dataset: ds(150) });
-    await h.result(
-      claimed.reviewId,
-      { outcome: "error", error: "stale_head" },
-      undefined,
-      undefined,
-      ds(150),
-    );
-    expect(state(claimed.reviewId)).toMatchObject({ state: "errored", detail: "workflow_failed" });
-    expect(costOf(claimed.reviewId)).toBe(1);
+    const post = (id: number, dataset: string, error: string) =>
+      h.result(id, { outcome: "error", error }, undefined, undefined, dataset);
+
+    const claimedOnly = dispatched({ claimed: true, served: false, dataset: ds(150) });
+    await post(claimedOnly.reviewId, ds(150), "stale_head");
+    expect(state(claimedOnly.reviewId)).toMatchObject({ state: "errored", detail: "stale_head" });
+    expect(costOf(claimedOnly.reviewId)).toBe(0);
+
+    const claimedServed = dispatched({ claimed: true, dataset: ds(152) });
+    await post(claimedServed.reviewId, ds(152), "stale_head");
+    expect(state(claimedServed.reviewId)).toMatchObject({
+      state: "errored",
+      detail: "workflow_failed",
+    });
+    expect(costOf(claimedServed.reviewId)).toBe(1);
 
     const unclaimed = dispatched({ dataset: ds(151) });
-    await h.result(
-      unclaimed.reviewId,
-      { outcome: "error", error: "stale_head" },
-      undefined,
-      undefined,
-      ds(151),
-    );
+    await post(unclaimed.reviewId, ds(151), "stale_head");
     expect(state(unclaimed.reviewId)).toMatchObject({ state: "errored", detail: "stale_head" });
     expect(costOf(unclaimed.reviewId)).toBe(0);
+  });
+
+  test("any claimed failure before the inputs were served costs nothing; after, it counts (#2554)", async () => {
+    const costOf = (id: number) =>
+      (
+        h.db
+          .query(`SELECT ${CAP_CALLS_SQL} AS n FROM publication_reviews WHERE id = ?`)
+          .get(id) as { n: number }
+      ).n;
+    const before = dispatched({ claimed: true, served: false, dataset: ds(153) });
+    await h.result(
+      before.reviewId,
+      { outcome: "error", error: "evidence_unavailable" },
+      undefined,
+      undefined,
+      ds(153),
+    );
+    expect(state(before.reviewId)).toMatchObject({
+      state: "errored",
+      detail: "evidence_unavailable",
+    });
+    expect(costOf(before.reviewId)).toBe(0);
+
+    const after = dispatched({ claimed: true, dataset: ds(154) });
+    await h.result(
+      after.reviewId,
+      { outcome: "error", error: "model_unavailable" },
+      undefined,
+      undefined,
+      ds(154),
+    );
+    expect(costOf(after.reviewId)).toBe(1);
   });
 
   test("a report about another commit or another release kind is refused", async () => {
@@ -855,7 +898,11 @@ describe("the result", () => {
     const body = reportFor(SCREENED_HEAD, false);
     await h.result(reviewId, { outcome: "reported", report: body });
     const stored = JSON.parse(state(reviewId).report as string);
-    expect(Object.keys(stored).sort()).toEqual(Object.keys(body).sort());
+    // A version-1 body reads back with the version-2 fields as `not_asked` and null.
+    expect(Object.keys(stored).sort()).toEqual(
+      [...Object.keys(body), "note_answer", "record"].sort(),
+    );
+    expect(stored).toMatchObject({ v: 1, note_answer: "not_asked", record: null });
     // The raw callback body, with its envelope, is never stored.
     expect(state(reviewId).report as string).not.toContain("review_id");
   });
@@ -1398,7 +1445,7 @@ describe("the watchdog", () => {
       expect(state(reviewId)).toMatchObject({ state: "reported", verdict: "pass" });
       const mails = sendsTo(calls, ADMIN_EMAIL);
       expect(mails).toHaveLength(2);
-      expect(mails[1].html).toContain("Publication review: pass");
+      expect(mails[1].html).toContain("Ready to approve");
     });
   });
 
@@ -1715,6 +1762,67 @@ describe("an administrator's start", () => {
     expect(state(reviewId)).toMatchObject({ state: "dispatched", attempts: 2 });
   });
 
+  // #2554: no model is called before the Worker serves the inputs, so a claimed attempt that
+  // stopped before them (a moved `main`) spent nothing, and its restart costs no second call.
+  test("restarts a claimed row whose inputs were never served without a second call", async () => {
+    const { requestId } = seedScreenedRequest(h.db, { datasetId: PROD_DATASET });
+    const reviewId = seedPublicationReview(h.db, {
+      requestId,
+      datasetId: PROD_DATASET,
+      state: "unreported",
+      claimed: true,
+      served: false,
+    });
+    expect(
+      (
+        h.db
+          .query(`SELECT ${CAP_CALLS_SQL} AS n FROM publication_reviews WHERE id = ?`)
+          .get(reviewId) as { n: number }
+      ).n,
+    ).toBe(0);
+    const out = await startPublicationReview(h.env(), {
+      requestId,
+      datasetId: PROD_DATASET,
+      ...admin,
+    });
+    expect(out.reason).toBe("redispatched");
+    expect(state(reviewId)).toMatchObject({ state: "dispatched", attempts: 1 });
+  });
+
+  test("a serve that lands between the restart's read and its write is still charged", async () => {
+    // The restart read the row unserved (no call spent); the old job is then served its inputs
+    // and may call the model. The restart's compare-and-set names the serve stamp, so it misses,
+    // reads the row again and charges that call.
+    const { requestId } = seedScreenedRequest(h.db, { datasetId: PROD_DATASET });
+    const reviewId = seedPublicationReview(h.db, {
+      requestId,
+      datasetId: PROD_DATASET,
+      state: "unreported",
+      claimed: true,
+      served: false,
+    });
+    let served = false;
+    const racing = hookedD1(realD1(h.db), {
+      statement: (sql) => {
+        if (!served && /SET state = 'dispatched', detail = NULL, nonce = \?/.test(sql)) {
+          served = true;
+          h.db.run(
+            "UPDATE publication_reviews SET inputs_served_at = datetime('now') WHERE id = ?",
+            [reviewId],
+          );
+        }
+      },
+    });
+    const out = await startPublicationReview(h.env({ DB: racing }), {
+      requestId,
+      datasetId: PROD_DATASET,
+      ...admin,
+    });
+    expect(served).toBe(true);
+    expect(out.reason).toBe("redispatched");
+    expect(state(reviewId)).toMatchObject({ state: "dispatched", attempts: 2 });
+  });
+
   test("restarts an unreported row, and the older run can no longer answer", async () => {
     // The older run took its claim, so it may be mid-call: that call is spent and the restart is a second.
     const { requestId, reviewId } = startable("unreported", undefined, 0, PROD_DATASET, true);
@@ -1833,9 +1941,9 @@ describe("an administrator's start", () => {
   const counted = () =>
     (h.db.query(PLATFORM_RANK_SQL).get(Number.MAX_SAFE_INTEGER) as { n: number }).n;
 
-  test("a restart of an attempt that reached a model is a second call: it fits at fifty", async () => {
-    // 48 other calls and this row's own earlier call are 49; the restart is the 50th.
-    fillPlatform(48);
+  test("a restart of an attempt that reached a model is a second call: it fits at the cap", async () => {
+    // Cap minus two other calls and this row's own earlier call; the restart is the cap-th call.
+    fillPlatform(PLATFORM_DAILY_CAP - 2);
     const target = startable("errored", "model_unavailable", 0, PROD_DATASET, true);
     const out = await startPublicationReview(h.env(), {
       requestId: target.requestId,
@@ -1846,12 +1954,12 @@ describe("an administrator's start", () => {
     expect(state(target.reviewId)).toMatchObject({ state: "dispatched", attempts: 2 });
   });
 
-  test("and it is declined at fifty-one, where counting it once would have let it through", async () => {
-    // 49 other calls and this row's own earlier call are 50. Counted once the restart would
-    // read 50 and pass; it is a second call, so it is the 51st, and the platform's cap holds.
-    fillPlatform(49);
+  test("and it is declined one past the cap, where counting it once would have let it through", async () => {
+    // Cap-minus-one other calls and this row's own earlier call fill the cap. Counted once the restart would
+    // read the cap and pass; it is a second call, so it is one past the cap, and the platform's cap holds.
+    fillPlatform(PLATFORM_DAILY_CAP - 1);
     const target = startable("errored", "model_unavailable", 0, PROD_DATASET, true);
-    expect(counted()).toBe(50);
+    expect(counted()).toBe(PLATFORM_DAILY_CAP);
     const out = await startPublicationReview(h.env(), {
       requestId: target.requestId,
       datasetId: PROD_DATASET,
@@ -1868,19 +1976,19 @@ describe("an administrator's start", () => {
 
   test("a restart the platform declines does not erase the call the row already spent", async () => {
     // The row's earlier call was real. Declining the restart must leave it counted: written off,
-    // the tally dropped by one, the next start was admitted, and fifty-one calls were made in a day.
-    fillPlatform(49);
+    // the tally dropped by one, the next start was admitted, and one call past the cap was made in a day.
+    fillPlatform(PLATFORM_DAILY_CAP - 1);
     const target = startable("unreported", undefined, 120, PROD_DATASET, true);
-    expect(counted()).toBe(50);
+    expect(counted()).toBe(PLATFORM_DAILY_CAP);
     const out = await startPublicationReview(h.env(), {
       requestId: target.requestId,
       datasetId: PROD_DATASET,
       ...admin,
     });
     expect(out.reason).toBe("platform_limit");
-    expect(counted()).toBe(50);
+    expect(counted()).toBe(PLATFORM_DAILY_CAP);
 
-    // So the next start, of another request, is still the fifty-first and is declined.
+    // So the next start, of another request, is still one past the cap and is declined.
     const other = seedScreenedRequest(h.db, { datasetId: "nm000481" });
     const next = await startPublicationReview(h.env(), {
       requestId: other.requestId,
@@ -1891,9 +1999,9 @@ describe("an administrator's start", () => {
   });
 
   test("a restart whose dispatch fails does not erase the call the row already spent", async () => {
-    fillPlatform(48);
+    fillPlatform(PLATFORM_DAILY_CAP - 2);
     const target = startable("errored", "model_unavailable", 0, PROD_DATASET, true);
-    expect(counted()).toBe(49);
+    expect(counted()).toBe(PLATFORM_DAILY_CAP - 1);
     h.dispatchStatus = 500;
     const out = await startPublicationReview(h.env(), {
       requestId: target.requestId,
@@ -1907,9 +2015,9 @@ describe("an administrator's start", () => {
       nonce: null,
     });
     // The failed attempt is free, the call before it is not.
-    expect(counted()).toBe(49);
+    expect(counted()).toBe(PLATFORM_DAILY_CAP - 1);
 
-    // One more start fits (the fiftieth); the one after it does not.
+    // One more start fits (the last within the cap); the one after it does not.
     h.dispatchStatus = 204;
     const a = seedScreenedRequest(h.db, { datasetId: "nm000481" });
     const b = seedScreenedRequest(h.db, { datasetId: "nm000482" });
@@ -1934,7 +2042,7 @@ describe("an administrator's start", () => {
     for (const outcome of ["declined", "dispatch_failed", "started"] as const) {
       test(`restarting a spent ${rowState}${detail ? ` (${detail})` : ""} row that ${outcome === "started" ? "goes ahead" : `ends ${outcome}`} never lowers what is counted`, async () => {
         const target = startable(rowState as never, detail, 120, PROD_DATASET, true);
-        if (outcome === "declined") fillPlatform(49);
+        if (outcome === "declined") fillPlatform(PLATFORM_DAILY_CAP - 1);
         const before = counted();
         h.dispatchStatus = outcome === "dispatch_failed" ? 500 : 204;
         await startPublicationReview(h.env(), {
@@ -1950,7 +2058,7 @@ describe("an administrator's start", () => {
   }
 
   test("a declined row costs one call, not two, when it is restarted", async () => {
-    fillPlatform(49);
+    fillPlatform(PLATFORM_DAILY_CAP - 1);
     const target = startable("declined", "depositor_limit");
     const out = await startPublicationReview(h.env(), {
       requestId: target.requestId,
@@ -1959,21 +2067,21 @@ describe("an administrator's start", () => {
     });
     expect(out.reason).toBe("redispatched");
     expect(state(target.reviewId).attempts).toBe(1);
-    // One more other call and the same restart is the 51st.
+    // One more other call and the same restart is one past the cap.
   });
 
   test("a declined row, the one kind that never reached a model, is not counted when it is declined again", async () => {
-    // Fifty other calls: the platform is full, and the declined row holds nothing of it.
-    fillPlatform(50);
+    // Cap-many other calls: the platform is full, and the declined row holds nothing of it.
+    fillPlatform(PLATFORM_DAILY_CAP);
     const target = startable("declined", "depositor_limit");
-    expect(counted()).toBe(50);
+    expect(counted()).toBe(PLATFORM_DAILY_CAP);
     const out = await startPublicationReview(h.env(), {
       requestId: target.requestId,
       datasetId: PROD_DATASET,
       ...admin,
     });
     expect(out.reason).toBe("platform_limit");
-    expect(counted()).toBe(50);
+    expect(counted()).toBe(PLATFORM_DAILY_CAP);
   });
 
   test("without the callback secret or a GitHub credential nothing is sent, and the row says why", async () => {
@@ -2394,5 +2502,120 @@ describe("what the caps count", () => {
       });
       expect(costOf(id), row.state).toBe(1);
     }
+  });
+});
+
+describe("a version-3 report (ADR 0142, decision 2, first deploy)", () => {
+  test("the job writes version 3, and the Worker reads it", () => {
+    expect(PUBLICATION_REPORT_VERSION).toBe(3);
+  });
+
+  test("it stores whole, its matcher joins the record, and its verdict is derived", async () => {
+    const { reviewId } = dispatched({ claimed: true });
+    const body = v3PublicationReport();
+    const res = await h.result(reviewId, { outcome: "reported", report: body });
+    expect(res.status).toBe(200);
+    const row = state(reviewId);
+    expect(row).toMatchObject({
+      state: "reported",
+      verdict: "pass",
+      license_matcher: LICENSE_MATCHER_VERSION,
+      prompt_version: (body.record as Record<string, unknown>).prompt_version,
+    });
+    const stored = JSON.parse(row.report as string);
+    expect(stored).toMatchObject({
+      v: 3,
+      record: { license_matcher: LICENSE_MATCHER_VERSION },
+      evidence: {
+        license_file: { state: "matches", spdx: "CC-BY-4.0", additions: false, expression: null },
+        description_keys_not_shown_names: ["Version"],
+        lineage: { resolved_at: "2026-11-27 12:00:00" },
+      },
+    });
+    // What was stored reads back as itself.
+    expect(parsePublicationReviewReport(stored)).toEqual(parsePublicationReviewReport(body));
+  });
+
+  test("a LICENSE that names another license stores action required, never fail", async () => {
+    const { reviewId } = dispatched({ claimed: true });
+    const body = v3PublicationReport({
+      license_file: { state: "matches_other", spdx: "CC0-1.0", additions: false, expression: null },
+    });
+    await h.result(reviewId, { outcome: "reported", report: body });
+    const row = state(reviewId);
+    expect(row).toMatchObject({ state: "reported", verdict: "action_required" });
+    const report = parsePublicationReviewReport(JSON.parse(row.report as string));
+    expect(answersOf(report).answers.authors_and_license).toBe("unknown");
+    expect(verdictOf(reportReasons(report))).toBe("action_required");
+  });
+
+  test("a version-3 report with a word outside the closed lists is report_invalid, and stores no record", async () => {
+    for (const [i, evidence] of [
+      { license_file: { state: "partial", spdx: null, additions: false, expression: null } },
+      { description_keys_not_shown_names: ["DepositorKey"] },
+    ].entries()) {
+      const dataset = ds(120 + i);
+      const { reviewId } = dispatched({ dataset, claimed: true });
+      const body = {
+        ...v3PublicationReport(),
+        evidence: { ...(v3PublicationReport().evidence as object), ...evidence },
+      };
+      await h.result(
+        reviewId,
+        { outcome: "reported", report: body },
+        undefined,
+        undefined,
+        dataset,
+      );
+      expect(state(reviewId)).toMatchObject({
+        state: "errored",
+        detail: "report_invalid",
+        license_matcher: null,
+        report: null,
+      });
+    }
+  });
+
+  test("a version-2 report stores no matcher", async () => {
+    const { reviewId } = dispatched({ claimed: true });
+    const v3 = v3PublicationReport();
+    const {
+      license_file: _f,
+      description_keys_not_shown_names: _n,
+      ...v2Evidence
+    } = v3.evidence as Record<string, unknown>;
+    const { license_matcher: _m, ...v2Record } = v3.record as Record<string, unknown>;
+    const body = {
+      ...v3,
+      v: 2,
+      evidence: { ...v2Evidence, lineage: { outcome: "compatible", credited: false } },
+      record: v2Record,
+    };
+    await h.result(reviewId, { outcome: "reported", report: body });
+    expect(state(reviewId)).toMatchObject({ state: "reported", license_matcher: null });
+  });
+
+  test("migration 0162: the matcher is a reported row's alone, and bounded", () => {
+    const { reviewId } = dispatched();
+    expect(() =>
+      h.db.run("UPDATE publication_reviews SET license_matcher = 'unavailable' WHERE id = ?", [
+        reviewId,
+      ]),
+    ).toThrow(/CHECK/);
+    const reported = dispatched({ dataset: ds(130) });
+    h.db.run(
+      "UPDATE publication_reviews SET state = 'reported', verdict = 'pass', report = '{}', nonce = NULL, decided_at = datetime('now') WHERE id = ?",
+      [reported.reviewId],
+    );
+    expect(() =>
+      h.db.run("UPDATE publication_reviews SET license_matcher = ? WHERE id = ?", [
+        "x".repeat(65),
+        reported.reviewId,
+      ]),
+    ).toThrow(/CHECK/);
+    h.db.run("UPDATE publication_reviews SET license_matcher = 'unavailable' WHERE id = ?", [
+      reported.reviewId,
+    ]);
+    expect(state(reported.reviewId).license_matcher).toBe("unavailable");
   });
 });

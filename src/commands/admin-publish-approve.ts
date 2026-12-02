@@ -1,5 +1,5 @@
 /**
- * `nemar admin publish approve`: approve a publication request and run the orchestrator.
+ * `nemar admin dataset publish approve`: approve a publication request and run the orchestrator.
  *
  * Its own file, registered on the `publish` group at the end of `admin-publish.ts`, so the work
  * that follows (the review, the override, `next`) edits this command without editing the group.
@@ -31,6 +31,7 @@ import {
   stepsForRelease,
 } from "../../shared/publication-steps.js";
 import { failWith, requireSignedIn } from "../lib/admin-command.js";
+import { getCurrentUser } from "../lib/api/auth.js";
 import { ApiError } from "../lib/api/errors.js";
 import {
   type PublishProgressInfo,
@@ -155,8 +156,8 @@ Description:
   --acknowledge-identifier-screen "<reason>", which is recorded with your name.
   Direct identifiers cannot be acknowledged: the depositor fixes the data and
   requests again. A screen that did not run or did not report must be re-run
-  with 'nemar admin publish screen <dataset-id>', and so must one whose commit
-  is no longer the repository's main. 'nemar admin publish list' shows it.
+  with 'nemar admin dataset publish screen <dataset-id>', and so must one whose commit
+  is no longer the repository's main. 'nemar admin dataset publish list' shows it.
 
   The PUBLICATION REVIEW (ADR 0102) is read next and shown with the screen. A pass
   approves. A reason nothing clears (a blocked request, a failed submission
@@ -204,8 +205,8 @@ Description:
   confirmation banner reads the pending request and lists what will actually
   run, so approve one and read the banner rather than this list.
 
-  WARNING: This action is PERMANENT. Published datasets cannot be unpublished.
-  Once a DOI is assigned, it is permanent and cannot be deleted.
+  WARNING: Once a DOI is assigned, it is permanent and cannot be deleted. A published
+  dataset can be pulled back to private with 'nemar admin dataset unpublish', but its DOIs stay.
 
 Orchestrator Steps (execution order; shared/publication-steps.ts):
    1. CI Check          - Verify BIDS validation passes, deploy workflows if missing
@@ -250,12 +251,12 @@ Resume Capability:
   steps are automatically skipped.
 
 Examples:
-  $ nemar admin publish approve nm099999                    # Run full orchestrator
-  $ nemar admin publish approve nm099999 --resume           # Resume from failed step
-  $ nemar admin publish approve nm099999 --skip-ci-check    # Skip the live CI check only
-  $ nemar admin publish approve nm099999 --force            # Approve over a review that is not a pass
-  $ nemar admin publish approve nm099999 --yes              # Skip confirmation (never a reason)
-  $ nemar admin publish approve nm099999 --request-id 42    # Only if request 42 is the one in force
+  $ nemar admin dataset publish approve nm099999                    # Run full orchestrator
+  $ nemar admin dataset publish approve nm099999 --resume           # Resume from failed step
+  $ nemar admin dataset publish approve nm099999 --skip-ci-check    # Skip the live CI check only
+  $ nemar admin dataset publish approve nm099999 --force            # Approve over a review that is not a pass
+  $ nemar admin dataset publish approve nm099999 --yes              # Skip confirmation (never a reason)
+  $ nemar admin dataset publish approve nm099999 --request-id 42    # Only if request 42 is the one in force
 
 After Approval:
   - User receives email with DOI and public dataset link
@@ -434,10 +435,21 @@ After Approval:
           }
         }
 
+        // Whose recorded screen acknowledgment counts: the caller's only (ADR 0086). Unread, it is
+        // nobody's, and the Worker's gate is the final word either way.
+        let caller: number | null = null;
+        if (read.kind === "detail" && read.detail.screen_acknowledgment !== null) {
+          try {
+            caller = (await getCurrentUser()).id;
+          } catch {
+            caller = null;
+          }
+        }
         const decision = decideApproval(datasetId, read, {
           force: !!options.force,
           acknowledge: ack,
           resume: !!options.resume,
+          caller,
         });
         if (decision.kind === "refuse") {
           printRefusal(decision);
@@ -649,7 +661,7 @@ export function reviewRefusalLines(error: unknown, datasetId: string): string[] 
   if (reasons.length === 0) return [];
   return [
     ...reasons.map((line) => chalk.dim(`  ${line}`)),
-    `  Next: nemar admin publish show ${plain(datasetId)}`,
+    `  Next: nemar admin dataset publish show ${plain(datasetId)}`,
   ];
 }
 
@@ -815,7 +827,7 @@ export async function runApproval(
       for (const line of resultLines(result)) console.log(line);
       console.log(
         chalk.yellow(
-          `  Not published yet: the request is ${plain(String(result.status ?? "not published"))}. Do what the warning says, then run: nemar admin publish approve ${plain(datasetId)} --resume`,
+          `  Not published yet: the request is ${plain(String(result.status ?? "not published"))}. Do what the warning says, then run: nemar admin dataset publish approve ${plain(datasetId)} --resume`,
         ),
       );
       // A script that asked for an approval has to be able to tell, and this is the Worker's own

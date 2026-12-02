@@ -6,7 +6,7 @@
  * these paths would put the review ruleset on the dataset it publishes before the canary and the
  * calibration gate have run. Three real paths are driven here, each with the switch off and on:
  *
- *   - PATCH /admin/datasets/:id/visibility, the visibility service (public and private);
+ *   - the visibility service, driven directly (public and private; the PATCH route that used to wrap it is retired);
  *   - POST /datasets/:id/publish, the direct publish route;
  *   - POST /admin/publish/:id/approve, the publication orchestrator, run on a request whose other
  *     steps are done so that the one step under test (`repo_public`) is the step that runs.
@@ -39,6 +39,7 @@ import {
   buildReviewRulesetPayload,
   ensureReviewRuleset,
 } from "../src/services/github";
+import { applyDatasetVisibility } from "../src/services/visibility";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
 import {
@@ -48,6 +49,7 @@ import {
   seedStandInAppToken,
   startRulesetStandIn,
 } from "./helpers/github-rulesets";
+import { logged } from "./helpers/logs";
 import { seedScreenedRequest, seedUser } from "./helpers/publication-review";
 
 const ADMIN_KEY = "autoreq-admin-key-0123456789abcdef0123456789abcdef";
@@ -289,6 +291,20 @@ const visibilityPatches = () =>
     .map((c) => c.body?.private);
 
 async function request(path: string, method: string, body?: unknown): Promise<Response> {
+  // PATCH /admin/datasets/:id/visibility is retired (it answers 409, see fleet-visibility-route.test.ts),
+  // so a bare visibility flip is driven through the service the route used to call, which is
+  // what `unpublish` and `restore` run. Same answer shape as the route had.
+  if (method === "PATCH" && path.endsWith("/visibility")) {
+    const result = await applyDatasetVisibility(
+      env(),
+      path.split("/")[3],
+      (body as { visibility: "public" | "private" }).visibility,
+    );
+    return Response.json(
+      result.ok ? { spec_enforcement: result.specEnforcement?.steps } : { error: result.error },
+      { status: result.ok ? 200 : 500 },
+    );
+  }
   return app.request(
     path,
     {
@@ -329,7 +345,7 @@ describe("the guard on what reaches the S3 stand-in", () => {
   });
 });
 
-describe("PATCH /admin/datasets/:id/visibility (the visibility service)", () => {
+describe("the visibility service (public and private)", () => {
   const ID = "nm000501";
   const flip = async (visibility: "public" | "private") => {
     const res = await request(`/admin/datasets/${ID}/visibility`, "PATCH", { visibility });
@@ -346,6 +362,8 @@ describe("PATCH /admin/datasets/:id/visibility (the visibility service)", () => 
   function seedPublished(): void {
     seedDataset(ID, { visibility: "public", first_published_at: "2026-01-01 00:00:00" });
     s3.policy = buildPublicAccessPolicy(BUCKET, []);
+    // The repository is public too: the service reads what GitHub holds before it writes.
+    github.repoPrivate.set(ID, false);
   }
 
   test("off, making a reviewable dataset public writes no review ruleset and does the rest", async () => {
@@ -411,6 +429,82 @@ describe("PATCH /admin/datasets/:id/visibility (the visibility service)", () => 
     });
     expect(reviewWrites()).toEqual([]);
     expect(reviewRulesetsOf(ID)).toEqual([]);
+  });
+
+  describe("the quality views' cache tag (ADR 0137 decision 7, review of #2383)", () => {
+    let purge: ReturnType<typeof Bun.serve>;
+    const purges: Array<{ body: unknown; rowAtPurge: string | undefined }> = [];
+    let purgeStatus = 200;
+    beforeAll(() => {
+      purge = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        async fetch(req) {
+          // What the catalog row said when the purge arrived: the purge must follow the write.
+          purges.push({ body: await req.json(), rowAtPurge: rowOf(ID)?.visibility });
+          return Response.json({ success: purgeStatus === 200 }, { status: purgeStatus });
+        },
+      });
+      (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL =
+        `http://127.0.0.1:${purge.port}`;
+    });
+    afterAll(() => {
+      (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL = undefined;
+      purge.stop(true);
+    });
+    beforeEach(() => {
+      purges.length = 0;
+      purgeStatus = 200;
+      envOverrides = { CLOUDFLARE_API_TOKEN: "test-token", CLOUDFLARE_ZONE_ID: "zone123" };
+    });
+
+    test("making a dataset private (an unpublish, a withdrawal) purges nemar-dq-<id> after the row is private (MUTATION: drop the purge)", async () => {
+      seedPublished();
+      const r = await flip("private");
+      expect(r.status).toBe(200);
+      expect(purges).toEqual([{ body: { tags: [`nemar-dq-${ID}`] }, rowAtPurge: "private" }]);
+    });
+
+    test("a refused purge neither fails nor undoes the flip", async () => {
+      purgeStatus = 500;
+      seedPublished();
+      const r = await flip("private");
+      expect(r.status).toBe(200);
+      expect(rowOf(ID)).toMatchObject({ visibility: "private" });
+      expect(purges).toHaveLength(1);
+    });
+
+    test("a purge API that never answers does not stall the flip: it is abandoned and logged (review of #2383)", async () => {
+      const silent = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: () => new Promise<Response>(() => {}),
+      });
+      (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL =
+        `http://127.0.0.1:${silent.port}`;
+      try {
+        seedPublished();
+        const started = Date.now();
+        let status = 0;
+        const lines = await logged(async () => {
+          status = (await flip("private")).status;
+        });
+        expect(status).toBe(200);
+        expect(rowOf(ID)).toMatchObject({ visibility: "private" });
+        expect(Date.now() - started).toBeLessThan(10_000);
+        expect(lines).toContain(`[quality] cache_purge_failed dataset=${ID} cause=private`);
+      } finally {
+        (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL =
+          `http://127.0.0.1:${purge.port}`;
+        silent.stop(true);
+      }
+    }, 20_000);
+
+    test("making a dataset public purges nothing", async () => {
+      seedPrivate();
+      expect((await flip("public")).status).toBe(200);
+      expect(purges).toEqual([]);
+    });
   });
 
   test("on, making a dataset private takes the review ruleset off", async () => {

@@ -107,9 +107,9 @@ saying so.
   holds approval until a run succeeds (an admin can start one).
   The cost is that an extended outage holds publications; there is deliberately no break-glass
   in the approval path that approves an unscreened dataset.
-  Two administrator tools can still make a dataset public without the screen
-  (`POST /datasets/:id/publish`, `PATCH /admin/datasets/:id/visibility`); they are operations on
-  datasets that already exist, they write audit rows, and each carries a comment pointing here.
+  One administrator tool can still make a dataset public without the screen
+  (`POST /datasets/:id/publish`); it is an operation on a dataset that already exists, it writes an audit row, and it carries a comment pointing here.
+  (`PATCH /admin/datasets/:id/visibility` was the second; it now refuses both directions, because a bare flip makes half states.)
 - The check is best effort, and says what it did not read.
   It does not parse formats outside EDF and BDF, it does not read the contents of sidecars and
   tables in earlier commits, and it cannot judge free text it does not recognize as a name.
@@ -221,3 +221,62 @@ None blocks the release. Each is a place where the words promise a little more t
   release and `startScreenAndNotify`) is `requested` with no screen status, and no sweep looks for that.
 - **An older installed CLI prints the bare word `ci_check_unavailable`** for the 503, because only this
   release's client leads with `message`.
+
+## Amendment 2026-11-17 (#2198): the bare visibility route is retired
+
+ADR 0125 retires `PATCH /admin/datasets/:id/visibility`, which this ADR names as a way a dataset changes visibility; it now answers 409 and points at `nemar admin repo unpublish` (and, for the other direction, publication).
+The screen and its verdicts are unchanged.
+
+## Amendment 2026-11-25 (epic #2182, card D3): batch acknowledgment on a public upstream
+
+An administrator may acknowledge many screens in one act when each request is a conversion of a public, redistributable upstream dataset whose license NEMAR read from the source's own record.
+Such an acknowledgment covers only formats the scanner does not read and image or document files; a content finding, a direct identifier, an unchecked or stale screen, or a request holding a photo or questionnaire file is never acknowledged this way.
+Each acknowledgment records a reason naming the upstream, its license and the unread formats, and is the calling administrator's own act.
+The weekly re-screen (ADR 0088) reads these datasets again as readers are added.
+
+The rule, the recorded reason and the copy every outcome prints are `shared/upstream-ack.ts`; the act is `POST /admin/publish/acknowledge-batch` and `nemar admin dataset publish acknowledge-batch`, a dry run unless `--apply`.
+
+## Amendment 2026-11-25 (epic #2182, card D4): a paced re-screen mails one digest
+
+`nemar admin dataset publish screen-batch` re-screens many requests, one dispatch at a time, `--per-minute` apart (default 4, at most 10, because each screen is a GitHub Actions run).
+It is a dry run unless `--apply` is given.
+
+The mail rule above holds for every screen except those of a batch, where the per-request mail is replaced by ONE digest and is never dropped silently.
+A request screened in a batch is stored exactly as a single screen stores it, and its gate and its review start are unchanged.
+What differs:
+
+- **The per-request administrator mail is not sent.** The result is stored with its mail marked as covered by the digest (`identifier_screen_emailed_at`, in the same statement), so the callback, the review's result and the watchdog all find nothing to send.
+- **The depositor's block mail is not sent**, and the digest names the request as blocked by the batch, so an administrator knows whom to tell.
+- **A blocked request is screened and stays blocked**, whatever the result; the batch never lifts a block.
+- **The digest** (`screen_batches`, migration 0150) goes to the administrators who receive `publication_request` mail.
+  It is claimed with a lease in one conditional UPDATE, so of two callbacks racing for the last report exactly one sends, and a send that reached nobody is released and retried by the watchdog.
+  It is due when every request has settled (a stored report, a screen that could not start, or a dispatch the Worker refused), or two hours after the last dispatch.
+  It states the screen states before and after, the finding kinds, the requests whose state changed, the requests the batch blocked and the requests that did not report, by dataset id.
+- **A report that arrives after the digest** is an ordinary report and is mailed as before, because the digest said it had not reported.
+- **Ctrl-C** stops dispatching and closes the batch on the screens already started; the requests never dispatched are named as not having reported.
+
+A screen started any other way (a single `screen`, a depositor's request, a re-pull) resets the request's batch membership with the rest of its screen columns, and mails as it always did.
+
+## Amendment 2026-11-28 (owner): recording dates are acknowledged when the dataset credits its upstream
+
+Direction of the owner, 2026-11-28: the depositor converted datasets that are already public elsewhere and named where each is published, so what the screen flags that comes from the public upstream recordings may be acknowledged on NEMAR's side.
+Ruling of the same day: no byte match is needed, since a conversion may audit and edit the data, and that is good; what must hold is that the dataset acknowledges its upstream properly.
+A file-list match was built first and withdrawn for this ruling.
+
+The batch acknowledgment of 2026-11-25 therefore also covers, on top of every condition of that amendment:
+
+- **Recording dates, from one closed table** (`ACK_CREDITED_KINDS`): `edf-startdate`, `edf-recording-startdate`, `snirf-measurement-date`, `nirx-header-date`, `brainvision-segment-date` and `acq-time-dated`, the acquisition dates a recording carries in its header or scans table.
+  A flagged EDF/BDF file is covered only when every header kind it carries is in the table.
+- **Partial reads of date-bearing recordings** (`ACK_CREDITED_INCOMPLETE`, `ACK_DATE_READERS`; review round 1): what is enforced is the format, through the reader. Every incomplete reason must be a recording reader's (`recordings-unread`, `limit`, `time`, `companion-missing`, `unsupported-version`, `unsupported-filter`, `unsupported-datatype`, `external-link`, `content-absent`), and every reader whose tally in the report (`read_by_format`) shows a partial or failed read must be EDF/BDF, SNIRF, NIRx or BrainVision.
+  A shortfall of the ZIP, MATLAB, HDF5, EEGLAB or Homer readers, an encrypted or corrupt recording, and the EDF/BDF header reasons (`edf-headers-*`: an unread patient or recording field) are never covered, nor is a report with no per-reader tally.
+- **Screen states**: `review`, `not-screened`, `partially-screened` and `clean-edf-only-others-unscreened` as before, and an `unchecked` screen only when every gap is such a partial read (the classifier calls a screen whose findings are all dates and whose read is incomplete `unchecked`). A `dates-only` screen needs no acknowledgment (its gate is clear), so a batch records none.
+- **Only when the upstream is openly accessible** (review round 1): DataCite's access-rights statement (`info:eu-repo/semantics/openAccess` and its COAR and word forms) and the repository's own field where NEMAR reads one (Zenodo's `access_right` and `status`, figshare's `is_embargoed` and `is_confidential`, a Dataverse installation's restricted files); OpenNeuro's public snapshots and PhysioNet's open projects are open.
+  Any restricted, embargoed or closed word wins over an open one, a record that says nothing is unknown, and unknown or a failed read is not eligible (`upstream_access`).
+- **Only when the dataset credits the upstream.** The source the lineage read from its own record (DataCite, OpenNeuro or PhysioNet), with an open, compatible license (the existing rule; NonCommercial still counts), must be declared by the dataset itself, in `dataset_description.json` `SourceDatasets` or the deposit attestation.
+  A source found only in the README or in NEMAR's `.nemar/metadata.json` is not a credit (`lineage_not_credited`).
+  Conversion and curation edits never disqualify.
+- **The record**: the reason reads `public-upstream: declares upstream <DOI> (<license>, open access), credited in SourceDatasets; not read by NEMAR: <formats>; acknowledged: <kinds>; policy <url>`; it makes no claim that the recordings are the upstream's own bytes.
+
+Kept with a person, by the lead's call: every kind outside the closed table, including `local-user-path`, `mat-freetext` and every free-text kind (a converter may have added them), `edf-startdate-unparsed` (text in a date slot); an unread sidecar, table, text or code file; a failed side read; photo, face and questionnaire files and BIDS photographs; and `not_measured`, which is about image files in the history, never a recording format, so the credit does not speak to it.
+A kind added to the scanner is never acknowledged in a batch until it is placed in the table.
+The rule is `screenEligibility` and `lineageEligibility` in `shared/upstream-ack.ts`.

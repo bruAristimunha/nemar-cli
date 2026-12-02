@@ -14,8 +14,7 @@
  * "does not wait" is the response arriving in under one.
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { Server } from "bun";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { encodeState } from "../src/services/orcid-auth";
 import { sweepCiTestAccounts } from "../src/services/test-account-sweep";
 import {
@@ -30,30 +29,25 @@ import {
 import { decodeJwt, rotateKeys, sessionCookie } from "./helpers/oidc-flow";
 import { OWNER_KEY, type OidcHarness, startOidcHarness } from "./helpers/oidc-harness";
 import { type LogoutStandin, startLogoutStandin } from "./helpers/oidc-logout-standin";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
 const APP = "https://app.nemar.org";
-const NEW_ID = "0000-0001-5109-353X";
 const CSRF = "csrf-oidc-logout-callers";
 const KEY = "nm_oidc-logout-callers-key-0123456789abcdef0123456";
 const SLOW_MS = 1500;
 
 let h: OidcHarness;
 let partner: LogoutStandin;
-let orcid: Server;
-
-beforeAll(() => {
-  orcid = Bun.serve({
-    port: 0,
-    fetch(req) {
-      return new URL(req.url).pathname === "/oauth/token"
-        ? Response.json({ orcid: NEW_ID, name: "New Name", access_token: "unused" })
-        : new Response("not found", { status: 404 });
-    },
-  });
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
 });
+/** The ORCID record the relink signs in as. */
+let newId: string;
 
-afterAll(() => {
-  orcid.stop(true);
+beforeAll(async () => {
+  newId = await orcid.mintUser({ given: "New", family: "Name" });
 });
 
 beforeEach(async () => {
@@ -117,13 +111,14 @@ const PATHS: Path[] = [
         `__Host-nemar_oauth_state=${encodeState({ csrf: CSRF, mode: "relink", next: "/settings" })}`,
         await sessionCookie(h, id),
       ];
-      return h.call("GET", `/auth/orcid/callback?state=${CSRF}&code=fake-code`, {
+      return h.call("GET", `/auth/orcid/callback?state=${CSRF}&code=${await orcid.code(newId)}`, {
         base: APP,
         headers: { Cookie: cookies.join("; ") },
         env: {
           ORCID_CLIENT_ID: "APP-TEST",
           ORCID_CLIENT_SECRET: "test-secret",
-          ORCID_API_BASE: `http://localhost:${orcid.port}`,
+          ORCID_API_BASE: orcid.url,
+          ORCID_PUB_API_BASE: orcid.url,
           ENCRYPTION_KEY: "route-test-encryption-key-0123456789",
         },
       });

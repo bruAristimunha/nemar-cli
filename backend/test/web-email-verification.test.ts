@@ -10,13 +10,14 @@
  *
  * Real engine throughout: bun:sqlite behind realD1 with every migration
  * applied, real Hono dispatch, real session issuance via issueSession(), real
- * HMAC code hashing via the production hashAuthCode, and a local Bun.serve
- * standing in for ORCID's token endpoint and for Resend (helpers/resend.ts) —
- * the two external boundaries. No mocks.
+ * HMAC code hashing via the production hashAuthCode, orcid-mock standing in
+ * for ORCID's public record API (helpers/orcid-mock.ts), and a local Bun.serve
+ * standing in for Resend (helpers/resend.ts): the two external boundaries.
+ * No mocks.
  */
 
 import type { Database } from "bun:sqlite";
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { authOrcidRoutes } from "../src/routes/auth-orcid";
 import { authWebRoutes } from "../src/routes/auth-web";
@@ -25,11 +26,11 @@ import { PENDING_COOKIE_NAME, signPending } from "../src/services/orcid-auth";
 import { issueSession } from "../src/services/web-session";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { useOrcidMock } from "./helpers/orcid-mock";
 import { sendsTo, withFakeResend } from "./helpers/resend";
 
 const ORIGIN = "https://nemar.org";
 const ENCRYPTION_KEY = "web-verify-test-encryption-key-0123456789";
-const ORCID_ID = "0000-0002-1825-0097";
 /** `@nemar.test` is the synthetic-target suffix the non-production fence
  *  admits (services/auth-code.ts), so codes for it are echoed rather than
  *  mailed — and the allow-list below lets the ADMIN notification through to
@@ -42,6 +43,23 @@ const NEW_EMAIL = "movedweb@nemar.test";
 
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
+/**
+ * ORCID's PUBLIC API. finalize kicks off a best-effort name refresh AFTER the
+ * response (`afterResponse` + refreshUserName), which reads the record from
+ * orcidPubBase(); ORCID_PUB_API_BASE points that at orcid-mock, so the call
+ * never reaches the live internet.
+ */
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: "https://app.nemar.org/auth/orcid/callback",
+});
+/** The brand-new iD the finalize tests sign up with; minted once, only read. */
+let orcidId: string;
+
+beforeAll(async () => {
+  orcidId = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
+});
 /** Bumped per seeded row so each gets its own iD; reset with the database. */
 let seededOrcidCount = 0;
 
@@ -61,45 +79,9 @@ function env(): Bindings {
     // email-delivery-fence.test.ts.
     DEV_ADMIN_NOTIFICATIONS: "1",
     FROM_EMAIL: "NEMAR <noreply@nemar.org>",
+    ORCID_API_BASE: orcid.url,
+    ORCID_PUB_API_BASE: orcid.url,
   } as unknown as Bindings;
-}
-
-/**
- * Redirect ORCID's PUBLIC API to a local server for the duration of `fn`.
- *
- * finalize kicks off a best-effort name refresh AFTER the response
- * (`afterResponse` + refreshUserName), and orcidPubBase() derives its host
- * from a fixed map rather than from ORCID_API_BASE, so there is no env knob
- * that keeps that call off the live internet. Same redirect shape as
- * helpers/resend.ts: fetch stays real, only the destination moves.
- */
-async function withLocalOrcidPub<T>(fn: () => Promise<T>): Promise<T> {
-  const server = Bun.serve({
-    port: 0,
-    fetch: () =>
-      new Response(
-        JSON.stringify({
-          name: { "given-names": { value: "Ada" }, "family-name": { value: "Lovelace" } },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ),
-  });
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-    const req = input instanceof Request ? input : new Request(input, init);
-    const url = new URL(req.url);
-    if (url.hostname.endsWith("orcid.org")) {
-      const local = new URL(url.pathname + url.search, `http://127.0.0.1:${server.port}`);
-      return realFetch(new Request(local, req));
-    }
-    return realFetch(input as RequestInfo, init);
-  }) as typeof fetch;
-  try {
-    return await fn();
-  } finally {
-    globalThis.fetch = realFetch;
-    server.stop(true);
-  }
 }
 
 function seedAdmin(): void {
@@ -113,12 +95,12 @@ function seedAdmin(): void {
 /**
  * A web/ORCID-shaped row: username NULL, ORCID verified, email unverified.
  *
- * Each seeded row gets a DISTINCT iD. It used to reuse ORCID_ID for every
+ * Each seeded row gets a DISTINCT iD. It used to reuse orcidId for every
  * call, which migration 0077 now refuses outright (an iD backs one live
  * account, ADR 0043) -- the fixture was manufacturing exactly the duplicate
- * this suite's sibling tests exist to prevent. Keeping ORCID_ID off these rows
+ * this suite's sibling tests exist to prevent. Keeping orcidId off these rows
  * also means the finalize tests below, which sign a pending token FOR
- * ORCID_ID, are exercising an unclaimed iD rather than colliding with a
+ * orcidId, are exercising an unclaimed iD rather than colliding with a
  * fixture.
  */
 function seedWebUser(email: string, status = "pending"): number {
@@ -246,25 +228,23 @@ beforeEach(() => {
 });
 
 describe("POST /auth/orcid/finalize", () => {
-  async function finalize(email = USER_EMAIL): Promise<Response> {
+  async function finalize(email = USER_EMAIL, iD = orcidId): Promise<Response> {
     const pending = await signPending(
-      { orcid: ORCID_ID, name: "Ada Lovelace", exp: Date.now() + 60_000 },
+      { orcid: iD, name: "Ada Lovelace", exp: Date.now() + 60_000 },
       ENCRYPTION_KEY,
     );
-    return withLocalOrcidPub(() =>
-      app.request(
-        "https://app.nemar.org/auth/orcid/finalize",
-        {
-          method: "POST",
-          headers: {
-            Origin: ORIGIN,
-            Cookie: `${PENDING_COOKIE_NAME}=${pending}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ email, city: "Cambridge", country: "GB" }),
+    return app.request(
+      "https://app.nemar.org/auth/orcid/finalize",
+      {
+        method: "POST",
+        headers: {
+          Origin: ORIGIN,
+          Cookie: `${PENDING_COOKIE_NAME}=${pending}`,
+          "content-type": "application/json",
         },
-        env(),
-      ),
+        body: JSON.stringify({ email, city: "Cambridge", country: "GB" }),
+      },
+      env(),
     );
   }
 
@@ -292,6 +272,30 @@ describe("POST /auth/orcid/finalize", () => {
     // was ever involved, and the row must not pretend otherwise.
     expect(row?.approved_at).toBeNull();
     expect(row?.service_access).toBe(0);
+  });
+
+  test("stores the public name from the ORCID record, after the response", async () => {
+    // The INSERT writes no name; the refresh behind the response reads the
+    // public record from orcid-mock, so a real wait on the row, not on the
+    // response, is what proves the read and the parse both happened. The
+    // record's name differs from the pending token's ("Ada Lovelace"), so only
+    // a name read from the record can pass.
+    const grace = await orcid.mintUser({ given: "Grace", family: "Hopper" });
+    const res = await finalize(USER_EMAIL, grace);
+    expect(res.status).toBe(200);
+    const id = ((await res.json()) as { user: { id: number } }).user.id;
+
+    let row: { given_name: string | null; family_name: string | null } | null = null;
+    const deadline = Date.now() + 5_000;
+    while (!row?.given_name && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      row = db
+        .query<{ given_name: string | null; family_name: string | null }, [number]>(
+          "SELECT given_name, family_name FROM users WHERE id = ?",
+        )
+        .get(id);
+    }
+    expect(row).toEqual({ given_name: "Grace", family_name: "Hopper" });
   });
 
   test("mails exactly one verification code, bound to the new account", async () => {

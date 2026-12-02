@@ -385,7 +385,9 @@ describe("anonymity is requested at publication, not refused there", () => {
   test("the intent is persisted, because approval runs a different publication", () => {
     // At request time the dataset is not anonymous yet -- asking is what makes
     // it so, later. So the approval step cannot re-derive this from the row.
-    expect(PUBLICATION).toMatch(/INSERT INTO publication_requests[^`"]*anonymous\)/);
+    expect(PUBLICATION).toMatch(
+      /INSERT INTO publication_requests[^`"]*anonymous, resubmission_note, previous_request_id\) VALUES/,
+    );
     expect(PUBLICATION).toContain("anonymousRequested ? 1 : 0");
   });
 
@@ -466,6 +468,15 @@ describe("an anonymous release is a publication minus the steps that expose iden
     // Deferred, not dropped: doi_create still reserves the identifier, so the
     // publication that ends anonymity activates the SAME one.
     expect(ANONYMOUS_RELEASE_STEPS).toContain("doi_create");
+  });
+
+  test("add_license runs: the LICENSE it adds names no one", () => {
+    // ADR 0142's owner amendment of 2026-11-28: the file is the header line and the license's
+    // official text, so it exposes no identity and the anonymous version holds it too.
+    expect(ANONYMOUS_RELEASE_STEPS).toContain("add_license");
+    expect(ANONYMOUS_RELEASE_STEPS.indexOf("add_license")).toBeLessThan(
+      ANONYMOUS_RELEASE_STEPS.indexOf("create_tag"),
+    );
   });
 
   test("repo_public still runs, because it is what releases the data", () => {
@@ -778,7 +789,7 @@ describe("every DOI mint asks whether the deposit is anonymous", () => {
   // A mint is the shortest path from a concealed deposit to a PERMANENT
   // DataCite record naming its depositor, and `resolveOwnerIdentity` reads the
   // real name, ORCID and username straight off the joined `users` row. The
-  // exemplar re-mint route (`nemar admin exemplar remint-dois`) did not pass
+  // exemplar re-mint route (`nemar admin dataset exemplar remint-dois`) did not pass
   // `anonymousDeposit`, and it is the documented maintenance command for the
   // fleet that contains the standing anonymous exemplar -- so running it would
   // have de-anonymized exactly the dataset the fleet keeps concealed.

@@ -59,12 +59,26 @@ import {
   jobSpec,
   roundTripD1,
   seedUser,
-  setPolicy,
+  setPolicy as setPolicyOf,
   sha256Hex,
   trace,
 } from "./helpers/compute-seed";
 
 let h: ComputeHarness;
+
+/**
+ * Miniflare's D1 keeps every job of every earlier case live, so the tenant ceiling (issue #2121, phase P2: its
+ * own file proves it) is lifted on that engine, or the accumulated jobs would fill the default 20 and refuse a
+ * case about something else. bun:sqlite is new for every case and keeps the default.
+ */
+const setPolicy = (d1: D1Database, ownerId: number, over: Record<string, unknown>) =>
+  setPolicyOf(d1, ownerId, {
+    ...(d1 === h.d1
+      ? { tenant: { maxLiveJobs: 1000, reserved: { people: 0, pipelines: 0, partner: 0 } } }
+      : {}),
+    ...over,
+  });
+
 /** An owner of the Miniflare D1, which is never reset: the policy is restored to the default before each case. */
 let miniflareOwner = 0;
 
@@ -88,9 +102,16 @@ interface World {
   d1: D1Database;
   env(over?: Partial<Bindings>): Bindings;
 }
+/** The compute switch, on: what a production Worker with compute switched on holds. */
+const ON = { COMPUTE_ENABLED: "1" } as const;
 const worlds = (): World[] => [
-  { name: "bun:sqlite", d1: h.env().DB, env: (over) => h.env(over) },
-  { name: "Miniflare D1", d1: h.d1 as D1Database, env: (over) => h.env({ DB: h.d1, ...over }) },
+  // Compute on (ADR 0118, amendment of 2026-11-22): `createJob` refuses every hold with the switch off.
+  { name: "bun:sqlite", d1: h.env().DB, env: (over) => h.env({ ...ON, ...over }) },
+  {
+    name: "Miniflare D1",
+    d1: h.d1 as D1Database,
+    env: (over) => h.env({ ...ON, DB: h.d1, ...over }),
+  },
 ];
 
 /** Run a case on both engines; `h.reset()` has already given bun:sqlite a new database. */

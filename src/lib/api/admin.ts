@@ -23,7 +23,9 @@ import {
   type BackfillUsernameOutcome,
   type BackfillVerifyOutcome,
   type ClearIdentityConflictResponse,
+  type CommunityMailPreferences,
   type DuplicateReport,
+  type RECALL_PREFERENCE,
   adminUsersListResponseSchema,
   apiKeyCreateResponseSchema,
   apiKeyListResponseSchema,
@@ -73,8 +75,8 @@ import type {
   StartReviewResponse,
   WaiveNamingResponse,
 } from "../../../shared/contract/pr-review-admin.js";
-import type { BackfillNameOutcome } from "../../../shared/contract/publication.js";
-import type { NeurobagelWeekly } from "../../../shared/contract/weekly-attention.js";
+import type { NeurobagelWeekly, RfcWeekFacts } from "../../../shared/contract/weekly-attention.js";
+import type { LineageResult } from "../../../shared/license-lineage.js";
 import type { RepullWeekFacts } from "../../../shared/repull-observability.js";
 import type {
   UpstreamFleetSummary,
@@ -318,7 +320,7 @@ export async function setAccountKind(
   );
 }
 
-/** The fields `nemar admin doctor kinds` reads off `GET
+/** The fields `nemar admin users kind-check` reads off `GET
  *  /admin/users/:username` (epic #1272 phase 4, #1284 review; ADR 0048).
  *  The route selects every NON-SECRET column (`ADMIN_USER_NON_SECRET_SELECT`;
  *  credentials are never returned, ADR 0096) plus two computed columns, so
@@ -375,49 +377,6 @@ export async function revokeKeyFor(username: string, id: number): Promise<{ ok: 
 // ============================================================================
 // Admin - Repository Management
 // ============================================================================
-
-export interface VisibilityResponse {
-  message: string;
-  dataset_id: string;
-  visibility: "public" | "private";
-}
-
-/**
- * Change dataset repository visibility (admin only)
- */
-export async function changeVisibility(
-  datasetId: string,
-  visibility: "public" | "private",
-): Promise<VisibilityResponse> {
-  return request<VisibilityResponse>(
-    `/admin/datasets/${datasetId}/visibility`,
-    {
-      method: "PATCH",
-      body: JSON.stringify({ visibility }),
-    },
-    true,
-  );
-}
-
-export interface PublishDatasetResponse {
-  success: boolean;
-  message: string;
-  dataset_id: string;
-  github_url: string;
-  s3_url: string;
-}
-
-/**
- * Publish a dataset (make public) - admin only
- * This is a one-way operation that cannot be undone
- */
-export async function publishDataset(datasetId: string): Promise<PublishDatasetResponse> {
-  return request<PublishDatasetResponse>(
-    `/datasets/${datasetId}/publish`,
-    { method: "POST" },
-    true,
-  );
-}
 
 // ============================================================================
 // Admin - CI Management
@@ -715,6 +674,42 @@ export async function restoreDataset(
   );
 }
 
+/** Mirrors backend/src/services/unpublish.ts's UnpublishResult. */
+export type UnpublishResponse =
+  | { dataset_id: string; dry_run: boolean; skipped: string }
+  | {
+      dataset_id: string;
+      dry_run: boolean;
+      case: "published" | "public-never-published" | "private-with-live-publication-record";
+      visibility: VisibilityStepResult;
+      publication_requests_reset: number;
+      dois_untouched: { concept: string | null; versions: number };
+      /** Repo-spec enforcement fell short, or the audit row was not written; the unpublish stands. */
+      warning?: string;
+      /** The visibility change was applied but the publication record was not reset; re-run. */
+      record_error?: string;
+    };
+
+/**
+ * Unpublish: take a dataset back to the unpublished, private state. DOIs are left
+ * untouched (EZID is never called) and the dataset can be published again. `dryRun`
+ * defaults to true server-side; pass `false` to execute (requires `reason`). Not
+ * `withdrawDataset`, which tombstones the DOIs of a broken dataset.
+ */
+export async function unpublishDataset(
+  datasetId: string,
+  opts: { reason?: string; dryRun: boolean },
+): Promise<UnpublishResponse> {
+  return request<UnpublishResponse>(
+    `/admin/datasets/${datasetId}/unpublish`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reason: opts.reason, dry_run: opts.dryRun }),
+    },
+    true,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Dataset deletion
 // ---------------------------------------------------------------------------
@@ -945,7 +940,7 @@ export async function verifyImport(datasetId: string): Promise<ImportVerifyRespo
 }
 
 /**
- * Push `next_retry_at` forward for datasets `recover --execute` just
+ * Push `next_retry_at` forward for datasets `rework recover --apply` just
  * dispatched out-of-band, so the Phase-2 retry cron doesn't re-dispatch the
  * same onboard-openneuro.yml run on its next tick (#981).
  */
@@ -1555,28 +1550,46 @@ export async function revalidateDataset(
 // Email Preferences
 // ============================================================================
 
-export interface EmailPreferences {
+/** The alerts an admin receives about their own work. */
+export interface AdminAlertPreferences {
   user_approval: boolean;
   publication_request: boolean;
-  announcements: boolean;
   /** #1409: findings from the anonymity sweep on an anonymous deposit. */
   dataset_anonymity: boolean;
   /** Epic #1610 phase 5 (ADR 0088): the identifier sweep's weekly report. */
   identifier_sweep: boolean;
   /** Epic #1893 phase 3 (ADR 0112): support tickets assigned, unassigned or escalated to you. */
   support_tickets: boolean;
+  /** Epic #2021 phase D1 (ADR 0118): a person asked for compute access. */
+  compute_requests: boolean;
+  /** #2497 (ADR 0145): bucket-policy near-cap, full and incomplete-rollback alerts. */
+  storage_alerts: boolean;
 }
 
-/** Preferences plus whose they are (the backend echoes the resolved username). */
-export type EmailPreferencesResult = EmailPreferences & { username?: string };
+/**
+ * Everything the backend stores: the alerts above plus the three community categories a person may
+ * turn off (epic #2260, ADR 0132). `announcements` is retired; a recall is not stored.
+ */
+export type EmailPreferences = AdminAlertPreferences & CommunityMailPreferences;
 
-/** `targetUser` (owner-only) reads another user's preferences; omit for self. */
+/**
+ * Preferences plus whose they are (the backend echoes the resolved username). `recall` is
+ * constant, not stored. The admin alerts are absent when an admin reads another account's
+ * preferences: those are the owner's to see and change.
+ */
+export type EmailPreferencesResult = Partial<AdminAlertPreferences> &
+  CommunityMailPreferences & {
+    recall: typeof RECALL_PREFERENCE;
+    username?: string;
+  };
+
+/** `targetUser` (owner or admin) reads another user's preferences; omit for self. */
 export async function getEmailPreferences(targetUser?: string): Promise<EmailPreferencesResult> {
   const qs = targetUser ? `?user=${encodeURIComponent(targetUser)}` : "";
   return request<EmailPreferencesResult>(`/admin/email-preferences${qs}`, {}, true);
 }
 
-/** `targetUser` (owner-only) updates another user's preferences; omit for self. */
+/** `targetUser` (owner or admin) updates another user's preferences; omit for self. */
 export async function updateEmailPreferences(
   prefs: Partial<EmailPreferences>,
   targetUser?: string,
@@ -1608,6 +1621,16 @@ export interface BroadcastResponse {
   failed_recipients: string[];
   /** Recipients withheld by a non-production delivery fence. Older servers omit it. */
   suppressed_count?: number;
+  /** The category the send went out under (epic #2260). Older servers omit it. */
+  category?: string;
+  /** A recall also publishes a site notice: its id, or `notice_failed` when it could not be made. */
+  notice_id?: number;
+  notice_error?: string;
+  /**
+   * Why a recall published no notice: `nothing_queued` (the enqueue failed completely; retry the
+   * recall) or `canary` (the send went to admins or members; the send to all publishes it).
+   */
+  notice_skipped?: string;
   error?: string;
 }
 
@@ -1616,11 +1639,20 @@ export interface BroadcastStatusResponse {
   status: "sent" | "queued" | "done";
   subject: string;
   recipient_group: string;
+  /** `news`, `rfcs`, `maintenance` or `recall`; null for a send from before the categories. */
+  category?: string | null;
+  /** What a recall is about; null on every other row. */
+  recall_reference?: string | null;
   queued_count: number;
   delivered_count: number;
   failure_count: number;
   /** Sends whose outcome the provider never confirmed; not retried, so none is delivered twice. */
   unknown_count: number;
+  /**
+   * Recipients left unsent on purpose (the account went away, its address changed or it switched
+   * the category off after the send was queued). Absent from a backend that predates epic #2260.
+   */
+  skipped_count?: number;
   /** Redacted addresses (first letter and domain only). */
   failed_recipients: string[];
   sent_at: string;
@@ -1630,7 +1662,22 @@ export interface BroadcastDryRunResponse {
   dry_run: true;
   recipient_group: string;
   recipient_count: number;
-  recipients: string[];
+  /** Addresses. A categorized dry run outside production omits them (counts and a sample only). */
+  recipients?: string[];
+  category?: string;
+  /** What the delivery fence would let through. */
+  deliverable_count?: number;
+  /** The category's audience size for each group term. */
+  counts?: Record<string, number>;
+  /** Up to three redacted addresses. */
+  sample?: string[];
+  /** `duplicate_send` when a real run would be refused as a repeat of send `duplicate_of`. */
+  would_refuse?: string;
+  duplicate_of?: number;
+  message?: string;
+  /** Reasons a real send would be refused now (`outbox_required`, `mail_link_secret_unset`, ...). */
+  blockers?: string[];
+  subject?: string;
 }
 
 /**
@@ -1641,6 +1688,11 @@ export interface BroadcastDryRunResponse {
 export async function sendBroadcast(data: {
   to?: string;
   user?: string;
+  /** Required with `to` (epic #2260): news, rfcs, maintenance or recall. Refused with `user`. */
+  category?: string;
+  recall_reference?: string;
+  confirm_recall?: string;
+  allow_repeat?: boolean;
   subject: string;
   body: string;
   dry_run?: boolean;
@@ -2048,6 +2100,21 @@ export async function upstreamStatus(options?: {
   }
 }
 
+/**
+ * A dataset's upstream license lineage (epic #2182 card D1, ADR 0139 decision 7):
+ * `GET /admin/datasets/:id/license-lineage`, read-only and computed on demand by the same resolver
+ * `nemar dataset license-check` runs locally.
+ */
+export async function getLicenseLineage(
+  datasetId: string,
+): Promise<LineageResult & { dataset_id: string }> {
+  return request<LineageResult & { dataset_id: string }>(
+    `/admin/datasets/${encodeURIComponent(datasetId)}/license-lineage`,
+    { method: "GET" },
+    true,
+  );
+}
+
 // ============================================================================
 // Import-failure issue triage (#1310, epic #1306)
 // ============================================================================
@@ -2280,6 +2347,9 @@ export interface WeeklySummaryResponse {
      *  and fixed words; null when it could not be read, and absent from an older backend, which is
      *  also unknown. Never rendered as zero. */
     repulls?: RepullWeekFacts | null;
+    /** The RFC clock (the RFCs open or awaiting a decision; whether `rfc-clock` still runs); null
+     *  when it could not be read, and absent from an older backend, which is also unknown. */
+    rfcs?: RfcWeekFacts | null;
     errors: { stage: string; error: string }[];
   } | null;
   issue: { number: number | null; action: "created" | "would-create" | "already-filed" } | null;
@@ -2299,59 +2369,6 @@ export async function importWeeklySummary(options?: {
   return request<WeeklySummaryResponse>(
     `/admin/imports/weekly-summary${query}`,
     { method: "POST", headers: { "Content-Type": "application/json" } },
-    true,
-  );
-}
-
-// ============================================================================
-// Researcher-name backfill (#1255, epic #1250)
-// ============================================================================
-
-export interface BackfillNameResult {
-  id: number;
-  username: string | null;
-  email: string;
-  orcid: string;
-  outcome: BackfillNameOutcome;
-  given_name?: string | null;
-  family_name?: string | null;
-  error?: string;
-}
-
-export interface BackfillNamesResponse {
-  apply: boolean;
-  scanned: number;
-  filled: number;
-  would_fill: number;
-  no_public_name: number;
-  lookup_failed: number;
-  /** Rows whose name UPDATE threw. Optional: a backend that predates #1274 had
-   *  no such outcome -- one failed write 500ed the whole batch. */
-  write_failed?: number;
-  /** Candidates still missing a name after this batch; `null` when the count
-   *  query itself failed (never confuse that with "nothing left"). */
-  remaining: number | null;
-  /** Set when a non-fatal part of the batch failed, e.g. the remaining count. */
-  warning?: string;
-  results: BackfillNameResult[];
-}
-
-/** Fill NULL researcher names from the public ORCID record. Dry run unless
- *  `apply` is true. */
-export async function backfillUserNames(options?: {
-  apply?: boolean;
-  limit?: number;
-}): Promise<BackfillNamesResponse> {
-  return request<BackfillNamesResponse>(
-    "/admin/users/backfill-names",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        apply: options?.apply ?? false,
-        ...(options?.limit != null ? { limit: options.limit } : {}),
-      }),
-    },
     true,
   );
 }

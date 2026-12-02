@@ -12,7 +12,10 @@
  *   nemar admin compute jobs list|record|report|access-report|hold|release-hold|holds|access-reports|requeue-access-report
  *                                                         reporting, legal holds and ACCESS reports (phase A7, #2012; the same file)
  *   nemar admin compute observer mint [--json]            mint the observer's one-hour token (admin)
- *   nemar admin compute pipeline run|status ...           run NEMAR's own recipes, or read their stamps (admin; src/commands/admin-compute-pipeline.ts)
+ *   nemar admin compute pipeline run|status|failures|stamps ...  run NEMAR's recipes; show their progress grid, failures and stamps (admin; src/commands/admin-compute-pipeline.ts)
+ *   nemar admin compute access list|grant|deny|suspend|revoke ...  decide on a person's compute access (admin; src/commands/admin-compute-access.ts)
+ *   nemar admin compute runners register|list|revoke ...  the machines that run jobs for NEMAR (owner; src/commands/admin-compute-runners.ts)
+ *   nemar admin compute derivatives list|show|promote|sync ...  the derivative store of pipeline products (admin; published: owner; src/commands/admin-compute-derivatives.ts)
  *
  * Amounts are service units (SU) as plain decimals with at most three places (`12.5`), and are sent
  * as whole thousandths. Every write sends one fresh `Idempotency-Key`, so within one invocation the
@@ -61,8 +64,11 @@ import {
   putComputePolicy,
 } from "../lib/api/compute.js";
 import { plain } from "../lib/terminal-text.js";
-import { jobsCommand, observerCommand } from "./admin-compute-jobs.js";
+import { accessCommand } from "./admin-compute-access.js";
+import { derivativesCommand } from "./admin-compute-derivatives.js";
+import { jobsCommand, moveChargeCommand, observerCommand } from "./admin-compute-jobs.js";
 import { pipelineCommand } from "./admin-compute-pipeline.js";
+import { runnersCommand } from "./admin-compute-runners.js";
 
 const ACCOUNT_RE = /^[1-9][0-9]{0,14}$/;
 const POLICY_FILE_MAX_BYTES = 256 * 1024;
@@ -73,6 +79,20 @@ const NOTE_MAX = 500;
 // ---------------------------------------------------------------------------------------------
 
 const su = (milli: number) => formatSu(milli);
+
+/** What an attention count means, for the words that need a sentence (fixed text: the Worker's value is never echoed). */
+const ATTENTION_HINTS: Readonly<Record<string, string>> = {
+  policy_unreadable:
+    " (the stored owner policy cannot be read: every hold, run and limit fails closed until a valid version is written)",
+  runner_cancel_pending_failed:
+    " (a runner job's recorded cancel is over an hour old and its runner has not taken it: revoke the runner, or the lease sweep ends it once the lease is not current)",
+  runner_copy_abandoned:
+    " (a terminal runner job's launcher files were never copied into the records and no longer will be)",
+  runner_records_unwritten:
+    " (a waiting runner job's records never landed and the lease sweep has neither replayed nor ended it: the sweep is not running or is starved)",
+  runner_waiting_stale:
+    " (a runner job has waited unclaimed for over a day: no runner of its pool is polling, or none has room for it)",
+};
 
 /** One pool on one line, in SU. Everything the Worker sent is made plain first. */
 function poolLine(p: ComputePoolView): string {
@@ -182,6 +202,14 @@ itself. While no version has been set it shows the default and says so. It chang
 answer is read with an open schema, so keys the Worker has added since this CLI was released are
 shown too.
 
+The "tenant" key is NEMAR's ceiling on live jobs: { maxLiveJobs, reserved: { people, pipelines,
+partner } }. maxLiveJobs is the most jobs NEMAR holds at once (0 admits nothing new: a paused
+platform, and running jobs finish); each reserved number is a floor kept for that class that no
+other class may use, and the three floors must not add up to more than maxLiveJobs. A policy
+without the key uses the default (20, with floors 8, 2 and 0), never "no limit". The pipelines'
+own caps (pipelines.maxLiveJobs) are in effect bounded by the ceiling less the people and partner
+floors, and by what else occupies slots.
+
 Owner only. --json prints the Worker's answer as it is.
 
 Exit codes:
@@ -194,7 +222,23 @@ Writes the next version of the compute policy from a JSON file (the whole policy
 the Worker checks it again: a mistyped or unknown key is refused, never dropped, and a file that is
 not a policy sends nothing. Every version is kept; the highest is in force. The write is audited.
 
+The "tenant" key ({ maxLiveJobs, reserved: { people, pipelines, partner } }) is NEMAR's ceiling on
+live jobs. The floors under "reserved" must not add up to more than maxLiveJobs, or the file is
+refused; maxLiveJobs of 0 admits no new job (running jobs finish). A file without the key keeps the
+default ceiling of 20, never "no limit".
+
 Owner only. --note records why (1 to 500 characters).
+
+The partner contract (policy.partner) is off unless tapisVisibilityConfirmed is true, and a file written
+before that block existed omits it. A write that would turn it off while partner reservations are open is
+refused (they would be frozen: the reaper releases none on an empty search); --force-partner-off writes it
+anyway and says how many are frozen. Before turning tapisVisibilityConfirmed on, read ONE real job record
+of the tenant and copy its execution system and the scheduler options it shows (allowedSchedulerArgs).
+WARNING: never list an option that changes where or how big a job runs at the scheduler (--partition or -p,
+--nodes or -N, --ntasks or -n, --cpus-per-task or -c, --mem, --time or -t, --exclusive): the checked queue
+and size are the record's own, and such an option can move the job off them. GPU options cannot be listed.
+A write that drops the block or changes the execution system or the listed options while bound jobs wait is
+refused too (--force-partner-off overrides).
 
 Exit codes:
   0  written; the new version is printed.
@@ -238,65 +282,83 @@ policyCommand
   .description("Write the next version of the compute policy from a JSON file")
   .option("--file <path>", "The policy, as JSON")
   .option("--note <text>", "Why this version was written (1 to 500 characters)")
+  .option(
+    "--force-partner-off",
+    "Write a policy that turns the partner contract off although partner reservations are open (they are frozen)",
+  )
   .option("--json", "Print the Worker's answer as JSON")
   .addHelpText("after", POLICY_SET_HELP)
-  .action(async (o: { file?: string; note?: string; json?: boolean }) => {
-    const json = o.json === true;
-    if (!requireSignedIn(json)) return;
-    if (o.file === undefined) {
-      failMessage("--file <path> names the policy to write.", { json, answered: true });
-      return;
-    }
-    if (o.note !== undefined && (o.note.length < 1 || o.note.length > NOTE_MAX)) {
-      failMessage(`--note is 1 to ${NOTE_MAX} characters.`, { json, answered: true });
-      return;
-    }
-    let text: string;
-    try {
-      if (statSync(o.file).size > POLICY_FILE_MAX_BYTES) {
-        failMessage(`${o.file} is over ${POLICY_FILE_MAX_BYTES / 1024} KiB, which no policy is.`, {
+  .action(
+    async (o: { file?: string; note?: string; forcePartnerOff?: boolean; json?: boolean }) => {
+      const json = o.json === true;
+      if (!requireSignedIn(json)) return;
+      if (o.file === undefined) {
+        failMessage("--file <path> names the policy to write.", { json, answered: true });
+        return;
+      }
+      if (o.note !== undefined && (o.note.length < 1 || o.note.length > NOTE_MAX)) {
+        failMessage(`--note is 1 to ${NOTE_MAX} characters.`, { json, answered: true });
+        return;
+      }
+      let text: string;
+      try {
+        if (statSync(o.file).size > POLICY_FILE_MAX_BYTES) {
+          failMessage(
+            `${o.file} is over ${POLICY_FILE_MAX_BYTES / 1024} KiB, which no policy is.`,
+            {
+              json,
+              answered: true,
+            },
+          );
+          return;
+        }
+        text = readFileSync(o.file, "utf8");
+      } catch (err) {
+        failMessage(`Cannot read ${o.file}: ${(err as NodeJS.ErrnoException).code ?? "failed"}.`, {
           json,
           answered: true,
         });
         return;
       }
-      text = readFileSync(o.file, "utf8");
-    } catch (err) {
-      failMessage(`Cannot read ${o.file}: ${(err as NodeJS.ErrnoException).code ?? "failed"}.`, {
-        json,
-        answered: true,
-      });
-      return;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      failMessage(`${o.file} is not valid JSON.`, { json, answered: true });
-      return;
-    }
-    const checked = ComputePolicySchema.safeParse(parsed);
-    if (!checked.success) {
-      const lines = checked.error.issues
-        .slice(0, 10)
-        .map((i) => `  ${i.path.join(".") || "policy"}: ${i.message}`);
-      failMessage(
-        `${o.file} is not a valid compute policy; nothing was sent:\n${lines.join("\n")}`,
-        {
-          json,
-          answered: true,
-        },
-      );
-      return;
-    }
-    try {
-      const res = await putComputePolicy(checked.data, o.note);
-      if (json) console.log(JSON.stringify(res, null, 2));
-      else say(`Compute policy version ${res.version} set.`);
-    } catch (err) {
-      failWith(err, null, "Could not write the compute policy.", undefined, { json });
-    }
-  });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        failMessage(`${o.file} is not valid JSON.`, { json, answered: true });
+        return;
+      }
+      const checked = ComputePolicySchema.safeParse(parsed);
+      if (!checked.success) {
+        const lines = checked.error.issues
+          .slice(0, 10)
+          .map((i) => `  ${i.path.join(".") || "policy"}: ${i.message}`);
+        failMessage(
+          `${o.file} is not a valid compute policy; nothing was sent:\n${lines.join("\n")}`,
+          {
+            json,
+            answered: true,
+          },
+        );
+        return;
+      }
+      try {
+        const res = await putComputePolicy(checked.data, o.note, o.forcePartnerOff === true);
+        if (json) console.log(JSON.stringify(res, null, 2));
+        else {
+          say(`Compute policy version ${res.version} set.`);
+          const frozen = (res as { partner_reservations_frozen?: unknown })
+            .partner_reservations_frozen;
+          if (typeof frozen === "number" && frozen > 0) {
+            say(
+              `The partner contract is off: ${frozen} partner reservation${frozen === 1 ? " is" : "s are"} frozen until it is confirmed again (one past its expiry for a day whose person's compute ended or who cancelled is released without a search).`,
+            );
+          }
+        }
+      } catch (err) {
+        failWith(err, null, "Could not write the compute policy.", undefined, { json });
+      }
+    },
+  );
 
 // ---------------------------------------------------------------------------------------------
 // pool
@@ -566,7 +628,13 @@ a tenant name or a username.
              pipelines service account is approved, whether an owner policy exists, and whether the
              people and pipelines platform pools have a grant; each is yes or no, never a value
   reconciliation whether the tenant sweep is paused, which it is while compute is off
-  attention  counts of things that need a person to look (for example ACCESS reports that failed)
+  tenant     the ceiling on live jobs and how many slots are occupied, by class (people, pipelines,
+             partner, other); other is jobs NEMAR did not admit, and a count above the ceiling (a job
+             NEMAR did not admit, or a ceiling lowered below what is live) appears as the
+             attention count tenant_over_ceiling
+  attention  counts of things that need a person to look (for example ACCESS reports that failed,
+             or policy_unreadable when the stored owner policy cannot be read, which stops every
+             hold, run and limit until a valid version is written)
   runtime image whether the runtime image variable is set, whether it is a digest-pinned reference,
              and its digest (never the reference); a python job is not submitted until it is valid
 
@@ -624,8 +692,17 @@ function printStatus(res: ComputeStatusResponse): void {
       "Reconciliation paused: compute is off, so the tenant sweep does not run (no final settlement against Expanse, no failed ACCESS report listing, and no following of jobs nobody reserved)",
     );
   }
+  const tenant = res.tenant;
+  if (tenant !== undefined) {
+    const c = tenant.by_class;
+    say(
+      `Tenant: ${tenant.occupied}/${tenant.ceiling} (people ${c.people}, pipelines ${c.pipelines}, partner ${c.partner}, other ${c.other})`,
+    );
+  }
   for (const [word, n] of Object.entries(res.attention ?? {})) {
-    if (typeof n === "number" && n > 0) say(`Attention: ${plain(word)} ${n}`);
+    if (typeof n === "number" && n > 0) {
+      say(`Attention: ${plain(word)} ${n}${ATTENTION_HINTS[word] ?? ""}`);
+    }
   }
   say("Runtime image");
   const image = res.runtime_image;
@@ -659,7 +736,7 @@ const statusCommand = new Command("status")
   });
 
 export const computeCommand = new Command("compute").description(
-  "The compute gateway: the owner policy, the SU allocation pools, status, jobs and their reports, legal holds, the pipeline and the observer's token (ADR 0118)",
+  "The compute gateway: the owner policy, the SU allocation pools, people's access, status, jobs and their reports, legal holds, the pipeline, the observer's token (ADR 0118), the runner registry and the derivative store (ADR 0123)",
 );
 
 computeCommand.addCommand(policyCommand);
@@ -667,4 +744,8 @@ computeCommand.addCommand(poolCommand);
 computeCommand.addCommand(statusCommand);
 computeCommand.addCommand(observerCommand);
 computeCommand.addCommand(jobsCommand);
+computeCommand.addCommand(moveChargeCommand);
 computeCommand.addCommand(pipelineCommand);
+computeCommand.addCommand(accessCommand);
+computeCommand.addCommand(runnersCommand);
+computeCommand.addCommand(derivativesCommand);

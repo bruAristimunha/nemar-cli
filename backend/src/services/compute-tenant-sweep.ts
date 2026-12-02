@@ -62,6 +62,7 @@ import {
 import type { Bindings } from "../types/bindings.js";
 import { ACCESS_REPORT_PENDING_SQL } from "./access-attributes.js";
 import { ACTIVE_ACCOUNT_STATUS_SQL_LIST } from "./account-tier.js";
+import { partnerShelter } from "./compute-hold-reaper.js";
 import { LIVE_STATES_SQL, getJob } from "./compute-jobs.js";
 import { ensurePool, platformPool, unreservedChargeStatements } from "./compute-ledger.js";
 import {
@@ -80,6 +81,7 @@ import { getPolicy } from "./compute-policy.js";
 import { sha256Hex } from "./compute-records.js";
 import { listAccessReportFailures } from "./compute-reporting.js";
 import { computeEnabled } from "./compute-switches.js";
+import { tenantFacts } from "./compute-tenant.js";
 import { isExactProduction } from "./repull-switches.js";
 import {
   type TapisContext,
@@ -88,6 +90,7 @@ import {
   getJob as getTapisJob,
   listJobs,
 } from "./tapis/client.js";
+import { tapisConfig } from "./tapis/config.js";
 import { TapisError } from "./tapis/errors.js";
 import { TAPIS_JOB_UUID_RE, TAPIS_OWNER_RE } from "./tapis/schemas.js";
 
@@ -132,6 +135,8 @@ export interface TenantSweepResult {
   cancelled: number;
   /** Unbound jobs left for the next run (over the bound). */
   deferred: number;
+  /** A partner's jobs left alone because their live reservation is waiting for the report (phase D4, #2025). */
+  awaitingReport: number;
   /** Own rows taken to their end and charged to the tenant pool. */
   finished: number;
   /** Own rows closed after their record stayed unreadable. */
@@ -140,6 +145,27 @@ export interface TenantSweepResult {
   settledFinal: number;
   /** ACCESS reports in `failed`, by their fixed word (week mode). */
   accessFailed: Record<string, number>;
+  /**
+   * A `live` run only: the jobs of the listing that have not ended, which is what the tenant's slots hold
+   * as Tapis sees it (null in a `week` run, and when the run did not get as far as the listing). With
+   * `occupied` and `ceiling` (NEMAR's own count and the owner's ceiling, null if the policy could not be
+   * read) it is how a job NEMAR did not admit shows: more live jobs in the tenant than the ceiling. Both are
+   * read BEFORE the run indexes or cancels anything, so the line says what the tenant held when it looked.
+   */
+  tenantLive: number | null;
+  occupied: number | null;
+  ceiling: number | null;
+  /**
+   * Set (and only ever `true`) when the Tapis configuration does not parse, no Tapis credential is present
+   * (none of `TAPIS_USERNAME`, `TAPIS_PASSWORD`, `TAPIS_SERVICE_TOKEN`) and no `executor = 'tapis'` job is
+   * live: the Worker runs runner jobs only (ADR 0118 amendment of 2026-11-14, item 2), so there is nothing
+   * for the sweep to look at and nothing for a person to do. A strategy with no credential is quiet. A
+   * configuration that parses but has no usable owner, or any Tapis credential (which item 1 forbids where
+   * compute is on), stays `unconfigured` at error level.
+   * Absent on every other result. `admin compute status` still reports Tapis as unconfigured (ADR 0136);
+   * this only keeps the sweep's log quiet.
+   */
+  tapisUnconfigured?: true;
   /** Fixed words; never a message. */
   errors: string[];
   errorClass: string | null;
@@ -157,9 +183,13 @@ const emptyResult = (mode: TenantSweepMode): TenantSweepResult => ({
   unattributed: 0,
   cancelled: 0,
   deferred: 0,
+  awaitingReport: 0,
   finished: 0,
   gaveUp: 0,
   settledFinal: 0,
+  tenantLive: null,
+  occupied: null,
+  ceiling: null,
   accessFailed: {},
   errors: [],
   errorClass: null,
@@ -212,6 +242,7 @@ const UNRESERVED_GATE_SQL = `EXISTS (SELECT 1 FROM compute_jobs
 /** Rows of this sweep's own that have not ended: the rotation by last examination. */
 export const FOLLOW_ROWS_SQL = `SELECT id FROM compute_jobs
   WHERE flag_unreserved = 1 AND state IN (${LIVE_STATES_SQL}) AND tapis_uuid IS NOT NULL
+    AND executor = 'tapis'
   ORDER BY examined_at ASC, created_at ASC LIMIT ?1`;
 
 /** The account a Tapis owner maps to, by the gateway pseudonym, if the account is active and not deleted. */
@@ -597,6 +628,7 @@ async function closeRow(
         facts?.slurm ?? null,
         `+${policy.retention.recordsYears} years`,
         0,
+        0,
       ),
     ...charge,
     db.prepare(STAMP_UNRESERVED_SQL).bind(id, to),
@@ -616,6 +648,43 @@ function failMissing(): never {
 // --- The sweep -------------------------------------------------------------------------------------------
 
 /**
+ * A `live` run's view of the tenant ceiling (issue #2121, phase P2): the live jobs its listing holds and,
+ * beside them, NEMAR's own count of occupied slots and the owner's ceiling. Read-only. A policy that cannot
+ * be read leaves the two numbers null and is an error word, never a guess.
+ */
+async function readTenantSlots(env: Bindings, r: TenantSweepResult, live: number): Promise<void> {
+  r.tenantLive = live;
+  try {
+    const facts = await tenantFacts(env.DB, (await getPolicy(env.DB)).policy);
+    r.occupied = facts.occupied;
+    r.ceiling = facts.ceiling;
+  } catch (err) {
+    r.errors.push("tenant_unreadable");
+    r.errorClass = errorClassName(err);
+  }
+}
+
+/** A Tapis configuration that does not parse and no Tapis credential, not even a stray one: a runner-only Worker. */
+function holdsNoTapisAtAll(env: Bindings): boolean {
+  const given = (v: string | undefined) => typeof v === "string" && v.trim() !== "";
+  return (
+    tapisConfig(env).unconfigured === true &&
+    !given(env.TAPIS_USERNAME) &&
+    !given(env.TAPIS_PASSWORD) &&
+    !given(env.TAPIS_SERVICE_TOKEN)
+  );
+}
+
+/** The `executor = 'tapis'` jobs in a live state: what an unconfigured Tapis would leave unwatched. */
+async function countLiveTapisJobs(env: Bindings): Promise<number> {
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM compute_jobs WHERE executor = 'tapis' AND state IN (${LIVE_STATES_SQL})`,
+  ).first<{ n: number }>();
+  if (row === null) throw new Error("the live Tapis job count returned no row");
+  return row.n;
+}
+
+/**
  * One run of the tenant sweep. Null outside exact production and while compute is off, before anything
  * is read. A listing that fails is `list_failed` and nothing at all is written.
  */
@@ -629,7 +698,26 @@ export async function sweepTenantJobs(
   try {
     const ctx = tapisAccess(env, TICK_READ);
     if (ctx === null) {
-      r.errors.push("unconfigured");
+      // A configuration that parses but has no usable owner, or any Tapis credential, stays `unconfigured`
+      // at error level: in a Worker with compute on a credential is the Tapis go-live (ADR 0118 amendment
+      // of 2026-11-14, items 1 and 3).
+      if (!holdsNoTapisAtAll(env)) {
+        r.errors.push("unconfigured");
+        return r;
+      }
+      // With no Tapis at all, unconfigured is a gap only while a Tapis job is live: such a job would go
+      // unwatched. With none, the Worker runs runner jobs only and the sweep is idle on purpose. A count
+      // that cannot be read is never taken for zero.
+      let liveTapis: number;
+      try {
+        liveTapis = await countLiveTapisJobs(env);
+      } catch (err) {
+        r.errors.push("tenant_unreadable");
+        r.errorClass = errorClassName(err);
+        return r;
+      }
+      if (liveTapis > 0) r.errors.push("unconfigured");
+      else r.tapisUnconfigured = true;
       return r;
     }
     let listed: TapisJob[];
@@ -647,8 +735,20 @@ export async function sweepTenantJobs(
       scope.map((j) => j.uuid),
     );
     r.bound = scope.filter((j) => bound.has(j.uuid)).length;
-    const unbound = scope.filter((j) => !bound.has(j.uuid));
-    for (const job of unbound.slice(0, TENANT_NEW_PER_RUN)) {
+    const unboundAll = scope.filter((j) => !bound.has(j.uuid));
+    if (mode === "live") await readTenantSlots(env, r, scope.length);
+    // A partner's job launched under a live reservation whose report has not come yet is left for the report
+    // (or the reaper). It is checked LAZILY while the run's slice fills: a sheltered job never uses a slot,
+    // and nothing is read once the slice is full (the rest is the next run's).
+    const sheltered = partnerShelter(env, ctx);
+    const slice: TapisJob[] = [];
+    let next = 0;
+    for (; next < unboundAll.length && slice.length < TENANT_NEW_PER_RUN; next++) {
+      const job = unboundAll[next] as TapisJob;
+      if (await sheltered(job)) r.awaitingReport++;
+      else slice.push(job);
+    }
+    for (const job of slice) {
       try {
         await handleUnbound(env, ctx, job, r);
       } catch (err) {
@@ -656,7 +756,7 @@ export async function sweepTenantJobs(
         r.errorClass = tapisWord(err);
       }
     }
-    r.deferred = Math.max(0, unbound.length - TENANT_NEW_PER_RUN);
+    r.deferred = unboundAll.length - next;
 
     // This sweep's own rows, in rotation.
     const rows = (
@@ -700,15 +800,33 @@ export async function sweepTenantJobs(
  */
 export function tenantLogLine(
   r: TenantSweepResult,
-): { level: "info" | "error"; line: string } | null {
+): { level: "info" | "warn" | "error"; line: string } | null {
+  // Tapis unconfigured with no live Tapis job: silent every 30 minutes, one information line a day so a
+  // person reading the daily logs sees the sweep is idle on purpose.
+  if (r.tapisUnconfigured === true && r.errors.length === 0) {
+    return r.mode === "week"
+      ? { level: "info", line: "[compute-tenant] mode=week tapis=unconfigured live_tapis=0" }
+      : null;
+  }
   const accessFailed = Object.entries(r.accessFailed).reduce((n, [, c]) => n + c, 0);
   // A cut listing needs a person in a `week` pass (a job of the week may be missing) and, in a `live` pass,
   // only when a live job could be hiding past the cut.
   const cutMatters = r.truncated && (r.mode === "week" || r.liveMayHide);
   const needsPerson = r.errors.length > 0 || cutMatters || r.deferred > 0 || accessFailed > 0;
   const acted =
-    r.indexed + r.raced + r.duplicates + r.cancelled + r.finished + r.gaveUp + r.settledFinal;
-  if (!needsPerson && acted === 0) return null;
+    r.indexed +
+    r.raced +
+    r.duplicates +
+    r.cancelled +
+    r.finished +
+    r.gaveUp +
+    r.settledFinal +
+    r.awaitingReport;
+  // More live jobs in the tenant than the owner's ceiling: something NEMAR did not admit holds slots (a job
+  // that skipped the reservation, a duplicate, a hand-run job), or the owner lowered the ceiling below what
+  // is already live. Said at warning level, whatever else the run did.
+  const overCeiling = r.tenantLive !== null && r.ceiling !== null && r.tenantLive > r.ceiling;
+  if (!needsPerson && acted === 0 && !overCeiling) return null;
   const parts = [
     "[compute-tenant]",
     `mode=${r.mode}`,
@@ -722,14 +840,23 @@ export function tenantLogLine(
     `finished=${r.finished}`,
     `gave_up=${r.gaveUp}`,
     `deferred=${r.deferred}`,
+    ...(r.awaitingReport > 0 ? [`awaiting_report=${r.awaitingReport}`] : []),
     `truncated=${r.truncated ? 1 : 0}`,
     `live_may_hide=${r.liveMayHide ? 1 : 0}`,
+    ...(r.tenantLive === null
+      ? []
+      : [
+          `tenant_live=${r.tenantLive}`,
+          ...(r.occupied === null || r.ceiling === null
+            ? []
+            : [`occupied=${r.occupied}/${r.ceiling}`]),
+        ]),
     ...(r.mode === "week" ? [`settled_final=${r.settledFinal}`] : []),
     ...Object.entries(r.accessFailed).map(([word, count]) => `access_${word}=${count}`),
     `errors=${r.errors.length > 0 ? [...new Set(r.errors)].join(",") : "none"}`,
     ...(r.errorClass === null ? [] : [`class=${r.errorClass}`]),
   ];
-  return { level: needsPerson ? "error" : "info", line: parts.join(" ") };
+  return { level: needsPerson ? "error" : overCeiling ? "warn" : "info", line: parts.join(" ") };
 }
 
 // Re-exported so a test names the constants the sweep depends on from one place.

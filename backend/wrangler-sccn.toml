@@ -224,6 +224,20 @@ bucket_name = "nemar-compute-records"
 binding = "COMPUTE_RESULTS"
 bucket_name = "nemar-compute-results"
 
+# The derivative store's PRIVATE bucket (portable compute card V1b, ADR 0123 and its amendment of
+# 2026-11-17). It is reached only by this binding and by a server-side copy from COMPUTE_RESULTS,
+# signed with the compute R2 token named in the secrets comment below, never by an address anyone is
+# given. It carries no lifecycle rule that deletes objects and no public access, both bucket
+# configuration: retention is the store's code, and a deletion rule would delete a `published`
+# derivative. Never shared with [env.dev], which binds its own bucket below. The bucket must exist
+# before the next deploy that carries this binding, or that deploy fails (it exists). The binding
+# alone starts the store's daily production pass, which reads no switch, and turns no compute on:
+# that pass keys only a succeeded pipeline stamp, which only a job dispatched while COMPUTE_ENABLED is
+# on can produce, so it copies nothing until compute runs.
+[[r2_buckets]]
+binding = "COMPUTE_DERIVATIVES"
+bucket_name = "nemar-compute-derivatives"
+
 # Outbound mail (epic #1893, ADR 0110). The Cloudflare Email Service binding.
 # Production sends through it (EMAIL_PROVIDER="cloudflare" below), with Resend as
 # the fallback for quota and account-level refusals only (EMAIL_FALLBACK="resend").
@@ -264,6 +278,14 @@ ENVIRONMENT = "production"
 # each other.
 COMPUTE_RECORDS_BUCKET_NAME = "nemar-compute-records"
 COMPUTE_RESULTS_BUCKET_NAME = "nemar-compute-results"
+COMPUTE_DERIVATIVES_BUCKET_NAME = "nemar-compute-derivatives"
+# Runner compute in production (ADR 0121; ADR 0118, amendment of 2026-11-14, items 2 and 6): runner
+# jobs only, with no Tapis credential in this Worker, decided by the owner on 2026-11-30 and turned
+# on in release 0.10.67. COMPUTE_PIPELINES_DISPATCH_ENABLED (the daily dispatcher) stays absent:
+# runner jobs are dispatched by hand. backend/test/compute-switches-flag.test.ts pins exactly these
+# two lines.
+COMPUTE_ENABLED = "1"
+COMPUTE_RUNNERS_ENABLED = "1"
 # Dataset pull-request review (ADR 0092). On in production from 2026-10-13. It lives in this
 # file because `wrangler deploy` drops dashboard-only variables (see [env.dev.vars]).
 # Not a casual switch: once any repository carries the review ruleset (ADR 0107), an unset or 0
@@ -278,6 +300,41 @@ COMPUTE_RESULTS_BUCKET_NAME = "nemar-compute-results"
 # set as a Worker secret is deleted as one instead). (d) Repeat (a) and (b) once more, for the
 # datasets that changed in between. Only then switch the review off.
 PR_REVIEW_ENABLED = "1"
+# Vector visibility filter (ADR 0126): turned on by the owner on 2026-11-18, after the `visibility`
+# and `dataset_id` metadata indexes were created and `POST /admin/vectorize/reindex-all` relabeled
+# every public vector. With it on, a vector query is narrowed by those labels, and the embed drain
+# and reindex-all embed private datasets too: after the deploy, run reindex-all once more to embed
+# them. Staging has it too ([env.dev.vars]), on from 2026-11-18 after its index was relabeled.
+VECTORIZE_VISIBILITY_FILTER = "1"
+# Publication review (ADR 0102), turned on in production by the owner's decision of 2026-11-25
+# (epic #2182, plan step D0), first as a shadow batch of 20 requests started by hand.
+# - What it does: a stored identifier-screen result whose gate is clear or needs an acknowledgment
+#   starts a model review, the admin mail waits for it, and the approval gate reads the verdict.
+#   It never approves or denies.
+# - Item 7 of "Before it is switched on": the executor's workflow masks the dispatch token first,
+#   exports it to the approve step alone, and releases the claim on failure
+#   (nemarDatasets/.github approve-publication.yml, read 2026-11-25). The staging audit query, the
+#   ADR 0105 open question and items 5, 6 and 8 are in the pull request that added this line, and
+#   it was merged only after the owner confirmed each one.
+# - To turn it off: remove this line and release. A Worker secret of the same name would also turn
+#   it on; there must be none.
+PUBLICATION_REVIEW_ENABLED = "1"
+# Automatic denial (ADR 0139), on by the owner's decision of 2026-11-28 (shadow from 2026-11-27):
+# an eligible fail gets its confirming run (Opus 5.5 at medium, since 2026-11-29), and when both agree
+# the request is denied as nemarAdmin and the depositor is mailed the agreed reasons. At most 400 in
+# any 24 hours (owner, 2026-11-30, for the Opus re-review of the queue; 100 from 2026-11-28)
+# (a rolling window, not a UTC day, whatever the variable's name); a request over it waits, and the
+# publication cron tick denies it when the window has room, unless a person decides first.
+# Only the owner changes these lines, in a reviewed change that edits
+# backend/test/auto-deny-switch-flag.test.ts. To pause it: set the mode to "shadow" and release.
+PUBLICATION_AUTO_DENY_MODE = "on"
+PUBLICATION_AUTO_DENY_DAILY_CAP = "400"
+# License evidence before the request (ADR 0139 decision 7, amendment of 2026-11-28), on by the
+# owner's decision: a request whose license lineage needs evidence no recorded permission covers is
+# refused, and an open one is closed by its review as license_evidence_needed. Only the exact word
+# "on" turns both on; to pause both, remove this line (or set any other value) and release. Only the
+# owner changes it, in a reviewed change that edits backend/test/license-evidence-switch-flag.test.ts.
+LICENSE_EVIDENCE_GATE = "on"
 # Support-ticket retention (epic #1893 phase 6a, ADR 0112): days a ticket's raw record is kept
 # before the daily purge keeps only its summary. Two years in production; staging uses 30 days,
 # matching its raw-mail bucket's lifecycle rule. A missing or invalid value deletes nothing.
@@ -461,15 +518,22 @@ OPENNEURO_MAINTAINER_EMAIL_ENABLED = "false"
 #                           other host is recorded `fenced` and never sent, because the dev Worker shares real accounts. The
 #                           production Worker ignores it, and backend/test/oidc-logout-dev-hosts-var.test.ts refuses it in every
 #                           table but [env.dev.vars]. Setting it is the owner's act, for a test against a partner's staging host.
+# - MAIL_LINK_SECRET       (epic #2260 phase 2, ADR 0132; HMAC key of the unsubscribe links in community mail, 32 characters or
+#                           more: `openssl rand -hex 32`. A DIFFERENT value on dev (`--env dev`) and production. Unset or too short,
+#                           `/mail/unsubscribe/*` answers 503 and a categorized send must refuse (`mail_link_secret_unset`).
+#                           Rotating it ends every link in every mailbox: first copy the old value to MAIL_LINK_SECRET_PREVIOUS.
+#                           The owner sets it; an agent never does. Never a [vars] entry.)
+# - MAIL_LINK_SECRET_PREVIOUS  (optional; the rotation slot, links signed under it still verify while it is set. Never a [vars] entry.)
 # - CLOUDFLARE_API_TOKEN   (epic #684; scoped token with Zone.Cache Purge on the SCCN zone, used by
 #                           /webhooks/zarr-ready cache purge. WARNING: same name as wrangler's own
 #                           deploy-auth env var -- unset it from the shell before `secret put`, e.g.
 #                           env -u CLOUDFLARE_API_TOKEN npx cfman wrangler --account sccn secret put CLOUDFLARE_API_TOKEN -c backend/wrangler-sccn.toml)
 # Compute gateway storage (epic #2005 phase A3): one R2 API token per environment, Object Read & Write
-# on that environment's two compute buckets (R2 has no write-only or prefix scoping), and the account's
-# S3 endpoint. The owner keeps them in the Infisical folder /backend/compute (dev and prod) and sets
-# them as Worker secrets; names only here, never a value, and the endpoint is not written in this
-# public repository. Dev and production use different tokens.
+# on that environment's three compute buckets (records, results and derivatives; the derivative store
+# reuses this token; R2 has no write-only or prefix scoping), and the account's S3 endpoint. The owner
+# keeps them in the Infisical folder /backend/compute (dev and prod) and sets them as Worker secrets;
+# names only here, never a value, and the endpoint is not written in this public repository. Dev and
+# production use different tokens.
 # - COMPUTE_R2_ACCESS_KEY_ID
 # - COMPUTE_R2_SECRET_ACCESS_KEY
 # - COMPUTE_R2_S3_ENDPOINT
@@ -489,9 +553,10 @@ OPENNEURO_MAINTAINER_EMAIL_ENABLED = "false"
 # - ACCESS_RESOURCE_NAME
 # - COMPUTE_RUNTIME_IMAGE   (epic #2005 phase A5: NEMAR's runtime image for a `python` job, a digest-pinned
 #                           reference; owner-set, and not a line of this file, like the names above)
-# The compute switches COMPUTE_ENABLED and COMPUTE_PIPELINES_DISPATCH_ENABLED are dark: exactly "1" and
-# absent from every table of this file until the owner adds them in a reviewed change that edits
-# backend/test/compute-switches-flag.test.ts. Compute runs only in `production` and `development`.
+# The compute switches read as on only as exactly "1", and only in `production` and `development`.
+# COMPUTE_ENABLED and COMPUTE_RUNNERS_ENABLED are set in the production [vars] table above, by the
+# owner; staging's are dev Worker secrets. COMPUTE_PIPELINES_DISPATCH_ENABLED is absent from every
+# table. Any change to them edits backend/test/compute-switches-flag.test.ts in a reviewed change.
 # GitHub App credentials (epic #432, in soak -- GITHUB_ADMIN_PAT is the active fallback while any of these are unset)
 # - GITHUB_APP_ID                              (GitHub App numeric ID; replaces PAT for API auth once Phase 5 lands)
 # - GITHUB_APP_PRIVATE_KEY                     (PKCS#8 PEM private key for JWT signing)
@@ -617,6 +682,13 @@ bucket_name = "nemar-compute-records-dev"
 binding = "COMPUTE_RESULTS"
 bucket_name = "nemar-compute-results-dev"
 
+# The derivative store's bucket for dev (not inherited; see the top-level COMPUTE_DERIVATIVES block). It
+# is the dev worker's own bucket, so the dev worker never reads or writes production's, and it is
+# reached with the dev R2 API token. It exists already.
+[[env.dev.r2_buckets]]
+binding = "COMPUTE_DERIVATIVES"
+bucket_name = "nemar-compute-derivatives-dev"
+
 # Outbound mail for dev (epic #1893, ADR 0110; not inherited from top-level).
 # The Cloudflare Email Service binding the dev worker sends staging mail through
 # when EMAIL_PROVIDER="cloudflare" (see [env.dev.vars]). It is restricted to the
@@ -672,10 +744,16 @@ ENVIRONMENT = "development"
 # The compute buckets' names for dev (variables do not inherit): the same as the bindings' above.
 COMPUTE_RECORDS_BUCKET_NAME = "nemar-compute-records-dev"
 COMPUTE_RESULTS_BUCKET_NAME = "nemar-compute-results-dev"
+COMPUTE_DERIVATIVES_BUCKET_NAME = "nemar-compute-derivatives-dev"
 # Support-ticket retention (ADR 0112): 30 days on staging, matching its raw-mail bucket's lifecycle.
 MAIL_RETENTION_DAYS = "30"
 # Inbound screening (ADR 0113): the same hourly cap per sender address as production.
 MAIL_SENDER_HOURLY_CAP = "20"
+# License evidence before the request (ADR 0139 decision 7, amendment of 2026-11-28): on in staging
+# as in production, so the refusal and the review's close run before release. Staging mail is fenced
+# by DEV_EMAIL_ALLOWLIST (a Worker secret), so no depositor is mailed. Only the owner changes it, in a
+# reviewed change that edits backend/test/license-evidence-switch-flag.test.ts.
+LICENSE_EVIDENCE_GATE = "on"
 # Claude Platform on AWS (same values as prod [vars]; env vars do not inherit).
 # ANTHROPIC_API_KEY must be set as a dev-env secret separately:
 #   wrangler secret put ANTHROPIC_API_KEY --env dev -c backend/wrangler-sccn.toml
@@ -818,19 +896,20 @@ PRESCREEN_ENABLED = "true"
 # unset or 0 value leaves its pull requests waiting for a check nothing posts. Take the ruleset
 # off first, in the order the note on [vars] gives.
 PR_REVIEW_ENABLED = "1"
+# Vector visibility filter (ADR 0126), on in staging from 2026-11-18, after the dev index got the
+# `visibility` and `dataset_id` metadata indexes and reindex-all relabeled its public vectors.
+# After the deploy, run reindex-all on staging once more to embed the private rows. See [vars].
+VECTORIZE_VISIBILITY_FILTER = "1"
 # PR_REVIEW_AUTO_REQUIRE is not set here either, and the same caveat holds: a Worker secret of
 # that name would turn it on in this environment without showing in this file. See the note on
 # [vars]; the owner turns it on in a reviewed change, and the value must be the quoted string "1".
 # Publication review (ADR 0102). On here for the soak: a stored identifier-screen result whose
 # gate is clear or needs an acknowledgment starts a model review of the screened commit, for the
-# datasets this Worker owns. Production is dark by this file: the variable is not in [vars], and
-# it must never be added there by a change that is not reviewed for it. What turning production
-# on takes is ADR 0102's "Before it is switched on": Phases 2, 3 and 4 shipped, the soak done, and
-# then adding PUBLICATION_REVIEW_ENABLED = "1" to [vars]. Phase 3 fixed the approval attribution
-# (#1604, ADR 0105) in code: a web run proves it belongs to its click with a dispatch token, and
-# a terminal approval is recorded as its own caller. What production still must not be lit
-# without is item 7's verification: the executor's workflow sends that token, and the staging
-# audit query shows web approvals attributed to the administrators who clicked. The flag
+# datasets this Worker owns. Production has it in [vars] since the owner's decision of
+# 2026-11-25 (see the note there), which followed ADR 0102's "Before it is switched on". Phase 3
+# fixed the approval attribution (#1604, ADR 0105) in code: a web run proves it belongs to its
+# click with a dispatch token, and a terminal approval is recorded as its own caller; item 7's
+# verification of that is recorded in the pull request that lit production. The flag
 # switches the review and its gate, the hold on a request's admin mail until its review has
 # reported and the review's section in that mail, and
 # the hand-over from the pre-screen of ADR 0014 (a request the review covers is not

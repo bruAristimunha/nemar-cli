@@ -27,12 +27,14 @@ import type {
   PublicationOutcome,
   PublicationReviewDescription,
   PublicationReviewEvidence,
+  PublicationReviewReproducibility,
   PublicationReviewState,
   PublicationRunError,
   Question,
   ReasonCode,
   ReviewGateRefusal,
 } from "../publication-review.js";
+import type { DecisionCard } from "./decision-card.js";
 
 // The review's own vocabulary is declared once, in `shared/publication-review.ts`.
 export type {
@@ -206,6 +208,12 @@ export interface PublicationReviewRecord {
   /** The model's summary, sanitized. */
   summary: string | null;
   evidence: PublicationReviewEvidence | null;
+  /**
+   * The reproducibility record (ADR 0139, decision 9): the commit, the scanner and its readers, the
+   * resolver, the models, the prompt version and the input digest. Null for a review that did not
+   * report, or one reported before the record existed. Optional so an older server's answer reads.
+   */
+  reproducibility?: PublicationReviewReproducibility | null;
 }
 
 /**
@@ -222,6 +230,14 @@ export interface PublicationReviewHistoryEntry {
   stored_verdict: PublicationOutcome | null;
   created_at: string;
   decided_at: string | null;
+  /**
+   * When an administrator's re-review took this review's place, or null: a superseded review is
+   * kept as history and is never the review in force (ADR 0102, amendment of 2026-11-27). Optional
+   * because an older Worker sends none.
+   */
+  superseded_at?: string | null;
+  /** The review that replaced it; null unless `superseded_at` is set. Optional for the same reason. */
+  superseded_by?: number | null;
 }
 
 /**
@@ -243,6 +259,12 @@ export interface PublicationReviewDetail {
   dataset_id: string;
   request_id: number;
   request_status: string;
+  /**
+   * `license_evidence_needed` when this is the dataset's newest request, closed because its license
+   * lineage needs evidence no recorded permission covers (ADR 0139, decision 7, amendment of
+   * 2026-11-28), shown by `show` (`?closed=1`) when no request is active. Absent otherwise.
+   */
+  closed_outcome?: string;
   anonymous: boolean;
   /** The request's screen, so `approve` and `next` show it from the one read they make. */
   identifier_screen: PublicationReviewScreenView;
@@ -250,6 +272,18 @@ export interface PublicationReviewDetail {
   screen_acknowledgment: { by: number; at: string } | null;
   /** The request's block reason when it is blocked, as a plain word (`shownBlockReason`), else null. */
   block_reason: string | null;
+  /**
+   * The depositor's resubmission note (ADR 0139, decision 5), or null when there is none. The
+   * depositor's own text: shown to administrators under a label that names its author
+   * (`RESUBMISSION_NOTE_LABEL`), never as NEMAR's words. Optional because an older Worker sends
+   * none; absent means unknown, never "no note".
+   */
+  resubmission_note?: string | null;
+  /**
+   * The id of the denied request this one answers (migration 0151), or null for a first request
+   * and for one that follows a withdrawal. Optional for the same reason as the note.
+   */
+  previous_request_id?: number | null;
   /**
    * The request is `approving`, or `blocked` by the owner-name walk-back, and a step after the
    * validation-only ones completed (`hasStartedPublishing`): a resume passes no gate, and
@@ -284,11 +318,29 @@ export interface PublicationReviewDetail {
    */
   screen_gate: ScreenGate | "exempt";
   reasons: ReasonView[];
+  /**
+   * The recorded license permission that covers the review in force's lineage and clears
+   * `license_lineage_unconfirmed` (ADR 0139, decision 7, amendment of 2026-11-25), or null: who,
+   * when, the support ticket and the line every surface prints. Never the evidence text. Optional
+   * because an older Worker sends none.
+   */
+  license_permission?: {
+    recorded_at: string;
+    recorded_by: string | null;
+    ticket_id: number;
+    line: string;
+  } | null;
   /** Headline, tone, lines (the standing line last) and the next command. */
   description: PublicationReviewDescription;
   review: PublicationReviewRecord | null;
   history: PublicationReviewHistoryEntry[];
   history_truncated: boolean;
+  /**
+   * The administrator's decision card (ADR 0142, decision 4), built once by the Worker beside this
+   * detail. Optional because an older Worker sends none; null when it could not be built, which
+   * never withholds the rest of the detail.
+   */
+  decision_card?: DecisionCard | null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -305,8 +357,9 @@ export type StartStartedReason = (typeof START_STARTED_REASONS)[number];
 /**
  * A request that cannot be started as it stands (HTTP 409, an {@link PublicationReviewErrorBody}):
  * each word is also the body's `code`, one of {@link PUBLICATION_REVIEW_ERROR_CODES}.
- * `depositor_limit` is not here: the depositor's allowance holds a screen result's start, never
- * an administrator's, which only the platform's allowance holds.
+ * `repository_limit` is not here: the dataset's allowance (#2574) holds a screen result's start,
+ * never an administrator's, which only the platform's allowance holds. The retired
+ * `depositor_limit` is not either.
  */
 export const START_REFUSED_REASONS = [
   "review_disabled",
@@ -316,6 +369,7 @@ export const START_REFUSED_REASONS = [
   "screen_not_ready",
   "running",
   "has_result",
+  "auto_deny_active",
   "platform_limit",
 ] as const;
 export type StartRefusedReason = (typeof START_REFUSED_REASONS)[number];
@@ -335,12 +389,28 @@ export const START_REASONS = [
 ] as const;
 export type StartReason = (typeof START_REASONS)[number];
 
+/**
+ * The optional body of `POST /admin/publish/:id/review/start`. `again` (default false) is an
+ * administrator's re-review (ADR 0102, amendment of 2026-11-27): when the review of the request's
+ * screened commit has reported, a new first run takes its place and the reported one is kept in the
+ * history. Anything other than a boolean is refused (`invalid_body`). Without it, or with `false`, a
+ * review that has reported answers `has_result`, as before.
+ */
+export interface StartPublicationReviewBody {
+  again?: boolean;
+}
+
 /** `POST /admin/publish/:id/review/start`, HTTP 202: a run is going. It always has a review. */
 export interface StartedPublicationReview {
   environment: PublicationReviewEnvironment;
   started: true;
   reason: StartStartedReason;
   review_id: number;
+  /**
+   * Present only for an administrator's re-review that replaced a review: the id of the review
+   * that was superseded, now history. Absent otherwise, and from an older Worker.
+   */
+  superseded_review_id?: number;
 }
 
 /**
@@ -376,6 +446,7 @@ export type StartPublicationReviewResponse =
  */
 export const PUBLICATION_REVIEW_ERROR_CODES = [
   "bad_dataset",
+  "invalid_body",
   "not_found",
   "origin_not_allowed",
   "review_disabled",
@@ -385,6 +456,7 @@ export const PUBLICATION_REVIEW_ERROR_CODES = [
   "screen_not_ready",
   "running",
   "has_result",
+  "auto_deny_active",
   "platform_limit",
   "dispatch_failed",
   "dispatch_unconfigured",

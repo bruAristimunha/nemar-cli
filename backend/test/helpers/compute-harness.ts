@@ -129,8 +129,11 @@ export async function startComputeHarness(
     },
     keys: listKeys,
     async reset() {
-      await emptyBucket(harness.records);
-      await emptyBucket(harness.results);
+      // Emptying is idempotent, so a platform-proxy connection that workerd closed while a test sat idle
+      // (seen as ECONNRESET after a test that waits five seconds on a stalled stand-in, under load) is
+      // retried, and only that: any other error is thrown at once (`isInfrastructureError`).
+      await retryInfrastructure("miniflare r2 (reset)", () => emptyBucket(harness.records));
+      await retryInfrastructure("miniflare r2 (reset)", () => emptyBucket(harness.results));
       harness.db.close();
       harness.db = freshDb();
       harness.standin.log.length = 0;

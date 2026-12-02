@@ -3,6 +3,7 @@
  *
  * Commands:
  * - nemar dataset validate        - Validate BIDS dataset locally
+ * - nemar dataset screen          - Screen a dataset for identifying information, on this machine
  * - nemar dataset upload          - Upload dataset to NEMAR
  * - nemar dataset download        - Download dataset from NEMAR
  * - nemar dataset status          - Check dataset status
@@ -17,7 +18,7 @@
  * - nemar dataset push            - Push commits and data to remotes
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { spawn } from "bun";
@@ -35,10 +36,44 @@ import {
   PREFLIGHT_ACKNOWLEDGEABLE,
   publicationRequestNotice,
 } from "../../shared/identifier-screen-report.js";
+import {
+  LICENSE_MATCHER_VERSION,
+  reproduceCommands,
+  scancodeRequirementsUrl,
+} from "../../shared/license-file.js";
+import {
+  DEFAULT_BASES,
+  type LineageInputs,
+  type RegistryBases,
+  SOURCE_STATUS_COPY,
+  lineageExitCode,
+  lineageLines,
+  readLineageInputs,
+  resolveLicenseLineage,
+} from "../../shared/license-lineage.js";
+import {
+  LICENSE_EVIDENCE_CLOSED_LINE,
+  LICENSE_EVIDENCE_EXIT_CODE,
+  LICENSE_EVIDENCE_NEEDED,
+  licenseEvidenceRefusalHeadline,
+} from "../../shared/license-permission.js";
 import { LICENSE_TIERS } from "../../shared/license-tiers.js";
 import { MODALITY_FILTER_CLI_HELP } from "../../shared/modality-filter.js";
 import { stepsForRelease } from "../../shared/publication-steps.js";
 import { RangeParseError } from "../../shared/range.js";
+import { README_CANDIDATES } from "../../shared/readme-candidates.js";
+import {
+  RESUBMISSION_NOTE_CANCELLED,
+  RESUBMISSION_NOTE_FLAGS_EXCLUSIVE,
+  RESUBMISSION_NOTE_NOT_CONFIRMED,
+  RESUBMISSION_NOTE_NOT_REQUESTED,
+  RESUBMISSION_NOTE_OFFER,
+  RESUBMISSION_NOTE_RECORDED,
+  RESUBMISSION_NOTE_REFUSAL_SENTENCES,
+  readResubmissionNote,
+  resubmissionNoteFileUnreadable,
+  resubmissionPrompt,
+} from "../../shared/resubmission-note.js";
 import { isAnswered } from "../lib/admin-command.js";
 import { addCi } from "../lib/api/admin.js";
 import { getCurrentUser } from "../lib/api/auth.js";
@@ -129,6 +164,7 @@ import {
   updateLastUpload,
   writeLocalConfig,
 } from "../lib/dataset-config.js";
+import { markLocalOnly, runDatasetScreen } from "../lib/dataset-screen.js";
 import { markReportedExit, markUsageExit } from "../lib/debug-log.js";
 import {
   FacetEnumCliError,
@@ -248,6 +284,7 @@ import {
 import { renderSnippetLine, truncateTokenList } from "../lib/render/snippet.js";
 import { resolveSandboxCompletion } from "../lib/sandbox-status.js";
 import { bumpVersion, isValidStableVersion, parseVersion } from "../lib/semver.js";
+import { plain } from "../lib/terminal-text.js";
 import { clip } from "../lib/terminal-text.js";
 import { theme } from "../lib/theme.js";
 import type { UploadProgress } from "../lib/upload-progress.js";
@@ -273,6 +310,7 @@ import {
 import { deployCiStep, printUploadSuccess, pushMetadata } from "../lib/upload/finalize.js";
 import {
   ACKNOWLEDGE_FLAG,
+  ACKNOWLEDGE_WORDS,
   collectAcknowledgment,
   identifierPreflightStep,
   recheckIdentifierPreflight,
@@ -299,7 +337,9 @@ import {
   createOrResumeDataset,
   initializeAnnexDataset,
 } from "../lib/upload/transfer.js";
+import { requireUserDatasetArgs } from "../lib/user-dataset-args.js";
 import { isMirror, refuseMirrorMajor } from "../lib/version-policy.js";
+import { version as cliVersion } from "../lib/version.js";
 
 /**
  * What to call a failed dataset lookup.
@@ -670,7 +710,7 @@ export function createUploadCommand(): Command {
     .addOption(
       new Option(
         `${ACKNOWLEDGE_FLAG} <verdicts>`,
-        `Upload despite what the identifier preflight found, naming every condition it reports (non-interactive; recorded; repeatable or comma-separated: ${PREFLIGHT_ACKNOWLEDGEABLE.join(", ")}). Direct identifiers cannot be acknowledged`,
+        `Upload despite what the identifier preflight found, naming every condition it reports (non-interactive; recorded; repeatable or comma-separated: ${ACKNOWLEDGE_WORDS.join(", ")}). Direct identifiers cannot be acknowledged`,
       ).argParser(collectAcknowledgment),
     )
     .addHelpText(
@@ -950,6 +990,66 @@ Examples:
 }
 
 datasetCommand.addCommand(createUploadCommand());
+
+// Screen: the publication screen's report for this copy of a dataset. It reads files on this machine
+// and sends nothing: no login, no request, no write (card A9).
+markLocalOnly(
+  datasetCommand
+    .command("screen")
+    .summary("Screen a dataset for identifying information on this machine (changes nothing)")
+    .description(
+      [
+        "Screen a dataset for identifying information with the same scan NEMAR runs when publication is requested, and print the same report. Sends nothing and changes nothing.",
+        "Read: the files in the directory (--committed: the tree of HEAD), plus the git history when this is a repository.",
+        "Not read: the server's own copy, the contents of sidecars and tables in earlier commits, and annexed content that is not on this machine, in the tree or in earlier commits (reported as 'content-absent': the screen is then incomplete, never clean).",
+      ].join("\n\n"),
+    )
+    .argument("[path]", "Path to the dataset directory", ".")
+    .option(
+      "--committed",
+      "Read the committed tree (HEAD), which is what the server screens, instead of the files as they are now",
+    )
+    .option("--json", "Print the report (version 2) as JSON, for scripting")
+    .addHelpText(
+      "after",
+      `
+Description:
+  Runs the identifier screen that NEMAR runs when publication is requested,
+  on your own copy of the dataset, and prints the same report: the status,
+  the recordings read per format, each finding kind with what to do about it
+  and a link to the docs, and the scanner and reader versions. Nothing is
+  sent, no login is needed, and no file or git state is changed.
+
+What is read:
+  The files in the directory as they are now (--committed: the tree of HEAD,
+  which is what the server screens). In a git repository the history is
+  walked too: every path that ever existed goes through the path rules, and a
+  recording an earlier commit held is read when its content is on this
+  machine. An annexed file whose content is not here is reported as not read
+  ('content-absent'); fetch it with 'nemar dataset get' and run again.
+
+What is not read:
+  The server's own copy (its storage and version manifest) and the contents of
+  sidecars and tables in earlier commits. A recording whose content is not on
+  this machine, in the tree or in an earlier commit, is not read either: the
+  screen is then incomplete ('content-absent'), never clean. The report says so
+  under the verdict.
+
+Exit status:
+  0  clean, dates-only or no-recordings
+  3  direct identifiers were found
+  2  anything else (a finding to review, or something was not read), or the
+     screen could not be made
+
+Examples:
+  $ nemar dataset screen                          # Screen the current directory
+  $ nemar dataset screen ./my-dataset --committed # What the server would screen
+  $ nemar dataset screen ./my-dataset --json      # The report as JSON`,
+    )
+    .action(async (path: string, options: { committed?: boolean; json?: boolean }) => {
+      await runDatasetScreen(path, options);
+    }),
+);
 
 function formatProgressBar(
   filesDown: number,
@@ -2103,7 +2203,7 @@ Examples:
       console.log(
         datasetInfo.withdrawn_at
           ? `  Data:        ${chalk.dim("removed as part of the withdrawal")}`
-          : `  Data:        ${chalk.red("incomplete")} ${chalk.dim("(some files failed to upload; see `nemar admin data-integrity-sweep`)")}`,
+          : `  Data:        ${chalk.red("incomplete")} ${chalk.dim("(some files failed to upload; see `nemar admin fleet sweep data-integrity`)")}`,
       );
     }
 
@@ -4213,6 +4313,7 @@ datasetCommand
 Description:
   Invite a NEMAR user as a collaborator to your dataset.
   Only dataset owners and admins can invite collaborators.
+  The username and dataset id may be given in either order.
 
   Works for both public and private repositories.
 
@@ -4223,8 +4324,12 @@ Requirements:
 Examples:
   $ nemar dataset invite johndoe nm000104`,
   )
-  .action(async (username, datasetId) => {
+  .action(async (first, second) => {
     requireAuth();
+
+    const args = requireUserDatasetArgs(first, second);
+    if (!args) return;
+    const { username, datasetId } = args;
 
     const spinner = ora(`Inviting ${username} to ${datasetId}...`).start();
 
@@ -4413,12 +4518,17 @@ accessCommand
 Description:
   Grant a user collaborator (write) access after they requested it.
   Only the dataset owner or an admin can approve.
+  The username and dataset id may be given in either order.
 
 Examples:
   $ nemar dataset access approve johndoe nm000104`,
   )
-  .action(async (username, datasetId) => {
+  .action(async (first, second) => {
     requireAuth();
+
+    const args = requireUserDatasetArgs(first, second);
+    if (!args) return;
+    const { username, datasetId } = args;
 
     const spinner = ora(`Approving ${username} for ${datasetId}...`).start();
     try {
@@ -4446,12 +4556,17 @@ accessCommand
 Description:
   Reject a pending access request. The user is not granted access and may
   request again later. Only the dataset owner or an admin can deny.
+  The username and dataset id may be given in either order.
 
 Examples:
   $ nemar dataset access deny johndoe nm000104`,
   )
-  .action(async (username, datasetId) => {
+  .action(async (first, second) => {
     requireAuth();
+
+    const args = requireUserDatasetArgs(first, second);
+    if (!args) return;
+    const { username, datasetId } = args;
 
     const spinner = ora(`Denying ${username} for ${datasetId}...`).start();
     try {
@@ -4490,6 +4605,94 @@ function printAnonymousNotConfirmed(datasetId: string): void {
   );
 }
 
+/** The options of `publish request` that carry a resubmission note (ADR 0139, decision 5). */
+interface NoteOptions {
+  note?: string;
+  noteFile?: string;
+}
+
+/** A refusal of what was typed for the note: said plainly, nothing is sent, and it is no bug. */
+function refuseNote(sentence: string): never {
+  console.log(chalk.red(`Error: ${sentence}`));
+  console.log(chalk.dim(`  ${RESUBMISSION_NOTE_NOT_REQUESTED}`));
+  markUsageExit();
+  process.exit(1);
+}
+
+/**
+ * The note to send with a publication request, or none (ADR 0139, decision 5).
+ *
+ * A note given with `--note` or `--note-file` is read by the one rule the Worker applies
+ * (`readResubmissionNote`) and refused here before anything is sent. With neither flag, the dataset's
+ * last request is read: when it was DENIED and not withdrawn, a terminal is asked once (Enter
+ * skips) and a session with no terminal is told a note can be added, and goes on without one. A
+ * request that cannot be read changes nothing: the request itself will say what is wrong.
+ */
+async function settleResubmissionNote(
+  datasetId: string,
+  options: NoteOptions,
+): Promise<string | undefined> {
+  if (options.note !== undefined && options.noteFile !== undefined) {
+    refuseNote(RESUBMISSION_NOTE_FLAGS_EXCLUSIVE);
+  }
+  let given = options.note;
+  if (options.noteFile !== undefined) {
+    try {
+      given = readFileSync(options.noteFile, "utf8");
+    } catch {
+      refuseNote(resubmissionNoteFileUnreadable(clip(options.noteFile, 200)));
+    }
+  }
+  if (given !== undefined) {
+    const read = readResubmissionNote(given);
+    if (!read.ok) refuseNote(RESUBMISSION_NOTE_REFUSAL_SENTENCES[read.refusal]);
+    return read.note ?? undefined;
+  }
+
+  let previous: Awaited<ReturnType<typeof getPublishStatus>>;
+  try {
+    previous = await getPublishStatus(datasetId);
+  } catch {
+    return undefined;
+  }
+  if (previous.status !== "denied" || previous.withdrawn === true) return undefined;
+  // A request closed for license evidence was not denied (ADR 0139 decision 7, amendment of
+  // 2026-11-28): there is no decision to answer, so no note is asked for.
+  if (previous.closed_outcome === LICENSE_EVIDENCE_NEEDED) return undefined;
+  if (process.stdin.isTTY !== true) {
+    console.log(chalk.dim(`  ${RESUBMISSION_NOTE_OFFER}`));
+    return undefined;
+  }
+  const day = (previous.denied_at ?? "").slice(0, 10) || "an earlier date";
+  // A rule-breaking answer is asked again by the prompt itself, with the rule's own sentence. The
+  // author is passed as the status answer gave it: an older backend sends none, and the question
+  // then names nobody rather than an administrator.
+  // Ctrl+C at inquirer 9's prompt does not reject it: the prompt's own handler signals this
+  // process with SIGINT (`baseUI.onForceClose`), which Bun may not deliver before the event loop
+  // drains, and the command then ends with exit code 0 as if nothing had been asked. So this
+  // listens on the same readline interface, after inquirer's, and exits 130 itself (the code of a
+  // walked-away prompt, which the exit hook does not read as a failure to report).
+  const asking = inquirer.prompt<{ value: string }>([
+    {
+      type: "input",
+      name: "value",
+      message: resubmissionPrompt(day, previous.denied_by_kind ?? null),
+      validate: (typed: string) => {
+        const check = readResubmissionNote(typed);
+        return check.ok ? true : RESUBMISSION_NOTE_REFUSAL_SENTENCES[check.refusal];
+      },
+    },
+  ]);
+  // `rl` is protected in inquirer's types and public at run time.
+  (asking.ui as unknown as { rl: NodeJS.EventEmitter }).rl.on("SIGINT", () => {
+    console.log(chalk.dim(`\n  ${RESUBMISSION_NOTE_CANCELLED}`));
+    process.exit(130);
+  });
+  const { value } = await asking;
+  const read = readResubmissionNote(value);
+  return read.ok ? (read.note ?? undefined) : undefined;
+}
+
 publishCommand
   .command("request")
   .description("Request publication of a dataset")
@@ -4509,9 +4712,27 @@ Description:
 
   You can only have one active publication request per dataset.
 
+  After a denial, add a note for the reviewer (--note <text>, or --note-file
+  <path>): what changed, or why the decision was wrong. At most 2000 characters,
+  line breaks allowed, no other control characters. At a terminal the command
+  asks for one when the last request was denied (a withdrawal does not count);
+  elsewhere it says a note can be added and goes on. Only administrators read it.
+
   BIDS validation runs on GitHub after the upload. A request made before it has
   completed is recorded, and NEMAR continues it once validation passes.
   Check validation with: nemar dataset ci <dataset-id>
+
+  License evidence comes first. When the dataset's upstream data has a license
+  that does not allow this copy (see 'nemar dataset license-check'), and no
+  evidence is recorded for it, the request is refused and nothing is recorded:
+  the command says what evidence to send, from whom, to support@nemar.org.
+  Once an administrator has recorded it (you will get a reply on the ticket),
+  request publication again.
+
+Exit status:
+  0  the request was recorded (or is waiting on BIDS validation)
+  ${LICENSE_EVIDENCE_EXIT_CODE}  refused: license evidence is needed first (nothing was recorded)
+  1  any other refusal or failure
 
 Status Flow:
   requested → approving → published (or denied)
@@ -4533,11 +4754,20 @@ Anonymous deposit (--anonymous):
 Examples:
   $ nemar dataset publish request nm000104
   $ nemar dataset publish request nm000104 --anonymous   # blind, for review
+  $ nemar dataset publish request nm000104 --note "Added the missing participants.tsv"
   $ nemar dataset publish status nm000104     # Check request status`,
   )
   .option("--anonymous", "Release the data with your identity withheld until publication")
-  .action(async (datasetId, options: { anonymous?: boolean }) => {
+  .option(
+    "--note <text>",
+    "Tell the reviewer what changed, or why a denial was wrong (at most 2000 characters)",
+  )
+  .option("--note-file <path>", "Read the note from a file instead of the command line")
+  .action(async (datasetId, options: { anonymous?: boolean } & NoteOptions) => {
     requireAuth();
+
+    // Settled before the spinner starts, so a question at a terminal is not drawn over by it.
+    const note = await settleResubmissionNote(datasetId, options);
 
     const spinner = ora(
       options.anonymous
@@ -4546,8 +4776,15 @@ Examples:
     ).start();
 
     try {
-      const result = await requestPublication(datasetId, { anonymous: options.anonymous });
+      const result = await requestPublication(datasetId, { anonymous: options.anonymous, note });
       spinner.succeed(result.message);
+      if (note !== undefined && result.resubmission_note_recorded === true) {
+        console.log(chalk.dim(`  ${RESUBMISSION_NOTE_RECORDED}`));
+      } else if (note !== undefined) {
+        // The server did not confirm it (an older backend, or a note lost on the way): said, so
+        // the depositor does not rely on a reviewer having read what was never stored.
+        console.log(chalk.yellow(`  ${RESUBMISSION_NOTE_NOT_CONFIRMED}`));
+      }
       // Printed from the server's ECHO, not from the flag that was typed. A
       // request whose body never arrived would otherwise succeed with a
       // message indistinguishable from a correct one, and the depositor would
@@ -4604,6 +4841,23 @@ Examples:
           process.exit(1);
         }
         return;
+      }
+      if (error instanceof ApiError && error.code === LICENSE_EVIDENCE_NEEDED) {
+        // ADR 0139, decision 7 (amendment of 2026-11-28): license evidence comes before the
+        // request. Nothing was recorded; the server's message says what to send, from whom and
+        // where, and to request again once it is recorded. Its own exit code, so a script can tell.
+        const body = (error.rawBody ?? {}) as { evidence_request?: unknown };
+        spinner.fail(licenseEvidenceRefusalHeadline(datasetId));
+        if (typeof body.evidence_request === "string") {
+          console.log(`\n  ${chalk.yellow("License evidence:")}`);
+          console.log(`    ${plain(body.evidence_request)}`);
+        } else {
+          console.log(chalk.dim(`  ${plain(error.message)}`));
+        }
+        console.log(
+          chalk.dim("\n  Check the lineage of a local copy: nemar dataset license-check --help"),
+        );
+        process.exit(LICENSE_EVIDENCE_EXIT_CODE);
       }
       if (error instanceof ApiError) {
         spinner.fail(error.message);
@@ -4726,6 +4980,10 @@ Examples:
             `\n  You withdrew this request. Request again with: nemar dataset publish request ${datasetId}`,
           ),
         );
+      } else if (result.status === "denied" && result.closed_outcome === LICENSE_EVIDENCE_NEEDED) {
+        // Closed for license evidence (ADR 0139, decision 7, amendment of 2026-11-28), not denied:
+        // what to send is printed under "License evidence" below, in the server's words.
+        console.log(`\n  ${chalk.yellow(`The request is ${LICENSE_EVIDENCE_CLOSED_LINE}.`)}`);
       } else if (result.status === "denied" && result.denied_reason) {
         console.log(`\n  ${chalk.red("Reason:")} ${result.denied_reason}`);
       }
@@ -4743,6 +5001,21 @@ Examples:
       if (screenLines.length > 0) {
         console.log();
         for (const line of screenLines) console.log(line);
+      }
+
+      // ADR 0139, decision 7 (amendment of 2026-11-25): what license evidence to send, and where,
+      // or that it was recorded; in the server's words.
+      const licenseLines = result.license_permission_lines ?? [];
+      if (licenseLines.length > 0) {
+        console.log(`\n  ${chalk.yellow("License evidence:")}`);
+        for (const line of licenseLines) console.log(`    ${plain(line)}`);
+      }
+
+      // ADR 0139, decision 9: the record of the newest automated review, in the server's words.
+      const recordLines = result.review_record_lines ?? [];
+      if (recordLines.length > 0) {
+        console.log(`\n  ${chalk.cyan("Automated review record:")}`);
+        for (const line of recordLines) console.log(`    ${plain(line)}`);
       }
 
       // Blocked requests: surface WHY (e.g. BIDS validation pending/failed) plus
@@ -4919,12 +5192,12 @@ Description:
   you are ready ('nemar dataset publish request <dataset-id>', with or without
   --anonymous).
 
-  This is not 'nemar admin withdraw', which takes a broken published dataset
+  This is not 'nemar admin dataset withdraw', which takes a broken published dataset
   out of the catalog.
 
   Only the dataset owner can withdraw the request, even though an administrator
   may file a publication request on someone else's dataset. An administrator
-  ends a request with 'nemar admin publish deny'.
+  ends a request with 'nemar admin dataset publish deny'.
 
   It works while the request is waiting for review ("requested") or held on a
   fix ("blocked"), as long as publishing has not started. Once an administrator
@@ -6048,7 +6321,7 @@ Examples:
       const { bids_validation } = result;
       if (!bids_validation.present) {
         console.log(`  BIDS Validation: ${chalk.dim("not configured")}`);
-        console.log(chalk.dim(`  Ask an admin to run: nemar admin ci add ${resolvedId}`));
+        console.log(chalk.dim(`  Ask an admin to run: nemar admin dataset ci add ${resolvedId}`));
       } else {
         const statusColor =
           bids_validation.status === "success"
@@ -6241,3 +6514,165 @@ function renderAnonymityVerdict(info: {
     console.log(chalk.dim(`               Not checked: ${unchecked.join(", ")}`));
   }
 }
+
+// ============================================================================
+// License lineage (`nemar dataset license-check <path>`; epic #2182 card D1, ADR 0139)
+// ============================================================================
+
+/**
+ * The registry origins, overridable by environment for the CLI spawn test only
+ * (test/license-check-spawn.test.ts serves recorded responses from a local stand-in).
+ */
+function licenseCheckBases(): RegistryBases {
+  const env = process.env;
+  return {
+    datacite: env.NEMAR_LICENSE_DATACITE_URL || DEFAULT_BASES.datacite,
+    crossref: env.NEMAR_LICENSE_CROSSREF_URL || DEFAULT_BASES.crossref,
+    openalex: env.NEMAR_LICENSE_OPENALEX_URL || DEFAULT_BASES.openalex,
+    openneuro: env.NEMAR_LICENSE_OPENNEURO_URL || DEFAULT_BASES.openneuro,
+    physionet: env.NEMAR_LICENSE_PHYSIONET_URL || DEFAULT_BASES.physionet,
+    osf: env.NEMAR_LICENSE_OSF_URL || DEFAULT_BASES.osf,
+    figshare: env.NEMAR_LICENSE_FIGSHARE_URL || DEFAULT_BASES.figshare,
+    zenodo: env.NEMAR_LICENSE_ZENODO_URL || DEFAULT_BASES.zenodo,
+    kaggle: env.NEMAR_LICENSE_KAGGLE_URL || DEFAULT_BASES.kaggle,
+    dataverse: env.NEMAR_LICENSE_DATAVERSE_URL || DEFAULT_BASES.dataverse,
+    rda: env.NEMAR_LICENSE_RDA_URL || DEFAULT_BASES.rda,
+    github: env.NEMAR_LICENSE_GITHUB_URL || DEFAULT_BASES.github,
+    osfFiles: env.NEMAR_LICENSE_OSF_FILES_URL || DEFAULT_BASES.osfFiles,
+  };
+}
+
+/** The lineage inputs of a local dataset copy: everything but the attestation, which is on the server. */
+function localLineageInputs(root: string): LineageInputs {
+  // Every read can throw (a permission error, a directory where a file should be); the caller
+  // turns that into one line and exit 1.
+  const read = (name: string): string | null => {
+    const p = join(root, name);
+    return existsSync(p) ? readFileSync(p, "utf-8") : null;
+  };
+  let readme: string | null = null;
+  for (const name of README_CANDIDATES) {
+    readme = read(name);
+    if (readme !== null) break;
+  }
+  return {
+    datasetDescription: read("dataset_description.json"),
+    nemarMetadata: read(".nemar/metadata.json"),
+    attestationUpstreamSource: null,
+    readme,
+  };
+}
+
+/**
+ * How a depositor reproduces the review's identification of LICENSE (ADR 0142): the commands,
+ * printed and never run, with the hashed requirements file at this CLI's release tag. Nothing is
+ * bundled. No LICENSE at the root: nothing to scan, so no commands.
+ */
+function licenseMatcherOf(root: string): {
+  version: typeof LICENSE_MATCHER_VERSION;
+  requirements: string;
+  license_file: string | null;
+  commands: string[];
+} {
+  const licensePath = join(root, "LICENSE");
+  const present = existsSync(licensePath);
+  return {
+    version: LICENSE_MATCHER_VERSION,
+    requirements: scancodeRequirementsUrl(cliVersion),
+    license_file: present ? licensePath : null,
+    commands: present ? reproduceCommands(licensePath, cliVersion) : [],
+  };
+}
+
+function licenseMatcherLines(m: ReturnType<typeof licenseMatcherOf>): string[] {
+  if (m.license_file === null) return ["", "License file: no LICENSE at the dataset root"];
+  return [
+    "",
+    `License file: ${m.license_file}`,
+    `  NEMAR's review identifies it with ScanCode (${m.version}). To run the same scan:`,
+    ...m.commands.map((c) => `    ${c}`),
+  ];
+}
+
+/** Print one line on stderr and exit 1: the check could not read its inputs. */
+function licenseCheckFail(message: string): never {
+  console.error(chalk.red(message));
+  // The message is the whole report; no "run again with --debug" footer.
+  markReportedExit();
+  process.exit(1);
+}
+
+datasetCommand
+  .command("license-check")
+  .description("Check the dataset's license against its upstream sources' licenses")
+  .argument("<path>", "Path to the local dataset")
+  .option("--json", "Print the result as one JSON document")
+  .addHelpText(
+    "after",
+    `
+Description:
+  Recomputes the upstream license lineage with the same resolver NEMAR's
+  review uses. The sources are read from dataset_description.json
+  (SourceDatasets), .nemar/metadata.json (IsDerivedFrom and IsIdenticalTo),
+  and data-repository DOIs and OpenNeuro, Zenodo or PhysioNet URLs in the
+  README. Each source's license is read from DataCite, Crossref or OpenAlex
+  (OpenNeuro's or PhysioNet's own record where the registries hold none).
+  The deposit attestation is read only by the server's check.
+
+  It also prints the commands that scan the dataset's LICENSE with the
+  license matcher NEMAR's review uses (ScanCode, pinned), and runs none
+  of them.
+
+Exit codes:
+  0  compatible, compatible_attribution or compatible_nc
+  1  the path could not be read
+  2  any other outcome (it needs an action; see the remedy)
+
+Examples:
+  $ nemar dataset license-check ./my-dataset
+  $ nemar dataset license-check ./my-dataset --json`,
+  )
+  .action(async (path: string, options: { json?: boolean }) => {
+    const root = resolve(path);
+    // Each step records a failure message; the exit happens outside every `try`, so an exit can
+    // never be caught and reported as a read error.
+    let failure: string | null = null;
+    let inputs: LineageInputs | null = null;
+    try {
+      if (!statSync(root).isDirectory()) failure = `Not a directory: ${path}`;
+      else if (!existsSync(join(root, "dataset_description.json"))) {
+        failure = `No dataset_description.json in ${path}`;
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      failure =
+        code === "ENOENT"
+          ? `Path not found: ${path}`
+          : `Could not read ${path} (${code ?? "error"})`;
+    }
+    if (failure === null) {
+      try {
+        inputs = localLineageInputs(root);
+      } catch (error) {
+        failure = `Could not read ${path} (${(error as NodeJS.ErrnoException).code ?? "error"})`;
+      }
+    }
+    if (failure !== null || inputs === null) licenseCheckFail(failure ?? `Could not read ${path}`);
+    // A file that is there but cannot be parsed is not a lineage: name it and stop.
+    const { states } = readLineageInputs(inputs);
+    if (states.dataset_description === "unparseable") {
+      licenseCheckFail(SOURCE_STATUS_COPY.description_unreadable.statement);
+    }
+    if (states.nemar_metadata === "unparseable") {
+      licenseCheckFail(SOURCE_STATUS_COPY.metadata_unreadable.statement);
+    }
+    const result = await resolveLicenseLineage(inputs, { bases: licenseCheckBases() });
+    const matcher = licenseMatcherOf(root);
+    if (options.json) console.log(JSON.stringify({ ...result, license_matcher: matcher }, null, 2));
+    else
+      for (const line of [...lineageLines(result), ...licenseMatcherLines(matcher)])
+        console.log(line);
+    // Exit 2 is the outcome, the command's answer: no bug-report prompt (ADR 0142 decision 3).
+    markReportedExit();
+    process.exit(lineageExitCode(result.outcome));
+  });

@@ -10,69 +10,43 @@
  * `HOST_PREFIXED_SESSION_COOKIE`; it is read ONLY under the new name; the old names are only
  * cleared.
  *
- * Real engine throughout: the real routes over bun:sqlite with every migration applied, ORCID's
- * token endpoint and public record served by local `Bun.serve()` instances. Names and attribute
- * strings are literals: a test that imported the constants would agree with whatever they said.
+ * Real engine throughout: the real routes over bun:sqlite with every migration applied, and ORCID's
+ * token endpoint and public record served by orcid-mock, with a real authorization code per
+ * callback. Names and attribute strings are literals: a test that imported the constants would
+ * agree with whatever they said.
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { Server } from "bun";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { authOrcidRoutes } from "../src/routes/auth-orcid";
 import { encodeState, signPending } from "../src/services/orcid-auth";
 import { issueSession } from "../src/services/web-session";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
 const APP = "https://app.nemar.org";
 const ENCRYPTION_KEY = "oauth-cookie-test-encryption-key-0123456";
 const CSRF = "csrf-oauth-cookies";
-const LINKED_ORCID = "0000-0001-5109-353X";
-const NEW_ORCID = "0000-0002-1825-0097";
 const EMAIL = "cookie-owner@nemar.test";
 
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
-let orcidToken: Server;
-let orcidPub: Server;
-let realFetch: typeof fetch;
-/** Which iD ORCID's token endpoint answers with, reset per test. */
-let tokenOrcid = LINKED_ORCID;
-
-beforeAll(() => {
-  orcidToken = Bun.serve({
-    port: 0,
-    fetch(req) {
-      if (new URL(req.url).pathname === "/oauth/token") {
-        return Response.json({ orcid: tokenOrcid, name: "Ada Lovelace", access_token: "x" });
-      }
-      return new Response("not found", { status: 404 });
-    },
-  });
-  orcidPub = Bun.serve({
-    port: 0,
-    fetch: () =>
-      Response.json({
-        name: { "given-names": { value: "Ada" }, "family-name": { value: "Lovelace" } },
-      }),
-  });
-  realFetch = globalThis.fetch;
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-    const req = input instanceof Request ? input : new Request(input, init);
-    const url = new URL(req.url);
-    if (url.hostname.endsWith("orcid.org")) {
-      const local = new URL(url.pathname + url.search, `http://127.0.0.1:${orcidPub.port}`);
-      return realFetch(new Request(local, req));
-    }
-    return realFetch(input as RequestInfo, init);
-  }) as typeof fetch;
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
 });
+/** The record an account here already holds, and a brand-new one; minted once, only read. */
+let linkedOrcid: string;
+let newOrcid: string;
+/** Which iD the next callback signs in as, reset per test. */
+let tokenOrcid: string;
 
-afterAll(() => {
-  globalThis.fetch = realFetch;
-  orcidToken.stop(true);
-  orcidPub.stop(true);
+beforeAll(async () => {
+  linkedOrcid = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
+  newOrcid = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
 });
 
 function env(domain = "app.nemar.org"): Bindings {
@@ -83,14 +57,15 @@ function env(domain = "app.nemar.org"): Bindings {
     WEB_SESSION_COOKIE_DOMAIN: domain,
     ORCID_CLIENT_ID: "APP-TEST",
     ORCID_CLIENT_SECRET: "test-secret",
-    ORCID_API_BASE: `http://localhost:${orcidToken.port}`,
+    ORCID_API_BASE: orcid.url,
+    ORCID_PUB_API_BASE: orcid.url,
     APP_BASE_URL: APP,
   } as unknown as Bindings;
 }
 
 beforeEach(() => {
   db = freshDb();
-  tokenOrcid = LINKED_ORCID;
+  tokenOrcid = linkedOrcid;
   app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
   app.route("/auth", authOrcidRoutes);
 });
@@ -133,17 +108,15 @@ function stateValue(mode: "login" | "link" | "relink" = "login", next = "/dashbo
   return encodeState({ csrf: CSRF, mode, next });
 }
 
-function callbackUrl(base = APP): string {
-  return `${base}/auth/orcid/callback?state=${CSRF}&code=fake-code`;
+async function callbackUrl(base = APP): Promise<string> {
+  return `${base}/auth/orcid/callback?state=${CSRF}&code=${await orcid.code(tokenOrcid)}`;
 }
 
-function callback(cookie: string, base = APP, domain = "app.nemar.org"): Promise<Response> {
-  return Promise.resolve(
-    app.request(
-      new Request(callbackUrl(base), { headers: { Cookie: cookie } }),
-      undefined,
-      env(domain),
-    ),
+async function callback(cookie: string, base = APP, domain = "app.nemar.org"): Promise<Response> {
+  return app.request(
+    new Request(await callbackUrl(base), { headers: { Cookie: cookie } }),
+    undefined,
+    env(domain),
   );
 }
 
@@ -173,13 +146,13 @@ describe("the state cookie is written under the new name", () => {
   });
 
   test("a start then a callback with that cookie signs a linked account in", async () => {
-    const id = seedUser(EMAIL, LINKED_ORCID);
-    linkIdentity(id, LINKED_ORCID);
+    const id = seedUser(EMAIL, linkedOrcid);
+    linkIdentity(id, linkedOrcid);
     const start = await app.request(`${APP}/auth/orcid/start`, {}, env());
     const stateCookie = cookiesOf(start, "__Host-nemar_oauth_state")[0].split(";")[0];
     const csrf = new URL(location(start)).searchParams.get("state");
     const res = await app.request(
-      new Request(`${APP}/auth/orcid/callback?state=${csrf}&code=fake-code`, {
+      new Request(`${APP}/auth/orcid/callback?state=${csrf}&code=${await orcid.code(tokenOrcid)}`, {
         headers: { Cookie: stateCookie },
       }),
       undefined,
@@ -195,8 +168,8 @@ describe("an old-name state cookie is not a state", () => {
   // Read ONLY under the new name, with no fallback: a state cookie under the old name, with a
   // matching `state` parameter and a valid code, gets the same refusal as no cookie at all.
   test("a matching state parameter and a valid code under the old name: orcid_state, nothing changes", async () => {
-    const id = seedUser(EMAIL, LINKED_ORCID);
-    linkIdentity(id, LINKED_ORCID);
+    const id = seedUser(EMAIL, linkedOrcid);
+    linkIdentity(id, linkedOrcid);
     const before = accountState();
     const res = await callback(`nemar_oauth_state=${stateValue("login")}`);
     expect(res.status).toBe(302);
@@ -211,7 +184,7 @@ describe("an old-name state cookie is not a state", () => {
   test("the same holds for a link: no identity is attached and the account's iD is unchanged", async () => {
     const id = seedUser(EMAIL);
     const { cookieIdRaw } = await issueSession(env(), id, false, null, null, "orcid");
-    tokenOrcid = NEW_ORCID;
+    tokenOrcid = newOrcid;
     const before = accountState();
     const refused = await callback(
       `nemar_session=${cookieIdRaw}; nemar_oauth_state=${stateValue("link", "/settings")}`,
@@ -230,8 +203,8 @@ describe("an old-name state cookie is not a state", () => {
   });
 
   test("both names on one request: only the new one counts", async () => {
-    const id = seedUser(EMAIL, LINKED_ORCID);
-    linkIdentity(id, LINKED_ORCID);
+    const id = seedUser(EMAIL, linkedOrcid);
+    linkIdentity(id, linkedOrcid);
     const before = accountState();
     const other = encodeState({ csrf: "some-other-csrf", mode: "login", next: "/dashboard" });
     // New name carries a state that does not match the parameter; the old name's would.
@@ -265,7 +238,7 @@ describe("a failed callback clears every name, and a successful one does too", (
 describe("the pending-signup cookie", () => {
   async function pendingCookie(): Promise<string> {
     return signPending(
-      { orcid: NEW_ORCID, name: "Ada Lovelace", exp: Date.now() + 60_000 },
+      { orcid: newOrcid, name: "Ada Lovelace", exp: Date.now() + 60_000 },
       ENCRYPTION_KEY,
     );
   }
@@ -285,7 +258,7 @@ describe("the pending-signup cookie", () => {
   }
 
   test("a brand-new iD's callback sets __Host-nemar_orcid_pending with no Domain, and finalize accepts it", async () => {
-    tokenOrcid = NEW_ORCID;
+    tokenOrcid = newOrcid;
     const res = await callback(`__Host-nemar_oauth_state=${stateValue("login", "/")}`);
     expect(res.status).toBe(302);
     expect(location(res)).toBe(`${APP}/auth/orcid/complete`);
@@ -340,8 +313,8 @@ describe("plain-http loopback (local development) keeps the unprefixed names", (
   });
 
   test("a callback on loopback reads the old name and refuses the new one", async () => {
-    const id = seedUser(EMAIL, LINKED_ORCID);
-    linkIdentity(id, LINKED_ORCID);
+    const id = seedUser(EMAIL, linkedOrcid);
+    linkIdentity(id, linkedOrcid);
     for (const base of LOOPBACK) {
       const bad = await callback(`__Host-nemar_oauth_state=${stateValue()}`, base);
       expect(location(bad), base).toContain("error=orcid_state");
@@ -351,7 +324,7 @@ describe("plain-http loopback (local development) keeps the unprefixed names", (
   });
 
   test("the pending cookie follows the same rule", async () => {
-    tokenOrcid = NEW_ORCID;
+    tokenOrcid = newOrcid;
     const res = await callback(`nemar_oauth_state=${stateValue()}`, LOOPBACK[0]);
     expect(cookiesOf(res, "nemar_orcid_pending")).toHaveLength(1);
     expect(cookiesOf(res, "__Host-nemar_orcid_pending")).toEqual([]);

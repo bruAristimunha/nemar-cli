@@ -64,9 +64,28 @@ import type {
 } from "../../../shared/contract/publication-review-admin.js";
 import { type ScreenGate, screenGate } from "../../../shared/identifier-screen-report.js";
 import {
+  LICENSE_EVIDENCE_NEEDED,
+  licensePermissionRecordedLine,
+} from "../../../shared/license-permission.js";
+import { isOneOf } from "../../../shared/pr-review.js";
+import {
+  AUTO_DENY_STATES,
+  PASS_MINIMUMS_LINE,
+  READY_TO_APPROVE_HEADLINE,
+  REVIEW_PASSED_NEEDS_ACK_HEADLINE,
+  autoDenyDailyCapOf,
+  autoDenyResumeWhyOf,
+  autoDenyStateLine,
+  passAnswerLines,
+  passGateLine,
+  passLineageLine,
+  screenStatusQuote,
+} from "../../../shared/publication-auto-deny.js";
+import {
   type ApprovalStanding,
   DOCUMENT_LABEL,
   type LiveFacts,
+  NOT_ASSESSED_LINE,
   PUBLICATION_FINDING_LABEL,
   PUBLICATION_REVIEW_DEADLINE_MINUTES,
   type PublicationDeclineDetail,
@@ -96,8 +115,10 @@ import {
   reasonLine,
   reasonStatement,
   reasonsOf,
+  reproducibilityOf,
   shownBlockReason,
   startOffered,
+  storedVerdictWithPermission,
   stricterOf,
   verdictOf,
 } from "../../../shared/publication-review.js";
@@ -112,6 +133,7 @@ import {
   readStoredState,
   screenView,
 } from "./identifier-screen-stored.js";
+import { type CoveringPermission, permissionFactOf } from "./license-permission.js";
 import { SHA40, errorWords } from "./publication-review-log.js";
 import {
   MAX_KEYS_PER_READ,
@@ -237,6 +259,11 @@ export interface DerivedPublicationReview {
   row: PublicationReviewRow | null;
   rowView: ReviewRowView;
   live: LiveFacts;
+  /**
+   * The recorded license permission that covers the review in force's lineage, or null; the same
+   * fact as `live.license_permission`, with the permission's id.
+   */
+  permission: CoveringPermission | null;
   reasons: Reason[];
   /**
    * The stricter of the stored verdict and the re-derived one. Null when the request is not
@@ -392,6 +419,12 @@ export async function derivePublicationReview(
     versionRowExists || conceptDoiPresent
       ? await exists(db, EARLIER_ANONYMOUS_REQUEST_SQL, request.dataset_id, request.id)
       : false;
+  // A recorded license permission (ADR 0139, decision 7, amendment of 2026-11-25): read only for a
+  // reviewed request whose report names a lineage that needs action, so no other row asks.
+  const permission =
+    applies && assessed && row !== null && report !== null
+      ? await permissionFactOf(db, request, row, report)
+      : null;
 
   const live: LiveFacts = {
     request: { status: request.status, block_reason: request.block_reason, anonymous },
@@ -410,6 +443,14 @@ export async function derivePublicationReview(
       concept_doi_present: conceptDoiPresent,
       concept_ezid_status: readFacts ? (dataset?.ezid_status ?? null) : null,
     },
+    license_permission:
+      permission === null
+        ? null
+        : {
+            recorded_at: permission.recorded_at,
+            recorded_by: permission.recorded_by,
+            ticket_id: permission.ticket_id,
+          },
   };
 
   if (!applies) {
@@ -420,6 +461,7 @@ export async function derivePublicationReview(
       row: null,
       rowView,
       live,
+      permission: null,
       reasons: [],
       outcome: null,
       startable,
@@ -447,6 +489,7 @@ export async function derivePublicationReview(
       row: null,
       rowView,
       live,
+      permission: null,
       reasons: [],
       outcome: null,
       startable,
@@ -471,8 +514,16 @@ export async function derivePublicationReview(
   // The stricter of the stored verdict and the outcome of the reasons just derived. `reasonsOf`
   // already says why a stored verdict is stricter than its report, so the two agree in practice;
   // taking the stricter keeps it true whatever a later rule change does to an old report.
+  // A covering license permission derives the stored verdict again without the lineage reason
+  // (`storedVerdictWithPermission`), so the review "continues": it never raises a verdict the
+  // report's other reasons do not explain.
   let outcome = verdictOf(reasons);
-  if (rowView.kind === "reported") outcome = stricterOf(rowView.stored, outcome);
+  if (rowView.kind === "reported") {
+    outcome = stricterOf(
+      storedVerdictWithPermission(rowView.stored, rowView.report, permission !== null),
+      outcome,
+    );
+  }
   return {
     applies,
     enabled,
@@ -480,6 +531,7 @@ export async function derivePublicationReview(
     row,
     rowView,
     live,
+    permission,
     reasons,
     outcome,
     startable,
@@ -791,6 +843,7 @@ function recordOf(row: PublicationReviewRow, view: ReviewRowView): PublicationRe
     })),
     summary: report === null || report.summary === "" ? null : report.summary,
     evidence: report?.evidence ?? null,
+    reproducibility: reproducibilityOf(row),
   };
 }
 
@@ -804,6 +857,8 @@ function historyEntryOf(row: PublicationReviewRow): PublicationReviewHistoryEntr
     stored_verdict: isPublicationOutcome(row.verdict) ? row.verdict : null,
     created_at: row.createdAt,
     decided_at: row.decidedAt,
+    superseded_at: row.supersededAt,
+    superseded_by: row.supersededBy,
   };
 }
 
@@ -867,21 +922,48 @@ export async function publicationReviewDetail(
   env: Bindings,
   datasetId: string,
   nowMs: number = Date.now(),
+  o: { closed?: boolean } = {},
 ): Promise<PublicationReviewDetail | null> {
-  const active = await env.DB.prepare(`SELECT id ${ACTIVE_REQUEST_TAIL_SQL}`)
+  let active = await env.DB.prepare(`SELECT id ${ACTIVE_REQUEST_TAIL_SQL}`)
     .bind(datasetId)
     .first<{ id: number }>();
+  // `show` asks for the dataset's newest request when it was closed for license evidence (ADR 0139,
+  // decision 7, amendment of 2026-11-28) and none is active, so the administrator reads why. The
+  // approval's own read never asks: a closed request is not one to approve.
+  let closedOutcome: string | null = null;
+  if (!active && o.closed === true) {
+    const newest = await env.DB.prepare(
+      `SELECT id, closed_outcome FROM publication_requests WHERE dataset_id = ?
+        ORDER BY requested_at DESC, id DESC LIMIT 1`,
+    )
+      .bind(datasetId)
+      .first<{ id: number; closed_outcome: string | null }>();
+    if (newest && newest.closed_outcome === LICENSE_EVIDENCE_NEEDED) {
+      active = { id: Number(newest.id) };
+      closedOutcome = LICENSE_EVIDENCE_NEEDED;
+    }
+  }
   if (!active) return null;
   const ctx = await readReviewContext(env, active.id);
   if (!ctx) return null;
   const d = await derivePublicationReview({ env, nowMs, ...ctx });
   const past = await listReviewsOfRequest(env.DB, ctx.request.id, HISTORY_LIMIT + 1);
+  // The depositor's note and the denial this request answers (ADR 0139, decision 5). Read apart
+  // from the review context: they decide nothing the review derives, and keeping them out of the
+  // context's fields leaves every other reader of that context as it was.
+  const resub = await env.DB.prepare(
+    "SELECT resubmission_note, previous_request_id FROM publication_requests WHERE id = ?",
+  )
+    .bind(ctx.request.id)
+    .first<{ resubmission_note: string | null; previous_request_id: number | null }>();
   return {
     environment: isNonProductionEnv(env) ? "non-production" : "production",
     enabled: d.enabled,
     dataset_id: ctx.request.dataset_id,
     request_id: ctx.request.id,
     request_status: ctx.request.status,
+    // Only on a request closed for license evidence, shown when no request is active.
+    ...(closedOutcome === null ? {} : { closed_outcome: closedOutcome }),
     anonymous: ctx.request.anonymous === 1,
     // The same reading of the screen the list row carries (`screenView`), so the two cannot say
     // different things about one request.
@@ -898,6 +980,8 @@ export async function publicationReviewDetail(
     // Not read from the reasons: with the review off they are empty, and a blocked request must
     // still be told apart.
     block_reason: shownBlockReason(ctx.request),
+    resubmission_note: resub?.resubmission_note ?? null,
+    previous_request_id: resub?.previous_request_id ?? null,
     started_publishing: publishingStanding(ctx.request) === "publishing",
     total_files: ctx.dataset?.total_files ?? null,
     applies: d.applies,
@@ -911,6 +995,16 @@ export async function publicationReviewDetail(
     reasons: reasonViewsOf(d.reasons, ctx.request.dataset_id, d.startable, reportOf(d.rowView)),
     description: d.description,
     review: d.row === null ? null : recordOf(d.row, d.rowView),
+    // Who and when, never the evidence: the summary an administrator recorded stays in its row.
+    license_permission:
+      d.permission === null
+        ? null
+        : {
+            recorded_at: d.permission.recorded_at,
+            recorded_by: d.permission.recorded_by,
+            ticket_id: d.permission.ticket_id,
+            line: licensePermissionRecordedLine(d.permission),
+          },
     history: past.slice(0, HISTORY_LIMIT).map(historyEntryOf),
     history_truncated: past.length > HISTORY_LIMIT,
   };
@@ -919,6 +1013,66 @@ export async function publicationReviewDetail(
 // ---------------------------------------------------------------------------------------------
 // The mail's section
 // ---------------------------------------------------------------------------------------------
+
+/**
+ * The administrators' section for a review that PASSED (ADR 0139, decision 8), or null for any
+ * other. A stored `pass` whose only live reason, if any, is the screen's acknowledgment:
+ *   - gate `clear` and no reason: "Ready to approve";
+ *   - gate `acknowledge`: "Review passed; the identifier screen still needs an acknowledgment",
+ *     quoting the screen's status line.
+ * Each lists what was confirmed (the gate, the minimums, the lineage outcome and where its sources
+ * are listed, the four answers) and gives the exact approve command (`next`, from the shared
+ * description, which carries the acknowledgment flag when one is needed). Fixed words and closed
+ * words only; never the model's summary or a note. No code path approves.
+ */
+function passedSection(
+  d: DerivedPublicationReview,
+  screenStatusLine: string | null,
+): PublicationReviewSection | null {
+  if (!d.enabled || d.rowView.kind !== "reported") return null;
+  const report = d.rowView.report;
+  if (storedVerdictWithPermission(d.rowView.stored, report, d.permission !== null) !== "pass") {
+    return null;
+  }
+  if (report === null || report.evidence.minimums !== "met") return null;
+  const gate = d.live.screen.gate;
+  const others = d.reasons.filter((r) => r.code !== "identifier_screen_needs_acknowledgment");
+  if (others.length > 0) return null;
+  const id = d.row?.datasetId ?? "";
+  const confirmed = [
+    PASS_MINIMUMS_LINE,
+    passLineageLine(
+      report.evidence.lineage?.outcome ?? null,
+      report.evidence.lineage?.credited ?? false,
+      id,
+    ),
+    ...(d.permission === null ? [] : [licensePermissionRecordedLine(d.permission)]),
+    ...passAnswerLines(report),
+    NOT_ASSESSED_LINE,
+  ];
+  const next = d.description.next ?? undefined;
+  if (gate === "clear" && d.reasons.length === 0) {
+    return {
+      headline: READY_TO_APPROVE_HEADLINE,
+      tone: "ok",
+      lines: [passGateLine("clear"), ...confirmed],
+      next,
+    };
+  }
+  if (gate === "acknowledge") {
+    return {
+      headline: REVIEW_PASSED_NEEDS_ACK_HEADLINE,
+      tone: "warn",
+      lines: [
+        ...(screenStatusLine === null ? [] : [screenStatusQuote(screenStatusLine)]),
+        passGateLine("acknowledge"),
+        ...confirmed,
+      ],
+      next,
+    };
+  }
+  return null;
+}
 
 /**
  * The review's part of the publication-request email: the headline, each reason in its shared
@@ -950,6 +1104,7 @@ export async function publicationReviewEmailSection(
   env: Bindings,
   requestId: number,
   nowMs: number = Date.now(),
+  options: { screenStatusLine?: string } = {},
 ): Promise<PublicationReviewSection | null> {
   let datasetId = "";
   try {
@@ -963,12 +1118,31 @@ export async function publicationReviewEmailSection(
       overdueMinutes: PUBLICATION_REVIEW_DEADLINE_MINUTES,
     });
     if (!d.enabled && d.row === null) return null;
-    return {
+    const passed = passedSection(d, options.screenStatusLine ?? null);
+    const section: PublicationReviewSection = passed ?? {
       headline: d.description.headline,
       tone: d.description.tone,
       lines: d.description.lines,
       next: d.description.next ?? undefined,
     };
+    // What the automatic denial made of this review (ADR 0139): "automated review disagreed",
+    // "recommended: deny", and the rest of its words, first, from the one copy table.
+    // A recorded license permission, said where it is not already among the passed lines.
+    const withPermission =
+      d.permission === null || passed !== null
+        ? section
+        : { ...section, lines: [licensePermissionRecordedLine(d.permission), ...section.lines] };
+    const state = d.row?.autoDenyState ?? "none";
+    const line = isOneOf(AUTO_DENY_STATES, state)
+      ? autoDenyStateLine(state, {
+          cap: autoDenyDailyCapOf(env.PUBLICATION_AUTO_DENY_DAILY_CAP),
+          resumeWhy: autoDenyResumeWhyOf(d.row?.autoDenyResumeWhy ?? null),
+          cappedMode: d.row?.autoDenyCappedMode ?? null,
+        })
+      : null;
+    return line === null
+      ? withPermission
+      : { ...withPermission, lines: [line, ...withPermission.lines] };
   } catch (err) {
     console.error(
       `[publication-review] could not read the review of request ${requestId} for the admin email (${errorWords(err)})`,
@@ -985,6 +1159,7 @@ export async function publicationReviewEmailSection(
       tone: unreadable.tone,
       lines: unreadable.lines,
       next: unreadable.next ?? undefined,
+      unreadable: true,
     };
   }
 }

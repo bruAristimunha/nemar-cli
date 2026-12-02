@@ -17,6 +17,11 @@
  * | yes              | no        | conflict    | T(theirs)                                    |
  * | no               | no        | correction  | T(theirs), and N.0.1 replays ours            |
  *
+ * A path NEMAR's iEEG geometry pipeline owns (`pipeline-owned.ts`, listed in `.nemar/ieeg-geometry.json`)
+ * is none of these: it is `pipeline-owned`, never a correction or an unexplained path. N.0.0 takes
+ * T(theirs), which is absent unless upstream holds a file there (upstream wins), and N.0.1
+ * regenerates the pipeline's files from the new snapshot (`pipeline-run.ts`).
+ *
  * The root README family and `dataset_description.json` are compared as units: the family as a
  * set of files the import's rename and the publish step's badge act on together, and the
  * description key by key (`description.ts`).
@@ -45,6 +50,7 @@ import {
   baseName,
   computedTarget,
   explainEdit,
+  generatedLicense,
   generatedParticipants,
   gitBlobOid,
   identity,
@@ -68,7 +74,13 @@ export function isNemarOwnedPath(path: string): boolean {
  * plan could not read (refused by the fetch bound, or not delivered). An unchecked path is never
  * guessed to be a conflict or a correction, and its plan refuses (`fetch-bound`).
  */
-export type PathClass = "keep-ours" | "take-theirs" | "conflict" | "correction" | "unchecked";
+export type PathClass =
+  | "keep-ours"
+  | "take-theirs"
+  | "conflict"
+  | "correction"
+  | "unchecked"
+  | "pipeline-owned";
 
 export interface PathDecision {
   path: string;
@@ -110,6 +122,8 @@ export interface OverlayInput {
   conceptDoi: string | null;
   /** Records the bytes of every computed target by blob id, for execution (`edits.ts`). */
   collect?: ComputedBytes;
+  /** The paths NEMAR's iEEG geometry pipeline owns at ours (`pipeline-owned.ts`). */
+  pipelineOwned?: ReadonlySet<string>;
 }
 
 export interface OverlayResult {
@@ -467,11 +481,24 @@ export async function overlay(input: OverlayInput): Promise<OverlayResult> {
     base: generatedParticipants(base.keys()),
     theirs: generatedParticipants(theirs.keys()),
   };
-  const ctxBase: ExplainContext = { ...ctx, generatedParticipants: participants.base };
-  const ctxTheirs: ExplainContext = { ...ctx, generatedParticipants: participants.theirs };
-
   const decisions: PathDecision[] = [];
   const descSides = sides.get(DESCRIPTION_PATH) as { base: Side; theirs: Side; ours: Side };
+  // The publication's LICENSE is a function of a description's License, so each upstream side
+  // explains it with the file its own description names.
+  const licenses = {
+    base: generatedLicense(descBytes(descSides.base).bytes),
+    theirs: generatedLicense(descBytes(descSides.theirs).bytes),
+  };
+  const ctxBase: ExplainContext = {
+    ...ctx,
+    generatedParticipants: participants.base,
+    generatedLicense: licenses.base,
+  };
+  const ctxTheirs: ExplainContext = {
+    ...ctx,
+    generatedParticipants: participants.theirs,
+    generatedLicense: licenses.theirs,
+  };
 
   // dataset_description.json, key by key. Its Version always becomes N.0.0, so it is always a
   // delta path.
@@ -618,25 +645,36 @@ export async function overlay(input: OverlayInput): Promise<OverlayResult> {
     const eBase: EditName | null = explainEdit(p, s.base, s.ours, ctxBase);
     const eTheirs: EditName | null = explainEdit(p, s.theirs, s.ours, ctxTheirs);
     const generated = eBase === "participants-generated" || eTheirs === "participants-generated";
-    // Where upstream ships no participants.tsv at either tag, the generated one changed upstream
-    // when the subjects did: its placeholder is the "file" each side holds.
-    const derived = generated && s.base.kind === "absent" && s.theirs.kind === "absent";
-    const changed = derived
-      ? !sameBytes(participants.base, participants.theirs)
-      : identity(s.base) !== identity(s.theirs);
+    const licensed = eBase === "license-generated" || eTheirs === "license-generated";
+    // Where upstream ships no participants.tsv (or no LICENSE) at either tag, the generated one
+    // changed upstream when the subjects (or the License field) did: what NEMAR generates from each
+    // side is the "file" that side holds.
+    const absentBoth = s.base.kind === "absent" && s.theirs.kind === "absent";
+    const changed =
+      generated && absentBoth
+        ? !sameBytes(participants.base, participants.theirs)
+        : licensed && absentBoth
+          ? !sameBytes(licenses.base, licenses.theirs)
+          : identity(s.base) !== identity(s.theirs);
     const explained = eBase !== null || eTheirs !== null;
     // A side whose bytes a check needed and could not have: not evidence of anything.
     const unread = [s.base, s.theirs, s.ours].some(
       (x) => x.kind === "git" && refusedOids.has(x.oid),
     );
-    const cls: PathClass = !explained && unread ? "unchecked" : classify(changed, explained);
-    const keep = cls === "keep-ours" || (cls === "take-theirs" && eTheirs !== null);
+    const owned = input.pipelineOwned?.has(p) ?? false;
+    const cls: PathClass = owned
+      ? "pipeline-owned"
+      : !explained && unread
+        ? "unchecked"
+        : classify(changed, explained);
+    const keep = !owned && (cls === "keep-ours" || (cls === "take-theirs" && eTheirs !== null));
     const target: Target | { kind: "ours" } = keep
       ? { kind: "ours" }
       : targetOf(p, s.theirs, {
           sentences: changesSentences,
           oursHasBidsignore,
           generatedParticipants: generated ? participants.theirs : null,
+          generatedLicense: licensed ? licenses.theirs : null,
           collect: input.collect,
         });
     const sameAsOurs = target.kind !== "ours" && targetEqualsOurs(target, s.ours);
@@ -649,16 +687,22 @@ export async function overlay(input: OverlayInput): Promise<OverlayResult> {
       theirs: identity(s.theirs),
       ours: identity(s.ours),
       upstreamChanged: changed,
-      explainedBy: { base: eBase, theirs: eTheirs },
+      explainedBy: owned
+        ? { base: "pipeline-owned", theirs: "pipeline-owned" }
+        : { base: eBase, theirs: eTheirs },
       class: cls,
       subtype:
-        cls === "conflict"
-          ? conflictSubtype(s.base, s.theirs, s.ours)
-          : cls === "correction"
-            ? correctionSubtype(s.base, s.ours)
-            : cls === "unchecked"
-              ? "fetch-bound"
-              : null,
+        cls === "pipeline-owned"
+          ? s.theirs.kind === "absent"
+            ? "regenerated"
+            : "upstream-wins"
+          : cls === "conflict"
+            ? conflictSubtype(s.base, s.theirs, s.ours)
+            : cls === "correction"
+              ? correctionSubtype(s.base, s.ours)
+              : cls === "unchecked"
+                ? "fetch-bound"
+                : null,
       decision: keep || sameAsOurs ? "ours" : "theirs",
       target: sameAsOurs ? { kind: "ours" } : target,
       delta,

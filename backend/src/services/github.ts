@@ -100,6 +100,7 @@ export type {
 export {
   commitEnrichmentWithBidsignore,
   commitFilesAsTree,
+  createFileIfAbsent,
   createOrUpdateFile,
   createRelease,
   createTag,
@@ -109,6 +110,7 @@ export {
   getBlobContent,
   getFileContent,
   getMainBranchSha,
+  getRootEntries,
   getTreeAtRef,
   isContentsApiShaConflict,
 } from "./github/contents";
@@ -146,6 +148,7 @@ export {
   enableAutoMerge,
   ensureMainBranch,
   getRepoDefaultBranch,
+  getRepoPrivate,
   listOrgRepos,
   sanitizeRepoDescription,
   setRepoDescription,

@@ -27,9 +27,12 @@ import {
   switchAction,
 } from "./commands/auth.js";
 import { completionCommand } from "./commands/completion.js";
+import { computeCommand } from "./commands/compute.js";
 import { createDownloadCommand, createUploadCommand, datasetCommand } from "./commands/dataset.js";
 import { doctorCommand } from "./commands/doctor.js";
+import { engineCommand } from "./commands/engine.js";
 import { sandboxCommand } from "./commands/sandbox.js";
+import { zarrCommand } from "./commands/zarr.js";
 import { IS_DEV_BUILD } from "./lib/api/client.js";
 import { MaintenanceError, errorDetail } from "./lib/api/errors.js";
 import {
@@ -39,6 +42,7 @@ import {
 } from "./lib/argv-shadowing.js";
 import { runComplete } from "./lib/completion/run.js";
 import { NO_DESCRIPTION, NO_OPTION, YES_DESCRIPTION, YES_OPTION } from "./lib/confirm.js";
+import { isLocalOnlyCommand, isLocalOnlyInvocation } from "./lib/dataset-screen.js";
 import {
   enableDebug,
   getLastWriteFailureReason,
@@ -52,10 +56,12 @@ import {
 } from "./lib/debug-log.js";
 import { isGitCredentialInvocation } from "./lib/git-credential.js";
 import { printMaintenanceBanner } from "./lib/maintenance-banner.js";
+import { exitIfMovedCommand, isMovedCommandStub } from "./lib/moved-commands.js";
 import { fetchAndDisplayNotices } from "./lib/notices.js";
 import { installAutomaticQuiet, isAutomaticInvocation } from "./lib/repull/execute/automatic.js";
 import { initUpdateCheck, printUpdateBanner } from "./lib/update-check.js";
 import { version } from "./lib/version.js";
+import { ZARR_ENGINE_COMMAND } from "./lib/zarr-engine/command.js";
 
 /**
  * Index into `argv` (already `process.argv.slice(2)`) of the `__complete`
@@ -110,6 +116,11 @@ if (shouldEnableDebug(rawArgs)) {
 // window well before a user gets to attach one (review finding, PR #1257).
 const isCompletionRequest = findCompletionArgsStart(rawArgs) !== null;
 
+// `nemar __zarr-engine` is the Zarr engine itself, started by `nemar zarr read`, `engine status`
+// and `doctor` (lib/zarr-engine/client.ts). Its stdout is the protocol and its stderr is read by
+// the parent, so it prints no banner, no notice and no bug-report hint, and writes no debug log.
+const isEngineRun = rawArgs[0] === ZARR_ENGINE_COMMAND;
+
 /**
  * Print the standard "how to help us help you" hint on any non-zero exit --
  * unless the command asked for machine-readable output (`--json`) or the
@@ -137,10 +148,11 @@ const isCompletionRequest = findCompletionArgsStart(rawArgs) !== null;
  */
 process.on("exit", (code) => {
   const exitCode = code ?? 0;
-  const logPath = isCompletionRequest ? null : writeDebugLogSync(rawArgs, exitCode);
+  const logPath = isCompletionRequest || isEngineRun ? null : writeDebugLogSync(rawArgs, exitCode);
   if (
     exitCode === 0 ||
     exitCode === 130 ||
+    isEngineRun ||
     rawArgs.includes("--json") ||
     wasUsageExit() ||
     // A reported verdict: the exit code is the answer, so there is nothing to file.
@@ -204,9 +216,12 @@ Support:
 program.addCommand(authCommand);
 program.addCommand(datasetCommand);
 program.addCommand(sandboxCommand);
+program.addCommand(computeCommand);
 program.addCommand(adminCommand);
 program.addCommand(doctorCommand);
 program.addCommand(completionCommand);
+program.addCommand(zarrCommand);
+program.addCommand(engineCommand);
 
 // ============================================================================
 // Root-level shortcuts (convenience aliases)
@@ -239,6 +254,7 @@ const signupFlags = (cmd: Command): Command =>
     .option("--github <handle>", "GitHub username")
     .option("--city <city>", "City")
     .option("--country <country>", "Country")
+    .option("--affiliation <text>", "Institution (asked for by compute access)")
     .option("--why <text>", "What you intend to upload (20-500 characters)")
     .option("--no-upload-access", "Skip the upload-access request")
     .option("--no-open", "Print the sign-in link instead of trying to open a browser")
@@ -308,8 +324,16 @@ function markCommanderExitsRecursively(cmd: Command): void {
 }
 markCommanderExitsRecursively(program);
 
+// A moved command fails at once (ADR 0135): before any root option, the update check and banner,
+// the notices request or Commander's own parse can act on it.
+exitIfMovedCommand(program, rawArgs);
+
 // Display system notices before command execution
-program.hook("preAction", async () => {
+program.hook("preAction", async (_root, actionCommand) => {
+  // A moved-command stub runs nothing and makes no request, not even this one (ADR 0135).
+  if (isMovedCommandStub(actionCommand)) return;
+  // A command that reads this machine only (`nemar dataset screen`) sends nothing, not this either.
+  if (isLocalOnlyCommand(actionCommand)) return;
   // An automatic re-pull run asks for no notice: the request carries the NEMAR key, and the run
   // checks where its API is before it sends anything there (lib/repull/execute/automatic.ts).
   if (isAutomaticInvocation(rawArgs)) return;
@@ -318,7 +342,7 @@ program.hook("preAction", async () => {
 });
 
 // Warn if running a dev build (injected URL via CI)
-if (IS_DEV_BUILD && !isCredentialHelper) {
+if (IS_DEV_BUILD && !isCredentialHelper && !isEngineRun) {
   console.warn(
     chalk.yellow.bold("[DEV BUILD]") +
       chalk.yellow(" Connected to development backend. Not for production use."),
@@ -327,6 +351,13 @@ if (IS_DEV_BUILD && !isCredentialHelper) {
 
 // Initialize update check before parsing (may block up to 5s on first run)
 async function main() {
+  // The Zarr engine (see isEngineRun above): dispatched before anything that could print or
+  // fetch. The import is dynamic so a CLI run that is not the engine never loads it.
+  if (isEngineRun) {
+    const { runEngine } = await import("./lib/zarr-engine/run.js");
+    process.exit(await runEngine());
+  }
+
   // Shell completion (epic #1144 phase 5b, #1149, D1). This guard does two
   // separable things; an earlier version of this comment conflated them and
   // asserted something false (#1173 review).
@@ -363,7 +394,10 @@ async function main() {
     await primeEnvironmentSnapshot();
   }
 
-  const pendingUpdate = isCredentialHelper ? null : await initUpdateCheck();
+  // A command that reads this machine only (`nemar dataset screen`) neither asks the registry nor
+  // writes the update cache: no request, no file.
+  const pendingUpdate =
+    isCredentialHelper || isLocalOnlyInvocation(program, rawArgs) ? null : await initUpdateCheck();
 
   if (pendingUpdate) {
     // postAction fires after commands; exit handler covers --help/--version

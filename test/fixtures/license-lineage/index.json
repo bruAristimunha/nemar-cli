@@ -1,0 +1,1006 @@
+[
+  {
+    "case": "openneuro-cc0",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.18112%2Fopenneuro.ds003645.v2.0.2",
+    "url": "https://api.datacite.org/dois/10.18112%2Fopenneuro.ds003645.v2.0.2",
+    "status": 200,
+    "file": "01-datacite-openneuro-cc0.json",
+    "fetched_at": "2026-11-25T19:18:40.668Z"
+  },
+  {
+    "case": "openneuro-cc0",
+    "registry": "openneuro",
+    "method": "POST",
+    "path": "/crn/graphql",
+    "body": {
+      "query": "query { snapshot(datasetId: \"ds003645\", tag: \"2.0.2\") { tag description { License } } }"
+    },
+    "url": "https://openneuro.org/crn/graphql",
+    "status": 200,
+    "file": "02-openneuro-openneuro-cc0.json",
+    "fetched_at": "2026-11-25T19:18:41.083Z"
+  },
+  {
+    "case": "openneuro-latest",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois?query=id%3A10.18112%2Fopenneuro.ds003645.v*&sort=-created&page%5Bsize%5D=1",
+    "url": "https://api.datacite.org/dois?query=id%3A10.18112%2Fopenneuro.ds003645.v*&sort=-created&page%5Bsize%5D=1",
+    "status": 200,
+    "file": "03-datacite-openneuro-latest.json",
+    "fetched_at": "2026-11-25T19:18:41.786Z",
+    "edited": "the NEMAR curator's personal name replaced with 'REDACTED, contributor' and that curator's ORCID iD removed; third-party authors unchanged"
+  },
+  {
+    "case": "openneuro-latest",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.18112%2Fopenneuro.ds003645.v2.1.0",
+    "url": "https://api.datacite.org/dois/10.18112%2Fopenneuro.ds003645.v2.1.0",
+    "status": 200,
+    "file": "04-datacite-openneuro-latest.json",
+    "fetched_at": "2026-11-25T19:18:42.255Z",
+    "edited": "the NEMAR curator's personal name replaced with 'REDACTED, contributor' and that curator's ORCID iD removed; third-party authors unchanged"
+  },
+  {
+    "case": "openneuro-latest",
+    "registry": "openneuro",
+    "method": "POST",
+    "path": "/crn/graphql",
+    "body": {
+      "query": "query { snapshot(datasetId: \"ds003645\", tag: \"2.1.0\") { tag description { License } } }"
+    },
+    "url": "https://openneuro.org/crn/graphql",
+    "status": 200,
+    "file": "05-openneuro-openneuro-latest.json",
+    "fetched_at": "2026-11-25T19:18:42.622Z"
+  },
+  {
+    "case": "physionet-odc-by",
+    "registry": "physionet",
+    "method": "GET",
+    "path": "/api/v1/project/published/eegmmidb/1.0.0/",
+    "url": "https://physionet.org/api/v1/project/published/eegmmidb/1.0.0/",
+    "status": 200,
+    "file": "06-physionet-physionet-odc-by.json",
+    "fetched_at": "2026-11-25T19:18:43.610Z"
+  },
+  {
+    "case": "physionet-odc-by",
+    "registry": "physionet",
+    "method": "GET",
+    "path": "/api/v1/project/published/eegmmidb/",
+    "url": "https://physionet.org/api/v1/project/published/eegmmidb/",
+    "status": 200,
+    "file": "07-physionet-physionet-odc-by.json",
+    "fetched_at": "2026-11-25T19:18:44.192Z"
+  },
+  {
+    "case": "physionet-odc-by",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.13026%2Fc28g6p",
+    "url": "https://api.datacite.org/dois/10.13026%2Fc28g6p",
+    "status": 200,
+    "file": "08-datacite-physionet-odc-by.json",
+    "fetched_at": "2026-11-25T19:18:44.659Z"
+  },
+  {
+    "case": "physionet-credentialed",
+    "registry": "physionet",
+    "method": "GET",
+    "path": "/api/v1/project/published/mimic-iv-ed/2.2/",
+    "url": "https://physionet.org/api/v1/project/published/mimic-iv-ed/2.2/",
+    "status": 200,
+    "file": "10-physionet-physionet-credentialed.json",
+    "fetched_at": "2026-11-25T19:18:45.707Z"
+  },
+  {
+    "case": "physionet-credentialed",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.13026%2F5ntk-km72",
+    "url": "https://api.datacite.org/dois/10.13026%2F5ntk-km72",
+    "status": 200,
+    "file": "11-datacite-physionet-credentialed.json",
+    "fetched_at": "2026-11-25T19:18:46.231Z"
+  },
+  {
+    "case": "zenodo-cc-by-nc",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.22967622",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.22967622",
+    "status": 200,
+    "file": "13-datacite-zenodo-cc-by-nc.json",
+    "fetched_at": "2026-11-25T19:18:47.455Z"
+  },
+  {
+    "case": "zenodo-cc-by-nc-nd",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.21156617",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.21156617",
+    "status": 200,
+    "file": "14-datacite-zenodo-cc-by-nc-nd.json",
+    "fetched_at": "2026-11-25T19:18:47.973Z"
+  },
+  {
+    "case": "zenodo-cc-by-sa",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.24015383",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.24015383",
+    "status": 200,
+    "file": "15-datacite-zenodo-cc-by-sa.json",
+    "fetched_at": "2026-11-25T19:18:48.499Z"
+  },
+  {
+    "case": "zenodo-cc-by",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.24539621",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.24539621",
+    "status": 200,
+    "file": "16-datacite-zenodo-cc-by.json",
+    "fetched_at": "2026-11-25T19:18:49.076Z"
+  },
+  {
+    "case": "article",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.1038%2Fs41597-019-0027-4",
+    "url": "https://api.datacite.org/dois/10.1038%2Fs41597-019-0027-4",
+    "status": 404,
+    "file": "17-datacite-article.json",
+    "fetched_at": "2026-11-25T19:18:49.538Z"
+  },
+  {
+    "case": "article",
+    "registry": "crossref",
+    "method": "GET",
+    "path": "/works/10.1038%2Fs41597-019-0027-4",
+    "url": "https://api.crossref.org/works/10.1038%2Fs41597-019-0027-4",
+    "status": 200,
+    "file": "18-crossref-article.json",
+    "fetched_at": "2026-11-25T19:18:50.188Z"
+  },
+  {
+    "case": "article",
+    "registry": "openalex",
+    "method": "GET",
+    "path": "/works/doi:10.1038%2Fs41597-019-0027-4",
+    "url": "https://api.openalex.org/works/doi:10.1038%2Fs41597-019-0027-4",
+    "status": 200,
+    "file": "19-openalex-article.json",
+    "fetched_at": "2026-11-25T19:18:50.952Z",
+    "edited": "email addresses replaced with redacted@example.org"
+  },
+  {
+    "case": "openalex-dataset",
+    "registry": "openalex",
+    "method": "GET",
+    "path": "/works/doi:10.18112%2Fopenneuro.ds003645.v2.0.2",
+    "url": "https://api.openalex.org/works/doi:10.18112%2Fopenneuro.ds003645.v2.0.2",
+    "status": 200,
+    "file": "20-openalex-openalex-dataset.json",
+    "fetched_at": "2026-11-25T19:18:51.474Z"
+  },
+  {
+    "case": "osf-url-sa",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.17605%2Fosf.io%2Frmafj",
+    "url": "https://api.datacite.org/dois/10.17605%2Fosf.io%2Frmafj",
+    "status": 404,
+    "file": "21-datacite-osf-rmafj.json",
+    "fetched_at": "2026-11-27T12:38:55Z"
+  },
+  {
+    "case": "osf-url-sa",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/rmafj/?embed=license",
+    "url": "https://api.osf.io/v2/nodes/rmafj/?embed=license",
+    "status": 200,
+    "file": "22-osf-osf-rmafj.json",
+    "fetched_at": "2026-11-27T12:38:56Z"
+  },
+  {
+    "case": "osf-url-by",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.17605%2Fosf.io%2Fj3s7g",
+    "url": "https://api.datacite.org/dois/10.17605%2Fosf.io%2Fj3s7g",
+    "status": 404,
+    "file": "23-datacite-osf-j3s7g.json",
+    "fetched_at": "2026-11-27T12:38:57Z"
+  },
+  {
+    "case": "osf-url-by",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/j3s7g/?embed=license",
+    "url": "https://api.osf.io/v2/nodes/j3s7g/?embed=license",
+    "status": 200,
+    "file": "24-osf-osf-j3s7g.json",
+    "fetched_at": "2026-11-27T12:38:57Z"
+  },
+  {
+    "case": "osf-datacite-cc-by",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.17605%2Fosf.io%2Fwpkrz",
+    "url": "https://api.datacite.org/dois/10.17605%2Fosf.io%2Fwpkrz",
+    "status": 200,
+    "file": "25-datacite-osf-cc-by.json",
+    "fetched_at": "2026-11-27T12:38:58Z"
+  },
+  {
+    "case": "osf-no-rights",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.17605%2Fosf.io%2Fj7as8",
+    "url": "https://api.datacite.org/dois/10.17605%2Fosf.io%2Fj7as8",
+    "status": 200,
+    "file": "26-datacite-osf-no-rights.json",
+    "fetched_at": "2026-11-27T12:38:59Z"
+  },
+  {
+    "case": "osf-no-rights",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/j7as8/?embed=license",
+    "url": "https://api.osf.io/v2/nodes/j7as8/?embed=license",
+    "status": 200,
+    "file": "27-osf-osf-no-rights.json",
+    "fetched_at": "2026-11-27T12:38:59Z"
+  },
+  {
+    "case": "psycharchives-cc-by",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.23668%2Fpsycharchives.22830",
+    "url": "https://api.datacite.org/dois/10.23668%2Fpsycharchives.22830",
+    "status": 200,
+    "file": "28-datacite-psycharchives-cc-by.json",
+    "fetched_at": "2026-11-27T12:39:00Z"
+  },
+  {
+    "case": "psycharchives-other",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.23668%2Fpsycharchives.22842",
+    "url": "https://api.datacite.org/dois/10.23668%2Fpsycharchives.22842",
+    "status": 200,
+    "file": "29-datacite-psycharchives-other.json",
+    "fetched_at": "2026-11-27T12:39:00Z"
+  },
+  {
+    "case": "dataverse-cc0",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.7910%2Fdvn%2F29379",
+    "url": "https://api.datacite.org/dois/10.7910%2Fdvn%2F29379",
+    "status": 200,
+    "file": "30-datacite-dataverse-cc0.json",
+    "fetched_at": "2026-11-27T13:05:51Z"
+  },
+  {
+    "case": "figshare-collection",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.6084%2Fm9.figshare.c.3307977",
+    "url": "https://api.datacite.org/dois/10.6084%2Fm9.figshare.c.3307977",
+    "status": 200,
+    "file": "31-datacite-figshare-collection.json",
+    "fetched_at": "2026-11-27T13:05:52Z"
+  },
+  {
+    "case": "dryad-file",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5061%2Fdryad.8pm4nv0%2F1",
+    "url": "https://api.datacite.org/dois/10.5061%2Fdryad.8pm4nv0%2F1",
+    "status": 200,
+    "file": "32-datacite-dryad-file.json",
+    "fetched_at": "2026-11-27T13:06:11Z"
+  },
+  {
+    "case": "zenodo-readme-prefix-a",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.22314785",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.22314785",
+    "status": 200,
+    "file": "33-datacite-zenodo-22314785.json",
+    "fetched_at": "2026-11-27T16:22:43Z"
+  },
+  {
+    "case": "zenodo-readme-prefix-b",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.23610719",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.23610719",
+    "status": 200,
+    "file": "34-datacite-zenodo-23610719.json",
+    "fetched_at": "2026-11-27T16:22:44Z"
+  },
+  {
+    "case": "dandi-cc-by",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.48324%2Fdandi.001535%2F0.250714.1218",
+    "url": "https://api.datacite.org/dois/10.48324%2Fdandi.001535%2F0.250714.1218",
+    "status": 200,
+    "file": "35-datacite-dandi-cc-by.json",
+    "fetched_at": "2026-11-27T16:22:45Z"
+  },
+  {
+    "case": "osf-project",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.17605%2Fosf.io%2Ff8sq3",
+    "url": "https://api.datacite.org/dois/10.17605%2Fosf.io%2Ff8sq3",
+    "status": 200,
+    "file": "36-datacite-osf-project.json",
+    "fetched_at": "2026-11-27T17:15:48Z"
+  },
+  {
+    "case": "figshare-collection-v1",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.6084%2Fm9.figshare.c.6979581.v1",
+    "url": "https://api.datacite.org/dois/10.6084%2Fm9.figshare.c.6979581.v1",
+    "status": 200,
+    "file": "37-datacite-figshare-collection-v1.json",
+    "fetched_at": "2026-11-27T17:15:48Z"
+  },
+  {
+    "case": "plos-component",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.1371%2Fjournal.pone.0303144.s001",
+    "url": "https://api.datacite.org/dois/10.1371%2Fjournal.pone.0303144.s001",
+    "status": 404,
+    "file": "38-datacite-plos-component.json",
+    "fetched_at": "2026-11-27T17:15:49Z"
+  },
+  {
+    "case": "plos-component",
+    "registry": "crossref",
+    "method": "GET",
+    "path": "/works/10.1371%2Fjournal.pone.0303144.s001",
+    "url": "https://api.crossref.org/works/10.1371%2Fjournal.pone.0303144.s001",
+    "status": 200,
+    "file": "39-crossref-plos-component.json",
+    "fetched_at": "2026-11-27T17:15:50Z"
+  },
+  {
+    "case": "plos-component",
+    "registry": "crossref",
+    "method": "GET",
+    "path": "/works/10.1371%2Fjournal.pone.0303144",
+    "url": "https://api.crossref.org/works/10.1371%2Fjournal.pone.0303144",
+    "status": 200,
+    "file": "40-crossref-plos-parent.json",
+    "fetched_at": "2026-11-27T17:15:50Z"
+  },
+  {
+    "case": "zenodo-article",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.6529724",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.6529724",
+    "status": 200,
+    "file": "41-datacite-zenodo-article.json",
+    "fetched_at": "2026-11-27T17:15:51Z"
+  },
+  {
+    "case": "figshare-article",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.6084%2Fm9.figshare.28309157",
+    "url": "https://api.datacite.org/dois/10.6084%2Fm9.figshare.28309157",
+    "status": 200,
+    "file": "42-datacite-figshare-article.json",
+    "fetched_at": "2026-11-27T17:15:52Z"
+  },
+  {
+    "case": "figshare-collection-v1",
+    "registry": "figshare",
+    "method": "GET",
+    "path": "/v2/collections/6979581/articles?page_size=11",
+    "url": "https://api.figshare.com/v2/collections/6979581/articles?page_size=11",
+    "status": 200,
+    "file": "43-figshare-collection-articles.json",
+    "fetched_at": "2026-11-27T17:30:07Z"
+  },
+  {
+    "case": "figshare-collection-v1",
+    "registry": "figshare",
+    "method": "GET",
+    "path": "/v2/articles/24803499",
+    "url": "https://api.figshare.com/v2/articles/24803499",
+    "status": 200,
+    "file": "44-figshare-article-24803499.json",
+    "fetched_at": "2026-11-27T17:30:08Z"
+  },
+  {
+    "case": "osf-project",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/f8sq3/children/?embed=license&page[size]=50&related_counts=children",
+    "url": "https://api.osf.io/v2/nodes/f8sq3/children/?embed=license&page[size]=50&related_counts=children",
+    "status": 200,
+    "file": "45-osf-children-f8sq3.json",
+    "fetched_at": "2026-11-27T17:43:26Z"
+  },
+  {
+    "case": "osf-project",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/f8sq3/?embed=license",
+    "url": "https://api.osf.io/v2/nodes/f8sq3/?embed=license",
+    "status": 200,
+    "file": "46-osf-osf-f8sq3.json",
+    "fetched_at": "2026-11-27T17:30:09Z"
+  },
+  {
+    "case": "osf-url-sa",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/rmafj/children/?embed=license&page[size]=50&related_counts=children",
+    "url": "https://api.osf.io/v2/nodes/rmafj/children/?embed=license&page[size]=50&related_counts=children",
+    "status": 200,
+    "file": "47-osf-children-rmafj.json",
+    "fetched_at": "2026-11-27T17:43:26Z"
+  },
+  {
+    "case": "osf-url-by",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/j3s7g/children/?embed=license&page[size]=50&related_counts=children",
+    "url": "https://api.osf.io/v2/nodes/j3s7g/children/?embed=license&page[size]=50&related_counts=children",
+    "status": 200,
+    "file": "48-osf-children-j3s7g.json",
+    "fetched_at": "2026-11-27T17:43:26Z"
+  },
+  {
+    "case": "osf-no-rights",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/j7as8/children/?embed=license&page[size]=50&related_counts=children",
+    "url": "https://api.osf.io/v2/nodes/j7as8/children/?embed=license&page[size]=50&related_counts=children",
+    "status": 200,
+    "file": "49-osf-children-j7as8.json",
+    "fetched_at": "2026-11-27T17:43:27Z"
+  },
+  {
+    "case": "osf-project-no-rights",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.17605%2Fosf.io%2Fc5zbq",
+    "url": "https://api.datacite.org/dois/10.17605%2Fosf.io%2Fc5zbq",
+    "status": 200,
+    "file": "50-datacite-osf-project-no-rights.json",
+    "fetched_at": "2026-11-27T17:30:11Z"
+  },
+  {
+    "case": "osf-project-no-rights",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/c5zbq/?embed=license",
+    "url": "https://api.osf.io/v2/nodes/c5zbq/?embed=license",
+    "status": 200,
+    "file": "51-osf-osf-c5zbq.json",
+    "fetched_at": "2026-11-27T17:30:11Z"
+  },
+  {
+    "case": "osf-project-no-rights",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/c5zbq/children/?embed=license&page[size]=50&related_counts=children",
+    "url": "https://api.osf.io/v2/nodes/c5zbq/children/?embed=license&page[size]=50&related_counts=children",
+    "status": 200,
+    "file": "52-osf-children-c5zbq.json",
+    "fetched_at": "2026-11-27T17:43:28Z"
+  },
+  {
+    "case": "osf-project-children",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.17605%2Fosf.io%2Fyb3pq",
+    "url": "https://api.datacite.org/dois/10.17605%2Fosf.io%2Fyb3pq",
+    "status": 200,
+    "file": "53-datacite-osf-project-children.json",
+    "fetched_at": "2026-11-27T17:30:13Z"
+  },
+  {
+    "case": "osf-project-children",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/yb3pq/?embed=license",
+    "url": "https://api.osf.io/v2/nodes/yb3pq/?embed=license",
+    "status": 200,
+    "file": "54-osf-osf-yb3pq.json",
+    "fetched_at": "2026-11-27T17:30:14Z"
+  },
+  {
+    "case": "osf-project-children",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/yb3pq/children/?embed=license&page[size]=50&related_counts=children",
+    "url": "https://api.osf.io/v2/nodes/yb3pq/children/?embed=license&page[size]=50&related_counts=children",
+    "status": 200,
+    "file": "55-osf-children-yb3pq.json",
+    "fetched_at": "2026-11-27T17:43:29Z"
+  },
+  {
+    "case": "osf-datacite-cc-by",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/wpkrz/?embed=license",
+    "url": "https://api.osf.io/v2/nodes/wpkrz/?embed=license",
+    "status": 200,
+    "file": "56-osf-osf-wpkrz.json",
+    "fetched_at": "2026-11-27T17:30:15Z"
+  },
+  {
+    "case": "osf-datacite-cc-by",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/wpkrz/children/?embed=license&page[size]=50&related_counts=children",
+    "url": "https://api.osf.io/v2/nodes/wpkrz/children/?embed=license&page[size]=50&related_counts=children",
+    "status": 200,
+    "file": "57-osf-children-wpkrz.json",
+    "fetched_at": "2026-11-27T17:43:29Z"
+  },
+  {
+    "case": "figshare-collection",
+    "registry": "figshare",
+    "method": "GET",
+    "path": "/v2/collections/3307977/articles?page_size=11",
+    "url": "https://api.figshare.com/v2/collections/3307977/articles?page_size=11",
+    "status": 200,
+    "file": "58-figshare-collection-3307977-articles.json",
+    "fetched_at": "2026-11-27T17:30:32Z"
+  },
+  {
+    "case": "figshare-collection",
+    "registry": "figshare",
+    "method": "GET",
+    "path": "/v2/articles/3563034",
+    "url": "https://api.figshare.com/v2/articles/3563034",
+    "status": 200,
+    "file": "59-figshare-article-3563034.json",
+    "fetched_at": "2026-11-27T17:30:33Z"
+  },
+  {
+    "case": "figshare-collection",
+    "registry": "figshare",
+    "method": "GET",
+    "path": "/v2/articles/3563031",
+    "url": "https://api.figshare.com/v2/articles/3563031",
+    "status": 200,
+    "file": "60-figshare-article-3563031.json",
+    "fetched_at": "2026-11-27T17:30:34Z"
+  },
+  {
+    "case": "figshare-collection",
+    "registry": "figshare",
+    "method": "GET",
+    "path": "/v2/articles/3563028",
+    "url": "https://api.figshare.com/v2/articles/3563028",
+    "status": 200,
+    "file": "61-figshare-article-3563028.json",
+    "fetched_at": "2026-11-27T17:30:35Z"
+  },
+  {
+    "case": "figshare-article-url",
+    "registry": "figshare",
+    "method": "GET",
+    "path": "/v2/articles/7708514",
+    "url": "https://api.figshare.com/v2/articles/7708514",
+    "status": 200,
+    "file": "62-figshare-article-7708514.json",
+    "fetched_at": "2026-11-27T19:19:07Z"
+  },
+  {
+    "case": "figshare-article-url",
+    "registry": "figshare",
+    "method": "GET",
+    "path": "/v2/articles/7708514/versions/1",
+    "url": "https://api.figshare.com/v2/articles/7708514/versions/1",
+    "status": 200,
+    "file": "63-figshare-article-7708514-v1.json",
+    "fetched_at": "2026-11-27T19:19:19Z"
+  },
+  {
+    "case": "stale-paper-relation",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.1371%2Fjournal.pone.0211710",
+    "url": "https://api.datacite.org/dois/10.1371%2Fjournal.pone.0211710",
+    "status": 404,
+    "file": "64-datacite-plos-article-0211710.json",
+    "fetched_at": "2026-11-27T19:19:19Z"
+  },
+  {
+    "case": "stale-paper-relation",
+    "registry": "crossref",
+    "method": "GET",
+    "path": "/works/10.1371%2Fjournal.pone.0211710",
+    "url": "https://api.crossref.org/works/10.1371%2Fjournal.pone.0211710",
+    "status": 200,
+    "file": "65-crossref-plos-article-0211710.json",
+    "fetched_at": "2026-11-27T19:19:20Z"
+  },
+  {
+    "case": "zenodo-paper-with-data",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.3648065",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.3648065",
+    "status": 200,
+    "file": "66-datacite-zenodo-journal-article-3648065.json",
+    "fetched_at": "2026-11-28T07:08:03Z"
+  },
+  {
+    "case": "zenodo-paper-with-data",
+    "registry": "zenodo",
+    "method": "GET",
+    "path": "/records/3648065",
+    "url": "https://zenodo.org/api/records/3648065",
+    "status": 200,
+    "file": "67-zenodo-zenodo-journal-article-3648065.json",
+    "fetched_at": "2026-11-28T07:08:03Z"
+  },
+  {
+    "case": "zenodo-paper-with-data",
+    "registry": "zenodo",
+    "method": "GET",
+    "path": "/records/6529724",
+    "url": "https://zenodo.org/api/records/6529724",
+    "status": 200,
+    "file": "68-zenodo-zenodo-journal-article-6529724.json",
+    "fetched_at": "2026-11-28T07:08:03Z"
+  },
+  {
+    "case": "kaggle-repository-license",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.34740%2Fkaggle%2Fds%2F12882200",
+    "url": "https://api.datacite.org/dois/10.34740%2Fkaggle%2Fds%2F12882200",
+    "status": 200,
+    "file": "69-datacite-kaggle-12882200.json",
+    "fetched_at": "2026-11-28T16:57:40Z"
+  },
+  {
+    "case": "kaggle-repository-license",
+    "registry": "kaggle",
+    "method": "GET",
+    "path": "/ds/12882200",
+    "url": "https://www.kaggle.com/ds/12882200",
+    "status": 302,
+    "file": "70-kaggle-ds-12882200.txt",
+    "fetched_at": "2026-11-28T16:57:40Z",
+    "headers": {
+      "Location": "/datasets/jemmaknig/tkrm-fatigue-multimodal-cognitive-fatigue-dataset"
+    }
+  },
+  {
+    "case": "kaggle-repository-license",
+    "registry": "kaggle",
+    "method": "GET",
+    "path": "/api/v1/datasets/view/jemmaknig/tkrm-fatigue-multimodal-cognitive-fatigue-dataset",
+    "url": "https://www.kaggle.com/api/v1/datasets/view/jemmaknig/tkrm-fatigue-multimodal-cognitive-fatigue-dataset",
+    "status": 200,
+    "file": "71-kaggle-view-12882200.json",
+    "fetched_at": "2026-11-28T16:57:41Z"
+  },
+  {
+    "case": "dataverse-repository-license",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.57745%2Fhnzbv9",
+    "url": "https://api.datacite.org/dois/10.57745%2Fhnzbv9",
+    "status": 200,
+    "file": "72-datacite-rdg-hnzbv9.json",
+    "fetched_at": "2026-11-28T16:57:41Z"
+  },
+  {
+    "case": "dataverse-repository-license",
+    "registry": "dataverse",
+    "method": "GET",
+    "path": "/entrepot.recherche.data.gouv.fr/api/datasets/:persistentId/?persistentId=doi:10.57745/HNZBV9",
+    "url": "https://entrepot.recherche.data.gouv.fr/api/datasets/:persistentId/?persistentId=doi:10.57745/HNZBV9",
+    "status": 200,
+    "file": "73-dataverse-rdg-hnzbv9.json",
+    "fetched_at": "2026-11-28T16:57:42Z",
+    "edited": "the dataset contact's email address (datasetContactEmail) replaced by redacted@example.org"
+  },
+  {
+    "case": "dataverse-repository-license",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.57745%2Fxoaxc6",
+    "url": "https://api.datacite.org/dois/10.57745%2Fxoaxc6",
+    "status": 200,
+    "file": "74-datacite-rdg-xoaxc6.json",
+    "fetched_at": "2026-11-28T16:57:43Z"
+  },
+  {
+    "case": "dataverse-repository-license",
+    "registry": "dataverse",
+    "method": "GET",
+    "path": "/entrepot.recherche.data.gouv.fr/api/datasets/:persistentId/?persistentId=doi:10.57745/XOAXC6",
+    "url": "https://entrepot.recherche.data.gouv.fr/api/datasets/:persistentId/?persistentId=doi:10.57745/XOAXC6",
+    "status": 200,
+    "file": "75-dataverse-rdg-xoaxc6.json",
+    "fetched_at": "2026-11-28T16:57:43Z",
+    "edited": "the dataset contact's email address (datasetContactEmail) replaced by redacted@example.org"
+  },
+  {
+    "case": "dataverse-repository-license",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.17026%2Fdans-zym-vewk",
+    "url": "https://api.datacite.org/dois/10.17026%2Fdans-zym-vewk",
+    "status": 200,
+    "file": "76-datacite-dans-zym-vewk.json",
+    "fetched_at": "2026-11-28T16:57:44Z"
+  },
+  {
+    "case": "dataverse-repository-license",
+    "registry": "dataverse",
+    "method": "GET",
+    "path": "/lifesciences.datastations.nl/api/datasets/:persistentId/?persistentId=doi:10.17026/dans-zym-vewk",
+    "url": "https://lifesciences.datastations.nl/api/datasets/:persistentId/?persistentId=doi:10.17026/dans-zym-vewk",
+    "status": 200,
+    "file": "77-dataverse-dans-zym-vewk.json",
+    "fetched_at": "2026-11-28T16:57:47Z"
+  },
+  {
+    "case": "rda-repository-license",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.25917%2Ftvw4-am97",
+    "url": "https://api.datacite.org/dois/10.25917%2Ftvw4-am97",
+    "status": 200,
+    "file": "78-datacite-curtin-tvw4-am97.json",
+    "fetched_at": "2026-11-28T16:57:47Z"
+  },
+  {
+    "case": "rda-repository-license",
+    "registry": "rda",
+    "method": "GET",
+    "path": "/api/registry/object/4067385/rights",
+    "url": "https://researchdata.edu.au/api/registry/object/4067385/rights",
+    "status": 200,
+    "file": "79-rda-rights-4067385.json",
+    "fetched_at": "2026-11-28T16:57:48Z"
+  },
+  {
+    "case": "odc-by-spelling",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.23668%2Fpsycharchives.12527",
+    "url": "https://api.datacite.org/dois/10.23668%2Fpsycharchives.12527",
+    "status": 200,
+    "file": "80-datacite-psycharchives-12527.json",
+    "fetched_at": "2026-11-28T16:57:49Z"
+  },
+  {
+    "case": "paper-holding-data",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.6532325",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.6532325",
+    "status": 200,
+    "file": "81-datacite-zenodo-6532325.json",
+    "fetched_at": "2026-11-28T16:57:49Z"
+  },
+  {
+    "case": "paper-holding-data",
+    "registry": "zenodo",
+    "method": "GET",
+    "path": "/records/6532325",
+    "url": "https://zenodo.org/api/records/6532325",
+    "status": 200,
+    "file": "82-zenodo-zenodo-6532325.json",
+    "fetched_at": "2026-11-28T16:57:50Z"
+  },
+  {
+    "case": "paper-holding-data",
+    "registry": "figshare",
+    "method": "GET",
+    "path": "/v2/articles/28309157",
+    "url": "https://api.figshare.com/v2/articles/28309157",
+    "status": 200,
+    "file": "83-figshare-article-28309157.json",
+    "fetched_at": "2026-11-28T16:57:51Z"
+  },
+  {
+    "case": "github-repository-license",
+    "registry": "github",
+    "method": "GET",
+    "path": "/repos/arasdar/BCI",
+    "url": "https://api.github.com/repos/arasdar/BCI",
+    "status": 200,
+    "file": "84-github-arasdar-bci.json",
+    "fetched_at": "2026-11-28T16:57:51Z"
+  },
+  {
+    "case": "github-repository-license",
+    "registry": "github",
+    "method": "GET",
+    "path": "/repos/neurotechcenter/CHO",
+    "url": "https://api.github.com/repos/neurotechcenter/CHO",
+    "status": 200,
+    "file": "85-github-neurotechcenter-cho.json",
+    "fetched_at": "2026-11-28T16:57:51Z"
+  },
+  {
+    "case": "osf-license-file",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.17605%2Fosf.io%2Fpd9rv",
+    "url": "https://api.datacite.org/dois/10.17605%2Fosf.io%2Fpd9rv",
+    "status": 404,
+    "file": "86-datacite-osf-pd9rv.json",
+    "fetched_at": "2026-11-28T16:57:52Z"
+  },
+  {
+    "case": "osf-license-file",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/pd9rv/?embed=license",
+    "url": "https://api.osf.io/v2/nodes/pd9rv/?embed=license",
+    "status": 200,
+    "file": "87-osf-osf-pd9rv.json",
+    "fetched_at": "2026-11-28T16:57:52Z"
+  },
+  {
+    "case": "osf-license-file",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/pd9rv/children/?embed=license&page[size]=50&related_counts=children",
+    "url": "https://api.osf.io/v2/nodes/pd9rv/children/?embed=license&page[size]=50&related_counts=children",
+    "status": 200,
+    "file": "88-osf-children-pd9rv.json",
+    "fetched_at": "2026-11-28T16:57:52Z"
+  },
+  {
+    "case": "osf-license-file",
+    "registry": "osf",
+    "method": "GET",
+    "path": "/v2/nodes/pd9rv/files/osfstorage/?page[size]=100",
+    "url": "https://api.osf.io/v2/nodes/pd9rv/files/osfstorage/?page[size]=100",
+    "status": 200,
+    "file": "89-osf-files-pd9rv.json",
+    "fetched_at": "2026-11-28T16:57:53Z"
+  },
+  {
+    "case": "osf-license-file",
+    "registry": "osffiles",
+    "method": "GET",
+    "path": "/v1/resources/pd9rv/providers/osfstorage/6393087a4cc86c00b3115a94",
+    "url": "https://files.osf.io/v1/resources/pd9rv/providers/osfstorage/6393087a4cc86c00b3115a94",
+    "status": 200,
+    "file": "90-osffiles-license-pd9rv.txt",
+    "fetched_at": "2026-11-28T16:57:55Z"
+  },
+  {
+    "case": "sciencedb-own-doi",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.57760%2Fsciencedb.34326",
+    "url": "https://api.datacite.org/dois/10.57760%2Fsciencedb.34326",
+    "status": 200,
+    "file": "91-datacite-sciencedb-34326.json",
+    "fetched_at": "2026-11-28T16:57:56Z"
+  },
+  {
+    "case": "paper-holding-data",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.6451900",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.6451900",
+    "status": 200,
+    "file": "92-datacite-zenodo-6451900.json",
+    "fetched_at": "2026-11-28T17:06:50Z"
+  },
+  {
+    "case": "upstream-credit",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.1419151",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.1419151",
+    "status": 200,
+    "file": "93-datacite-zenodo-1419151.json",
+    "fetched_at": "2026-11-29T05:11:23Z"
+  },
+  {
+    "case": "upstream-credit",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.6084%2Fm9.figshare.29979727.v1",
+    "url": "https://api.datacite.org/dois/10.6084%2Fm9.figshare.29979727.v1",
+    "status": 200,
+    "file": "95-datacite-figshare-29979727-v1.json",
+    "fetched_at": "2026-11-29T05:11:23Z"
+  },
+  {
+    "case": "upstream-access",
+    "registry": "zenodo",
+    "method": "GET",
+    "path": "/records/1419151",
+    "url": "https://zenodo.org/api/records/1419151",
+    "status": 200,
+    "file": "94-zenodo-records-1419151.json",
+    "fetched_at": "2026-11-29T06:10:00Z"
+  },
+  {
+    "case": "upstream-access",
+    "registry": "figshare",
+    "method": "GET",
+    "path": "/v2/articles/29979727/versions/1",
+    "url": "https://api.figshare.com/v2/articles/29979727/versions/1",
+    "status": 200,
+    "file": "96-figshare-article-29979727-v1.json",
+    "fetched_at": "2026-11-29T06:10:00Z"
+  },
+  {
+    "case": "upstream-access-restricted",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.5149972",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.5149972",
+    "status": 200,
+    "file": "97-datacite-zenodo-5149972-restricted.json",
+    "fetched_at": "2026-11-29T06:10:00Z"
+  },
+  {
+    "case": "upstream-access-restricted",
+    "registry": "zenodo",
+    "method": "GET",
+    "path": "/records/5149972",
+    "url": "https://zenodo.org/api/records/5149972",
+    "status": 200,
+    "file": "98-zenodo-records-5149972.json",
+    "fetched_at": "2026-11-29T06:10:00Z"
+  },
+  {
+    "case": "upstream-access-embargoed",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5281%2Fzenodo.1344430",
+    "url": "https://api.datacite.org/dois/10.5281%2Fzenodo.1344430",
+    "status": 200,
+    "file": "99-datacite-zenodo-1344430-embargoed.json",
+    "fetched_at": "2026-11-29T06:10:00Z"
+  },
+  {
+    "case": "upstream-access-embargoed",
+    "registry": "zenodo",
+    "method": "GET",
+    "path": "/records/1344430",
+    "url": "https://zenodo.org/api/records/1344430",
+    "status": 200,
+    "file": "100-zenodo-records-1344430.json",
+    "fetched_at": "2026-11-29T06:10:00Z"
+  },
+  {
+    "case": "upstream-access-unknown",
+    "registry": "datacite",
+    "method": "GET",
+    "path": "/dois/10.5061%2Fdryad.bvq83bksg",
+    "url": "https://api.datacite.org/dois/10.5061%2Fdryad.bvq83bksg",
+    "status": 200,
+    "file": "101-datacite-dryad-bvq83bksg.json",
+    "fetched_at": "2026-11-29T06:10:00Z"
+  }
+]

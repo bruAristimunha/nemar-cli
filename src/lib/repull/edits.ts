@@ -21,7 +21,9 @@
  *   Phase 5 amendment: `CHANGES` is upstream-owned except that sentence);
  * - the placeholder `participants.tsv` the enrichment commits when upstream ships none
  *   (`buildPlaceholderParticipantsTsv` over `enumerateBidsSubjects`), a function of the tree's
- *   subjects rather than of any upstream file.
+ *   subjects rather than of any upstream file;
+ * - the LICENSE the publication adds when upstream ships no license file (`publicationLicenseFileFor`,
+ *   ADR 0142's owner amendment of 2026-11-28), a function of the description's `License` field.
  *
  * The README family and `dataset_description.json` are compared as units elsewhere
  * (`overlay.ts`, `description.ts`).
@@ -47,6 +49,10 @@ import {
   NEMAR_BIDSIGNORE_ENTRY,
   withBidsignoreEntry,
 } from "../../../shared/standard-edits/bidsignore.js";
+import {
+  PUBLICATION_LICENSE_PATH,
+  publicationLicenseFileFor,
+} from "../../../shared/standard-edits/license.js";
 import {
   buildPlaceholderParticipantsTsv,
   enumerateBidsSubjects,
@@ -257,6 +263,22 @@ export function generatedParticipants(paths: Iterable<string>): Buffer | null {
 }
 
 // ---------------------------------------------------------------------------------------
+// The publication's LICENSE
+// ---------------------------------------------------------------------------------------
+
+/**
+ * The LICENSE the publication adds for a tree whose `dataset_description.json` holds these bytes
+ * (`publicationLicenseFileFor` of its `License`), or null when it adds none: no description, one
+ * that does not parse, or a License without vendored text.
+ */
+export function generatedLicense(descriptionBytes: Buffer | null): Buffer | null {
+  if (descriptionBytes === null) return null;
+  const description = parseObject(descriptionBytes);
+  const content = description === null ? null : publicationLicenseFileFor(description.License);
+  return content === null ? null : Buffer.from(content);
+}
+
+// ---------------------------------------------------------------------------------------
 // Explaining one path
 // ---------------------------------------------------------------------------------------
 
@@ -274,7 +296,8 @@ export type EditName =
   | "provenance-note"
   | "provenance-readme-note"
   | "scans-dates"
-  | "participants-generated";
+  | "participants-generated"
+  | "license-generated";
 
 /** What the overlay knows that a recognizer needs beyond the two sides' bytes. */
 export interface ExplainContext {
@@ -286,6 +309,11 @@ export interface ExplainContext {
    * tree has no subjects, and then nothing is explained by it.
    */
   generatedParticipants?: Buffer | null;
+  /**
+   * The LICENSE the publication adds for the upstream tree the side being explained comes from
+   * ({@link generatedLicense}, from that tree's description); null or absent when it adds none.
+   */
+  generatedLicense?: Buffer | null;
 }
 
 /**
@@ -436,6 +464,11 @@ export function explainEdit(
       // or a contributor then edited is NEMAR's own change.
       return equalBytes(ctx.generatedParticipants, ours.bytes) ? "participants-generated" : null;
     }
+    if (path === PUBLICATION_LICENSE_PATH) {
+      // Added only where upstream ships none, and only these exact bytes: a LICENSE NEMAR or a
+      // contributor then edited is NEMAR's own change.
+      return equalBytes(ctx.generatedLicense, ours.bytes) ? "license-generated" : null;
+    }
     if (name === ".bidsignore") {
       return equalBytes(
         Buffer.from(withBidsignoreEntry("", NEMAR_BIDSIGNORE_ENTRY).content),
@@ -555,6 +588,11 @@ export function targetOf(
     sentences: string[];
     oursHasBidsignore: boolean;
     generatedParticipants?: Buffer | null;
+    /**
+     * Given only when NEMAR's LICENSE is the publication's: the LICENSE of `x`'s own description,
+     * so an upstream without a license file gets the one its License names (null: the file goes).
+     */
+    generatedLicense?: Buffer | null;
     /** Where the bytes of every computed target are recorded, by blob id ({@link ComputedBytes}). */
     collect?: ComputedBytes;
   },
@@ -566,6 +604,9 @@ export function targetOf(
   if (x.kind === "absent") {
     if (path === PARTICIPANTS_PATH && opts.generatedParticipants) {
       return computed("100644", opts.generatedParticipants, "participants-generated");
+    }
+    if (path === PUBLICATION_LICENSE_PATH && opts.generatedLicense) {
+      return computed("100644", opts.generatedLicense, "license-generated");
     }
     if (root && name === ".bidsignore" && opts.oursHasBidsignore) {
       return computed(
@@ -622,7 +663,7 @@ export function targetOf(
 /**
  * Bytes the planner computed, by git blob id: a README with its badge, a stripped
  * `.gitattributes`, a `.bidsignore` with its line, a `CHANGES` with its ADR 0085 sentences, the
- * generated `participants.tsv`, the import's README stub. A target names such bytes only by their
+ * generated `participants.tsv`, the publication's LICENSE, the import's README stub. A target names such bytes only by their
  * id, so execution takes them from here and never rebuilds a standard edit itself: the planner is
  * the one producer of computed bytes. Filled only when a caller asks (`PlanOptions.collect`); it is
  * an output beside the plan, never part of it, so the digest does not move.

@@ -1,0 +1,39 @@
+{
+  "Name": "Missing Data Of Patient F For Chaudhary Et Al 2017 Plos Biology Publication (fNIRS)",
+  "BIDSVersion": "1.10.0",
+  "DatasetType": "raw",
+  "License": "CC-BY-4.0",
+  "Authors": [
+    "Chaudhary Ujwal"
+  ],
+  "ReferencesAndLinks": [
+    "https://doi.org/10.5281/zenodo.1419151",
+    "https://doi.org/10.1371/journal.pbio.1002593"
+  ],
+  "GeneratedBy": [
+    {
+      "Name": "fnirs_bids converter (ieeg-discovery-agent, scripts/fnirs_bids)",
+      "Version": "7c18783a3b",
+      "CodeURL": "https://github.com/nemarDatasets/nm000807/tree/main/code",
+      "Description": "Conversion of the public release to BIDS-NIRS"
+    }
+  ],
+  "SourceDatasets": [
+    {
+      "URL": "https://doi.org/10.5281/zenodo.1419151"
+    }
+  ],
+  "HowToAcknowledge": "Please cite the original data release and the associated paper (doi:10.1371/journal.pbio.1002593).",
+  "EthicsApprovals": [
+    "The Internal Review Board of the medical faculty of the University of Tubingen approved the experiment reported in this study"
+  ],
+  "Funding": [
+    "Deutsche Forschungsgemeinschaft, DFG, Bi195, Kosellek",
+    "Stiftung Volkswagenwerk",
+    "Bundesministerium für Bildung und Forschung, MOTOR-BIC (FKZ 136W0053)",
+    "Baden-Württemberg Stiftung, 524-4013-16SV7196",
+    "National Natural Science Foundation of China, 61550110252",
+    "EU grant LUMINOUS, 686764"
+  ],
+  "Version": "1.0.10"
+}

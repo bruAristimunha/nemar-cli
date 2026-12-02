@@ -139,10 +139,12 @@ export async function versionExists(
 }
 
 // Reject literal `..` segments, empty segments, and absolute paths.
-// URL-encoded variants like `%2E%2E` reach the manifest lookup unchanged
-// and miss every key (the manifest is keyed by raw paths), so they fall
-// through to not_found by construction -- the URL-encoded traversal test
-// in test/data-route.unit.test.ts pins that contract.
+// The file and QA routes decode the path first (`bidsPathAfterMount`), so
+// encoded-slash forms such as `%2E%2E%2F` or `a%2F..%2Fb` arrive here as real
+// `..` segments and are rejected. A bare `%2E%2E` segment never gets this far
+// over HTTP: the URL parser collapses it before routing. An undecoded
+// `%2E%2E` misses every key (the manifest is keyed by raw paths). The
+// traversal tests in test/data-route.unit.test.ts pin these contracts.
 const FORBIDDEN_SEGMENTS = new Set(["", ".", "..", "__proto__", "constructor", "prototype"]);
 
 // Exported so the QA route can use the same traversal-rejection contract.
@@ -155,6 +157,57 @@ export function normalizeBidsPath(rawPath: string): string | null {
     if (part.startsWith("/")) return null;
   }
   return parts.join("/");
+}
+
+function decodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    // Malformed escape (a bare `%`): keep this segment as typed, like Hono's
+    // lenient decodeURI, so a literal key such as `100%.txt` still resolves.
+    return segment;
+  }
+}
+
+/**
+ * Decode a still-escaped bids-path, once per segment.
+ *
+ * The input must come from the raw `URL.pathname`, never from Hono's
+ * `c.req.path`: that applies `decodeURI`, which keeps reserved escapes such as
+ * `%2B`, `%23`, `%26` and `%2F`, so a manifest link like `.../aparc%2Baseg.mgz`
+ * missed its key and 404ed. `buildBytesUrl` and the directory-table links
+ * encode each segment with `encodeURIComponent`; this inverts that.
+ *
+ * A decoded `%2F` becomes a path separator, which `normalizeBidsPath` splits
+ * again, so encoded-slash traversal is still rejected. A malformed escape
+ * leaves only its own segment undecoded.
+ */
+export function decodeBidsPath(encodedPath: string): string {
+  return encodedPath.split("/").map(decodeSegment).join("/");
+}
+
+/** Inverse of `decodeBidsPath`: encode each segment, keep the separators. */
+export function encodeBidsPath(bidsPath: string): string {
+  return bidsPath.split("/").map(encodeURIComponent).join("/");
+}
+
+/**
+ * The decoded bids-path that follows `mount` (for example `[datasetId,
+ * version]`) in a raw URL pathname, or null when the pathname does not
+ * contain the mount.
+ *
+ * Mount segments are compared decoded, because Hono decodes route params
+ * while the pathname stays escaped (`v1%2E0%2E0` is the version `v1.0.0`).
+ * Used by the file and QA routes; the zarr route decodes on its own.
+ */
+export function bidsPathAfterMount(pathname: string, mount: readonly string[]): string | null {
+  const segments = pathname.split("/");
+  for (let i = 0; i + mount.length <= segments.length; i++) {
+    if (mount.every((m, j) => decodeSegment(segments[i + j] ?? "") === m)) {
+      return decodeBidsPath(segments.slice(i + mount.length).join("/"));
+    }
+  }
+  return null;
 }
 
 function normalizePath(rawPath: string): string | null {
@@ -582,13 +635,13 @@ export function toHttpDate(value: string): string {
 // ===========================================================================
 // metadata.json builders
 //
-// Composes a neuroschema v0.4.1 `dataset` document from the catalog row in
+// Composes a neuroschema v0.6.2 `dataset` document from the catalog row in
 // D1, the parsed nemar_metadata.json enrichment payload, the dataset_versions
 // list, and (optionally) the latest version's S3 manifest. All pure: no D1,
 // S3, or network access happens here; callers in routes/data.ts wire the I/O.
 //
 // The wire format mirrors `~/Documents/git/nemar/neuroschema/schema/core/dataset.schema.json`
-// (v0.4.1). NEMAR-specific aggregates that aren't part of the FAIR core
+// (v0.6.2). NEMAR-specific aggregates that aren't part of the FAIR core
 // (version DOI list, derived BIDS subjects/sessions/tasks/runs tree) sit in
 // `extensions.nemar` per `schema/extensions/nemar.schema.json` which already
 // declares `additionalProperties: true`.
@@ -842,7 +895,53 @@ export interface NeuroschemaDataset {
   signal_defaults: DatasetSignalDefaults | null;
   provenance: DatasetProvenance;
   external_links: DatasetExternalLinks;
-  extensions: { nemar: NemarExtensionBlock };
+  extensions: {
+    nemar: NemarExtensionBlock;
+    /**
+     * neuroschema `processing`, dataset level (ADR 0134 decision 9 as amended 2026-11-26): the reconciled
+     * counts of each recipe's promoted run (its current public derivative).
+     */
+    processing?: { level: "dataset"; recipes: Record<string, unknown> };
+    /** neuroschema `signalJourney`: a link to the dataset record of each recipe's promoted run. */
+    signalJourney?: { recipes: Record<string, unknown> };
+    /**
+     * neuroschema `dataQuality`, dataset level (ADR 0137 decision 8): the quality summary of each recipe's
+     * current public derivative.
+     */
+    dataQuality?: { level: "dataset"; recipes: Record<string, unknown> };
+  };
+}
+
+/** The pipeline's namespaces of a dataset document's `extensions`. */
+export interface PipelineExtensions {
+  processing?: { level: "dataset"; recipes: Record<string, unknown> };
+  signalJourney?: { recipes: Record<string, unknown> };
+  dataQuality?: { level: "dataset"; recipes: Record<string, unknown> };
+}
+
+/**
+ * The neuroschema `processing`, `signalJourney` and `dataQuality` extensions of a dataset (ADR 0134 decision
+ * 9 as amended 2026-11-26, ADR 0137 decision 8, epic #2324), from the entries of each recipe's PROMOTED run
+ * (its current public derivative), already built and parsed: the reconciled counts, the link of its dataset
+ * record and its quality summary. Each namespace is present only when it has an entry.
+ */
+export function pipelineExtensions(entries: {
+  processing: Readonly<Record<string, unknown>>;
+  signalJourney: Readonly<Record<string, unknown>>;
+  dataQuality: Readonly<Record<string, unknown>>;
+}): PipelineExtensions {
+  const { processing, signalJourney, dataQuality } = entries;
+  return {
+    ...(Object.keys(processing).length > 0
+      ? { processing: { level: "dataset" as const, recipes: { ...processing } } }
+      : {}),
+    ...(Object.keys(signalJourney).length > 0
+      ? { signalJourney: { recipes: { ...signalJourney } } }
+      : {}),
+    ...(Object.keys(dataQuality).length > 0
+      ? { dataQuality: { level: "dataset" as const, recipes: { ...dataQuality } } }
+      : {}),
+  };
 }
 
 /**
@@ -1587,9 +1686,9 @@ ${removedFooter}<hr>
  */
 function renderVersionPicker(idHref: string, path: string, versions: VersionPickerEntry[]): string {
   // path is already a normalized BIDS path (no leading/trailing slashes).
-  // encodeURI preserves slashes between segments; the segments themselves
-  // come from manifest keys which are tightly constrained by BIDS naming.
-  const subPath = path === "" ? "" : `${encodeURI(path)}/`;
+  // encodeBidsPath keeps the slashes between segments and escapes `#`, `?`,
+  // `+` and `&` inside them, which encodeURI would leave to cut the link.
+  const subPath = path === "" ? "" : `${encodeBidsPath(path)}/`;
   const items = versions
     .map((v) => {
       const label = escapeHtml(v.version);
@@ -1611,7 +1710,7 @@ function renderVersionPicker(idHref: string, path: string, versions: VersionPick
  */
 function renderRemovedSinceFooter(idHref: string, path: string, note: RemovedSinceNote): string {
   const prevVersion = encodeURIComponent(note.lastSeenVersion);
-  const subPath = path === "" ? "" : `${encodeURI(path)}/`;
+  const subPath = path === "" ? "" : `${encodeBidsPath(path)}/`;
   const items = note.names
     .map((name) => {
       const href = `/${idHref}/${prevVersion}/${subPath}${encodeURIComponent(name)}`;

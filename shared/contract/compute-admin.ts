@@ -18,8 +18,13 @@
  */
 
 import { z } from "zod";
-import { PIPELINE_STAMP_STATES } from "../compute-recipes.js";
-import { COMPUTE_REFUSAL_STATUS, type ComputeRefusalCode } from "../compute-state.js";
+import { PIPELINE_STAMP_STATES, type RecipeInput } from "../compute-recipes.js";
+import {
+  COMPUTE_REFUSAL_STATUS,
+  type ComputeExecutor,
+  type ComputeRefusalCode,
+  RUNNER_REFUSAL_STATUS,
+} from "../compute-state.js";
 import type { ComputePool } from "./compute.js";
 
 // --- Words -----------------------------------------------------------------------------------
@@ -92,6 +97,16 @@ export const COMPUTE_ADMIN_ERROR_CODES = [
   "record_missing",
   "compute_disabled",
   "audit_failed",
+  // Phase D4 (#2025): moving the charge of a job that skipped the reservation to a person.
+  "job_reserved",
+  "no_unreserved_charge",
+  "already_moved",
+  "target_not_in_good_standing",
+  "target_has_no_pool",
+  "owner_not_proven",
+  "partner_reservations_open",
+  // ADR 0134 phase 4a (#2326): the pipeline grid's drill-down names a stamp that does not exist.
+  "stamp_not_found",
 ] as const;
 
 export type ComputeAdminErrorCode = (typeof COMPUTE_ADMIN_ERROR_CODES)[number];
@@ -120,6 +135,14 @@ export const COMPUTE_ADMIN_ERROR_STATUS = {
   record_missing: 404,
   compute_disabled: 503,
   audit_failed: 500,
+  job_reserved: 409,
+  no_unreserved_charge: 409,
+  already_moved: 409,
+  target_not_in_good_standing: 409,
+  target_has_no_pool: 409,
+  owner_not_proven: 409,
+  partner_reservations_open: 409,
+  stamp_not_found: 404,
 } as const satisfies Record<ComputeAdminErrorCode, number>;
 
 // --- Requests (plain types: the Worker validates them, the CLI builds them) -------------------
@@ -128,6 +151,8 @@ export const COMPUTE_ADMIN_ERROR_STATUS = {
 export interface ComputePolicyPutRequest {
   policy: unknown;
   note?: string;
+  /** Write a policy that turns the partner contract off although partner reservations are open (they are frozen). */
+  force_partner_off?: boolean;
 }
 
 /** `POST /admin/compute/pools/.../grant`: SU into one pool. The reason is a fixed word. */
@@ -326,9 +351,38 @@ export const ComputeStatusResponseSchema = z
      * like every response here) does not break a released CLI, which prints only the positive counts.
      * Today: `access_reports_failed` (ACCESS reports that ended failed), `cancel_pending_failed` (a
      * recorded cancel still not carried out an hour after it was asked for) and `copy_abandoned` (a
-     * terminal job whose launcher files were never copied and no longer will be).
+     * terminal job whose launcher files were never copied and no longer will be),
+     * `partner_capped_no_final` (a partner job capped at its hold whose final settlement has not come for a
+     * week, so its excess is billed to no one), `tenant_over_ceiling` (slots occupied above the tenant
+     * ceiling: a job NEMAR did not admit, or a ceiling lowered below what is already live) and
+     * `policy_unreadable` (1 when the stored owner policy cannot be read, which fails every hold, run and
+     * limit closed; then `tenant` is absent).
      */
     attention: z.record(z.unknown()).optional(),
+    /**
+     * NEMAR's tenant-wide ceiling on live jobs (issue #2121, phase P2): the owner's `ceiling`, the slots
+     * `occupied` by NEMAR's own count (live jobs and the orphans not yet canceled), the count `by_class`
+     * and the floors `reserved` per class. Optional so a CLI that reads an older Worker still parses its
+     * answer, and open like every response here. Absent when the policy cannot be read just now.
+     */
+    tenant: z
+      .object({
+        ceiling: z.number(),
+        occupied: z.number(),
+        by_class: z
+          .object({
+            people: z.number(),
+            pipelines: z.number(),
+            partner: z.number(),
+            other: z.number(),
+          })
+          .passthrough(),
+        reserved: z
+          .object({ people: z.number(), pipelines: z.number(), partner: z.number() })
+          .passthrough(),
+      })
+      .passthrough()
+      .optional(),
   })
   .passthrough();
 
@@ -371,6 +425,37 @@ export const ComputeJobViewSchema = z
     results_verified: z.boolean(),
     results_bytes: z.number().int().nullable(),
     records_copied: z.boolean(),
+    /**
+     * A partner's reservation (phase D4, #2025): `pending` (a Tapis job is bound and not verified yet),
+     * `verified` or `mismatch` (refused); null for a reservation nothing was reported under and for a job
+     * that is not a partner's. Optional: an older Worker does not send it.
+     */
+    partner_state: nullableString.optional(),
+    /**
+     * The fixed word an administrator is shown for a partner's job: `owner_mismatch`, `app_mismatch`,
+     * `resources_mismatch`, `hold_ended` (why a report was refused), `ambiguous_tag`, `tapis_unreachable`
+     * or `tapis_job_in_use`.
+     */
+    partner_flag: nullableString.optional(),
+    /**
+     * Portable compute (ADR 0121): who runs the job and how it is accounted, and, for a runner job, the
+     * runner's claim and the usage it measured (a runner's own figures, never SU). Optional so a CLI that
+     * reads an older Worker still parses its answer; a Tapis job shows `tapis` and `su` and nulls.
+     */
+    executor: z.string().optional(),
+    accounting: z.string().optional(),
+    runner_backend: nullableString.optional(),
+    runner_id: nullableString.optional(),
+    runner_claimed_at: nullableString.optional(),
+    runner_wall_seconds: z.number().int().nullable().optional(),
+    runner_cpu_seconds: z.number().int().nullable().optional(),
+    runner_max_rss_mb: z.number().int().nullable().optional(),
+    /**
+     * Whether the runner marked its usage partial (Docker or Podman cannot always measure all of it): true
+     * or false once it reported, null for a Tapis job or a runner job that has not completed. Carried by
+     * the report views (`jobs list`, `jobs record`); absent from an older Worker.
+     */
+    runner_usage_partial: z.boolean().nullable().optional(),
   })
   .passthrough();
 
@@ -389,6 +474,23 @@ export const ComputeJobAdminResponseSchema = z
 export type ComputeJobAdminResponse = z.infer<typeof ComputeJobAdminResponseSchema>;
 
 // --- NEMAR's own pipelines (epic #2005 phase A6, #2011) ---------------------------------------------------
+
+/**
+ * The attention words of the runner queue (portable compute, ADR 0121), counted in `GET /admin/compute/status`'s
+ * `attention` block and printed by `nemar admin compute status` as `Attention: <word> <n>` when positive:
+ * `runner_cancel_pending_failed` (a live runner job whose recorded cancel is more than 60 minutes old: its
+ * runner never took it) and `runner_copy_abandoned` (a terminal runner job whose records copy never happened
+ * and no longer will) and `runner_records_unwritten` (a waiting runner job whose records never landed and were
+ * neither replayed nor given up on well past the window: the lease sweep is not running or is starved) and
+ * `runner_waiting_stale` (a runner job that has waited unclaimed for more than a day: no runner of its pool
+ * is polling, or none fits it).
+ */
+export const COMPUTE_RUNNER_ATTENTION_WORDS = [
+  "runner_cancel_pending_failed",
+  "runner_copy_abandoned",
+  "runner_records_unwritten",
+  "runner_waiting_stale",
+] as const;
 
 /**
  * The most datasets one `--eligible` request may ASK for. It is not what a run dispatches: a run is also
@@ -412,14 +514,17 @@ export const COMPUTE_PIPELINE_RUN_PER_INVOCATION = 10;
 
 /**
  * What bounded a run over the eligible datasets, the smallest of: the number asked for (`limit`), the
- * per-invocation bound, what is left of the daily cap (`daily_cap`) and what is left of the live cap of
- * the recipe's pool (`live_cap`). On a tie the first of these in this order is named.
+ * per-invocation bound, what is left of the daily cap (`daily_cap`), what is left of the live cap of
+ * the recipe's pool (`live_cap`) and what is left of NEMAR's tenant ceiling for the pipelines' class
+ * (`tenant`, issue #2121). On a tie the first of these in this order is named, so a run that ends at exactly
+ * the number it was asked for was not "limited", and the tenant is named only when it alone is the smallest.
  */
 export const COMPUTE_PIPELINE_LIMITED_BY = [
   "limit",
   "per_invocation",
   "daily_cap",
   "live_cap",
+  "tenant",
 ] as const;
 
 export type ComputePipelineLimitedBy = (typeof COMPUTE_PIPELINE_LIMITED_BY)[number];
@@ -441,31 +546,87 @@ export const COMPUTE_PIPELINE_STATUS_PAGE_MAX = 200;
  */
 export interface ComputePipelineRunRequest {
   recipe: string;
+  /**
+   * Who runs the job: `tapis` (the default) or `runner` (ADR 0121). A recipe lists the executors it may
+   * be dispatched to, and a runner run names one dataset, not the queue.
+   */
+  executor?: ComputeExecutor;
+  /**
+   * What the run reads (plan D12): `bids` (the dataset's files, on Tapis) or `zarr` (its Zarr serving copy, on a
+   * runner). The executor's own when absent: `bids` for `tapis`, `zarr` for `runner`. An input the recipe does
+   * not list, or one the executor does not run, is refused `invalid_spec` naming `input`, before anything is
+   * written.
+   */
+  input?: RecipeInput;
   dataset?: string;
   version?: string;
   eligible?: boolean;
   limit?: number;
   dry_run?: boolean;
+  /**
+   * An administrator's rerun of ONE named dataset (ADR 0118, amendment of 2026-11-30), never with `eligible` or
+   * `dry_run`: the run may claim a tuple whose last run finished (`succeeded` or `failed`), and is still refused
+   * `live_attempt_exists` while a run of the tuple is in flight. The daily dispatcher never sets it.
+   */
+  rerun?: boolean;
 }
 
 /**
  * The refusal words only a pipeline run has. Their statuses are declared here; every other word a run
  * is refused with is one of the ledger's (`COMPUTE_REFUSAL_CODES`) and keeps the status
  * `COMPUTE_REFUSAL_STATUS` gives it, so no status is declared twice.
+ *  - `runners_disabled`: a runner run while the runners switch is off (503, the runner protocol's status).
  *  - `create_failed`: the job could not be written (502); `run_failed`: the run stopped on an
  *    unexpected error (500), a platform fault and not a refusal of the request.
  *  - `daily_cap_reached`: NEMAR's pipelines have made as many jobs today as the owner allows (409). It
  *    stops a run over the eligible datasets; a single named dataset is counted and never refused by it.
  *    No path answers it as an HTTP status today: it appears only as `stopped_by` of a 200 or 201 run, and
  *    the status is declared because every word a run can stop with has one.
+ *
+ * `tapis_unconfigured` (503) is not in this list: it is a ledger word, shared with a person's job and a
+ * partner's new reservation, and a Tapis-executor run while the Worker has no usable Tapis configuration is
+ * refused with it before any stamp, hold, ledger entry, job, record or audit row is written; it is the same
+ * for every dataset, recipe and pool, so it stops a run over the queue and ends the daily one.
  */
 export const COMPUTE_PIPELINE_ONLY_REFUSAL_STATUS = {
   recipe_not_automatic: 422,
   recipe_placeholder: 422,
   registry_drift: 409,
-  version_not_found: 404,
-  version_untagged: 422,
-  too_many_files: 422,
+  /** A Zarr recipe over a version older than the newest, whose copy the row does not describe (DM-06). */
+  zarr_version_not_newest: 422,
+  /** A Zarr recipe over a dataset whose copy is not `ready` with a store. */
+  zarr_copy_not_ready: 409,
+  /**
+   * A Zarr recipe over a dataset whose serving copy could not be shown to be the version's data (DM-06b): not the
+   * tag's commit and not a metadata-only step after it, or a check out of its limits; the `reason` says which.
+   */
+  zarr_source_mismatch: 409,
+  /**
+   * The serving copy's commit or the tag's commit could not be read (a timeout, a refusal, no index, no
+   * credentials in production): nothing is known, so nothing is dispatched, and the same dispatch may succeed
+   * later (DM-06b).
+   */
+  zarr_source_unverifiable: 503,
+  /**
+   * A run of the archive whose serving index could not be staged for a temporary fault (GitHub or the index
+   * could not be read, or the copy could not be kept; ADR 0141): nothing is dispatched, a `refused` stamp
+   * records the deferral, and a later pass tries again; 24 hours after the run's first deferral it goes ahead
+   * without the index (`runs_without_index_after` says when).
+   */
+  serving_index_deferred: 503,
+  /**
+   * A run of the archive whose version's tag commit GitHub could not give (a fault, or no credentials; ADR 0143):
+   * nothing is dispatched, a `refused` stamp records the deferral, and a later pass tries again. A run of the
+   * archive is never dispatched without its commit, so the deferral has no end but the fault's.
+   */
+  source_commit_deferred: 503,
+  /**
+   * A run of the archive whose version has no tag in the dataset's repository (ADR 0143): refused with nothing
+   * written, because a run without its commit could never be keyed; an administrator restores the tag.
+   */
+  version_tag_absent: 409,
+  /** The runners switch is off (portable compute): the status is the runner protocol's, declared once. */
+  runners_disabled: RUNNER_REFUSAL_STATUS.runners_disabled,
   daily_cap_reached: 409,
   create_failed: 502,
   run_failed: 500,
@@ -495,9 +656,20 @@ export const ComputePipelineResultSchema = z
     job_id: z.string().optional(),
     stamp_id: z.number().int().optional(),
     attempt: z.number().int().optional(),
+    /** A rerun only: the id of the succeeded stamp it follows. */
+    rerun_of: z.number().int().optional(),
     submit: z.string().optional(),
+    /** A runner job only: false when its records did not land (`submit` is then `records_not_written`). */
+    records_written: z.boolean().optional(),
     code: z.string().optional(),
     blocked_by: z.array(z.string()).optional(),
+    /**
+     * A Zarr source refusal's reason (`zarr_source_mismatch`, `zarr_source_unverifiable`), or the fault of a
+     * `serving_index_deferred` or a `source_commit_deferred`: a fixed word.
+     */
+    reason: z.string().optional(),
+    /** `serving_index_deferred` only: when the run goes ahead without the index, 24 hours after its first deferral. */
+    runs_without_index_after: z.string().optional(),
   })
   .passthrough();
 
@@ -507,16 +679,29 @@ export type ComputePipelineResult = z.infer<typeof ComputePipelineResultSchema>;
  * The room a run over the eligible datasets had: what is left of the daily cap, what is left of the live
  * cap of the recipe's pool, both read before the run, and what bounded the run (see
  * {@link COMPUTE_PIPELINE_LIMITED_BY}). A dry run reports the same, so its preview matches a live run.
+ * `tenant_left` is the slots the pipelines' class could take under the tenant ceiling (optional, so a CLI
+ * that reads an older Worker still parses its answer).
  */
 export const ComputePipelineRoomSchema = z
   .object({
     daily_left: z.number().int(),
     live_left: z.number().int(),
+    tenant_left: z.number().int().optional(),
     limited_by: z.string(),
   })
   .passthrough();
 
 export type ComputePipelineRoom = z.infer<typeof ComputePipelineRoomSchema>;
+
+/**
+ * What a runner run has room for: the live `accounting = 'none'` runner jobs of the recipe's pool against the
+ * owner's `runners.maxLiveJobs` for it. Neither the daily cap nor the tenant ceiling applies to a runner job.
+ */
+const ComputePipelineRunnerRoomSchema = z
+  .object({ live_left: z.number().int(), live_cap: z.number().int() })
+  .passthrough();
+
+export type ComputePipelineRunnerRoom = z.infer<typeof ComputePipelineRunnerRoomSchema>;
 
 /**
  * The answer of a pipeline run, live or dry. A live run has `results`, `dispatched` and `stopped_by`;
@@ -533,6 +718,12 @@ export const ComputePipelineRunResponseSchema = z
     stopped_by: z.string().nullable().optional(),
     /** For a run over the eligible datasets, live or dry: the room it had and what bounded it. */
     room: ComputePipelineRoomSchema.optional(),
+    /** Who the run was for (`tapis` or `runner`); absent from an older Worker, which has only Tapis. */
+    executor: z.string().optional(),
+    /** What the run read (`bids` or `zarr`); absent from a Worker from before inputs, whose runs all read `bids`. */
+    input: z.string().optional(),
+    /** For a runner run, live or dry: the room under the runners' live cap (there is no `room`). */
+    runner_room: ComputePipelineRunnerRoomSchema.optional(),
     /** True when the run was made and the Worker could not write its audit row: nothing is lost but the row. */
     audit_pending: z.boolean().optional(),
     estimate_milli_per_job: milli.optional(),
@@ -542,6 +733,10 @@ export const ComputePipelineRunResponseSchema = z
         compute_enabled: z.boolean(),
         runtime_image: z.boolean(),
         pipelines_account: z.boolean(),
+        /** Portable compute: `computeRunnersEnabled`; optional for an older Worker. */
+        runners_enabled: z.boolean().optional(),
+        /** Whether a Tapis job could be submitted; only in the dry run of a Tapis run, optional for an older Worker. */
+        tapis_configured: z.boolean().optional(),
       })
       .passthrough()
       .optional(),
@@ -549,7 +744,12 @@ export const ComputePipelineRunResponseSchema = z
       .array(z.object({ dataset_id: z.string(), version: z.string() }).passthrough())
       .optional(),
     blocked: z
-      .object({ code: z.string(), blocked_by: z.array(z.string()), version: z.string().optional() })
+      .object({
+        code: z.string(),
+        blocked_by: z.array(z.string()),
+        version: z.string().optional(),
+        reason: z.string().optional(),
+      })
       .passthrough()
       .optional(),
     blocked_by_term: z.record(z.unknown()).optional(),
@@ -567,10 +767,23 @@ export const ComputePipelineStampViewSchema = z
     recipe: z.string(),
     recipe_version: z.string(),
     engine: z.string(),
+    /**
+     * What the run reads, the fifth word of the tuple (`bids` or `zarr`). Optional so a CLI that reads a
+     * Worker from before inputs still parses its answer; every stamp that Worker made read `bids`.
+     */
+    input: z.string().optional(),
     attempt: z.number().int(),
     state: z.string(),
     job_id: nullableString,
     refusal_code: nullableString,
+    /** A succeeded Zarr stamp: the reader that decoded the stores (`eegprep-lean@<version>+<commit>`). */
+    reader: nullableString.optional(),
+    /** A succeeded Zarr stamp: the Zarr engine version of the serving index the run read. */
+    input_engine: nullableString.optional(),
+    /** A succeeded stamp: `sha256:` and what a Zarr run read, or `git:` and the commit a BIDS run read. */
+    input_digest: nullableString.optional(),
+    /** An administrator's rerun: the id of the succeeded stamp it follows; null for an ordinary run. */
+    rerun_of: z.number().int().nullable().optional(),
     created_at: z.string(),
     /** While `dispatched`: when the Worker last examined the stamp. Once ended: when it ended. */
     updated_at: z.string(),
@@ -588,6 +801,367 @@ export const ComputePipelineStatusResponseSchema = z
   .passthrough();
 
 export type ComputePipelineStatusResponse = z.infer<typeof ComputePipelineStatusResponseSchema>;
+
+// --- The pipeline grid (ADR 0134 decision 5, epic #2324 phase 4a) ---------------------------------------------
+//
+// Every list and bound below is a literal, so the website's drift tests read them from this file's text
+// (`test/compute-admin-contract.unit.test.ts` ties each to its source of truth). The schemas are open and
+// every word is a string: a word the Worker grows never breaks a released CLI.
+
+/** What a dataset's row shows: `not_started` (no run), or its run's status (`pipelineRunStatus`). */
+export const COMPUTE_PIPELINE_GRID_STATUSES = [
+  "not_started",
+  "waiting",
+  "running",
+  "stalled",
+  "finished",
+  "failed",
+] as const;
+
+/** The mark of a cell (`pipelineCellMark` in shared/compute-checkpoints.ts). */
+export const COMPUTE_PIPELINE_CELL_MARKS = [
+  "not_started",
+  "waiting",
+  "running",
+  "stalled",
+  "pending",
+  "no_counts",
+  "passed",
+  "failed",
+  "skipped",
+] as const;
+
+/** What reconciliation decided for a run that ended (migration 0156's words). */
+export const COMPUTE_PIPELINE_RUN_OUTCOMES = [
+  "reconciled",
+  "table_missing",
+  "table_unreadable",
+  "no_checkpoint_map",
+  "recipe_unknown",
+] as const;
+
+/** Rows of the grid per page, by default and at most. */
+export const COMPUTE_PIPELINE_GRID_PAGE_DEFAULT = 100;
+export const COMPUTE_PIPELINE_GRID_PAGE_MAX = 500;
+
+/** Days of the coverage card's failure trend, by default and at most. */
+export const COMPUTE_PIPELINE_TREND_DAYS_DEFAULT = 30;
+export const COMPUTE_PIPELINE_TREND_DAYS_MAX = 90;
+
+/** A pipeline stamp id: declared in the import-free leaf `compute-stamp.ts`, re-exported here. */
+export { COMPUTE_PIPELINE_STAMP_ID_RE } from "./compute-stamp.js";
+
+/** A recipe version, as the stamps and the registry write it. */
+export const COMPUTE_PIPELINE_RECIPE_VERSION_RE = /^[0-9A-Za-z._+-]{1,64}$/;
+
+/** A cell's counts. */
+export const ComputePipelineCountsSchema = z
+  .object({
+    passed: z.number().int(),
+    failed: z.number().int(),
+    skipped: z.number().int(),
+    total: z.number().int(),
+  })
+  .passthrough();
+
+/**
+ * The run a row shows: its stamp (the newest of the recipe for the dataset), its job and its run row. Times
+ * are D1's own (`YYYY-MM-DD HH:MM:SS`, UTC). No identity: a runner is named by its id and its fixed name.
+ */
+export const ComputePipelineRunViewSchema = z
+  .object({
+    stamp_id: z.number().int(),
+    dataset_id: z.string(),
+    recipe: z.string(),
+    version: z.string(),
+    /** The stamp is at the dataset's newest version. */
+    current_version: z.boolean(),
+    recipe_version: z.string(),
+    engine: z.string(),
+    input: z.string(),
+    attempt: z.number().int(),
+    stamp_state: z.string(),
+    /** The stamp's refusal or failure word, or null. */
+    code: nullableString,
+    job_id: nullableString,
+    job_state: nullableString,
+    executor: nullableString,
+    runner_id: nullableString,
+    runner_name: nullableString,
+    /** The checkpoint of the last report, or null. */
+    checkpoint: nullableString,
+    reported_at: nullableString,
+    reports: z.number().int(),
+    /** The run has an outcome (reconciliation reached it). */
+    reconciled: z.boolean(),
+    /** Reconciliation's word, or null while it has none. */
+    outcome: nullableString,
+    disagreement: z.boolean(),
+    created_at: z.string(),
+    updated_at: z.string(),
+  })
+  .passthrough();
+
+export type ComputePipelineRunView = z.infer<typeof ComputePipelineRunViewSchema>;
+
+/** One cell: its mark, its counts (null when the run has none there yet) and how many failures it lists. */
+export const ComputePipelineCellSchema = z
+  .object({
+    mark: z.string(),
+    counts: ComputePipelineCountsSchema.nullable(),
+    reconciled: z.boolean(),
+    disagreement: z.boolean(),
+    /** Failures the cell lists (at most ten), out of its failed and skipped recordings. */
+    listed: z.number().int(),
+  })
+  .passthrough();
+
+export type ComputePipelineCell = z.infer<typeof ComputePipelineCellSchema>;
+
+/** One dataset: its newest version, what its run shows and one cell per column. */
+export const ComputePipelineGridRowSchema = z
+  .object({
+    dataset_id: z.string(),
+    newest_version: nullableString,
+    status: z.string(),
+    run: ComputePipelineRunViewSchema.nullable(),
+    /**
+     * One cell per column, keyed by checkpoint; parse each with {@link ComputePipelineCellSchema}. Open
+     * here so a key a newer Worker adds at this level never breaks the page.
+     */
+    cells: z.record(z.object({}).passthrough()),
+  })
+  .passthrough();
+
+export type ComputePipelineGridRow = z.infer<typeof ComputePipelineGridRowSchema>;
+
+/** Counts by grid status, every status present (zero when none); a number per word. */
+const byStatus = z.record(z.unknown());
+
+/**
+ * A recipe's coverage over the eligible datasets: `covered` is a succeeded run at the dataset's newest
+ * version with the registry's current recipe version (any engine, any input); `complete` is covered with
+ * every recording passed at the last declared checkpoint and, once the derivative store has decided the run,
+ * every recording stored (a derivative it skipped for good or lost is not complete); `covered_any_version` is
+ * covered at any recipe version.
+ */
+export const ComputePipelineRecipeSummarySchema = z
+  .object({
+    recipe: z.string(),
+    recipe_version: z.string(),
+    placeholder: z.boolean(),
+    auto_dispatch: z.boolean(),
+    columns: z.array(z.string()),
+    eligible: z.number().int(),
+    covered: z.number().int(),
+    complete: z.number().int(),
+    covered_any_version: z.number().int(),
+    by_status: byStatus,
+  })
+  .passthrough();
+
+export type ComputePipelineRecipeSummary = z.infer<typeof ComputePipelineRecipeSummarySchema>;
+
+/** `GET /admin/compute/pipeline/grid`: a page of datasets by id; `next_after` continues it. */
+export const ComputePipelineGridResponseSchema = z
+  .object({
+    as_of: z.string(),
+    stalled_after_seconds: z.number().int(),
+    recipe: z.string(),
+    columns: z.array(z.string()),
+    summary: ComputePipelineRecipeSummarySchema,
+    /** Over the whole filtered set, not only this page. */
+    matched: z.object({ total: z.number().int(), by_status: byStatus }).passthrough(),
+    facets: z
+      .object({
+        recipe_versions: z.array(z.string()),
+        runners: z.array(z.object({ id: z.string(), name: z.string() }).passthrough()),
+      })
+      .passthrough(),
+    rows: z.array(ComputePipelineGridRowSchema),
+    next_after: nullableString,
+  })
+  .passthrough();
+
+export type ComputePipelineGridResponse = z.infer<typeof ComputePipelineGridResponseSchema>;
+
+/** One day of the failure trend (UTC): failed runs that ended that day, out of all runs that ended. */
+export const ComputePipelineTrendPointSchema = z
+  .object({ at: z.string(), value: z.number().int(), total: z.number().int() })
+  .passthrough();
+
+/** `GET /admin/compute/pipeline/coverage`: one card per recipe, each with its daily failure trend. */
+export const ComputePipelineCoverageResponseSchema = z
+  .object({
+    as_of: z.string(),
+    days: z.number().int(),
+    recipes: z.array(
+      ComputePipelineRecipeSummarySchema.extend({
+        trend: z.array(ComputePipelineTrendPointSchema),
+      }).passthrough(),
+    ),
+  })
+  .passthrough();
+
+export type ComputePipelineCoverageResponse = z.infer<typeof ComputePipelineCoverageResponseSchema>;
+
+/** `GET /admin/compute/pipeline/runs/:stamp`: a run's checkpoints and the failures each lists. */
+export const ComputePipelineRunDetailResponseSchema = z
+  .object({
+    status: z.string(),
+    newest_version: nullableString,
+    run: ComputePipelineRunViewSchema,
+    checkpoints: z.array(
+      z
+        .object({
+          checkpoint: z.string(),
+          mark: z.string(),
+          counts: ComputePipelineCountsSchema.nullable(),
+          /** The last live report's counts, kept after reconciliation; null when it never reported. */
+          live: ComputePipelineCountsSchema.nullable(),
+          reconciled: z.boolean(),
+          disagreement: z.boolean(),
+          reported_at: nullableString,
+          failures: z.array(
+            z.object({ path: z.string(), code: z.string(), step: nullableString }).passthrough(),
+          ),
+          listed: z.number().int(),
+          /**
+           * Recordings that first stopped at this checkpoint (failed or skipped here, not at an earlier one)
+           * and that the list leaves out; a recording stopped earlier is another checkpoint's to list.
+           */
+          unlisted: z.number().int(),
+          failures_unreadable: z.boolean(),
+        })
+        .passthrough(),
+    ),
+    listed_codes: z.array(
+      z.object({ checkpoint: z.string(), code: z.string(), count: z.number().int() }).passthrough(),
+    ),
+  })
+  .passthrough();
+
+export type ComputePipelineRunDetailResponse = z.infer<
+  typeof ComputePipelineRunDetailResponseSchema
+>;
+
+// --- A run's quality (ADR 0137 decision 7, epic #2324 phase B3) -----------------------------------------------
+//
+// `GET /admin/compute/pipeline/runs/:stamp/quality`: where the run's derivative stands, in one word, and a
+// page of the recordings that succeeded, from the recordings table stored under the derivative's key. The
+// lists and the bound are literals for the website's drift tests, like the grid's.
+
+/**
+ * Where a run's derivative stands, one word, decided in this order:
+ *  - `run_in_progress`: the stamp is `dispatched`: its job has not ended, so there is nothing to key yet;
+ *  - `run_not_succeeded`: the stamp failed or was refused, so no derivative is made of it;
+ *  - `not_keyed`: it succeeded and the derivative store decided to make none (`skip` names why;
+ *    `duplicate_key` means an earlier run with the same inputs holds the derivative under that key);
+ *  - `awaiting_derivative`: it succeeded and the store has not decided yet;
+ *  - `failed`: the copy could not be trusted (`derivative.failure` names why);
+ *  - `expired`: the row expired, or its date has passed (a canary 30 days after it was stored), so its
+ *    files are deleted or about to be;
+ *  - `copying`: its files are being copied;
+ *  - `canary`: stored, and seen by administrators only;
+ *  - `current`: stored, and the row public pages read while the dataset is public (`dataset_public`
+ *    says whether it is now);
+ *  - `superseded`: a stored `catalog` row a later one replaced;
+ *  - `not_current`: stored and of a public class, but another such row of its dataset and recipe is newer,
+ *    so it is not the row public pages read while the dataset is public.
+ */
+export const COMPUTE_RUN_QUALITY_STATES = [
+  "run_in_progress",
+  "run_not_succeeded",
+  "not_keyed",
+  "awaiting_derivative",
+  "failed",
+  "expired",
+  "copying",
+  "canary",
+  "current",
+  "superseded",
+  "not_current",
+] as const;
+
+export type ComputeRunQualityState = (typeof COMPUTE_RUN_QUALITY_STATES)[number];
+
+/**
+ * What the recordings list holds, one word:
+ *  - `listed`: the succeeded recordings, a page at a time;
+ *  - `not_stored`: the derivative's files do not stand whole (no derivative, copying, failed or expired);
+ *  - `store_unavailable`: the derivatives store is not bound, or could not be reached (logged);
+ *  - `table_missing`: the stored derivative has no recordings table;
+ *  - `table_too_large`: the table is over the read bound and was not read;
+ *  - `table_unreadable`: the table does not parse as a recordings table (logged).
+ */
+export const COMPUTE_RUN_QUALITY_RECORDINGS_STATES = [
+  "listed",
+  "not_stored",
+  "store_unavailable",
+  "table_missing",
+  "table_too_large",
+  "table_unreadable",
+] as const;
+
+export type ComputeRunQualityRecordingsState =
+  (typeof COMPUTE_RUN_QUALITY_RECORDINGS_STATES)[number];
+
+/** Succeeded recordings per page. */
+export const COMPUTE_RUN_QUALITY_PAGE_SIZE = 100;
+
+/** `GET /admin/compute/pipeline/runs/:stamp/quality`: the run's derivative and a page of its recordings. */
+export const ComputeRunQualityResponseSchema = z
+  .object({
+    stamp_id: z.number().int(),
+    dataset_id: z.string(),
+    version: z.string(),
+    recipe: z.string(),
+    recipe_version: z.string(),
+    input: z.string(),
+    stamp_state: z.string(),
+    /**
+     * Whether the dataset passes the quality route's gate now (active, public, not concealed, first
+     * published, not withdrawn, not tombstoned): a `current` row is what its public page shows only then.
+     */
+    dataset_public: z.boolean(),
+    /** One of {@link COMPUTE_RUN_QUALITY_STATES}; a string so a word the Worker grows never breaks a CLI. */
+    quality: z.string(),
+    /** The skip log's word when the store decided to make no derivative, or null. */
+    skip: nullableString,
+    derivative: z
+      .object({
+        key: z.string(),
+        state: z.string(),
+        retention: z.string(),
+        failure: nullableString,
+        created_at: z.string(),
+        stored_at: nullableString,
+        expires_at: nullableString,
+        superseded_at: nullableString,
+        serving_index: nullableString,
+      })
+      .passthrough()
+      .nullable(),
+    recordings: z
+      .object({
+        /** One of {@link COMPUTE_RUN_QUALITY_RECORDINGS_STATES}. */
+        state: z.string(),
+        /** Succeeded recordings the table lists, or null when it was not read. */
+        succeeded: z.number().int().nullable(),
+        /**
+         * Succeeded rows left out: a path that is not a recording path the quality route takes. A table that
+         * lists one path twice is refused whole (`table_unreadable`).
+         */
+        unlisted: z.number().int(),
+        items: z.array(z.object({ path: z.string() }).passthrough()),
+        /** The last path of this page when there are more; pass it as `after`. */
+        next_after: nullableString,
+      })
+      .passthrough(),
+  })
+  .passthrough();
+
+export type ComputeRunQualityResponse = z.infer<typeof ComputeRunQualityResponseSchema>;
 
 // --- Reporting, holds, the observer and ACCESS reports (epic #2005 phase A7, #2012) ---------------------------
 
@@ -695,12 +1269,116 @@ export const ComputeAccountReportResponseSchema = z
       .passthrough(),
     // Each value is an open object (`jobs`, `charged_milli`, `unsettled`, `open_hold_milli`): a word the Worker adds is kept.
     by_pool: z.record(z.object({}).passthrough()),
+    /**
+     * Runner jobs, kept APART from the service-unit totals above (ADR 0121: a runner-reported core-hour is
+     * never added to an SU total): `totals` and `by_pool` count `accounting = 'su'` jobs only. `core_hours`
+     * is the runners' own CPU seconds over 3600, rounded down to three decimals, and `partial_jobs` counts
+     * the jobs whose usage the runner marked partial (a lower bound). Optional so a CLI that reads an
+     * older Worker still parses its answer.
+     */
+    runner_totals: z
+      .object({
+        jobs: z.number().int(),
+        wall_seconds: z.number().int(),
+        cpu_seconds: z.number().int(),
+        core_hours: z.number(),
+        partial_jobs: z.number().int(),
+        // How many of `jobs` have reported usage (below `jobs`, a zero sum is not zero usage) and how many of
+        // those reported with no partial mark (completed before it was stored). Optional: an older Worker.
+        reported_jobs: z.number().int().optional(),
+        unmarked_jobs: z.number().int().optional(),
+      })
+      .passthrough()
+      .optional(),
     jobs: z.array(z.object({}).passthrough()),
     truncated: z.boolean(),
   })
   .passthrough();
 
 export type ComputeAccountReportResponse = z.infer<typeof ComputeAccountReportResponseSchema>;
+
+/** The longest range, in days (both ends counted), `GET /admin/compute/reports/runners` answers for. */
+export const COMPUTE_RUNNER_REPORT_DAYS_MAX = 366;
+
+/**
+ * What a human view appends to every runner figure the runner marked PARTIAL: under Docker or Podman it
+ * cannot always measure all of a job's usage, so the figure is a lower bound (risk K14).
+ */
+export const COMPUTE_PARTIAL_USAGE_NOTE = " (partial: Docker or Podman)";
+
+/**
+ * What a human view appends to a runner figure that has usage but no mark: the job completed before the
+ * mark was stored, so whether the figure is whole is UNKNOWN. Never shown as complete.
+ */
+export const COMPUTE_UNKNOWN_PARTIAL_NOTE = " (partial: unknown)";
+
+/**
+ * The clauses a runner total ends with, so a sum is never read as whole when it may not be: the jobs whose
+ * usage the runner marked partial (a lower bound) and those that reported with no mark (unknown). Empty when
+ * both counts are zero or absent.
+ */
+export function runnerMarkNotes(t: { partial_jobs: number; unmarked_jobs?: number }): string {
+  const lower =
+    t.partial_jobs > 0
+      ? `; usage of ${t.partial_jobs} job(s) is a lower bound${COMPUTE_PARTIAL_USAGE_NOTE}`
+      : "";
+  const unknown =
+    (t.unmarked_jobs ?? 0) > 0
+      ? `; usage of ${t.unmarked_jobs} job(s) has no partial mark${COMPUTE_UNKNOWN_PARTIAL_NOTE}`
+      : "";
+  return lower + unknown;
+}
+
+/** The last line of the runners' usage report: whose figures these are, and that they are not service units. */
+export const COMPUTE_RUNNER_USAGE_FOOTER = "Runner-reported usage; never service units.";
+
+/**
+ * `GET /admin/compute/reports/runners?from=&to=` (administrator): every runner registration's usage over a
+ * date range, in the RUNNER'S OWN FIGURES (wall and CPU seconds, the largest resident memory) and never in
+ * service units. A registration is named by its id and its fixed words; no identity is carried. OPEN, so a
+ * field the Worker adds is kept.
+ */
+export const ComputeRunnersUsageResponseSchema = z
+  .object({
+    from: z.string(),
+    to: z.string(),
+    runners: z.array(
+      z
+        .object({
+          id: z.string(),
+          name: z.string(),
+          site: z.string(),
+          trust: z.string(),
+          revoked: z.boolean(),
+          jobs: z.number().int(),
+          // Fixed state word to count; open, so a state the Worker adds is kept as it came.
+          by_state: z.record(z.unknown()),
+          wall_seconds: z.number().int(),
+          cpu_seconds: z.number().int(),
+          core_hours: z.number(),
+          max_rss_mb: z.number().int().nullable(),
+          partial_jobs: z.number().int(),
+          // As in `runner_totals` of the account report: optional for an older Worker.
+          reported_jobs: z.number().int().optional(),
+          unmarked_jobs: z.number().int().optional(),
+        })
+        .passthrough(),
+    ),
+    totals: z
+      .object({
+        jobs: z.number().int(),
+        wall_seconds: z.number().int(),
+        cpu_seconds: z.number().int(),
+        core_hours: z.number(),
+        partial_jobs: z.number().int(),
+        reported_jobs: z.number().int().optional(),
+        unmarked_jobs: z.number().int().optional(),
+      })
+      .passthrough(),
+  })
+  .passthrough();
+
+export type ComputeRunnersUsageResponse = z.infer<typeof ComputeRunnersUsageResponseSchema>;
 
 /** `GET /admin/compute/access-report`: for ACCESS, distinct gateway users and jobs by partition and source. */
 export const ComputeAccessReportResponseSchema = z
@@ -791,3 +1469,26 @@ export const ComputeObserverRunResponseSchema = z
   .passthrough();
 
 export type ComputeObserverRunResponse = z.infer<typeof ComputeObserverRunResponseSchema>;
+
+/**
+ * `POST /admin/compute/jobs/:id/move-charge` (owner only, phase D4, #2025): the charge of a job that
+ * skipped the reservation, which the tenant sweep wrote to the partner's pool `tenant`, moved to a
+ * person's pool. `moved_milli` is the whole of that charge, in milli-SU; `pool` is the word of the two
+ * pools; `replayed` is true when the move had already been made to this account. The `people` budget is
+ * counted once: the unreserved entry counted the consumption, and the move does not count it again.
+ */
+export const ComputeMoveChargeResponseSchema = z
+  .object({
+    job_id: z.string(),
+    to_account_id: z.number().int(),
+    pool: z.string(),
+    moved_milli: z.number().int(),
+    replayed: z.boolean(),
+    /** The account the job's Tapis owner mapped to, or null; the move names another only on the owner's word. */
+    attributed_account_id: z.number().int().nullable().optional(),
+    /** Whether the target is the account the job was attributed to. */
+    owner_proven: z.boolean().optional(),
+  })
+  .passthrough();
+
+export type ComputeMoveChargeResponse = z.infer<typeof ComputeMoveChargeResponseSchema>;

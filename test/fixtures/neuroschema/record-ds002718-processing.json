@@ -1,0 +1,185 @@
+{
+  "schema_version": "0.6.2",
+  "doc_type": "record",
+  "dataset": "ds002718",
+  "bids_relpath": "sub-013/eeg/sub-013_task-FaceRecognition_eeg.set",
+  "modality": "EEG",
+  "extensions": {
+    "processing": {
+      "level": "record",
+      "recipes": {
+        "nemar-floor": {
+          "recipe_version": "1.0.0-b1",
+          "checkpoints": {
+            "import": {
+              "status": "passed",
+              "code": null,
+              "step": null
+            },
+            "preprocess": {
+              "status": "passed",
+              "code": null,
+              "step": null
+            },
+            "quality": {
+              "status": "passed",
+              "code": null,
+              "step": null
+            },
+            "stored": {
+              "status": "passed",
+              "code": null,
+              "step": null
+            }
+          }
+        },
+        "nemar-ica": {
+          "recipe_version": "1.0.0-b1",
+          "checkpoints": {
+            "import": {
+              "status": "passed",
+              "code": null,
+              "step": null
+            },
+            "preprocess": {
+              "status": "passed",
+              "code": null,
+              "step": null
+            },
+            "ica": {
+              "status": "failed",
+              "code": "ica_degenerate",
+              "step": "ica"
+            },
+            "iclabel": {
+              "status": "skipped",
+              "code": "ica_degenerate",
+              "step": "ica"
+            },
+            "stored": {
+              "status": "skipped",
+              "code": "ica_degenerate",
+              "step": "ica"
+            }
+          }
+        }
+      }
+    },
+    "dataQuality": {
+      "level": "record",
+      "recipes": {
+        "nemar-floor": {
+          "recipe_version": "1.0.0-b1",
+          "input_kind": "zarr",
+          "profile": "serving",
+          "record_sha256": "2dcd32d355d847aa93dade05530634cb01eb0cd12a27d5c910456bf899da5efe",
+          "metrics": {
+            "percentGoodChannels": {
+              "value": 95.9,
+              "unit": "%",
+              "description": "Share of channels kept after bad-channel rejection.",
+              "bounds": {
+                "min": 0,
+                "max": 100
+              },
+              "recipe": {
+                "name": "nemar-floor",
+                "version": "1.0.0-b1"
+              }
+            },
+            "percentGoodSamples": {
+              "value": 93.6,
+              "unit": "%",
+              "description": "Share of samples kept after bad-window rejection.",
+              "bounds": {
+                "min": 0,
+                "max": 100
+              },
+              "recipe": {
+                "name": "nemar-floor",
+                "version": "1.0.0-b1"
+              }
+            },
+            "lineNoiseBeforeDb": {
+              "value": 14.2,
+              "unit": "dB",
+              "description": "Line-noise magnitude at the power-line frequency before line-noise removal.",
+              "recipe": {
+                "name": "nemar-floor",
+                "version": "1.0.0-b1"
+              }
+            },
+            "lineNoiseAfterDb": {
+              "value": 2.8,
+              "unit": "dB",
+              "description": "Line-noise magnitude at the power-line frequency after line-noise removal.",
+              "recipe": {
+                "name": "nemar-floor",
+                "version": "1.0.0-b1"
+              }
+            }
+          },
+          "views": [
+            {
+              "key": "channels",
+              "kind": "nemar.table",
+              "kind_version": 1,
+              "caption": "Channels of the recording and the floor's bad-channel decisions.",
+              "source": {
+                "recipe": {
+                  "name": "nemar-floor",
+                  "version": "1.0.0-b1"
+                }
+              },
+              "data": [
+                {
+                  "role": "table",
+                  "location": "sub-013/eeg/sub-013_task-FaceRecognition_desc-nemarfloor_channels.tsv",
+                  "format": "tsv",
+                  "size": 2214,
+                  "sha256": "bc9fc20021eb36877de1bc72931fe9b0684c1e386c11fa812c050637f08d3ac1",
+                  "columns": [
+                    {
+                      "name": "name",
+                      "type": "string"
+                    },
+                    {
+                      "name": "type",
+                      "type": "string"
+                    },
+                    {
+                      "name": "status",
+                      "type": "string"
+                    },
+                    {
+                      "name": "status_description",
+                      "type": "string"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "signalJourney": {
+      "recipes": {
+        "nemar-floor": {
+          "recipe_version": "1.0.0-b1",
+          "processing_status": "completed",
+          "location": "sub-013/eeg/sub-013_task-FaceRecognition_desc-nemarfloor_signalJourney.json",
+          "sha256": "2dcd32d355d847aa93dade05530634cb01eb0cd12a27d5c910456bf899da5efe",
+          "sj_version": "0.1.0"
+        },
+        "nemar-ica": {
+          "recipe_version": "1.0.0-b1",
+          "processing_status": "failed",
+          "location": null,
+          "sha256": null,
+          "sj_version": null
+        }
+      }
+    }
+  }
+}

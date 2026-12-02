@@ -40,7 +40,7 @@ import {
   setTapisTimes,
   startLifecycleFixture,
 } from "./helpers/compute-lifecycle-fixture";
-import { fundPlatform, seedUser } from "./helpers/compute-seed";
+import { fundPlatform, seedUser, setPolicy } from "./helpers/compute-seed";
 import { hookedDb } from "./helpers/db-hooks";
 import { logged } from "./helpers/logs";
 
@@ -630,6 +630,57 @@ describe("a job that NEMAR made", () => {
   });
 });
 
+describe("the tenant ceiling in the live pass (issue #2121, phase P2)", () => {
+  test("a live pass reports the live jobs of its listing and NEMAR's own count against the ceiling", async () => {
+    await foreign({ startedMsAgo: 30 * MINUTE });
+    const result = await sweepTenantJobs(env(), "live");
+    // One live job in the listing; the sweep indexed and canceled it, but both numbers are read BEFORE it did
+    // (`readTenantSlots` runs ahead of the loop), so `occupied` is what NEMAR held when the sweep looked.
+    expect(result).toMatchObject({ mode: "live", indexed: 1, tenantLive: 1, ceiling: 20 });
+    const log = result ? tenantLogLine(result) : null;
+    expect(log?.level).toBe("info");
+    expect(log?.line).toContain("tenant_live=1");
+    expect(log?.line).toContain(`occupied=${result?.occupied}/20`);
+    // The other counts and words are as they were.
+    expect(log?.line).toContain("indexed=1");
+    expect(log?.line).toContain("errors=none");
+  });
+
+  test("more live jobs in the tenant than the ceiling is a warning, even when the sweep did nothing else", async () => {
+    // Two live jobs made through `createJob`, then the owner lowers the ceiling to 1: the tenant holds more
+    // than the ceiling, and they are bound to rows, so the sweep leaves them alone.
+    const first = await makeJob(fx);
+    const second = await makeJob(fx, { env: first.env });
+    await submitComputeJob(first.env, first.job.id);
+    await submitComputeJob(second.env, second.job.id);
+    await setPolicy(env().DB, fx.ownerId, {
+      tenant: { maxLiveJobs: 1, reserved: { people: 0, pipelines: 0, partner: 0 } },
+    });
+    const result = await sweepTenantJobs(env(), "live");
+    expect(result).toMatchObject({ indexed: 0, bound: 2, tenantLive: 2, ceiling: 1 });
+    const log = result ? tenantLogLine(result) : null;
+    expect(log?.level).toBe("warn");
+    expect(log?.line).toContain("tenant_live=2");
+    expect(log?.line).toContain("occupied=2/1");
+  });
+
+  test("within the ceiling and with nothing done, there is still no line", async () => {
+    const made = await makeJob(fx);
+    await submitComputeJob(made.env, made.job.id);
+    const result = await sweepTenantJobs(env(), "live");
+    expect(result).toMatchObject({ tenantLive: 1, ceiling: 20 });
+    expect(result && tenantLogLine(result)).toBeNull();
+  });
+
+  test("the daily pass has no tenant numbers: its listing is a week, not what is live", async () => {
+    await foreign({ startedMsAgo: 30 * MINUTE });
+    const result = await sweepTenantJobs(env(), "week");
+    expect(result).toMatchObject({ tenantLive: null, occupied: null, ceiling: null });
+    const log = result ? tenantLogLine(result) : null;
+    expect(log?.line).not.toContain("tenant_live");
+  });
+});
+
 describe("the daily pass", () => {
   test("looks at the last seven days, ended jobs included; the live pass looks only at what has not ended", async () => {
     const recent = await foreign({
@@ -860,11 +911,6 @@ describe("what the sweep will not do", () => {
     expect(total("compute_jobs")).toBe(0);
   });
 
-  test("with Tapis unconfigured it says so and does nothing", async () => {
-    const result = await sweepTenantJobs(env({ TAPIS_AUTH_STRATEGY: undefined }), "live");
-    expect(result?.errors).toEqual(["unconfigured"]);
-  });
-
   test("more unbound jobs than a run handles are deferred, loudly, and taken next run", async () => {
     for (let i = 0; i < TENANT_NEW_PER_RUN + 2; i++) await foreign();
     const first = await sweepTenantJobs(env(), "live");
@@ -893,5 +939,111 @@ describe("what the sweep will not do", () => {
     // A run that found nothing and failed at nothing says nothing at all.
     const quiet = await sweepTenantJobs(env(), "live");
     expect(quiet && tenantLogLine(quiet)).toBeNull();
+  });
+});
+
+describe("Tapis unconfigured in a Worker that runs runner jobs only (ADR 0118 amendment, item 2)", () => {
+  /** A runner-only Worker: no Tapis configuration and no Tapis credential at all. */
+  const NO_TAPIS: Partial<Bindings> = {
+    TAPIS_AUTH_STRATEGY: undefined,
+    TAPIS_USERNAME: undefined,
+    TAPIS_PASSWORD: undefined,
+    TAPIS_SERVICE_TOKEN: undefined,
+  };
+  const unconfigured = () => env(NO_TAPIS);
+
+  /** The sweep in both modes with Tapis unconfigured: quiet in `live`, one information line in `week`. */
+  async function expectQuiet(): Promise<void> {
+    const requests = fx.tapis.log.length;
+    const live = await sweepTenantJobs(unconfigured(), "live");
+    expect(live?.errors).toEqual([]);
+    expect(live?.tapisUnconfigured).toBe(true);
+    expect(live && tenantLogLine(live)).toBeNull();
+    const week = await sweepTenantJobs(unconfigured(), "week");
+    expect(week?.errors).toEqual([]);
+    expect(week?.tapisUnconfigured).toBe(true);
+    expect(week && tenantLogLine(week)).toEqual({
+      level: "info",
+      line: "[compute-tenant] mode=week tapis=unconfigured live_tapis=0",
+    });
+    expect(fx.tapis.log.length).toBe(requests);
+  }
+
+  test("a live Tapis job is a gap: `unconfigured` at error level in both passes, and nothing is asked of Tapis", async () => {
+    await makeJob(fx);
+    const requests = fx.tapis.log.length;
+    for (const mode of ["live", "week"] as const) {
+      const result = await sweepTenantJobs(unconfigured(), mode);
+      expect(result?.errors).toEqual(["unconfigured"]);
+      expect(result && "tapisUnconfigured" in result).toBe(false);
+      const log = result ? tenantLogLine(result) : null;
+      expect(log?.level).toBe("error");
+      expect(log?.line).toContain("errors=unconfigured");
+    }
+    expect(fx.tapis.log.length).toBe(requests);
+  });
+
+  test("with no Tapis job at all it writes no error: nothing in `live`, one information line in `week`", async () => {
+    await expectQuiet();
+  });
+
+  test("a Tapis job that has ended is not live: still quiet", async () => {
+    await endedJob(fx);
+    await expectQuiet();
+  });
+
+  test("a live runner job is not a Tapis job: still quiet", async () => {
+    // A runner pipeline job made by the real `createJob` (no hold, `accounting = 'none'`, ADR 0121); it is
+    // `created`, so live.
+    const made = await makeJob(fx, { source: "pipeline", executor: "runner" });
+    expect(await reread(env(), made.job.id)).toMatchObject({
+      executor: "runner",
+      accounting: "none",
+      state: "created",
+    });
+    await expectQuiet();
+  });
+
+  test("a count that cannot be read is never taken for zero: `tenant_unreadable` at error level", async () => {
+    const hook = hookedDb(env().DB);
+    hook.armAfterFirst("FROM compute_jobs WHERE executor = 'tapis'", () => {
+      throw new Error("D1 refused the read");
+    });
+    const result = await sweepTenantJobs(env({ ...NO_TAPIS, DB: hook.db }), "live");
+    expect(result?.errors).toEqual(["tenant_unreadable"]);
+    expect(result?.errorClass).toBe("Error");
+    expect(result && "tapisUnconfigured" in result).toBe(false);
+    const log = result ? tenantLogLine(result) : null;
+    expect(log?.level).toBe("error");
+    expect(log?.line).toContain("errors=tenant_unreadable");
+    expect(log?.line).toContain("class=Error");
+  });
+
+  test("a Tapis configuration present but unusable, or a stray credential, stays loud with no live job", async () => {
+    const loud: Array<Partial<Bindings>> = [
+      // Service strategy with its token but no usable username: `admin compute status` says configured.
+      { ...NO_TAPIS, TAPIS_AUTH_STRATEGY: "service", TAPIS_SERVICE_TOKEN: "x" },
+      // No strategy, yet a credential is set: forbidden where compute is on (ADR 0118, 2026-11-14, item 1).
+      { ...NO_TAPIS, TAPIS_USERNAME: "someone" },
+      { ...NO_TAPIS, TAPIS_PASSWORD: "x" },
+      { ...NO_TAPIS, TAPIS_SERVICE_TOKEN: "x" },
+    ];
+    const requests = fx.tapis.log.length;
+    for (const over of loud) {
+      const result = await sweepTenantJobs(env(over), "live");
+      expect(result?.errors).toEqual(["unconfigured"]);
+      expect(result && "tapisUnconfigured" in result).toBe(false);
+      const log = result ? tenantLogLine(result) : null;
+      expect(log?.level).toBe("error");
+      expect(log?.line).toContain("errors=unconfigured");
+    }
+    expect(fx.tapis.log.length).toBe(requests);
+  });
+
+  test("with Tapis configured the result never carries the field, and a quiet run still says nothing", async () => {
+    const result = await sweepTenantJobs(env(), "live");
+    expect(result?.errors).toEqual([]);
+    expect(result && "tapisUnconfigured" in result).toBe(false);
+    expect(result && tenantLogLine(result)).toBeNull();
   });
 });

@@ -15,13 +15,18 @@ import {
   type PublicationReviewOverride,
   type PublicationReviewSummary,
   type RequestBlockedRefusalBody,
+  type StartPublicationReviewBody,
   type StartPublicationReviewResponse,
   type StartedPublicationReview,
 } from "../../../shared/contract/publication-review-admin.js";
 import { APPROVAL_DISPATCH_TOKEN_HEADER } from "../../../shared/contract/publication.js";
+import type { ActionRequiredOutcome } from "../../../shared/license-lineage.js";
+import type { RecordedMail } from "../../../shared/license-permission.js";
 import { APPROVE_RETRY_DELAY_MS } from "../../../shared/publication-retry.js";
 import { PUBLICATION_STEPS } from "../../../shared/publication-steps.js";
 import { isExactIdMatch, matchesListSearch } from "../../../shared/publish-list-search.js";
+import type { PreviousDenialBy } from "../../../shared/resubmission-note.js";
+import type { AckBatchRequest, AckBatchResponse } from "../../../shared/upstream-ack.js";
 import type { IdentifierScreenView } from "../identifier-screen-display.js";
 import { request } from "./client.js";
 import { ApiError } from "./errors.js";
@@ -56,6 +61,11 @@ export interface PublishStatusResponse {
   approved_at?: string | null;
   denied_at?: string | null;
   denied_reason?: string | null;
+  // Who denied the request (ADR 0139, decision 5): null for anything but a denial that was not a
+  // withdrawal. Absent from an older backend, which means unknown, never "an administrator".
+  denied_by_kind?: PreviousDenialBy | null;
+  /** `license_evidence_needed` for a request NEMAR closed for license evidence (migration 0165). */
+  closed_outcome?: string | null;
   // True when the depositor ended the request themselves; `status` is still
   // "denied" so older clients read a finished request. Absent from an older
   // backend, which means unknown, never "no".
@@ -84,6 +94,19 @@ export interface PublishStatusResponse {
   // unknown, never "no".
   anonymous?: boolean;
   identifier_screen?: IdentifierScreenView;
+  /**
+   * The reproducibility record of the request's newest reported review (ADR 0139, decision 9),
+   * and the lines every surface prints for it, fixed words and checked values. Absent from an
+   * older server.
+   */
+  review_record?: unknown;
+  review_record_lines?: string[];
+  /**
+   * What the depositor is asked to send when the review's license lineage needs action, or that an
+   * administrator recorded the evidence (ADR 0139, decision 7, amendment of 2026-11-25). Absent
+   * from an older server.
+   */
+  license_permission_lines?: string[];
 }
 
 export interface PublishRequestsResponse {
@@ -96,6 +119,8 @@ export interface PublishRequestsResponse {
     requested_by_email: string;
     // Set when the depositor withdrew the request; its status is "denied".
     withdrawn_at?: string | null;
+    // Set when an administrator unpublished the dataset; the status stays "published" (ADR 0125).
+    unpublished_at?: string | null;
     dataset_name?: string | null;
     steps_completed: string[];
     current_step: string | null;
@@ -117,6 +142,10 @@ export interface PublishRequestsResponse {
     approval_in_flight?: boolean;
     // The request's block reason when it is blocked (`pr.*` carries the column).
     block_reason?: string | null;
+    // The depositor's resubmission note and the denial this request answers (ADR 0139, decision
+    // 5; `pr.*` carries both columns). Absent from an older backend, which means unknown.
+    resubmission_note?: string | null;
+    previous_request_id?: number | null;
   }>;
   count: number;
 }
@@ -140,6 +169,9 @@ export interface PublishRequestResponse {
   dataset_id: string;
   status: string;
   anonymous?: boolean;
+  // Whether the note sent with the request was recorded (ADR 0139, decision 5). Echoed like
+  // `anonymous`; absent from an older backend, which means unknown, never "dropped".
+  resubmission_note_recorded?: boolean;
   identifier_screen?: IdentifierScreenView;
   request_notice?: string[];
 }
@@ -184,12 +216,15 @@ export interface PublishApproveResponse {
  * `anonymous` asks for a RELEASE rather than a publication (#1408): the data
  * goes public while the repository stays private, the DOI stays reserved with
  * no curator, and the depositor is withheld everywhere NEMAR writes them. The
- * body is only sent when the flag is set, so an ordinary request stays exactly
- * the bodyless POST it has always been.
+ * body is only sent when the flag or a note is set, so an ordinary request stays
+ * exactly the bodyless POST it has always been.
+ *
+ * `note` is the resubmission note (ADR 0139, decision 5), already read by
+ * `readResubmissionNote`; the Worker reads it again and refuses what it cannot keep.
  */
 export async function requestPublication(
   datasetId: string,
-  options: { anonymous?: boolean } = {},
+  options: { anonymous?: boolean; note?: string } = {},
 ): Promise<PublishRequestResponse> {
   // `anonymous` is echoed by the server (#1408). The caller must print from
   // the ECHO rather than from `options.anonymous`: what matters to a depositor
@@ -198,11 +233,14 @@ export async function requestPublication(
   // older backend that does not know the flag.
   return request<PublishRequestResponse>(
     `/datasets/${datasetId}/publish/request`,
-    options.anonymous
+    options.anonymous || options.note !== undefined
       ? {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ anonymous: true }),
+          body: JSON.stringify({
+            ...(options.anonymous ? { anonymous: true } : {}),
+            ...(options.note !== undefined ? { resubmission_note: options.note } : {}),
+          }),
         }
       : { method: "POST" },
     true,
@@ -345,16 +383,147 @@ export async function denyPublication(
 }
 
 /**
+ * Restore a dataset's denied publication request to waiting for its decision (admin; ADR 0139,
+ * decision 4). `requestId` names the request the administrator read; the API refuses it when it is
+ * not the dataset's newest request.
+ */
+export async function restorePublication(
+  datasetId: string,
+  requestId?: number,
+): Promise<{ message: string; dataset_id: string; request_id: number }> {
+  return request<{ message: string; dataset_id: string; request_id: number }>(
+    `/admin/publish/${datasetId}/restore`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(requestId !== undefined ? { request_id: requestId } : {}),
+    },
+    true,
+  );
+}
+
+/** One source behind a lineage outcome, as `POST /admin/publish/:id/license-permission` lists it. */
+export interface LicensePermissionSource {
+  id: string;
+  license: string | null;
+  license_version: string | null;
+  outcome: string;
+}
+
+/** The answer of `POST /admin/publish/:id/license-permission`, a dry run or a recorded permission. */
+export interface LicensePermissionAnswer {
+  applied: boolean;
+  message: string;
+  dataset_id: string;
+  /**
+   * What it is recorded against: the active request, or, with none open, the dataset itself and
+   * the basis computed then (ADR 0139, decision 7, amendment of 2026-11-28). An older Worker sends
+   * none, and always records against a request.
+   */
+  against?: "request" | "dataset";
+  /** Against the dataset: the open request it will cover, when one is open but not yet reviewed. */
+  open_request_id?: number | null;
+  /** Null when recorded against the dataset. */
+  request_id: number | null;
+  review_id: number | null;
+  outcome: ActionRequiredOutcome;
+  target_license: string | null;
+  sources: LicensePermissionSource[];
+  ticket_id: number;
+  /** The ticket's subject and sender, shown so the administrator confirms it holds the evidence. */
+  ticket_subject: string;
+  ticket_sender: string;
+  ticket_sender_is_depositor: boolean;
+  ticket_warning: string | null;
+  request_line: string;
+  permission_id?: number;
+  line?: string | null;
+  /** What the record sent: the administrators' "Ready to approve" mail and the depositor's mail. */
+  mail?: RecordedMail;
+}
+
+/**
+ * Record license permission evidence against a dataset's active publication request, or, with none
+ * open, against the dataset (admin; ADR 0139 decision 7, amendments of 2026-11-25 and 2026-11-28).
+ * A dry run unless `apply`; `requestId` names the request the administrator read, refused when it
+ * is not the active one. The evidence is the
+ * administrator's own summary of what the support ticket holds; the API never echoes it.
+ */
+export async function recordLicensePermission(
+  datasetId: string,
+  body: { ticketId: number; evidence: string; requestId?: number; apply: boolean },
+): Promise<LicensePermissionAnswer> {
+  return request<LicensePermissionAnswer>(
+    `/admin/publish/${datasetId}/license-permission`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticket_id: body.ticketId,
+        evidence: body.evidence,
+        ...(body.requestId !== undefined ? { request_id: body.requestId } : {}),
+        ...(body.apply ? { apply: true } : {}),
+      }),
+    },
+    true,
+  );
+}
+
+/**
  * Re-run the identifier screen of a dataset's active publication request
  * (admin; epic #1610, phase 4). The admins are mailed when it reports.
  */
-export async function rerunIdentifierScreen(datasetId: string): Promise<{
+export async function rerunIdentifierScreen(
+  datasetId: string,
+  batchId?: number,
+): Promise<{
   dataset_id: string;
   request_id: number;
   status: string;
   identifier_screen: IdentifierScreenView;
 }> {
-  return request(`/admin/publish/${datasetId}/identifier-screen`, { method: "POST" }, true);
+  // With a batch id this is one screen of a paced re-screen: the Worker mails no per-request
+  // message and counts the screen toward the batch's digest.
+  return request(
+    `/admin/publish/${datasetId}/identifier-screen`,
+    batchId === undefined
+      ? { method: "POST" }
+      : { method: "POST", body: JSON.stringify({ batch_id: batchId }) },
+    true,
+  );
+}
+
+/**
+ * Create a paced re-screen for the active requests of `datasetIds` (admin; ADR 0086 amendment of
+ * 2026-11-25). `skipped` are the ids with no open request that is screened.
+ */
+export async function createScreenBatch(datasetIds: string[]): Promise<{
+  batch_id: number;
+  total: number;
+  skipped: string[];
+}> {
+  return request(
+    "/admin/publish/screen-batches",
+    { method: "POST", body: JSON.stringify({ dataset_ids: datasetIds }) },
+    true,
+  );
+}
+
+/** Stop a batch's dispatching: its digest follows when the screens already started report. */
+export async function closeScreenBatch(batchId: number): Promise<{ closed: boolean }> {
+  return request(`/admin/publish/screen-batches/${batchId}/close`, { method: "POST" }, true);
+}
+
+/**
+ * One call of the batch acknowledgment on a public upstream (card D3):
+ * `POST /admin/publish/acknowledge-batch`, a dry run unless the body says `apply: true`.
+ */
+export async function acknowledgeBatch(body: AckBatchRequest): Promise<AckBatchResponse> {
+  return request<AckBatchResponse>(
+    "/admin/publish/acknowledge-batch",
+    { method: "POST", body: JSON.stringify(body) },
+    true,
+  );
 }
 
 /**
@@ -366,8 +535,17 @@ export async function rerunIdentifierScreen(datasetId: string): Promise<{
  * (`not_found`, `bad_dataset`, `internal`) is in `rawBody.code`, which {@link reviewErrorCode}
  * reads; `ApiError.code` is the body's `error`, here the sentence.
  */
-export async function getPublicationReview(datasetId: string): Promise<PublicationReviewDetail> {
-  return request<PublicationReviewDetail>(`/admin/publish/${datasetId}/review`, {}, true);
+export async function getPublicationReview(
+  datasetId: string,
+  o: { closed?: boolean } = {},
+): Promise<PublicationReviewDetail> {
+  // `closed`: `show` also reads the newest request when it was closed for license evidence and none
+  // is active (ADR 0139, decision 7, amendment of 2026-11-28); the approval never asks for it.
+  return request<PublicationReviewDetail>(
+    `/admin/publish/${datasetId}/review${o.closed === true ? "?closed=1" : ""}`,
+    {},
+    true,
+  );
 }
 
 /**
@@ -378,11 +556,26 @@ export async function getPublicationReview(datasetId: string): Promise<Publicati
  * (`dispatch_claimed`). A request that cannot be started (409) and a review that could not be
  * handed over (502) throw {@link ApiError}, with the closed word in `rawBody.code`
  * ({@link reviewErrorCode}) and the route's sentence as the message.
+ *
+ * `again` is the administrator's re-review: a review that has reported is kept as history and a new
+ * one takes its place. Nothing is sent for the default, so a start without it is the request an
+ * older Worker already understands.
  */
-export async function startPublicationReview(datasetId: string): Promise<StartedPublicationReview> {
+export async function startPublicationReview(
+  datasetId: string,
+  options: { again?: boolean } = {},
+): Promise<StartedPublicationReview> {
+  const path = `/admin/publish/${datasetId}/review/start`;
+  if (options.again !== true)
+    return request<StartedPublicationReview>(path, { method: "POST" }, true);
+  const body: StartPublicationReviewBody = { again: true };
   return request<StartedPublicationReview>(
-    `/admin/publish/${datasetId}/review/start`,
-    { method: "POST" },
+    path,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
     true,
   );
 }

@@ -45,7 +45,7 @@ import { logged } from "./helpers/logs";
 let fx: LifecycleFixture;
 
 beforeAll(async () => {
-  fx = await startLifecycleFixture();
+  fx = await startLifecycleFixture({ githubTags: true });
 }, 120_000);
 
 afterAll(async () => {
@@ -316,7 +316,12 @@ describe("the caps", () => {
 
   test("never more than one tick's bound, whatever the owner's caps allow", async () => {
     const env = await world(ids(CRON_DISPATCH_PER_TICK + 3));
-    await policy(pipelinesPolicy(100, 100));
+    // 13 live jobs in all: more than the default tenant ceiling leaves the pipelines (12 beside the people's
+    // floor, issue #2121, which compute-tenant-ceiling.test.ts proves), so this case lifts the ceiling.
+    await policy({
+      ...pipelinesPolicy(100, 100),
+      tenant: { maxLiveJobs: 1000, reserved: { people: 0, pipelines: 0, partner: 0 } },
+    });
     const result = await runComputePipelineDispatchCron(env);
     expect(result?.dispatched).toBe(CRON_DISPATCH_PER_TICK);
     // Said, so a recipe cut by the bound is not read as having nothing eligible.
@@ -502,7 +507,17 @@ describe("a result that does not carry the tuple it was dispatched with", () => 
 describe("the log line", () => {
   const base: PipelineCronResult = {
     outcome: "ran",
-    synced: { examined: 0, succeeded: 0, failed: 0, linked: 0, later: 0, errored: 0 },
+    synced: {
+      examined: 0,
+      succeeded: 0,
+      failed: 0,
+      linked: 0,
+      later: 0,
+      errored: 0,
+      reconciled: 0,
+      reconcile_later: 0,
+      reconcile_errored: 0,
+    },
     today: 0,
     dispatched: 0,
     recipes: [{ recipe: "nemar-floor", dispatched: 0, skipped: null, stopped_by: null }],
@@ -536,5 +551,19 @@ describe("the log line", () => {
     });
     expect(errored?.level).toBe("error");
     expect(errored?.line).toContain("synced_errored=1");
+  });
+
+  test("reconciliation that could not decide is a warning, and one that threw an error (MUTATION: leave either out)", () => {
+    const synced = base.synced as NonNullable<typeof base.synced>;
+    const later = pipelineDispatchLogLine({ ...base, synced: { ...synced, reconcile_later: 3 } });
+    expect(later?.level).toBe("warn");
+    expect(later?.line).toContain("synced_reconcile_later=3");
+    expect(later?.line).not.toContain("synced_reconcile_errored");
+    const errored = pipelineDispatchLogLine({
+      ...base,
+      synced: { ...synced, reconcile_errored: 2 },
+    });
+    expect(errored?.level).toBe("error");
+    expect(errored?.line).toContain("synced_reconcile_errored=2");
   });
 });

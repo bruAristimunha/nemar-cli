@@ -1,0 +1,37 @@
+{
+  "Name": "Left Ankle fNIRS MI Dataset",
+  "BIDSVersion": "1.10.0",
+  "DatasetType": "raw",
+  "License": "CC-BY-4.0",
+  "Authors": [
+    "Gilani, Hammad",
+    "Khan, Haroon",
+    "Minhas, Hamza Shabbir",
+    "Naseer, Noman",
+    "Mirtaheri, Peyman"
+  ],
+  "ReferencesAndLinks": [
+    "https://doi.org/10.6084/m9.figshare.29979727.v1",
+    "https://figshare.com/articles/dataset/Left_Ankle_fNIRS_MI_Dataset/29979727",
+    "https://doi.org/10.3389/frobt.2025.1695169"
+  ],
+  "GeneratedBy": [
+    {
+      "Name": "fnirs_bids converter (ieeg-discovery-agent, scripts/fnirs_bids)",
+      "Version": "ef0f536838",
+      "CodeURL": "https://github.com/nemarDatasets/nm000646/tree/main/code",
+      "Description": "Conversion of the public release to BIDS-NIRS"
+    }
+  ],
+  "SourceDatasets": [
+    {
+      "DOI": "doi:10.6084/m9.figshare.29979727.v1",
+      "URL": "https://figshare.com/articles/dataset/Left_Ankle_fNIRS_MI_Dataset/29979727"
+    }
+  ],
+  "HowToAcknowledge": "Please cite the original data release and the associated paper (doi:10.3389/frobt.2025.1695169).",
+  "EthicsApprovals": [
+    "Ethical approval for the study was granted by the Ethical Committee at Air University (Approval No. AU/EA/2021/03/003)."
+  ],
+  "Version": "1.0.11"
+}

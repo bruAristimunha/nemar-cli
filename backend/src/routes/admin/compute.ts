@@ -107,8 +107,18 @@ export const SENTENCES: Record<ComputeAdminErrorCode, string> = {
   report_not_found: "There is no failed ACCESS report for that job.",
   invalid_reason: "A reason is 8 to 200 characters with no control character.",
   record_missing: "That record is not there.",
-  compute_disabled: "Compute storage is not configured.",
+  compute_disabled: "Compute is not available.",
   audit_failed: "The audit row could not be written, so nothing was read.",
+  job_reserved: "That job was reserved, so its charge is not the partner's to move.",
+  no_unreserved_charge: "That job has no charge to the partner's pool to move.",
+  already_moved: "That job's charge was moved already.",
+  target_not_in_good_standing: "That account is deleted or not in good standing.",
+  target_has_no_pool: "That account has no pool of the word the charge is in.",
+  partner_reservations_open:
+    "This policy turns the partner contract off (freezing the open reservations counted in `open`) or changes what bound jobs are verified against (the jobs counted in `bound`). Send force_partner_off to do it anyway.",
+  owner_not_proven:
+    "That account is not the one the job's Tapis owner was attributed to; send the explicit confirmation to charge it anyway.",
+  stamp_not_found: "There is no such pipeline stamp.",
 };
 
 export function refuse(c: Ctx, code: ComputeAdminErrorCode, error?: string, extra: object = {}) {
@@ -196,7 +206,13 @@ const reasonWord = z.string().regex(COMPUTE_WORD_RE);
 /** A whole number of milli-SU, either sign, at most one request's worth. */
 const movedMilli = z.number().int().min(-COMPUTE_REQUEST_MILLI_MAX).max(COMPUTE_REQUEST_MILLI_MAX);
 
-const putPolicyBody = z.object({ policy: z.unknown(), note: z.string().optional() }).strict();
+const putPolicyBody = z
+  .object({
+    policy: z.unknown(),
+    note: z.string().optional(),
+    force_partner_off: z.boolean().optional(),
+  })
+  .strict();
 
 const grantBody = z
   .object({
@@ -412,9 +428,16 @@ export function registerComputeAdminRoutes(admin: AdminRouter): void {
         parsed.data.policy,
         parsed.data.note,
         "policy",
+        { forcePartnerOff: parsed.data.force_partner_off === true },
       );
       if (!result.ok) {
         if (result.code === "not_owner") return refuse(c, "owner_only");
+        if (result.code === "partner_reservations_open") {
+          return refuse(c, "partner_reservations_open", undefined, {
+            open: result.open,
+            bound: result.bound,
+          });
+        }
         if (result.code === "invalid_note") {
           return invalidBody(c, [{ path: "note", code: "invalid_string" }]);
         }
@@ -422,7 +445,11 @@ export function registerComputeAdminRoutes(admin: AdminRouter): void {
       }
       const written = await getPolicyVersion(c.env.DB, result.version);
       if (!written) throw new Error("a policy version that was just written could not be read");
-      return c.json(written);
+      return c.json(
+        result.partnerFrozen !== undefined
+          ? { ...written, partner_reservations_frozen: result.partnerFrozen }
+          : written,
+      );
     } catch (err) {
       return fail(c, err);
     }

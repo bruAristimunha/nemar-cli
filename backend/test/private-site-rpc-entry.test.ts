@@ -28,7 +28,7 @@ import { NEMAR_API_RPC_ENTRYPOINT } from "../../shared/contract/private-site.js"
 import { hashApiKey } from "../src/services/token";
 import { hashCookieId } from "../src/services/web-session";
 import { applyMigrations, migrationFiles } from "./helpers/miniflare-d1";
-import { bundleWorker, wranglerCompatibility } from "./helpers/worker-bundle";
+import { bundleWorkerModules, wranglerCompatibility } from "./helpers/worker-bundle";
 
 const API_KEY = "nm_rpc-entry-test-key-0123456789abcdef012345";
 const APP_COOKIE = "rpc-entry-app-session-cookie-value-0123456789";
@@ -141,7 +141,7 @@ beforeAll(async () => {
     workers: [
       {
         name: "nemar-api",
-        modules: [{ type: "ESModule", path: "worker.js", contents: bundleWorker() }],
+        modules: bundleWorkerModules(),
         compatibilityDate: date,
         compatibilityFlags: flags,
         d1Databases: { DB: "nemar-db-rpc-entry-test" },

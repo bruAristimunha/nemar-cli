@@ -19,13 +19,12 @@
  *
  * Real engine throughout: bun:sqlite behind realD1 with every migration
  * applied, real Hono dispatch, real session issuance, the production
- * `hashAuthCode`, and local `Bun.serve()` instances standing in for ORCID's
- * token endpoint and public record API. No mocks.
+ * `hashAuthCode`, and orcid-mock standing in for ORCID's token endpoint and
+ * public record API. No mocks.
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { Server } from "bun";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { authOrcidRoutes } from "../src/routes/auth-orcid";
 import { authWebRoutes } from "../src/routes/auth-web";
@@ -40,6 +39,7 @@ import {
 import { issueSession } from "../src/services/web-session";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
 const ORIGIN = "https://nemar.org";
 const APP = "https://app.nemar.org";
@@ -49,60 +49,25 @@ const CSRF = "csrf-username-assign";
  *  admits, so nothing here can reach a real inbox (AGENTS.md). */
 const EMAIL = "abandoned@nemar.test";
 const SIGNUP_EMAIL = "brandnew@nemar.test";
-const CALLBACK_ORCID = "0000-0001-5109-353X";
-const PENDING_ORCID = "0000-0002-1825-0097";
-
-/** The name ORCID's public record reports, reset per test. Ada Lovelace unless
- *  a test needs a name the ADR 0042 suggestion cannot be built from. */
-let publicRecordName = { given: "Ada", family: "Lovelace" };
-
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
-let orcidToken: Server;
-let orcidPub: Server;
-let realFetch: typeof fetch;
-
-beforeAll(() => {
-  orcidToken = Bun.serve({
-    port: 0,
-    fetch(req) {
-      if (new URL(req.url).pathname === "/oauth/token") {
-        return Response.json({ orcid: CALLBACK_ORCID, name: "Ada Lovelace", access_token: "x" });
-      }
-      return new Response("not found", { status: 404 });
-    },
-  });
-  // ORCID's PUBLIC record API, which `refreshUserName` reads and whose host is
-  // derived from a fixed map rather than from ORCID_API_BASE -- so it is
-  // redirected by moving fetch's destination, not by an env knob. What it
-  // serves is `publicRecordName`, so a test can put a real record in front of
-  // the real parser instead of describing one.
-  orcidPub = Bun.serve({
-    port: 0,
-    fetch: () =>
-      Response.json({
-        name: {
-          "given-names": { value: publicRecordName.given },
-          "family-name": { value: publicRecordName.family },
-        },
-      }),
-  });
-  realFetch = globalThis.fetch;
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-    const req = input instanceof Request ? input : new Request(input, init);
-    const url = new URL(req.url);
-    if (url.hostname.endsWith("orcid.org")) {
-      const local = new URL(url.pathname + url.search, `http://127.0.0.1:${orcidPub.port}`);
-      return realFetch(new Request(local, req));
-    }
-    return realFetch(input as RequestInfo, init);
-  }) as typeof fetch;
+// ORCID's token endpoint and its PUBLIC record API, which `refreshUserName`
+// reads: orcid-mock, reached through ORCID_API_BASE and ORCID_PUB_API_BASE.
+// A test that needs a different name mints a record with it, so a real record
+// stands in front of the real parser instead of a description of one.
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
 });
+/** Ada Lovelace's record, minted once: the sign-up's iD and, by default, the sign-in's. */
+let adaOrcid: string;
+/** The iD the callback signs in as, reset per test. Ada Lovelace's unless a
+ *  test needs a name the ADR 0042 suggestion cannot be built from. */
+let callbackOrcid: string;
 
-afterAll(() => {
-  globalThis.fetch = realFetch;
-  orcidToken.stop(true);
-  orcidPub.stop(true);
+beforeAll(async () => {
+  adaOrcid = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
 });
 
 /**
@@ -147,7 +112,8 @@ function env(): Bindings {
     WEB_SESSION_COOKIE_DOMAIN: "",
     ORCID_CLIENT_ID: "APP-TEST",
     ORCID_CLIENT_SECRET: "test-secret",
-    ORCID_API_BASE: `http://localhost:${orcidToken.port}`,
+    ORCID_API_BASE: orcid.url,
+    ORCID_PUB_API_BASE: orcid.url,
     APP_BASE_URL: APP,
   } as unknown as Bindings;
 }
@@ -257,7 +223,7 @@ beforeEach(() => {
   db = freshDb();
   breakUsernameScan = false;
   breakUsernameReread = false;
-  publicRecordName = { given: "Ada", family: "Lovelace" };
+  callbackOrcid = adaOrcid;
   logs = [];
   console.warn = (...a: unknown[]) => {
     logs.push(a.join(" "));
@@ -523,7 +489,7 @@ describe("POST /auth/code/verify", () => {
 describe("POST /auth/orcid/finalize", () => {
   async function finalize(): Promise<Response> {
     const pending = await signPending(
-      { orcid: PENDING_ORCID, name: "Ada Lovelace", exp: Date.now() + 60_000 },
+      { orcid: adaOrcid, name: "Ada Lovelace", exp: Date.now() + 60_000 },
       ENCRYPTION_KEY,
     );
     return app.request(
@@ -565,13 +531,16 @@ describe("POST /auth/orcid/finalize", () => {
 });
 
 describe("GET /auth/orcid/callback (sign-in)", () => {
-  function callback(): Request {
-    return new Request(`${APP}/auth/orcid/callback?state=${CSRF}&code=fake-code`, {
-      method: "GET",
-      headers: {
-        Cookie: `__Host-nemar_oauth_state=${encodeState({ csrf: CSRF, mode: "login", next: "/dashboard" })}`,
+  async function callback(): Promise<Request> {
+    return new Request(
+      `${APP}/auth/orcid/callback?state=${CSRF}&code=${await orcid.code(callbackOrcid)}`,
+      {
+        method: "GET",
+        headers: {
+          Cookie: `__Host-nemar_oauth_state=${encodeState({ csrf: CSRF, mode: "login", next: "/dashboard" })}`,
+        },
       },
-    });
+    );
   }
 
   test("an already-linked account with no username gets one at sign-in", async () => {
@@ -580,14 +549,14 @@ describe("GET /auth/orcid/callback (sign-in)", () => {
     const id = seedWebUser(EMAIL, {
       given: null as unknown as string,
       family: null as unknown as string,
-      orcid: CALLBACK_ORCID,
+      orcid: callbackOrcid,
     });
     db.run(
       "INSERT INTO oauth_identities (user_id, provider, provider_subject, display_name) VALUES (?, 'orcid', ?, 'Ada')",
-      [id, CALLBACK_ORCID],
+      [id, callbackOrcid],
     );
 
-    const res = await app.request(callback(), undefined, env());
+    const res = await app.request(await callback(), undefined, env());
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe(`${APP}/dashboard`);
 
@@ -605,14 +574,14 @@ describe("GET /auth/orcid/callback (sign-in)", () => {
     const id = seedWebUser(EMAIL, {
       given: null as unknown as string,
       family: null as unknown as string,
-      orcid: CALLBACK_ORCID,
+      orcid: callbackOrcid,
     });
     db.run(
       "INSERT INTO oauth_identities (user_id, provider, provider_subject, display_name) VALUES (?, 'orcid', ?, 'Ada')",
-      [id, CALLBACK_ORCID],
+      [id, callbackOrcid],
     );
 
-    expect((await app.request(callback(), undefined, env())).status).toBe(302);
+    expect((await app.request(await callback(), undefined, env())).status).toBe(302);
     expect(await waitForUsername(id)).toBe("alovelace-2");
   });
 
@@ -621,18 +590,18 @@ describe("GET /auth/orcid/callback (sign-in)", () => {
     // record is read, written to the row, and only then is a handle attempted.
     // Nothing is invented from the email local part (ADR 0042), so onboarding
     // asks instead.
-    publicRecordName = { given: "美子", family: "山田" };
+    callbackOrcid = await orcid.mintUser({ given: "美子", family: "山田" });
     const id = seedWebUser(EMAIL, {
       given: null as unknown as string,
       family: null as unknown as string,
-      orcid: CALLBACK_ORCID,
+      orcid: callbackOrcid,
     });
     db.run(
       "INSERT INTO oauth_identities (user_id, provider, provider_subject, display_name) VALUES (?, 'orcid', ?, 'Ada')",
-      [id, CALLBACK_ORCID],
+      [id, callbackOrcid],
     );
 
-    expect((await app.request(callback(), undefined, env())).status).toBe(302);
+    expect((await app.request(await callback(), undefined, env())).status).toBe(302);
 
     // The name landing is the proof the after-response chain actually ran --
     // `refreshUserName` writes it, and the assignment is the statement directly

@@ -164,11 +164,30 @@ const SWEEP_WIRING: Record<
   // switch, so turning compute off never strands a live job.
   runComputeAdvanceCron: "tick-prod-only",
   sweepComputeCancellations: "tick-prod-only",
+  // Portable compute (card DM-07, ADR 0121): the runner queue's lease rules. It rides the 30-minute tick's
+  // production guard and is absent from DEV_CRON_ALLOWLIST; it ALSO runs on every runner claim (the claim
+  // route calls it, in every environment, so the local stack and staging get it whenever a runner polls),
+  // which is why it carries no environment guard of its own. It reads no switch, so turning runners off never
+  // strands a claimed job.
+  sweepRunnerLeases: "tick-prod-only",
   // Epic #2005 phase A8 (#2013, ADR 0118 decision 9): the ACCESS gateway-attributes reporter. It sends
   // each Slurm job's pseudonymous gateway user to a third party with an owner-set key, so it rides the
   // 30-minute tick's production guard and is absent from DEV_CRON_ALLOWLIST; it also refuses outside
   // exact production on its own, and reads no switch (a job that ran is owed its report).
   runAccessReportCron: "tick-prod-only",
+  // Epic #2021 phase D3 (#2024, ADR 0118): the release of abandoned uploads. It fails a person's job
+  // whose code bundle was never finalized within the hour (`upload_expired`) and releases its hold, so
+  // it moves the allocation ledger: it rides the 30-minute tick's production guard and is absent from
+  // DEV_CRON_ALLOWLIST; it also refuses outside exact production on its own, and reads no switch.
+  runUploadExpiryCron: "tick-prod-only",
+  // Epic #2021 phase D4 (#2025, ADR 0118): the partner's hold reaper. It looks a reservation up in Tapis by
+  // its tag and releases it only when nothing is found (never on a Tapis error), verifies a report that
+  // could not be read back, and carries out a refusal (cancels in a tenant, moves the ledger), so it rides
+  // the 30-minute tick's production guard and is absent from DEV_CRON_ALLOWLIST; it also refuses outside
+  // exact production on its own, and reads no switch.
+  reapExpiredHolds: "tick-prod-only",
+  // Its one log line: a pure formatter the tick prints, never an entry point of its own.
+  holdReaperLogLine: "helper",
   // Epic #2005 phase A6 (#2011, ADR 0118): NEMAR's own pipelines. The daily dispatcher makes jobs that
   // take the allocation ledger's holds and reach a Tapis tenant, so it is production-only and absent
   // from DEV_CRON_ALLOWLIST; it also refuses outside exact production on its own, and does nothing
@@ -181,6 +200,15 @@ const SWEEP_WIRING: Record<
   // The retention sweep deletes from the two private compute buckets, so it is production-only, absent
   // from DEV_CRON_ALLOWLIST and self-fenced; it reads no switch (a record that is due goes).
   runComputeRetentionSweep: "prod-only",
+  // Portable compute (card V1b, ADR 0123): the derivative store's daily pass copies into and deletes from a
+  // private bucket, so it is production-only, absent from DEV_CRON_ALLOWLIST and self-fenced to exact
+  // production; with the bucket unbound it does nothing, and it reads no switch.
+  runComputeDerivativesCron: "prod-only",
+  // Card C2 of the floor-then-ICA plan (#2584, ADR 0148 decision 9): the derivative store's storing tick, a
+  // smaller keying-and-copy pass every 30 minutes so a large product is stored in hours. It copies into and
+  // deletes from the same private bucket, so it rides the 30-minute tick's production guard, is absent from
+  // DEV_CRON_ALLOWLIST and is self-fenced to exact production.
+  runComputeDerivativesTickCron: "tick-prod-only",
   sweepBlockedBidsValidationRequests: "all-envs",
   // #1789: tombstones the live integration tests' accounts. It runs ONLY outside production,
   // from a section of scheduledCleanup (`cleanUpLiveTestAccounts`); the dedicated block at the
@@ -255,6 +283,9 @@ function discoverSweepExports(): string[] {
   const patterns = [
     /^export\s+(?:async\s+)?function\s+(\w*[Ss]weep\w*)\s*\(/gm,
     /^export\s+const\s+(\w*[Ss]weep\w*)\s*=/gm,
+    // ...and a reaper (epic #2021 phase D4, #2025): `reapExpiredHolds` is a cron entry point that carries
+    // neither "sweep" nor "Cron" in its name, which is the shape this test exists to catch.
+    /^export\s+(?:async\s+)?function\s+(\w*[Rr]eap\w*)\s*\(/gm,
     // ...and anything named *Cron, which by construction IS a cron entry point.
     // Added for #1312, whose job is a weekly REPORT rather than a sweep and so
     // carries no "sweep" in any of its names -- exactly the #1164 shape this test

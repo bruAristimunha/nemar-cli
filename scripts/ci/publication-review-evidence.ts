@@ -38,13 +38,24 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { formatCoverage } from "../../shared/identifier-scan";
+import { formatCoverage, readerMatch } from "../../shared/identifier-readers";
+import type { FindingKind } from "../../shared/identifier-scan";
+import type { LicenseFileFact, MatcherWord } from "../../shared/license-file";
+import { type NormalizedLicense, normalizeLicense } from "../../shared/license-lineage";
+import {
+  type NameUpstreamResult,
+  type UpstreamTitleSource,
+  nameFollowsUpstream,
+} from "../../shared/name-follows-upstream";
 import { SEMVER } from "../../shared/pr-review";
 import {
   type BidsState,
   CHANGES_CANDIDATES,
   type ClearedDocuments,
+  type ClearedInputs,
   DOCUMENT_BYTE_CEILING,
+  type DescriptionKeyNotShownWord,
+  type InputPreSendResult,
   LICENSE_CANDIDATES,
   MAX_COUNT,
   MAX_SAMPLING_RATE_HZ,
@@ -59,9 +70,11 @@ import {
   type ReviewDatatype,
   type ReviewDocument,
   type ReviewFacts,
+  type ReviewLineage,
   type StructuralSummary,
   type TagState,
   type VersionShape,
+  descriptionKeysNotShownNamesOf,
   effectiveVersionOf,
   parsePublicationReviewEvidence,
 } from "../../shared/publication-review";
@@ -73,6 +86,11 @@ import {
   listTree,
   parseAnnexPointer,
 } from "../identifier-screen-ci-lib";
+import {
+  type LicenseIdentification,
+  identifyLicenseFile,
+  licenseFieldOf,
+} from "./license-file-fact";
 import { presend } from "./publication-review-presend";
 
 /** A full commit id. Every revision this module hands to git has this shape. */
@@ -495,8 +513,9 @@ function sidecarNumbers(sidecar: Record<string, unknown>): {
  * Subjects, sessions, recordings, datatypes, formats, the three `has_*` flags, and the sampling
  * rates and channel counts of a bounded sample of data sidecars, from the tree's paths and
  * {@link SIDECAR_SAMPLE} sidecars. Recordings are counted in the raw tree only (outside
- * `derivatives/`, `sourcedata/` and `code/`), by the screen's own rule (`formatCoverage`), with EDF
- * and BDF as their own formats and every format the Worker's closed list does not name folded into
+ * `derivatives/`, `sourcedata/` and `code/`), by the screen's own rule (`formatCoverage` and the
+ * reader registry), a file a registered reader parses counted under the extension it matched (EDF
+ * and BDF as their own formats) and every format the Worker's closed list does not name folded into
  * `.other`, so no file name rides in a key. No path, label or sidecar value is in the result.
  */
 export function structuralSummary(dir: string, tree: Tree): StructuralSummary {
@@ -524,9 +543,12 @@ export function structuralSummary(dir: string, tree: Tree): StructuralSummary {
   const add = (key: string, n: number) => {
     if (n > 0) formats[key] = (formats[key] ?? 0) + n;
   };
-  const lower = rawPaths.map((p) => p.toLowerCase());
-  add(".edf", lower.filter((p) => p.endsWith(".edf")).length);
-  add(".bdf", lower.filter((p) => p.endsWith(".bdf")).length);
+  // A file a registered reader parses counts under the extension it matched on (`.edf`, `.bdf`);
+  // the rest by the screen's own coverage rule. Unknown names fold into `.other`.
+  for (const path of rawPaths) {
+    const match = readerMatch(path);
+    if (match) add(REVIEW_FORMATS.has(match.extension) ? match.extension : ".other", 1);
+  }
   for (const [format, n] of Object.entries(formatCoverage(rawPaths).unscreened)) {
     add(REVIEW_FORMATS.has(format) ? format : ".other", n);
   }
@@ -583,6 +605,79 @@ export interface EvidenceParts {
   bids: BidsState;
   presend: PreSendResult;
   summary: StructuralSummary;
+  /**
+   * The widened inputs' pre-send result and the lineage facts (ADR 0139, decision 6);
+   * {@link NO_INPUTS} when absent.
+   */
+  inputs?: EvidenceInputs;
+  /**
+   * Version 3's additions (ADR 0142, decision 2): the LICENSE identification and the closed names
+   * of the description keys not shown. Without them the block is version 2's.
+   */
+  v3?: {
+    license_file: LicenseFileFact;
+    description_keys_not_shown_names: DescriptionKeyNotShownWord[];
+    /** Whether the Name follows an upstream dataset's title; absent when no sources were served. */
+    name_upstream?: NameUpstreamResult;
+  };
+}
+
+/** What the widened inputs add to the evidence block. */
+export interface EvidenceInputs {
+  presend: InputPreSendResult;
+  lineage: ReviewLineage | null;
+  /**
+   * The lineage's sources as the Worker served them, which the name rule compares the Name with
+   * (`shared/name-follows-upstream.ts`). Absent where none were served (the calibration), and then
+   * the block carries no `name_upstream`.
+   */
+  sources?: readonly UpstreamTitleSource[];
+}
+
+/** The `Name` of `dataset_description.json` as text, or null when there is none to read. */
+function nameOf(descriptionText: string | null): string | null {
+  const desc = parseObject(descriptionText);
+  return desc !== null && typeof desc.Name === "string" ? desc.Name : null;
+}
+
+/** The `Authors` of `dataset_description.json` that are text: whom an author-year may name. */
+function authorsOf(descriptionText: string | null): string[] {
+  const desc = parseObject(descriptionText);
+  return desc !== null && Array.isArray(desc.Authors)
+    ? desc.Authors.filter((a): a is string => typeof a === "string")
+    : [];
+}
+
+/**
+ * The inputs of a run that has none to read (the offline calibration, which talks to no Worker):
+ * every section absent and no lineage, so nothing is sent and no lineage reason is derived.
+ */
+export const NO_INPUTS: EvidenceInputs = {
+  presend: {
+    cleared: {},
+    states: {
+      enrichment: "absent",
+      registry_records: "absent",
+      lineage: "absent",
+      coverage: "absent",
+      resubmission_note: "absent",
+      previous_denial: "absent",
+    },
+    withheld_findings: {},
+  },
+  lineage: null,
+};
+
+/** Two count maps added together, key by key. */
+function addFindingCounts(
+  a: Partial<Record<FindingKind, number>>,
+  b: Partial<Record<FindingKind, number>>,
+): Partial<Record<FindingKind, number>> {
+  const out: Partial<Record<FindingKind, number>> = { ...a };
+  for (const [kind, n] of Object.entries(b) as [FindingKind, number][]) {
+    out[kind] = (out[kind] ?? 0) + n;
+  }
+  return out;
 }
 
 /**
@@ -591,6 +686,16 @@ export interface EvidenceParts {
  * and the caller reports it as `report_invalid`.
  */
 export function buildPublicationEvidence(parts: EvidenceParts): ReviewFacts {
+  const lineage = (parts.inputs ?? NO_INPUTS).lineage;
+  // A version-3 lineage always says when it was resolved (null when the resolver did not say); a
+  // version-2 one never carries the key.
+  let shapedLineage: ReviewLineage | null = null;
+  if (lineage !== null) {
+    shapedLineage =
+      parts.v3 === undefined
+        ? { outcome: lineage.outcome, credited: lineage.credited }
+        : { ...lineage, resolved_at: lineage.resolved_at ?? null };
+  }
   return parsePublicationReviewEvidence({
     head: parts.head,
     anonymous: parts.anonymous,
@@ -600,11 +705,104 @@ export function buildPublicationEvidence(parts: EvidenceParts): ReviewFacts {
     bids: parts.bids,
     ...parts.description,
     documents: parts.presend.states,
-    withheld_findings: parts.presend.withheld_findings,
+    withheld_findings: addFindingCounts(
+      parts.presend.withheld_findings,
+      (parts.inputs ?? NO_INPUTS).presend.withheld_findings,
+    ),
     description_keys_shown: parts.presend.description_keys_shown,
     description_keys_not_shown: parts.presend.description_keys_not_shown,
     summary: parts.summary,
+    inputs: (parts.inputs ?? NO_INPUTS).presend.states,
+    lineage: shapedLineage,
+    ...(parts.v3 ?? {}),
   });
+}
+
+// ---------------------------------------------------------------------------------------------
+// LICENSE, as the model is shown it (ADR 0142, decision 1)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * What the model is told about LICENSE besides the license document: how much of the file the
+ * document holds, the `License` field's normalized license, and the matcher.
+ * - `none`: the identification is conclusive and nothing was added, so no LICENSE text is sent.
+ * - `additions_only`: conclusive with additions: the document is only the text beyond the license.
+ * - `file`: the document is the file itself (any other identification, or a conclusive one whose
+ *   longest match covers less than its whole license, where what is missing cannot be shown).
+ */
+export interface LicenseView {
+  text: "none" | "additions_only" | "file";
+  /**
+   * The `License` field, normalized (`shared/license-lineage.ts`): the closed license word, and
+   * its version when the field names one (`cc-by-4.0`, `cc0-1.0`, `cc-by`, `other`, `none`).
+   */
+  field: string;
+  matcher: MatcherWord;
+}
+
+/** A normalized version the model may be told: `4.0`, never a long run of a depositor's digits. */
+const FIELD_VERSION = /^\d{1,2}\.\d{1,2}$/;
+/** The normalized licenses a version belongs to; any other word is shown alone. */
+const VERSIONED_LICENSES: readonly NormalizedLicense[] = [
+  "cc0",
+  "cc-by",
+  "cc-by-sa",
+  "cc-by-nc",
+  "cc-by-nc-sa",
+  "cc-by-nd",
+  "cc-by-nc-nd",
+  "odc-by",
+  "odbl",
+  "pddl",
+];
+
+/** How much of LICENSE the model is sent, for one identification. */
+export function licenseTextOf(id: LicenseIdentification): LicenseView["text"] {
+  const conclusive = id.fact.state === "matches" || id.fact.state === "matches_other";
+  if (!conclusive) return "file";
+  if (!id.fact.additions) return "none";
+  return id.partial ? "file" : "additions_only";
+}
+
+/**
+ * The LICENSE document the pre-send check examines in place of the file: nothing for a conclusive
+ * file with nothing added (the document is then `absent`, which the Worker's parser accepts only
+ * beside such an identification), only the leftover text for one with additions, joined one piece
+ * to a line, and the file itself otherwise. The leftover passes the same rules and the same cap as
+ * the file would, so a cut leftover is a cut document.
+ */
+export function licenseDocumentFor(raw: RawDocument, id: LicenseIdentification): RawDocument {
+  switch (licenseTextOf(id)) {
+    case "none":
+      return { name: raw.name, state: "absent", text: null };
+    case "additions_only":
+      return { name: raw.name, state: "present", text: id.leftover.join("\n") };
+    default:
+      return raw;
+  }
+}
+
+/** The `License` field's normalized license, from the raw description. */
+export function licenseFieldView(descriptionText: string | null): LicenseView["field"] {
+  const normalized = normalizeLicense(licenseFieldOf(descriptionText));
+  const versioned =
+    normalized.version !== null &&
+    FIELD_VERSION.test(normalized.version) &&
+    VERSIONED_LICENSES.includes(normalized.license);
+  return versioned ? `${normalized.license}-${normalized.version}` : normalized.license;
+}
+
+/**
+ * The closed names of the description keys not shown, from the raw description, for a description
+ * the pre-send check sent (its count is 0 otherwise, and so are the names).
+ */
+function keysNotShownNames(
+  descriptionText: string | null,
+  state: PreSendResult["states"]["dataset_description"],
+): DescriptionKeyNotShownWord[] {
+  if (state !== "sent" && state !== "sent_cut") return [];
+  const desc = parseObject(descriptionText);
+  return desc === null ? [] : descriptionKeysNotShownNamesOf(Object.keys(desc));
 }
 
 /** The states of a README that exists and could not be read as text. */
@@ -623,6 +821,14 @@ export interface DocumentEvidenceInputs {
   /** The BIDS validation workflow's runs at `head`, or `null` when they could not be read (`unknown`). */
   bidsRuns: string | null;
   summary: StructuralSummary;
+  /** The widened inputs, examined by pre-send; {@link NO_INPUTS} when there are none to read. */
+  inputs?: EvidenceInputs;
+  /**
+   * LICENSE's identification (`identifyReviewLicense` in the job). Without one, LICENSE is
+   * identified with no scan: `absent`, `annexed`, or `unreadable` with the matcher `unavailable`,
+   * which is what the calibration, and the job before the scan step is deployed, record.
+   */
+  licenseFile?: LicenseIdentification;
 }
 
 /**
@@ -638,7 +844,13 @@ export interface DocumentEvidenceInputs {
 export function evidenceFromDocuments(
   docs: Record<ReviewDocument, RawDocument>,
   inputs: DocumentEvidenceInputs,
-): { facts: ReviewFacts; cleared: ClearedDocuments } {
+): {
+  facts: ReviewFacts;
+  cleared: ClearedDocuments;
+  clearedInputs: ClearedInputs;
+  license: LicenseView;
+  licenseFile: LicenseIdentification;
+} {
   const descriptionState = docs.dataset_description.state;
   if (descriptionState !== "present" && descriptionState !== "absent") {
     throw new PublicationEvidenceError("description_unreadable");
@@ -651,7 +863,14 @@ export function evidenceFromDocuments(
   );
   const version = versionFacts(docs.dataset_description.text);
   if (inputs.tagsText === null) throw new PublicationEvidenceError("tags_unreadable");
-  const checked = presend(docs);
+  const licenseFile =
+    inputs.licenseFile ??
+    identifyLicenseFile({
+      document: { state: docs.license.state, text: docs.license.text },
+      licenseField: licenseFieldOf(docs.dataset_description.text),
+      scan: null,
+    });
+  const checked = presend({ ...docs, license: licenseDocumentFor(docs.license, licenseFile) });
   const facts = buildPublicationEvidence({
     head: inputs.head,
     anonymous: inputs.anonymous,
@@ -668,6 +887,35 @@ export function evidenceFromDocuments(
     bids: inputs.bidsRuns === null ? "unknown" : bidsState(inputs.bidsRuns, inputs.head),
     presend: checked,
     summary: inputs.summary,
+    inputs: inputs.inputs ?? NO_INPUTS,
+    v3: {
+      license_file: licenseFile.fact,
+      description_keys_not_shown_names: keysNotShownNames(
+        docs.dataset_description.text,
+        checked.states.dataset_description,
+      ),
+      // The name rule (the owner's of 2026-11-27): the whole raw Name, never the cut the model sees,
+      // against the sources the Worker served. Only beside a lineage, which the sources belong to.
+      ...(inputs.inputs?.sources !== undefined && inputs.inputs.lineage !== null
+        ? {
+            name_upstream: nameFollowsUpstream(
+              nameOf(docs.dataset_description.text),
+              inputs.inputs.sources,
+              authorsOf(docs.dataset_description.text),
+            ),
+          }
+        : {}),
+    },
   });
-  return { facts, cleared: checked.cleared };
+  return {
+    facts,
+    cleared: checked.cleared,
+    clearedInputs: (inputs.inputs ?? NO_INPUTS).presend.cleared,
+    license: {
+      text: licenseTextOf(licenseFile),
+      field: licenseFieldView(docs.dataset_description.text),
+      matcher: licenseFile.matcher,
+    },
+    licenseFile,
+  };
 }

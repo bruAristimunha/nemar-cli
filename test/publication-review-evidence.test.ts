@@ -21,10 +21,20 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
+import { MISSING_MARK } from "../scripts/ci/license-file-fact";
 import {
   CALLBACK_ORIGINS,
   MAX_TOKENS,
@@ -56,12 +66,14 @@ import {
   PUBLICATION_REVIEW_MODEL,
 } from "../scripts/ci/publication-review-prompt";
 import type { Tree } from "../scripts/identifier-screen-ci-lib";
+import { formatCoverage } from "../shared/identifier-readers";
 import {
   DOCUMENT_BYTE_CEILING,
   DOCUMENT_CHAR_CAPS,
   MAX_COUNT,
   MAX_SAMPLING_RATE_HZ,
   MAX_SUMMARY_VALUES,
+  PUBLICATION_REVIEW_EFFORT,
   type PublicationReviewReport,
   PublicationReviewReportError,
   REVIEW_FORMATS,
@@ -73,6 +85,8 @@ import {
   verdictOf,
 } from "../shared/publication-review";
 import { fence } from "../shared/untrusted-text";
+import { type StandInMessage, replyFor, standInMessage } from "./helpers/anthropic-sse";
+import { emptyInputs, fullInputs } from "./helpers/review-inputs";
 
 let root: string;
 const GIT_ENV = {
@@ -210,18 +224,12 @@ const STAND_IN_OUTPUT = {
   steering: false,
 };
 
-/** A Messages API reply whose one text block holds `text`. */
-function messageReply(text: string, stopReason = "end_turn"): Response {
-  return Response.json({
-    id: "msg_stand_in",
-    type: "message",
-    role: "assistant",
-    model: "claude-haiku-5-5",
-    content: [{ type: "text", text }],
-    stop_reason: stopReason,
-    stop_sequence: null,
-    usage: { input_tokens: 10, output_tokens: 10 },
-  });
+/**
+ * A Messages API answer whose one text block holds `text`. The job streams, so the server below
+ * sends it as server-sent events (`replyFor` checks the request's `stream: true`).
+ */
+function messageReply(text: string, stopReason = "end_turn"): StandInMessage {
+  return standInMessage(text, { stop_reason: stopReason });
 }
 
 /** A failure the SDK must not retry, so a test is not slowed by its backoff. */
@@ -232,7 +240,7 @@ function failureReply(status: number, message: string): Response {
   });
 }
 
-let modelReply: (req: ModelRequest) => Response = () =>
+let modelReply: (req: ModelRequest) => StandInMessage | Response = () =>
   messageReply(JSON.stringify(STAND_IN_OUTPUT));
 let modelServer: ReturnType<typeof Bun.serve>;
 const SDK_ENV = [
@@ -262,7 +270,7 @@ beforeAll(() => {
         body: JSON.parse(raw || "{}") as Record<string, unknown>,
       };
       modelRequests.push(request);
-      return modelReply(request);
+      return replyFor(request.body, modelReply(request));
     },
   });
   for (const k of SDK_ENV) {
@@ -308,6 +316,8 @@ interface RunOptions {
   bids?: string | null;
   head?: string;
   fetchedHead?: string;
+  /** What the Worker's inputs route answers with; an empty body when absent. */
+  inputs?: unknown;
 }
 
 let fileSeq = 0;
@@ -325,6 +335,7 @@ function args(ds: Dataset, o: RunOptions = {}) {
     tagsFile: sideFile(o.tags === undefined ? "" : o.tags),
     bidsRunsFile: sideFile(o.bids === undefined ? BIDS_PASS(ds.head) : o.bids),
     anonymous: o.anonymous ?? false,
+    fetchInputs: async () => o.inputs ?? emptyInputs(),
   };
 }
 
@@ -597,10 +608,18 @@ describe("the model receives cleared prose and numbers, and nothing else", () =>
     expect(Object.keys(facts).sort()).toEqual([
       "description_keys_not_shown",
       "documents",
+      "license_field",
+      "license_file",
+      "license_matcher",
+      "metadata",
       "name_length",
       "release",
       "structure",
     ]);
+    // No scan: the LICENSE is not identified and is sent as the file; the field is normalized.
+    expect(facts.license_file).toEqual({ state: "not_identified", spdx: null, text: "file" });
+    expect(facts.license_matcher).toBe("unavailable");
+    expect(facts.license_field).toBe("cc0-1.0");
     expect(Object.keys(facts.structure).sort()).toEqual([
       "channel_counts",
       "datatypes",
@@ -794,6 +813,38 @@ describe("the structural summary is counts and closed words", () => {
     // With no recording counted, the facts lower the first question to at best unknown.
     const report = await reviewOf(ds);
     expect(answersOf(report).answers.complete_and_honest).toBe("unknown");
+  });
+
+  test("BrainVision and NIRx count under the extensions their readers match (phase A2)", async () => {
+    const ds = newDataset("summary-text-headers", {
+      ...files([
+        "sub-b1/eeg/sub-b1_task-r_eeg.vhdr",
+        "sub-b1/eeg/sub-b1_task-r_eeg.vmrk",
+        "sub-b1/eeg/sub-b1_task-r_eeg.eeg",
+        "sub-b1/nirs/NIRS-2019-10-02_003.hdr",
+        "sub-b1/nirs/NIRS-2019-10-02_003.inf",
+        "sub-b1/nirs/NIRS-2019-10-02_003.wl1",
+        "sub-b1/nirs/NIRS-2019-10-02_003.wl2",
+        "sub-b1/nirs/NIRS-2019-10-02_003.dat",
+      ]),
+      ...WITHOUT_DEFAULT_SUBJECT,
+    });
+    const s = structuralSummary(ds.dir, await readTree(ds.dir, ds.head));
+    // The companions (.eeg, .wl1, .wl2, .dat) are part of their header's recording.
+    expect(s.formats).toEqual({ ".vhdr": 1, ".vmrk": 1, ".hdr": 1, ".inf": 1 });
+    expect(s.recordings).toBe(4);
+    expect(Object.keys(s.formats).every((k) => REVIEW_FORMATS.has(k))).toBe(true);
+  });
+
+  test("a raw .zip counts once, under the ZIP reader's .zip, never as unscreened (phase A6)", async () => {
+    const zip = "sub-z1/eeg/sub-z1_task-r_eeg.zip";
+    const ds = newDataset("summary-zip", { ...files([zip]), ...WITHOUT_DEFAULT_SUBJECT });
+    const s = structuralSummary(ds.dir, await readTree(ds.dir, ds.head));
+    expect(s.formats).toEqual({ ".zip": 1 });
+    expect(s.recordings).toBe(1);
+    // The screen's coverage rule leaves it out of unscreened: its reader counts it.
+    expect(formatCoverage([zip])).toEqual({ byReader: { zip: 1 }, unscreened: {} });
+    // What is inside is the screen's to say, as `zip:<ext>`; the summary reads paths only.
   });
 
   test("no path, file name or label can reach the summary's output", async () => {
@@ -1182,7 +1233,7 @@ describe("runPublicationReview: the job around the model call", () => {
     if (res.outcome !== "reported") return;
     const sent = JSON.parse(JSON.stringify(res.report));
     expect(() => parsePublicationReviewReport(sent)).not.toThrow();
-    expect(sent.model).toBe("claude-haiku-5-5");
+    expect(sent.model).toBe("claude-opus-5-5");
     expect(verdictOf(reportReasons(res.report))).toBe("pass");
     // The account is git's: the model cannot have written any of the evidence.
     expect(res.report.evidence).toMatchObject({
@@ -1269,7 +1320,7 @@ describe("runPublicationReview: the job around the model call", () => {
       );
     const report = await reviewOf(ds);
     expect(report.evidence.head).toBe(ds.head);
-    expect(report.model).toBe("claude-haiku-5-5");
+    expect(report.model).toBe("claude-opus-5-5");
     expect(JSON.stringify(report)).not.toContain('"verdict"');
   });
 
@@ -1307,17 +1358,20 @@ describe("runPublicationReview: the job around the model call", () => {
     });
   });
 
-  test("the request is Haiku 5.5 at high effort with the output schema, and offers the model no tools", async () => {
+  test("the request is Opus 5.5, streamed, at medium effort with the output schema, and offers the model no tools", async () => {
     const ds = newDataset("run-request");
     await reviewOf(ds);
     const [req] = modelRequests as [ModelRequest];
     expect(req.method).toBe("POST");
     expect(req.path).toBe("/v1/messages");
-    expect(req.body.model).toBe("claude-haiku-5-5");
+    expect(req.body.model).toBe("claude-opus-5-5");
     expect(req.body.model).toBe(PUBLICATION_REVIEW_MODEL);
     expect(req.body.max_tokens).toBe(MAX_TOKENS);
+    expect(req.body.max_tokens).toBe(128_000);
+    expect(req.body.stream).toBe(true);
     const config = req.body.output_config as { effort: string; format: Record<string, unknown> };
-    expect(config.effort).toBe("high");
+    expect(config.effort).toBe("medium");
+    expect(config.effort).toBe(PUBLICATION_REVIEW_EFFORT);
     expect(config.format.type).toBe("json_schema");
     expect(config.format.schema).toEqual(PUBLICATION_OUTPUT_SCHEMA);
     expect(req.body).not.toHaveProperty("tools");
@@ -1331,13 +1385,9 @@ describe("runPublicationReview: the job around the model call", () => {
       required: string[];
       properties: Record<string, unknown>;
     };
-    expect(schema.required.sort()).toEqual(["findings", "questions", "steering", "summary"]);
-    expect(Object.keys(schema.properties).sort()).toEqual([
-      "findings",
-      "questions",
-      "steering",
-      "summary",
-    ]);
+    const fields = ["findings", "note_addresses_reasons", "questions", "steering", "summary"];
+    expect(schema.required.sort()).toEqual(fields);
+    expect(Object.keys(schema.properties).sort()).toEqual(fields);
     const items = (schema.properties.findings as { items: { properties: object } }).items;
     expect(Object.keys(items.properties)).toEqual([
       "question",
@@ -1361,17 +1411,10 @@ describe("runPublicationReview: the job around the model call", () => {
   });
 
   test("an answer with no text in it is model_invalid", async () => {
-    modelReply = () =>
-      Response.json({
-        id: "msg_x",
-        type: "message",
-        role: "assistant",
-        model: "claude-haiku-5-5",
-        content: [],
-        stop_reason: "end_turn",
-        stop_sequence: null,
-        usage: { input_tokens: 1, output_tokens: 1 },
-      });
+    modelReply = () => ({
+      ...standInMessage("", { usage: { input_tokens: 1, output_tokens: 1 } }),
+      content: [],
+    });
     const err = await callPublicationReviewModel("s", "u").then(
       () => null,
       (e) => e,
@@ -1397,6 +1440,362 @@ describe("runPublicationReview: the job around the model call", () => {
 // ---------------------------------------------------------------------------------------------
 // Reading from the job's real clone: shallow, blob-less, and read with no network at all
 // ---------------------------------------------------------------------------------------------
+
+describe("LICENSE's identification (ADR 0142) decides what the model is sent", () => {
+  const FIXTURES = join(import.meta.dir, "fixtures", "license-scan");
+  const UID = process.getuid?.() ?? 0;
+  const fixture = (name: string) => ({
+    license: readFileSync(join(FIXTURES, name, "LICENSE"), "utf8"),
+    result: readFileSync(join(FIXTURES, name, "result.json"), "utf8"),
+    field: (
+      JSON.parse(readFileSync(join(FIXTURES, name, "case.json"), "utf8")) as { field: string }
+    ).field,
+  });
+
+  function licensed(name: string, fixtureName = "cc-by-4.0"): Dataset {
+    const f = fixture(fixtureName);
+    return newDataset(name, {
+      LICENSE: f.license,
+      "dataset_description.json": JSON.stringify({ ...DESCRIPTION, License: f.field }),
+    });
+  }
+
+  /** The scan directory the workflow leaves, over this dataset's LICENSE blob. */
+  function scanDirFor(ds: Dataset, fixtureName = "cc-by-4.0"): string {
+    const dir = join(root, `scan-${++fileSeq}`);
+    mkdirSync(join(dir, "out"), { recursive: true });
+    writeFileSync(join(dir, "matcher"), "ok\n");
+    writeFileSync(join(dir, "status"), "ok\n");
+    writeFileSync(join(dir, "oid"), `${git(ds.dir, "rev-parse", "HEAD:LICENSE")}\n`);
+    writeFileSync(join(dir, "out", "result.json"), fixture(fixtureName).result);
+    for (const f of ["matcher", "status", "oid", "out/result.json"]) chmodSync(join(dir, f), 0o644);
+    return dir;
+  }
+
+  async function run(ds: Dataset, extra: Partial<Parameters<typeof runPublicationReview>[0]>) {
+    modelRequests.length = 0;
+    const lines: string[] = [];
+    const res = await runPublicationReview({ ...args(ds), ...extra, log: (l) => lines.push(l) });
+    if (res.outcome !== "reported") throw new Error(`not reported: ${res.error}`);
+    const { raw, user } = theRequest();
+    const facts = JSON.parse(/<facts-[0-9a-f]{32}>\n([\s\S]*?)\n<\/facts-/.exec(user)?.[1] ?? "{}");
+    const license = /<untrusted-[0-9a-f]{32} kind="license">\n([\s\S]*?)\n<\/untrusted-/.exec(
+      user,
+    )?.[1];
+    // The report as the Worker's callback route parses it.
+    const parsed = parsePublicationCallbackOutcome(
+      JSON.parse(JSON.stringify({ outcome: "reported", report: res.report })),
+    );
+    if (parsed.kind !== "reported") throw new Error("the Worker refused the report");
+    return {
+      res,
+      report: parsed.report,
+      lines,
+      facts,
+      license,
+      raw: raw.replace(/[0-9a-f]{32}/g, "NONCE"),
+    };
+  }
+
+  test("a conclusive match with nothing added sends no LICENSE text, and the facts say why", async () => {
+    const ds = licensed("license-scan-none");
+    const without = await run(ds, {});
+    const withScan = await run(ds, {
+      licenseScanDir: scanDirFor(ds),
+      scanOptions: { resultOwnerUid: UID },
+    });
+    expect(withScan.license).toBeUndefined();
+    expect(withScan.facts.documents.license).toBe("identified");
+    expect(withScan.facts.license_file).toEqual({
+      state: "matches",
+      spdx: "CC-BY-4.0",
+      text: "none",
+    });
+    expect(withScan.facts.license_field).toBe("cc-by-4.0");
+    expect(withScan.facts.license_matcher).toBe("scancode-32.5.0+spdx-3.27");
+    expect(withScan.raw).not.toContain("Attribution 4.0 International");
+    // The report the Worker stores carries the fact and the matcher, and the digest differs.
+    expect(withScan.report.v).toBe(3);
+    expect(withScan.report.evidence.documents.license).toBe("absent");
+    expect(withScan.report.evidence.license_file).toEqual({
+      state: "matches",
+      spdx: "CC-BY-4.0",
+      additions: false,
+      expression: null,
+    });
+    expect(withScan.report.record?.license_matcher).toBe("scancode-32.5.0+spdx-3.27");
+    expect(withScan.report.record?.prompt_version).toBe("publication-review-prompt/5");
+    expect(withScan.report.record?.input_digest).not.toBe(without.report.record?.input_digest);
+    // The cut LICENSE no longer makes authors_and_license unknown.
+    expect(answersOf(withScan.report).notes.map((n) => n.question)).not.toContain(
+      "authors_and_license",
+    );
+    expect(answersOf(without.report).notes.map((n) => n.question)).toContain("authors_and_license");
+    // Without a scan, the file is sent as ADR 0102 sends it, cut at its cap.
+    expect(without.facts.documents.license).toBe("shown_cut");
+    expect(without.facts.license_file).toEqual({
+      state: "not_identified",
+      spdx: null,
+      text: "file",
+    });
+    expect(without.lines).toEqual(["license_file unreadable; matcher unavailable"]);
+    expect(withScan.lines).toEqual(["license_file matches; matcher scancode-32.5.0+spdx-3.27"]);
+    // The identifier and the license text never reach the log.
+    for (const line of withScan.lines) {
+      expect(line).not.toContain("CC-BY");
+      expect(line).not.toContain("Attribution");
+    }
+  });
+
+  test("added text is sent alone, as the license document, and nothing of the license", async () => {
+    const ds = licensed("license-scan-rider", "rider-middle");
+    const { license, facts, report, res } = await run(ds, {
+      licenseScanDir: scanDirFor(ds, "rider-middle"),
+      scanOptions: { resultOwnerUid: UID },
+    });
+    expect(res.licenseFile?.partial).toBe(false);
+    expect(facts.license_file).toEqual({
+      state: "matches",
+      spdx: "CC-BY-4.0",
+      text: "additions_only",
+    });
+    expect(facts.documents.license).toBe("shown");
+    expect(license).toContain("non-commercial purposes only");
+    expect(license).not.toContain("Attribution 4.0 International");
+    expect(license?.length ?? 0).toBeLessThan(400);
+    expect(license).toBe(res.licenseFile?.leftover.join("\n"));
+    expect(report.evidence.license_file?.additions).toBe(true);
+    expect(report.evidence.documents.license).toBe("sent");
+  });
+
+  test("a partial match of a license with no official text sends the whole file", async () => {
+    const ds = licensed("license-scan-partial", "mit-word-deleted");
+    const { license, facts, report, res } = await run(ds, {
+      licenseScanDir: scanDirFor(ds, "mit-word-deleted"),
+      scanOptions: { resultOwnerUid: UID },
+    });
+    expect(res.licenseFile?.partial).toBe(true);
+    expect(facts.license_file).toEqual({ state: "matches", spdx: "MIT", text: "file" });
+    expect(license).toBe(fixture("mit-word-deleted").license);
+    expect(report.evidence.documents.license).toBe("sent");
+    expect(report.evidence.license_file?.additions).toBe(true);
+  });
+
+  test("a deleted clause of a vendored license is sent as the missing words, not the file", async () => {
+    const ds = licensed("license-scan-clause", "clause-deleted");
+    const { license, facts, report, res } = await run(ds, {
+      licenseScanDir: scanDirFor(ds, "clause-deleted"),
+      scanOptions: { resultOwnerUid: UID },
+    });
+    expect(res.licenseFile?.partial).toBe(false);
+    expect(facts.license_file).toEqual({
+      state: "matches",
+      spdx: "CC-BY-4.0",
+      text: "additions_only",
+    });
+    expect(license).toBe(res.licenseFile?.leftover.join("\n"));
+    expect(license).toContain(`${MISSING_MARK} b. Any arrangements, understandings, or agreements`);
+    expect(license).not.toContain("Attribution 4.0 International");
+    expect(report.evidence.documents.license).toBe("sent");
+    expect(report.evidence.license_file?.additions).toBe(true);
+  });
+
+  test("a NEMAR-headed web copy of CC-BY-NC-4.0 sends only the header, never cut", async () => {
+    const ds = licensed("license-scan-web-copy", "gate-cc-by-nc-4.0-a");
+    const { license, facts, report, res } = await run(ds, {
+      licenseScanDir: scanDirFor(ds, "gate-cc-by-nc-4.0-a"),
+      scanOptions: { resultOwnerUid: UID },
+    });
+    expect(res.licenseFile?.partial).toBe(false);
+    expect(facts.license_file).toEqual({
+      state: "matches",
+      spdx: "CC-BY-NC-4.0",
+      text: "additions_only",
+    });
+    expect(license).toContain("The full text of");
+    expect(license).not.toContain(MISSING_MARK);
+    expect(license?.length ?? 0).toBeLessThan(400);
+    expect(report.evidence.documents.license).toBe("sent");
+  });
+
+  test("another license than the field's sends no text, and lowers authors_and_license", async () => {
+    const ds = licensed("license-scan-other", "sibling-differs");
+    const { license, facts, report } = await run(ds, {
+      licenseScanDir: scanDirFor(ds, "sibling-differs"),
+      scanOptions: { resultOwnerUid: UID },
+    });
+    expect(license).toBeUndefined();
+    expect(facts.license_file).toEqual({
+      state: "matches_other",
+      spdx: "CC-BY-NC-4.0",
+      text: "none",
+    });
+    expect(report.evidence.license_file?.state).toBe("matches_other");
+    expect(answersOf(report).notes).toContainEqual(
+      expect.objectContaining({ question: "authors_and_license", fact: "license_file_differs" }),
+    );
+  });
+
+  test("a scan of another blob is not this LICENSE's: unreadable, matcher unavailable", async () => {
+    const ds = licensed("license-scan-other-blob");
+    const dir = scanDirFor(ds);
+    writeFileSync(join(dir, "oid"), `${"c".repeat(40)}\n`);
+    const { lines, report } = await run(ds, {
+      licenseScanDir: dir,
+      scanOptions: { resultOwnerUid: UID },
+    });
+    expect(lines).toEqual(["license_file unreadable; matcher unavailable"]);
+    expect(report.record?.license_matcher).toBe("unavailable");
+  });
+
+  test("an annexed LICENSE is never read from the scan directory", async () => {
+    const ds = newDataset("license-scan-annexed", { LICENSE: null });
+    symlinkSync(".git/annex/objects/x/y/SHA256E-s1--k/SHA256E-s1--k", join(ds.dir, "LICENSE"));
+    git(ds.dir, "add", "-A");
+    git(ds.dir, "commit", "-q", "-m", "annexed");
+    const annexed = { dir: ds.dir, head: git(ds.dir, "rev-parse", "HEAD") };
+    const dir = join(root, `scan-${++fileSeq}`);
+    mkdirSync(dir);
+    writeFileSync(join(dir, "matcher"), "ok\n");
+    chmodSync(join(dir, "matcher"), 0o644);
+    const { lines, report } = await run(annexed, { licenseScanDir: dir });
+    expect(lines).toEqual(["license_file annexed; matcher scancode-32.5.0+spdx-3.27"]);
+    expect(report.record?.license_matcher).toBe("scancode-32.5.0+spdx-3.27");
+  });
+
+  test("the job's own owner rule: a result.json this user wrote is not the scan user's", async () => {
+    const ds = licensed("license-scan-owner");
+    const { lines } = await run(ds, { licenseScanDir: scanDirFor(ds) });
+    expect(lines).toEqual([
+      UID === 65534
+        ? "license_file matches; matcher scancode-32.5.0+spdx-3.27"
+        : "license_file unreadable; matcher unavailable",
+    ]);
+  });
+});
+
+describe("before the scan step is deployed: every report the job posts parses (ADR 0142, deploy 2)", () => {
+  /** Run the job with no scan directory, as production does until deploy 3. */
+  async function production(ds: Dataset, inputs?: unknown) {
+    modelRequests.length = 0;
+    const res = await runPublicationReview({ ...args(ds, { inputs }), log: () => {} });
+    if (res.outcome !== "reported") throw new Error(`not reported: ${res.error} ${res.diag}`);
+    const parsed = parsePublicationCallbackOutcome(
+      JSON.parse(JSON.stringify({ outcome: "reported", report: res.report })),
+    );
+    if (parsed.kind !== "reported") throw new Error("the Worker refused the report");
+    return parsed.report;
+  }
+
+  test("no LICENSE: absent, matcher unavailable", async () => {
+    const report = await production(newDataset("deploy2-absent", { LICENSE: null }));
+    expect(report.v).toBe(3);
+    expect(report.evidence.license_file?.state).toBe("absent");
+    expect(report.evidence.documents.license).toBe("absent");
+    expect(report.record?.license_matcher).toBe("unavailable");
+  });
+
+  test("an annexed LICENSE: annexed, matcher unavailable", async () => {
+    const ds = newDataset("deploy2-annexed", { LICENSE: null });
+    symlinkSync(".git/annex/objects/x/y/SHA256E-s1--k/SHA256E-s1--k", join(ds.dir, "LICENSE"));
+    git(ds.dir, "add", "-A");
+    git(ds.dir, "commit", "-q", "-m", "annexed");
+    const report = await production({ dir: ds.dir, head: git(ds.dir, "rev-parse", "HEAD") });
+    expect(report.evidence.license_file?.state).toBe("annexed");
+    expect(report.evidence.documents.license).toBe("withheld_annexed");
+    expect(report.record?.license_matcher).toBe("unavailable");
+  });
+
+  test.each([
+    ["a short notice", "This dataset is licensed under CC0.\n"],
+    ["a full license text, cut at the cap", "Creative Commons Legal Code\n".repeat(400)],
+    ["bytes that are not UTF-8", Buffer.from([0xff, 0xfe, 0x00, 0x41])],
+  ])("%s: unreadable, matcher unavailable, and sent as ADR 0102 sends it", async (_n, text) => {
+    const report = await production(newDataset(`deploy2-${++fileSeq}`, { LICENSE: text }));
+    expect(report.evidence.license_file).toEqual({
+      state: "unreadable",
+      spdx: null,
+      additions: false,
+      expression: null,
+    });
+    expect(report.record?.license_matcher).toBe("unavailable");
+    expect(["sent", "sent_cut", "withheld_not_utf8"]).toContain(report.evidence.documents.license);
+  });
+
+  test("the lineage's resolved_at and the names of the keys not shown are in the evidence", async () => {
+    const inputs = emptyInputs();
+    const resolvedAt = "2026-11-27 12:00:00";
+    const report = await production(newDataset("deploy2-lineage"), {
+      ...inputs,
+      lineage: { ...inputs.lineage, resolved_at: resolvedAt },
+    });
+    expect(report.evidence.lineage?.resolved_at).toBe(resolvedAt);
+    // DESCRIPTION's Version is the one key not shown.
+    expect(report.evidence.description_keys_not_shown).toBe(1);
+    expect(report.evidence.description_keys_not_shown_names).toEqual(["Version"]);
+  });
+
+  test("the name rule's word is the job's, from the whole Name and the served sources, and the model is not told it", async () => {
+    const inputs = fullInputs();
+    const [source] = inputs.lineage.sources as [(typeof inputs.lineage.sources)[number]];
+    const named = (name: string) =>
+      JSON.stringify({ ...DESCRIPTION, Name: name, SourceDatasets: [{ DOI: source.id }] });
+    // The upstream title with an author-year: it follows.
+    const follows = await production(
+      newDataset("name-follows", {
+        "dataset_description.json": named(`${source.title}, Lovelace et al. 2024`),
+      }),
+      inputs,
+    );
+    expect(follows.evidence.name_upstream).toBe("matches");
+    expect(reportReasons(follows).map((r) => r.code)).not.toContain("name_differs_from_upstream");
+    const { user } = theRequest();
+    expect(user).not.toContain("name_upstream");
+    // The title with a word appended, as nm000710's Name is: it differs, and the request fails.
+    const drifted = await production(
+      newDataset("name-drifted", {
+        "dataset_description.json": named(`${source.title} (fNIRS)`),
+      }),
+      inputs,
+    );
+    expect(drifted.evidence.name_upstream).toBe("differs");
+    expect(reportReasons(drifted)).toContainEqual({
+      code: "name_differs_from_upstream",
+      detail: null,
+    });
+    // The author-year must name one of the description's Authors (or the record's creators).
+    const notAuthor = await production(
+      newDataset("name-not-author", {
+        "dataset_description.json": named(`${source.title}, Motor 2024`),
+      }),
+      inputs,
+    );
+    expect(notAuthor.evidence.name_upstream).toBe("differs");
+    // A version-less source resolved to its latest version: an administrator decides.
+    const latest = await production(
+      newDataset("name-latest", { "dataset_description.json": named("Anything") }),
+      fullInputs({
+        lineage: { ...inputs.lineage, sources: [{ ...source, resolved_latest: true }] },
+      }),
+    );
+    expect(latest.evidence.name_upstream).toBe("unknown");
+    // No upstream source served: nothing to follow.
+    const none = await production(newDataset("name-none"), emptyInputs());
+    expect(none.evidence.name_upstream).toBe("not_applicable");
+    // A source whose record could not be read: an administrator decides.
+    const unread = await production(
+      newDataset("name-unread", { "dataset_description.json": named("Anything") }),
+      fullInputs({
+        lineage: {
+          ...inputs.lineage,
+          outcome: "unresolved",
+          sources: [{ ...source, title: null, status: "fetch_failed", outcome: "unresolved" }],
+        },
+      }),
+    );
+    expect(unread.evidence.name_upstream).toBe("unknown");
+  });
+});
 
 describe("the job's clone: shallow and blob-less, read with no network", () => {
   /**
@@ -1516,7 +1915,10 @@ describe("main: the whole script, from git to the callback", () => {
     body: Record<string, unknown>;
   }
   const received: Received[] = [];
+  /** The inputs requests the job made, apart from the results it posted. */
+  const inputsAsked: Received[] = [];
   let workerStatus = 200;
+  let inputsStatus = 200;
   let worker: ReturnType<typeof Bun.serve>;
   let otherWorker: ReturnType<typeof Bun.serve>;
   beforeAll(() => {
@@ -1524,12 +1926,19 @@ describe("main: the whole script, from git to the callback", () => {
       Bun.serve({
         port: 0,
         async fetch(req) {
-          received.push({
+          const entry = {
             from,
             path: new URL(req.url).pathname,
             token: req.headers.get("X-Webhook-Token"),
             body: (await req.json()) as Record<string, unknown>,
-          });
+          };
+          if (entry.path === "/webhooks/publication-review-inputs") {
+            inputsAsked.push(entry);
+            return inputsStatus === 200
+              ? Response.json(emptyInputs())
+              : Response.json({ error: "x" }, { status: inputsStatus });
+          }
+          received.push(entry);
           return Response.json({ ok: true }, { status: workerStatus });
         },
       });
@@ -1542,7 +1951,9 @@ describe("main: the whole script, from git to the callback", () => {
   });
   beforeEach(() => {
     received.length = 0;
+    inputsAsked.length = 0;
     workerStatus = 200;
+    inputsStatus = 200;
   });
 
   const TOKEN = "callback-token-for-the-test";
@@ -1605,7 +2016,24 @@ describe("main: the whole script, from git to the callback", () => {
     if (outcome.kind !== "reported") return;
     expect(verdictOf(reportReasons(outcome.report))).toBe("pass");
     expect(outcome.report.evidence.head).toBe(ds.head);
-    expect(log).toBe("review 41 (request 17): reported; callback delivered");
+    expect(log).toBe(
+      "license_file unreadable; matcher unavailable\nreview 41 (request 17): reported; callback delivered",
+    );
+  });
+
+  test("--license-scan-dir reaches the identification, and the log names only its words", async () => {
+    const ds = newDataset("main-license-scan");
+    const dir = join(root, "main-license-scan-dir");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "matcher"), "ok\n");
+    chmodSync(join(dir, "matcher"), 0o644);
+    // No status and no result: the matcher installed, but this LICENSE was not scanned.
+    const { code, log } = await runMain(argvFor(ds, { "license-scan-dir": dir }));
+    expect(code).toBe(0);
+    expect(log.split("\n")[0]).toBe("license_file unreadable; matcher unavailable");
+    const bad = await runMain([...argvFor(ds), "--license-scan-dir"]);
+    expect(bad.code).toBe(2);
+    expect(bad.log).toBe("missing --license-scan-dir");
   });
 
   test("the production environment posts to the production origin and not the dev one", async () => {
@@ -1635,15 +2063,16 @@ describe("main: the whole script, from git to the callback", () => {
 
   test("every error the script posts is a word a job may post, and each arrives as itself", async () => {
     const ds = newDataset("main-errors");
-    const scenarios: [string, (() => Response) | null, Record<string, string>][] = [
-      ["stale_head", null, { "fetched-head": "e".repeat(40) }],
-      ["model_refused", () => messageReply("{}", "refusal"), {}],
-      ["model_truncated", () => messageReply("{}", "max_tokens"), {}],
-      ["model_unavailable", () => failureReply(500, "x"), {}],
-      ["model_invalid", () => messageReply("prose"), {}],
-      ["auth_failed", () => failureReply(401, "x"), {}],
-      ["evidence_unavailable", null, { "tags-file": join(root, "no-such-file") }],
-    ];
+    const scenarios: [string, (() => StandInMessage | Response) | null, Record<string, string>][] =
+      [
+        ["stale_head", null, { "fetched-head": "e".repeat(40) }],
+        ["model_refused", () => messageReply("{}", "refusal"), {}],
+        ["model_truncated", () => messageReply("{}", "max_tokens"), {}],
+        ["model_unavailable", () => failureReply(500, "x"), {}],
+        ["model_invalid", () => messageReply("prose"), {}],
+        ["auth_failed", () => failureReply(401, "x"), {}],
+        ["evidence_unavailable", null, { "tags-file": join(root, "no-such-file") }],
+      ];
     for (const [word, reply, over] of scenarios) {
       received.length = 0;
       modelRequests.length = 0;
@@ -1682,7 +2111,9 @@ describe("main: the whole script, from git to the callback", () => {
     });
     modelReply = () => messageReply(JSON.stringify({ ...STAND_IN_OUTPUT, summary: modelSummary }));
     const ok = await runMain(argvFor(ds));
-    expect(ok.log).toBe("review 41 (request 17): reported; callback delivered");
+    expect(ok.log).toBe(
+      "license_file unreadable; matcher unavailable\nreview 41 (request 17): reported; callback delivered",
+    );
 
     // And on every failure path: the model's own error text, a refusal and a stale head.
     modelReply = () => failureReply(500, "upstream said ZEBRA-QUOKKA-9137 and PLUM-WALRUS-4421");
@@ -1703,7 +2134,7 @@ describe("main: the whole script, from git to the callback", () => {
       expect(logs, leak).not.toContain(leak);
     }
     expect(failed.log).toBe(
-      "review 41 (request 17): error (model_unavailable; InternalServerError status=500); callback delivered",
+      "license_file unreadable; matcher unavailable\nreview 41 (request 17): error (model_unavailable; InternalServerError status=500); callback delivered",
     );
     expect(stale.log).toContain("(stale_head;");
   });

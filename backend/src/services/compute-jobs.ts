@@ -57,34 +57,59 @@
  *    it however they interleave. The daily count (`pipelines.dailyJobCap`) is the dispatchers' to read
  *    (`pipelineRoom`), not a guard: it clamps a run and does not refuse a dataset an administrator names
  *    (issue #2121, ADR 0118 amendment of 2026-11-10).
+ *  - EVERY source also meets the TENANT ceiling (`tenantGuard`, `compute-tenant.ts`, phase P2 of #2121): NEMAR's
+ *    total of live jobs and the slots kept for the other classes are counted in the same statement, so a job
+ *    that would pass the ceiling or take a floor another class is owed is refused `platform_busy`. A refusal
+ *    is worded after the batch by asking each guard again in order (`guardRefusal`): the class's own cap
+ *    first, then the tenant. Whoever merges another branch into the `guards` block keeps both.
+ *  - THE COMPUTE SWITCH STOPS NEW HOLDS (ADR 0118, amendment of 2026-11-22). `createJob` refuses
+ *    `compute_disabled` unless `computeEnabled(env)`, after the pure argument check and before anything of
+ *    its own is read or written, for every source: a person's, a partner's and a pipeline's job, a runner
+ *    job, and a replay of an idempotency key. It is the one place a hold is taken, so it is the one place
+ *    the switch stops one. A caller may answer an earlier refusal of its own before it calls this.
+ *  - A RUNNER JOB HAS NO HOLD (portable compute, ADR 0121). `executor: "runner"` (a `pipeline` job only) takes the
+ *    runner branch (`createRunnerJob`): the same validation, records and idempotency, then ONE statement,
+ *    `RUNNER_JOB_INSERT_SQL`, gated on the runners' live cap (`RUNNER_LIVE_JOBS_GUARD_SQL`, the owner's
+ *    `runners.maxLiveJobs` of the pool) and writing `executor = 'runner'`, `accounting = 'none'`, no hold link and
+ *    no ledger entry. `estimateSuMilli`, the pool rows, the tenant guard and the hold statements are never reached,
+ *    so a runner job occupies no Tapis slot and no budget; `JOB_INSERT_SQL`, `GATEWAY_USER_INSERT_SQL` and the
+ *    hold are byte-for-byte what they were (a test pins their text).
  */
 
-import { z } from "zod";
 import {
+  COMPUTE_EXECUTORS,
   COMPUTE_KINDS,
   COMPUTE_SOURCES,
+  type ComputeAccounting,
+  type ComputeExecutor,
   type ComputeKind,
   type ComputeRefusalCode,
   type ComputeSource,
   type ComputeState,
-  LIVE_COMPUTE_STATES,
-  TAPIS_REPORTING_STATES,
-  TERMINAL_COMPUTE_STATES,
+  type RunnerBackend,
 } from "../../../shared/compute-state.js";
 import { launchSpecFits } from "../../../shared/contract/compute-launch.js";
 import {
+  COMPUTE_HOLD_BODY_MAX_BYTES,
+  type ComputeHoldRequest,
+  ComputeHoldRequestSchema,
+} from "../../../shared/contract/compute-partner-request.js";
+import {
   COMPUTE_IMAGE_DIGEST_RE,
+  type ComputePolicy,
   type ComputePool,
   type JobSpec,
   JobSpecSchema,
   PARTITIONS,
-  PARTITION_NAMES,
   PIPELINES_TAPIS_OWNER,
   type PartitionName,
-  computeSafeInt,
+  canonicalJobSpec,
   datasetVersionWithoutTag,
   estimateSuMilli,
+  runnersPolicyOf,
+  tenantPolicyOf,
 } from "../../../shared/contract/compute.js";
+import type { Bindings } from "../types/bindings.js";
 import {
   type HoldGuard,
   POOL_BY_HOLDER_SQL,
@@ -102,6 +127,13 @@ import {
   writeIdentitySnapshot,
   writeSpec,
 } from "./compute-records.js";
+import {
+  LIVE_STATES_SQL,
+  TAPIS_REPORTING_STATES_SQL,
+  TERMINAL_STATES_SQL,
+} from "./compute-state-sql.js";
+import { computeEnabled } from "./compute-switches.js";
+import { tenantClassOf, tenantGuard } from "./compute-tenant.js";
 
 // --- Errors and shapes ---------------------------------------------------------------------------
 
@@ -197,9 +229,47 @@ export interface ComputeJobRow {
   submit_claimed_at: string | null;
   /** A Tapis job NEMAR made that no row owns, whose cancel is still owed. */
   orphan_tapis_uuid: string | null;
+  /**
+   * Phase D4 (migration 0134): NULL for a reservation and for a job that is not a partner's; `pending`
+   * (bound, not verified), `verified` or `mismatch` (refused) for a partner's Tapis job.
+   */
+  partner_state: "pending" | "verified" | "mismatch" | null;
+  /** A fixed word an administrator is shown: why a report was refused, or what the reaper met. */
+  partner_flag: string | null;
+  partner_verified_at: string | null;
+  /** When a partner's reservation expires: written once at creation from the owner's wait then. */
+  partner_expires_at: string | null;
+  /** Failed reads of a bound, unverified job on separate ticks, and when the first was (see migration 0134). */
+  partner_read_failures: number;
+  partner_first_failed_at: string | null;
+  /** When a refusal was recorded, and when a blind cancel was put on the wire (migration 0134). */
+  partner_refused_at: string | null;
+  partner_cancel_sent_at: string | null;
+  /** The SHA-256 of the first list of files a report declared; a later report may repeat it and no other. */
+  partner_files_digest: string | null;
+  /** Portable compute (migration 0140, ADR 0121): who runs the job, `tapis` unless a runner pulls it. */
+  executor: ComputeExecutor;
+  /** `su` is the ledger in service units; `none` (a runner job only) writes no ledger entry. */
+  accounting: ComputeAccounting;
+  runner_backend: RunnerBackend | null;
+  /** The registration that claimed the job, NULL while it waits. */
+  runner_id: string | null;
+  runner_claimed_at: string | null;
+  lease_id: string | null;
+  lease_expires_at: string | null;
+  claim_attempts: number;
+  runner_remote_id: string | null;
+  /** The runner's own measurements, labeled "runner-reported" wherever shown, never SU. */
+  runner_wall_seconds: number | null;
+  runner_cpu_seconds: number | null;
+  runner_max_rss_mb: number | null;
 }
 
-export type ComputeJobsEnv = ComputeRecordsEnv;
+/**
+ * What `createJob` reads: the records (and the database), and the compute switch, which it reads FIRST,
+ * so the switch is the one place that stops new holds for every source (ADR 0118, amendment of 2026-11-22).
+ */
+export type ComputeJobsEnv = ComputeRecordsEnv & Pick<Bindings, "ENVIRONMENT" | "COMPUTE_ENABLED">;
 
 interface JobInputBase {
   /** The person the job is attributed to; null for a partner's job that no NEMAR account owns (a partner pool pays). */
@@ -228,6 +298,48 @@ export interface SpecJobInput extends JobInputBase {
   /** Checked again here with the strict schema. */
   spec: JobSpec;
   holdBody?: undefined;
+  /**
+   * A person's submission (phase D3, #2024): the account's `compute_access` must be `active` IN THE HOLD'S
+   * OWN STATEMENT (a guard read beside the balance), so a grant that lands between a route's check and the
+   * hold cannot be spent by an account whose compute has ended. The freeze on the pools is the second line
+   * (ADR 0118, the D1 amendment, item 15), not the first. Refused as `no_compute_access` or `suspended`.
+   */
+  requireActiveAccess?: boolean;
+  /**
+   * A job with a code bundle is BORN `uploading` (the state is in the job's own INSERT, in the hold's
+   * batch), so no window exists in which a bundle job is `created` with a hold and no one owns its
+   * release: the abandoned-upload release (`runUploadExpiryCron`) sees it from the start. Ignored for a
+   * job with no bundle.
+   */
+  bornUploading?: boolean;
+  /**
+   * Who runs the job (ADR 0121): `tapis` by default, or `runner`, which makes a job with no hold and no
+   * ledger entry (`accounting = 'none'`) that a registered runner pulls. Only a `pipeline` job can name a
+   * runner; any other source is refused as an argument error.
+   */
+  executor?: ComputeExecutor;
+}
+
+/**
+ * A partner client's caps, decided INSIDE the hold's own statement (phase D4, #2025): the most live
+ * reservations and running jobs the client may have, and the most milli-SU it may reserve in a UTC day
+ * (every hold taken today counts, a released one included, so reserving and releasing in a loop cannot
+ * dodge it). Two requests racing for the last unit cannot both pass, as for the balance.
+ */
+export interface PartnerCaps {
+  maxOpenReservations: number;
+  maxReservedMilliPerDay: number;
+}
+
+/**
+ * The partner's idempotency claim (phase D4, #2025): the row of `compute_idempotency_keys` for scope
+ * `client:<id>` is written IN THE HOLD'S BATCH, gated on the hold existing, so two requests with one key
+ * make one hold. `requestHash` is the SHA-256 of the request (method, path, person, exact body).
+ */
+export interface PartnerIdempotency {
+  scope: string;
+  key: string;
+  requestHash: string;
 }
 
 /** A partner's job: its hold body, as the exact text that was sent. */
@@ -239,53 +351,32 @@ export interface PartnerJobInput extends JobInputBase {
   kind?: undefined;
   appId?: undefined;
   appVersion?: undefined;
+  /** The person's compute access must be `active` in the hold's own statement (the person's reservation). */
+  requireActiveAccess?: boolean;
+  /** The client's caps, applied in the hold's statement. Required for a reservation made for a person. */
+  caps?: PartnerCaps;
+  /** The key's claim, written with the hold. */
+  idempotency?: PartnerIdempotency;
+  bornUploading?: undefined;
+  executor?: undefined;
 }
 
 export type CreateJobInput = SpecJobInput | PartnerJobInput;
 
 /** The most bytes of a hold body: it is nine small fields. */
-export const PARTNER_HOLD_BODY_MAX_BYTES = 8192;
+export const PARTNER_HOLD_BODY_MAX_BYTES = COMPUTE_HOLD_BODY_MAX_BYTES;
 
 /**
- * What a partner's hold says (`POST /compute/holds`, #2025): the application, its version, the kind and
- * the resources, per node. Strict, like every request. The route (phase D4) may move this schema into
- * its own contract module; the fields are the ones the partner contract names.
+ * What a partner's hold says (`POST /compute/holds`, #2025): the schema is the partner contract's
+ * (`shared/contract/compute-partner-request.ts`), kept here under its earlier name.
  */
-export const PartnerHoldBodySchema = z
-  .object({
-    app_id: z.string().regex(/^[A-Za-z0-9._-]{1,80}$/),
-    app_version: z.string().regex(/^[A-Za-z0-9._+-]{1,64}$/),
-    kind: z.enum(COMPUTE_KINDS),
-    partition: z.enum(PARTITION_NAMES),
-    nodes: computeSafeInt(1, 64),
-    cores: computeSafeInt(0, 256),
-    memory_mb: computeSafeInt(1, 16_777_216).nullish(),
-    gpus: computeSafeInt(0, 8),
-    minutes: computeSafeInt(1, 10080),
-  })
-  .strict()
-  .superRefine((body, ctx) => {
-    const gpuPool = PARTITIONS[body.partition].pool === "gpu";
-    if (gpuPool && body.gpus < 1) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["gpus"],
-        message: "a GPU partition needs a GPU",
-      });
-    }
-    if (!gpuPool && body.gpus !== 0) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["gpus"],
-        message: "a CPU partition takes no GPU",
-      });
-    }
-  });
+export const PartnerHoldBodySchema = ComputeHoldRequestSchema;
 
-export type PartnerHoldBody = z.infer<typeof PartnerHoldBodySchema>;
+export type PartnerHoldBody = ComputeHoldRequest;
 
 export type CreateJobRefusal = Extract<
   ComputeRefusalCode,
+  | "no_compute_access"
   | "compute_disabled"
   | "invalid_spec"
   | "partition_not_offered"
@@ -295,7 +386,13 @@ export type CreateJobRefusal = Extract<
   | "suspended"
   | "platform_budget_exhausted"
   | "over_concurrency"
+  | "platform_busy"
 >;
+
+/** A partner's reservation can also be refused by the client's own caps (phase D4, #2025). */
+export type PartnerCreateResult =
+  | Extract<CreateJobResult, { ok: true }>
+  | { ok: false; code: CreateJobRefusal | "client_cap_reached"; field?: string };
 
 export type CreateJobResult =
   | {
@@ -348,7 +445,11 @@ const JOB_COLUMNS = `id, account_id, tapis_owner, gateway_user, idempotency_key,
   settled_provisional_at, settled_final_at, flag_unreserved, flag_unattributed, flag_mismatch,
   flag_overrun, retention_until, legal_hold, webhook_nonce, launch_spec_digest, results_verified_at,
   outputs_completed_at, results_bytes, result_records_at, platform_failure, examined_at,
-  submit_claimed_at, orphan_tapis_uuid`;
+  submit_claimed_at, orphan_tapis_uuid, executor, accounting, runner_backend, runner_id,
+  runner_claimed_at, lease_id, lease_expires_at, claim_attempts, runner_remote_id,
+  runner_wall_seconds, runner_cpu_seconds, runner_max_rss_mb, partner_state, partner_flag,
+  partner_verified_at, partner_expires_at, partner_read_failures, partner_first_failed_at,
+  partner_refused_at, partner_cancel_sent_at, partner_files_digest`;
 
 export const JOB_BY_ID_SQL = `SELECT ${JOB_COLUMNS} FROM compute_jobs WHERE id = ?1`;
 
@@ -357,14 +458,8 @@ export const JOB_BY_KEY_SQL = `SELECT ${JOB_COLUMNS} FROM compute_jobs
   WHERE account_id = ?1 AND idempotency_key = ?2`;
 
 /** The live states as a SQL list, from the one list of them: the partial index answers only this literal. */
-/** `'a', 'b'` for a SQL `IN (...)`, from this tree's own fixed state words (never a caller's). */
-const sqlList = (states: readonly string[]) => states.map((s) => `'${s}'`).join(", ");
-
-/** The live states and the terminal states as SQL lists: declared once, imported by every compute statement. */
-export const LIVE_STATES_SQL = sqlList(LIVE_COMPUTE_STATES);
-export const TERMINAL_STATES_SQL = sqlList(TERMINAL_COMPUTE_STATES);
-/** The live states whose Tapis job exists and is reported on (what a long silence turns `unreported`). */
-export const TAPIS_REPORTING_STATES_SQL = sqlList(TAPIS_REPORTING_STATES);
+// The state lists live in compute-state-sql.ts (no cycle with the tenant guard); they stay importable here.
+export { LIVE_STATES_SQL, TAPIS_REPORTING_STATES_SQL, TERMINAL_STATES_SQL };
 
 /**
  * A person's live-job limit, as a guard on the hold (plain `?` placeholders: the account and the
@@ -375,15 +470,75 @@ export const LIVE_JOBS_GUARD_SQL = `(SELECT COUNT(*) FROM compute_jobs
    WHERE account_id = ? AND state IN (${LIVE_STATES_SQL})) < ?`;
 
 /**
+ * The account's compute access is `active` and the account is not deleted: a boolean guard on the hold
+ * (plain `?` placeholder: the account). A person's submission carries it (`requireActiveAccess`).
+ */
+export const ACCESS_ACTIVE_GUARD_SQL = `(SELECT COUNT(*) FROM users
+   WHERE id = ? AND compute_access = 'active' AND deleted_at IS NULL) = 1`;
+
+/** The account's access state, read after a refusal to say which word it was. */
+export const ACCESS_STATE_SQL = "SELECT compute_access FROM users WHERE id = ?1";
+
+/**
+ * The client's open reservations and running jobs against its cap (phase D4): the live partner jobs of the
+ * client, counted INSIDE the hold's statement. Plain `?` placeholders: the client, then the cap. It states
+ * `source = 'partner'` and the live list verbatim, so the partial index `compute_jobs_client_live` answers it.
+ */
+export const CLIENT_OPEN_GUARD_SQL = `(SELECT COUNT(*) FROM compute_jobs
+   WHERE source = 'partner' AND client_id = ? AND state IN (${LIVE_STATES_SQL})) < ?`;
+
+/**
+ * What the client has reserved today (UTC), and this hold, against its daily cap in milli-SU: the sum of
+ * every hold entry of the client's jobs since UTC midnight, released ones included. Plain `?` placeholders:
+ * the start of the UTC day (read ONCE before the batch, and used by the refusal's read as well, so a
+ * refusal that lands just after midnight is explained by the day it was judged in), the client, this hold's
+ * amount, the cap.
+ */
+export const CLIENT_DAY_GUARD_SQL = `(SELECT COALESCE(SUM(l.held_delta_milli), 0) FROM compute_ledger l
+   JOIN compute_jobs j ON j.id = l.job_id
+   WHERE l.kind = 'hold' AND l.created_at >= ?
+     AND j.source = 'partner' AND j.client_id = ?) + ? <= ?`;
+
+/** The counts the two client guards are judged by, read after a refusal to say which one refused. */
+export const CLIENT_CAP_FACTS_SQL = `SELECT
+  (SELECT COUNT(*) FROM compute_jobs
+    WHERE source = 'partner' AND client_id = ?1 AND state IN (${LIVE_STATES_SQL})) AS open,
+  (SELECT COALESCE(SUM(l.held_delta_milli), 0) FROM compute_ledger l
+    JOIN compute_jobs j ON j.id = l.job_id
+    WHERE l.kind = 'hold' AND l.created_at >= ?2
+      AND j.source = 'partner' AND j.client_id = ?1) AS reserved_today`;
+
+/** The start of the UTC day on the database's clock. */
+export const UTC_DAY_START_SQL = "SELECT date('now') AS day";
+
+/** The live jobs of one account, against the person's limit: read after a refusal to name the guard. */
+export const ACCOUNT_LIVE_COUNT_SQL = `SELECT COUNT(*) AS n FROM compute_jobs
+  WHERE account_id = ?1 AND state IN (${LIVE_STATES_SQL})`;
+
+/** A partner's key, by scope and key: `?1` the scope, `?2` the key. */
+export const IDEMPOTENCY_BY_KEY_SQL = `SELECT scope, key, request_hash, job_id FROM compute_idempotency_keys
+  WHERE scope = ?1 AND key = ?2`;
+
+/**
+ * A partner's key claimed WITH the hold: `?1` scope, `?2` key, `?3` request hash, `?4` the job. It writes
+ * only if the hold row of this job exists, and the primary key refuses a second claim of the pair, which
+ * refuses the whole batch (one transaction): nothing of the second request remains.
+ */
+export const IDEMPOTENCY_INSERT_SQL = `INSERT INTO compute_idempotency_keys (scope, key, request_hash, job_id)
+  SELECT ?1, ?2, ?3, ?4
+   WHERE EXISTS (SELECT 1 FROM compute_ledger l WHERE l.kind = 'hold' AND l.job_id = ?4)`;
+
+/**
  * The pipeline jobs live in a pool, counted over the same live states as a person's (`?` the pool word),
  * so the planner answers it from a partial index of the live rows and never scans the table. A pipeline job's account is the pipelines service
  * account, or none, so the count does not name an account: the owner's cap is on NEMAR's pipelines in
  * total per pool, whatever the recipe. The dispatchers read it (`pipelineRoom`) and the hold guards on it
  * (`PIPELINE_LIVE_JOBS_GUARD_SQL`); one statement, so the room that is read and the room that is
- * enforced cannot differ.
+ * enforced cannot differ. It counts `accounting = 'su'` jobs only: a runner job holds no Tapis slot and no
+ * hold, so it is the runners' cap's (`RUNNER_LIVE_JOBS_SQL`), never this one's (ADR 0121 decision 1).
  */
 export const PIPELINE_LIVE_JOBS_SQL = `SELECT COUNT(*) AS n FROM compute_jobs
-   WHERE source = 'pipeline' AND pool = ? AND state IN (${LIVE_STATES_SQL})`;
+   WHERE source = 'pipeline' AND accounting = 'su' AND pool = ? AND state IN (${LIVE_STATES_SQL})`;
 
 /**
  * The pipelines' live cap, as a guard on the hold (plain `?` placeholders: the pool word, then the
@@ -391,6 +546,33 @@ export const PIPELINE_LIVE_JOBS_SQL = `SELECT COUNT(*) AS n FROM compute_jobs
  * racing for the last slot of a pool cannot both win; a refusal is `over_concurrency`.
  */
 export const PIPELINE_LIVE_JOBS_GUARD_SQL = `(${PIPELINE_LIVE_JOBS_SQL}) < ?`;
+
+/** A guard of the hold and the refusal word it answers with. */
+interface NamedGuard {
+  guard: HoldGuard;
+  refusal: Extract<CreateJobRefusal, "over_concurrency" | "platform_busy">;
+}
+
+/**
+ * The word for a hold that a guard refused (the balance and the pool were read first: see
+ * `holdRefusalReason`): each guard is asked again, in order, with the binds it was given, and the first
+ * that no longer passes names the refusal. A class's own cap therefore comes before the tenant ceiling.
+ * If every guard passes now (a slot was freed between the refusal and this read) the first guard's word
+ * is given: the request was refused, and it may ask again.
+ */
+async function guardRefusal(
+  db: D1Database,
+  guards: readonly NamedGuard[],
+): Promise<NamedGuard["refusal"]> {
+  for (const { guard, refusal: word } of guards) {
+    const row = await db
+      .prepare(`SELECT ${guard.sql} AS ok`)
+      .bind(...(guard.binds ?? []))
+      .first<{ ok: number | null }>();
+    if (row?.ok !== 1) return word;
+  }
+  return (guards[0] as NamedGuard).refusal;
+}
 
 /** The hold row of a job exists: the one gate both of the batch's later statements wait behind. */
 const holdExists = (jobParam: number): string =>
@@ -408,20 +590,60 @@ export const GATEWAY_USER_INSERT_SQL = `INSERT OR IGNORE INTO compute_gateway_us
  * The job's index row. `?1` id, `?2` account, `?3` Tapis owner, `?4` the pipelines' literal (or NULL,
  * and the pseudonym is then the account's), `?5` key, `?6` source, `?7` client, `?8` kind, `?9` app,
  * `?10` version, `?11` image digest, `?12` spec digest, `?13` partition, `?14` pool, `?15` nodes,
- * `?16` cores, `?17` memory, `?18` GPUs, `?19` minutes, `?20` held, `?21` webhook nonce. It writes
+ * `?16` cores, `?17` memory, `?18` GPUs, `?19` minutes, `?20` held, `?21` webhook nonce, `?22` the state it is born in (NULL for `created`, `uploading` for a bundle job), `?23` the
+ * minutes a partner's reservation lives (the owner's wait now), NULL for any other job. It writes
  * only if the hold row of this job exists (the EXISTS term: without it a refused hold would leave a
  * job), and links the hold's entry.
  */
 export const JOB_INSERT_SQL = `INSERT INTO compute_jobs
   (id, account_id, tapis_owner, gateway_user, idempotency_key, source, client_id, kind, app_id,
    app_version, image_digest, spec_digest, partition, pool, nodes, cores_per_node, memory_mb, gpus,
-   minutes, hold_ledger_id, held_milli, webhook_nonce)
+   minutes, hold_ledger_id, held_milli, webhook_nonce, state, partner_expires_at)
   SELECT ?1, ?2, ?3,
          COALESCE(?4, (SELECT g.gateway_user FROM compute_gateway_users g WHERE g.account_id = ?2)),
          ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
          (SELECT l.id FROM compute_ledger l WHERE l.kind = 'hold' AND l.job_id = ?1),
-         ?20, ?21
+         ?20, ?21, COALESCE(?22, 'created'),
+         CASE WHEN ?23 IS NULL THEN NULL ELSE datetime('now', '+' || ?23 || ' minutes') END
    WHERE ${holdExists(1)}`;
+
+// --- Runner jobs (portable compute, ADR 0121) ---------------------------------------------------------
+
+/**
+ * The live `accounting = 'none'` runner jobs of a pool (`?1` the pool word), over the same live states as every
+ * count above, so the room the administrator is shown (`runnerRoom`) is the room the guard enforces. It counts
+ * the runners' own jobs and nothing else: a Tapis job is `accounting = 'su'` (a CHECK of migration 0140), so
+ * neither count can see the other's rows.
+ */
+export const RUNNER_LIVE_JOBS_SQL = `SELECT COUNT(*) AS n FROM compute_jobs
+   WHERE executor = 'runner' AND accounting = 'none' AND pool = ?1 AND state IN (${LIVE_STATES_SQL})`;
+
+/**
+ * The runners' live cap as the guard of a runner job's own INSERT: live runner jobs of the pool (`?21`) fewer
+ * than the owner's `policy.runners.maxLiveJobs` for it (`?22`). It is counted INSIDE the INSERT's statement, so
+ * two requests racing for the last slot cannot both win; a runner job has no hold to carry the guard, so this
+ * statement is its only admission. The numbered placeholders continue those of {@link RUNNER_JOB_INSERT_SQL}.
+ */
+export const RUNNER_LIVE_JOBS_GUARD_SQL = `(SELECT COUNT(*) FROM compute_jobs
+   WHERE executor = 'runner' AND accounting = 'none' AND pool = ?21 AND state IN (${LIVE_STATES_SQL})) < ?22`;
+
+/**
+ * A runner job's index row. `?1` id, `?2` account, `?3` Tapis owner, `?4` the pipelines' literal, `?5` key,
+ * `?6` source, `?7` client, `?8` kind, `?9` app, `?10` version, `?11` image digest, `?12` spec digest, `?13`
+ * partition (a sizing label), `?14` pool, `?15` nodes, `?16` cores, `?17` memory, `?18` GPUs, `?19` minutes,
+ * `?20` webhook nonce, then the guard's `?21` and `?22`. It writes only while the runners' live cap has room
+ * (`WHERE`), so a refused job leaves nothing; there is no hold (`hold_ledger_id` NULL, `held_milli` 0) and no
+ * pseudonym row: only a pipeline job can be a runner job (a CHECK of migration 0140), and a pipeline job carries
+ * the literal. `executor` and `accounting` are written as literals, never bound, so no caller can name another
+ * class through this statement.
+ */
+export const RUNNER_JOB_INSERT_SQL = `INSERT INTO compute_jobs
+  (id, account_id, tapis_owner, gateway_user, idempotency_key, source, client_id, kind, app_id,
+   app_version, image_digest, spec_digest, partition, pool, nodes, cores_per_node, memory_mb, gpus,
+   minutes, webhook_nonce, executor, accounting)
+  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+         'runner', 'none'
+   WHERE ${RUNNER_LIVE_JOBS_GUARD_SQL}`;
 
 export async function getJob(db: D1Database, id: string): Promise<ComputeJobRow | null> {
   return db.prepare(JOB_BY_ID_SQL).bind(id).first<ComputeJobRow>();
@@ -437,6 +659,7 @@ const APP_VERSION_RE = /^[A-Za-z0-9._+-]{1,64}$/;
 
 interface Args {
   source: ComputeSource;
+  executor: ComputeExecutor;
   /** Null for a partner's job until its hold body has been read. */
   kind: ComputeKind | null;
   accountId: number | null;
@@ -457,6 +680,11 @@ function checkInput(input: CreateJobInput): Args {
     }
   } else if (input.holdBody !== undefined) {
     invalid("only a partner's job is a hold body");
+  }
+  const executor = input.executor ?? "tapis";
+  if (!(COMPUTE_EXECUTORS as readonly string[]).includes(executor)) invalid("not an executor");
+  if (executor === "runner" && input.source !== "pipeline") {
+    invalid("only a pipeline job can be a runner job");
   }
   const kind = input.kind ?? (partner ? null : "batch");
   if (kind !== null && !(COMPUTE_KINDS as readonly string[]).includes(kind))
@@ -491,6 +719,7 @@ function checkInput(input: CreateJobInput): Args {
   }
   return {
     source: input.source,
+    executor,
     kind: kind as ComputeKind | null,
     accountId,
     clientId,
@@ -520,8 +749,40 @@ function readHoldBody(text: string): HoldBodyRead {
 
 const looksUnique = (err: unknown) => /UNIQUE constraint failed/i.test(String(err));
 
-const refusal = (code: CreateJobRefusal, field?: string): CreateJobResult =>
-  field === undefined ? { ok: false, code } : { ok: false, code, field };
+/** A refusal; only a partner's reservation can be refused `client_cap_reached`. */
+function refusal(code: CreateJobRefusal, field?: string): Extract<CreateJobResult, { ok: false }>;
+function refusal(
+  code: CreateJobRefusal | "client_cap_reached",
+  field?: string,
+): Extract<PartnerCreateResult, { ok: false }>;
+function refusal(
+  code: CreateJobRefusal | "client_cap_reached",
+  field?: string,
+): Extract<PartnerCreateResult, { ok: false }> {
+  return field === undefined ? { ok: false, code } : { ok: false, code, field };
+}
+
+/**
+ * The owner's per-job ceilings, for a job a PERSON runs: `partition_not_offered` when the partition has
+ * none, `over_job_limit` when a figure is over one. `createJob` applies it, and the submit route applies
+ * it first so that its answer comes before the bundle's, in the order the phase fixes.
+ */
+export function jobCeilingRefusal(
+  policy: ComputePolicy,
+  resources: Pick<HoldResources, "partition" | "nodes" | "cores" | "gpus" | "minutes">,
+): "partition_not_offered" | "over_job_limit" | null {
+  const ceiling = policy.ceilings[resources.partition];
+  if (!ceiling) return "partition_not_offered";
+  if (
+    resources.nodes > ceiling.maxNodes ||
+    resources.cores > ceiling.maxCoresPerNode ||
+    resources.gpus > ceiling.maxGpusPerNode ||
+    resources.minutes > ceiling.maxMinutes
+  ) {
+    return "over_job_limit";
+  }
+  return null;
+}
 
 // --- Records, after the commit ---------------------------------------------------------------------
 
@@ -530,7 +791,7 @@ const refusal = (code: CreateJobRefusal, field?: string): CreateJobResult =>
  * nothing, mark them written. Never throws: a failure is one log line (the job id and the error's
  * class, nothing a person chose) and `false`, and the job is left as it is for a replay to finish.
  */
-async function writeRecords(
+export async function writeRecords(
   env: ComputeJobsEnv,
   job: ComputeJobRow,
   specText: string,
@@ -556,8 +817,10 @@ async function replay(
   specDigest: string,
   specText: string,
   uploads: boolean,
+  executor: ComputeExecutor = "tapis",
 ): Promise<CreateJobResult> {
-  if (existing.spec_digest !== specDigest) {
+  // The same key for a request of another executor is another request, whatever its specification says.
+  if (existing.spec_digest !== specDigest || existing.executor !== executor) {
     throw new ComputeJobError(
       "idempotency_conflict",
       "that idempotency key was used for a different request",
@@ -566,6 +829,47 @@ async function replay(
   let job = existing;
   let recordsWritten = existing.records_written_at !== null;
   if (!recordsWritten) {
+    recordsWritten = await writeRecords(env, existing, specText, uploads);
+    job = (await getJob(env.DB, existing.id)) ?? existing;
+  }
+  return { ok: true, replayed: true, job, recordsWritten };
+}
+
+/**
+ * The reservation a partner's key already names, as a replay, or null when the key is new. The same
+ * request (the same hash) is that reservation, its records finished if they were not; any other request
+ * under the key throws `idempotency_conflict` and writes nothing.
+ */
+async function partnerClaimed(
+  env: ComputeJobsEnv,
+  claim: PartnerIdempotency,
+  specText: string,
+  uploads: boolean,
+): Promise<CreateJobResult | null> {
+  const row = await env.DB.prepare(IDEMPOTENCY_BY_KEY_SQL)
+    .bind(claim.scope, claim.key)
+    .first<{ request_hash: string; job_id: string }>();
+  if (row === null) return null;
+  if (row.request_hash !== claim.requestHash) {
+    throw new ComputeJobError(
+      "idempotency_conflict",
+      "that idempotency key was used for a different request",
+    );
+  }
+  const existing = await getJob(env.DB, row.job_id);
+  if (existing === null) {
+    // The job the key named is gone (removed after its retention): the key can answer nothing, and it must
+    // not be taken for a new request either, so it is a conflict, never a 500.
+    throw new ComputeJobError(
+      "idempotency_conflict",
+      "that idempotency key named a job that is no longer there",
+    );
+  }
+  let job = existing;
+  let recordsWritten = existing.records_written_at !== null;
+  if (!recordsWritten) {
+    // The hold body is the job's `spec.json`, and the specification is created once, so a replay of a
+    // reservation whose records were lost writes only what is missing (never what exists).
     recordsWritten = await writeRecords(env, existing, specText, uploads);
     job = (await getJob(env.DB, existing.id)) ?? existing;
   }
@@ -589,6 +893,104 @@ const imageDigestOf = (image: string | undefined): string | null => {
   return digest !== null && COMPUTE_IMAGE_DIGEST_RE.test(digest) ? digest : null;
 };
 
+/** What {@link createRunnerJob} needs of the validated request: everything `createJob` already decided. */
+interface RunnerJobPlan {
+  args: Args;
+  resources: HoldResources;
+  appId: string;
+  appVersion: string;
+  kind: ComputeKind;
+  spec: JobSpec;
+  specText: string;
+  specDigest: string;
+  uploads: boolean;
+  maxLive: { cpu: number; gpu: number };
+}
+
+/**
+ * The runner branch of {@link createJob}: the same validation, records and idempotency, with no hold. The
+ * partition is a sizing label (`shared`): the FIXED ceiling of `PARTITIONS` applies (a runner job is not offered
+ * to people, so the owner's per-person ceilings are not read), `estimateSuMilli` is never called, no pool row or
+ * ledger entry is touched, and the one statement of the batch is {@link RUNNER_JOB_INSERT_SQL}, which the
+ * runners' live cap gates. Nothing is written for a refusal; `over_concurrency` is the cap's word.
+ */
+async function createRunnerJob(env: ComputeJobsEnv, plan: RunnerJobPlan): Promise<CreateJobResult> {
+  const { args, resources, spec, specText, specDigest, uploads } = plan;
+  const db = env.DB;
+  const label = PARTITIONS[resources.partition];
+  const ceiling = label.ceiling;
+  if (!ceiling) return refusal("partition_not_offered");
+  if (
+    resources.nodes > ceiling.maxNodes ||
+    resources.cores > ceiling.maxCoresPerNode ||
+    resources.gpus > ceiling.maxGpusPerNode ||
+    resources.minutes > ceiling.maxMinutes
+  ) {
+    return refusal("over_job_limit");
+  }
+  const byKey = async (): Promise<CreateJobResult | null> => {
+    if (args.key === null || args.accountId === null) return null;
+    const existing = await db
+      .prepare(JOB_BY_KEY_SQL)
+      .bind(args.accountId, args.key)
+      .first<ComputeJobRow>();
+    return existing ? replay(env, existing, specDigest, specText, uploads, "runner") : null;
+  };
+
+  const jobId = newJobId();
+  let changes: number;
+  try {
+    changes =
+      (
+        await db.batch([
+          db
+            .prepare(RUNNER_JOB_INSERT_SQL)
+            .bind(
+              jobId,
+              args.accountId,
+              args.tapisOwner,
+              PIPELINES_TAPIS_OWNER,
+              args.key,
+              args.source,
+              args.clientId,
+              plan.kind,
+              plan.appId,
+              plan.appVersion,
+              imageDigestOf(spec.image),
+              specDigest,
+              resources.partition,
+              label.pool,
+              resources.nodes,
+              resources.cores,
+              resources.memory_mb ?? null,
+              resources.gpus,
+              resources.minutes,
+              crypto.randomUUID(),
+              label.pool,
+              plan.maxLive[label.pool],
+            ),
+        ])
+      )[0]?.meta?.changes ?? 0;
+  } catch (err) {
+    // Another request with this key got there first: the batch was refused as a whole.
+    if (looksUnique(err)) {
+      const found = await byKey();
+      if (found) return found;
+    }
+    throw err;
+  }
+  if (changes === 0) {
+    // A retry that raced its own original request finds the job under its key; anything else is the cap.
+    return (await byKey()) ?? refusal("over_concurrency");
+  }
+
+  const created = await getJob(db, jobId);
+  if (!created) throw new Error("a job that was just written could not be read");
+  const recordsWritten = await writeRecords(env, created, specText, uploads);
+  const job = recordsWritten ? ((await getJob(db, jobId)) ?? created) : created;
+  return { ok: true, replayed: false, job, recordsWritten };
+}
+
 /**
  * Make a job and its hold, or refuse, and leave no trace of a refusal. See the file's header for the
  * rules. Returns the job (`recordsWritten` says whether its records landed), or a refusal word of
@@ -596,11 +998,20 @@ const imageDigestOf = (image: string | undefined): string | null => {
  * an argument the table cannot take, for a key reused for another request, and for a platform pool
  * that is missing, and the ledger's own error for a pool it cannot find.
  */
+export function createJob(
+  env: ComputeJobsEnv,
+  input: PartnerJobInput,
+): Promise<PartnerCreateResult>;
+export function createJob(env: ComputeJobsEnv, input: SpecJobInput): Promise<CreateJobResult>;
 export async function createJob(
   env: ComputeJobsEnv,
   input: CreateJobInput,
-): Promise<CreateJobResult> {
+): Promise<CreateJobResult | PartnerCreateResult> {
   const args = checkInput(input);
+  // THE COMPUTE SWITCH STOPS NEW HOLDS, for every source (a person, a partner, a pipeline, a runner job),
+  // after the pure argument check and before anything is read or written: a replay of a key is refused
+  // too, so nothing moves while it is off.
+  if (!computeEnabled(env)) return refusal("compute_disabled");
   if (!env.COMPUTE_RECORDS) return refusal("compute_disabled");
 
   // What was asked for, as text and as the few fields a hold needs. A person's or a pipeline's job is
@@ -633,7 +1044,7 @@ export async function createJob(
       const path = parsed.error.issues[0]?.path ?? [];
       return refusal("invalid_spec", path.length > 0 ? fieldPath(path) : undefined);
     }
-    spec = parsed.data;
+    spec = canonicalJobSpec(parsed.data);
     specText = JSON.stringify(spec);
     resources = spec;
     appId = args.appId as string;
@@ -642,33 +1053,42 @@ export async function createJob(
   }
   // The text is made ONCE; its digest is the job row's, and the same text is written after the commit.
   const specDigest = await sha256Hex(new TextEncoder().encode(specText));
+  const requireActive = input.requireActiveAccess === true;
+  if (requireActive && args.accountId === null) {
+    invalid("an access guard needs the account it guards");
+  }
   // A job that uploads something is complete only once its upload has been copied into the records
   // (`finalizeBundle`, or `finalizeSubmittedFiles` for a partner's own files): the bundle of a script,
   // and the files of a partner's batch job. An interactive session is its own record.
   const uploads = spec?.bundle !== undefined || (args.source === "partner" && kind === "batch");
   const db = env.DB;
+  const partnerInput = input.source === "partner" ? input : null;
+  const caps = partnerInput?.caps;
+  const claim = partnerInput?.idempotency;
+  if (claim !== undefined && args.accountId === null) {
+    invalid("a partner's idempotency claim is for a reservation made for a person");
+  }
+
+  // A PARTNER'S KEY finds its reservation first: nothing below is asked again, so a replay does not depend
+  // on the world having stayed the same. The same request is that reservation; any other is a conflict.
+  if (claim !== undefined) {
+    const found = await partnerClaimed(env, claim, specText, uploads);
+    if (found !== null) return found;
+  }
 
   if (args.key !== null && args.accountId !== null) {
     const existing = await db
       .prepare(JOB_BY_KEY_SQL)
       .bind(args.accountId, args.key)
       .first<ComputeJobRow>();
-    if (existing) return replay(env, existing, specDigest, specText, uploads);
+    if (existing) return replay(env, existing, specDigest, specText, uploads, args.executor);
   }
 
   // Before any hold exists: what the owner's policy and the launch itself allow.
   const policy = (await getPolicy(db)).policy;
   if (args.source !== "pipeline") {
-    const ceiling = policy.ceilings[resources.partition];
-    if (!ceiling) return refusal("partition_not_offered");
-    if (
-      resources.nodes > ceiling.maxNodes ||
-      resources.cores > ceiling.maxCoresPerNode ||
-      resources.gpus > ceiling.maxGpusPerNode ||
-      resources.minutes > ceiling.maxMinutes
-    ) {
-      return refusal("over_job_limit");
-    }
+    const over = jobCeilingRefusal(policy, resources);
+    if (over !== null) return refusal(over);
   }
   if (spec !== null) {
     const untagged = datasetVersionWithoutTag(spec.datasets);
@@ -681,6 +1101,21 @@ export async function createJob(
     ) {
       return refusal("bundle_too_large");
     }
+  }
+  // A runner job has no hold: it is admitted by its own INSERT's guard and never priced (ADR 0121).
+  if (args.executor === "runner") {
+    return createRunnerJob(env, {
+      args,
+      resources,
+      appId,
+      appVersion,
+      kind,
+      spec: spec as JobSpec,
+      specText,
+      specDigest,
+      uploads,
+      maxLive: runnersPolicyOf(policy).maxLiveJobs,
+    });
   }
   let amountMilli: number;
   try {
@@ -713,15 +1148,49 @@ export async function createJob(
   }
 
   const jobId = newJobId();
-  // The person's live-job limit, or for NEMAR's own pipelines the pipelines' live cap of this pool: the
-  // guard is in the hold's statement, and its refusal is read after the batch (`over_concurrency`).
-  const guards: HoldGuard[] =
-    args.source === "pipeline"
-      ? [{ sql: PIPELINE_LIVE_JOBS_GUARD_SQL, binds: [word, policy.pipelines.maxLiveJobs[word]] }]
-      : args.accountId !== null
-        ? [{ sql: LIVE_JOBS_GUARD_SQL, binds: [args.accountId, policy.maxLiveJobsPerPerson] }]
-        : [];
-  const hold = { poolId, budgetPoolId, amountMilli, jobId, extraGuards: guards };
+  // The guards, in the order a refusal is worded: the class's own cap (a person's live-job limit, or for
+  // NEMAR's own pipelines the pipelines' live cap of this pool), then the tenant ceiling that EVERY source
+  // meets. Each is in the hold's statement, and a refusal is worded after the batch by asking each guard
+  // again (`guardRefusal`), so the word is the guard's and never a second hold's.
+  const guards: NamedGuard[] = [];
+  if (args.source === "pipeline") {
+    guards.push({
+      guard: {
+        sql: PIPELINE_LIVE_JOBS_GUARD_SQL,
+        binds: [word, policy.pipelines.maxLiveJobs[word]],
+      },
+      refusal: "over_concurrency",
+    });
+  } else if (args.accountId !== null) {
+    guards.push({
+      guard: { sql: LIVE_JOBS_GUARD_SQL, binds: [args.accountId, policy.maxLiveJobsPerPerson] },
+      refusal: "over_concurrency",
+    });
+  }
+  guards.push({
+    guard: tenantGuard(tenantClassOf(args.source), tenantPolicyOf(policy)),
+    refusal: "platform_busy",
+  });
+  // The guards that word their own refusal, also in the hold's statement but never asked by
+  // `guardRefusal`: the person's compute access (two words, read from the account after the fact) and a
+  // partner client's caps (`client_cap_reached`, read from the client's counts after the fact).
+  const extraGuards: HoldGuard[] = guards.map((g) => g.guard);
+  if (requireActive && args.accountId !== null) {
+    extraGuards.push({ sql: ACCESS_ACTIVE_GUARD_SQL, binds: [args.accountId] });
+  }
+  let dayStart = "";
+  if (caps !== undefined) {
+    if (args.clientId === null) invalid("a client's caps need the client");
+    dayStart = (await db.prepare(UTC_DAY_START_SQL).first<{ day: string }>())?.day ?? "";
+    extraGuards.push(
+      { sql: CLIENT_OPEN_GUARD_SQL, binds: [args.clientId, caps.maxOpenReservations] },
+      {
+        sql: CLIENT_DAY_GUARD_SQL,
+        binds: [dayStart, args.clientId, amountMilli, caps.maxReservedMilliPerDay],
+      },
+    );
+  }
+  const hold = { poolId, budgetPoolId, amountMilli, jobId, extraGuards };
 
   const statements = [...holdStatements(db, hold)];
   if (args.source !== "pipeline" && args.accountId !== null) {
@@ -754,8 +1223,17 @@ export async function createJob(
         resources.minutes,
         amountMilli,
         crypto.randomUUID(),
+        input.source !== "partner" && input.bornUploading === true && spec?.bundle !== undefined
+          ? "uploading"
+          : null,
+        input.source === "partner" ? policy.reservationWaitMinutes : null,
       ),
   );
+  if (claim !== undefined) {
+    statements.push(
+      db.prepare(IDEMPOTENCY_INSERT_SQL).bind(claim.scope, claim.key, claim.requestHash, jobId),
+    );
+  }
 
   let changes: number;
   try {
@@ -763,6 +1241,10 @@ export async function createJob(
   } catch (err) {
     // Another request with this key got there first: the batch was refused as a whole (it is one
     // transaction), so nothing of this one remains, and the first one's job is the answer.
+    if (looksUnique(err) && claim !== undefined) {
+      const found = await partnerClaimed(env, claim, specText, uploads);
+      if (found !== null) return found;
+    }
     if (looksUnique(err) && args.key !== null && args.accountId !== null) {
       const existing = await db
         .prepare(JOB_BY_KEY_SQL)
@@ -773,8 +1255,61 @@ export async function createJob(
     throw err;
   }
   if (changes === 0) {
+    // A request with this partner key may have won the race while this one was being refused: the winner's
+    // hold now counts against every cap and the balance, so naming a refusal would tell a retrying client
+    // that its request failed when it succeeded. The key is asked again before any refusal is named.
+    if (claim !== undefined) {
+      const found = await partnerClaimed(env, claim, specText, uploads);
+      if (found !== null) return found;
+    }
+    // A retry that raced its own original request: the original took the slot (or the pool's last funds)
+    // between this request's first read of the key and its hold, so the hold was refused, but the job
+    // under this key now exists and is the answer. Asked BEFORE the refusal is worded, as a sequential
+    // replay is answered before any guard.
+    if (args.key !== null && args.accountId !== null) {
+      const existing = await db
+        .prepare(JOB_BY_KEY_SQL)
+        .bind(args.accountId, args.key)
+        .first<ComputeJobRow>();
+      if (existing) return replay(env, existing, specDigest, specText, uploads);
+    }
+    // Compute access is the FIRST thing a person's submission asks, so a refusal for it is reported
+    // whatever else also failed (a frozen pool, a balance): read from the account after the fact.
+    if (requireActive && args.accountId !== null) {
+      const row = await db
+        .prepare(ACCESS_STATE_SQL)
+        .bind(args.accountId)
+        .first<{ compute_access: string | null }>();
+      if (row?.compute_access !== "active") {
+        return refusal(row?.compute_access === "suspended" ? "suspended" : "no_compute_access");
+      }
+    }
     const why = await holdRefusalReason(db, hold);
-    return refusal(why === "guard_refused" ? "over_concurrency" : why);
+    if (why !== "guard_refused") return refusal(why);
+    // The person's live-job limit is named before the client's caps (the order the contract states).
+    // A cap is read AFTER the refusal and never decided by a pre-check.
+    if (caps !== undefined && args.clientId !== null) {
+      const live =
+        args.accountId === null
+          ? 0
+          : ((await db.prepare(ACCOUNT_LIVE_COUNT_SQL).bind(args.accountId).first<{ n: number }>())
+              ?.n ?? 0);
+      if (live >= policy.maxLiveJobsPerPerson) return refusal("over_concurrency");
+      const facts = await db
+        .prepare(CLIENT_CAP_FACTS_SQL)
+        .bind(args.clientId, dayStart)
+        .first<{ open: number; reserved_today: number }>();
+      if (
+        facts !== null &&
+        (facts.open >= caps.maxOpenReservations ||
+          facts.reserved_today + amountMilli > caps.maxReservedMilliPerDay)
+      ) {
+        return refusal("client_cap_reached");
+      }
+    }
+    // Then the guards in their order: the class's cap, then the tenant ceiling (`platform_busy`), which a
+    // partner's reservation meets after its client's caps.
+    return refusal(await guardRefusal(db, guards));
   }
 
   const created = await getJob(db, jobId);

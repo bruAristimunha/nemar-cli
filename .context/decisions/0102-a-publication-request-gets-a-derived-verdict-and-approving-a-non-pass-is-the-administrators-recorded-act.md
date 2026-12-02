@@ -55,10 +55,10 @@ Six facts, each checked on 2026-10-12, shape the answer.
   A pull request is approved on GitHub with the administrator's own token (ADR 0093).
   A publication is approved by calling `POST /admin/publish/:id/approve`,
   which runs the sixteen-step orchestrator, and its `publish_doi` step cannot be undone.
-  The web executor (`approve-publication.yml`) runs `nemar admin publish approve <id> --yes`,
+  The web executor (`approve-publication.yml`) runs `nemar admin repo publish approve <id> --yes`,
   so any gate has to live where `/approve` is answered, not only in a client.
 - **The surfaces disagree already.**
-  `nemar admin publish approve` lists its steps but not the screen before its prompt,
+  `nemar admin repo publish approve` lists its steps but not the screen before its prompt,
   so a screen refusal arrives after the administrator confirmed, and it exits 0 when an approval fails (#1581).
   The website sends a fixed empty body and shows no screen,
   so it can approve a request whose screen needs an acknowledgment only if the same administrator recorded that reason from a terminal first.
@@ -387,7 +387,7 @@ the authors half of its question is answered by the fact that ADR 0065's inverte
   `attempts` is one slot per attempt, and a restart of an attempt that reached a model adds one,
   so nothing that happens to an attempt (a decline, a failed dispatch, the watchdog giving up) lowers what the calls before it cost.
   An attempt counts when it is still `dispatched`, has reported, or took its claim and did not end in a word that says no model was reached;
-  one nobody claimed (the workflow undeployed, Actions down) held no model, because the claim precedes any model spend, and does not count.
+  one nobody claimed (the workflow undeployed, Actions down) held no model, because the claim precedes any model spend, and does not count (since the amendment of 2026-11-29, #2554, a claimed run counts only once its inputs were served).
   Over a cap the row is `declined`, with the detail `depositor_limit` or `platform_limit`, both shown as `review_limit_reached`.
   An administrator's `start` is held by the platform's cap only; the call still counts toward the depositor's tally,
   because it costs the platform and bounds the depositor's own next request.
@@ -433,7 +433,7 @@ the authors half of its question is answered by the fact that ADR 0065's inverte
 
 ### 8. What the administrator sees and may do
 
-`nemar admin publish` takes the shape of `nemar admin pr-reviews` (ADR 0093).
+`nemar admin repo publish` takes the shape of `nemar admin pr-reviews` (ADR 0093).
 
 - **`list`** keeps its filters and shows the review's headline and its reason codes on a line of their own under the screen's;
   `--needs-me` keeps the requests an administrator can act on (the ones the list marks `*`), and `--json` prints the response and nothing else on standard output.
@@ -695,7 +695,7 @@ The maintainer decided all twelve on 2026-10-12, as recommended, and amended cal
    (today it records the question and that it is undecided).
 8. Ship Phases 3 and 4, then add `PUBLICATION_REVIEW_ENABLED = "1"` to `[vars]`,
    delete the `PRESCREEN_ENABLED` secret and disable `run-prescreen.yml` (section 10),
-   and run `nemar admin publish start --all` once for the requests already open.
+   and run `nemar admin repo publish start --all` once for the requests already open.
 
 ## Receipts
 
@@ -716,7 +716,7 @@ The maintainer decided all twelve on 2026-10-12, as recommended, and amended cal
 
 ## Amendment 2026-10-13 (#1729): Phase 2, what the approval gate and the commands decided
 
-Phase 2 built the Worker's approval gate and `nemar admin publish list|show|start|approve|next`.
+Phase 2 built the Worker's approval gate and `nemar admin repo publish list|show|start|approve|next`.
 The text above was corrected in place where the built behavior made a sentence false or stale
 (sections 5, 7, 8 and 9, the consequences, judgment calls 5 and 10, the receipts, and "Before it is switched on", which gained its item 7);
 this amendment states the decisions it does not otherwise carry.
@@ -815,7 +815,7 @@ Where the two differ, this is the later text.
    and a run that has started publishing is never gated again, so its reasons decide nothing.
    The detail, the list and the gate read a row one way, because the gate derives through the detail's own read (`readReviewContext`, `derivePublicationReview`);
    the admin mail alone reads the deadline itself (section 6).
-   A run that has started publishing is told so, in the shared words, and its next command is `nemar admin publish approve <dataset> --resume`.
+   A run that has started publishing is told so, in the shared words, and its next command is `nemar admin repo publish approve <dataset> --resume`.
    The detail's `started_publishing` is true for such a run, including one that the owner-name check has walked back to `blocked`.
    A `blocked` request counts as having started publishing only when its block reason is the owner-name one (`owner_name_missing`) and a step after the validation-only ones has completed.
    A `blocked` request with any other reason is refused `request_blocked` however stale its recorded steps,
@@ -926,7 +926,7 @@ Where the two differ, this is the later text.
    Only `skip_ci_check: true` counts: an explicit `false` is allowed, because the CLI sends it on every call.
    A skipped CI check is one of them because it is recorded under the approver, which for a token call is the clicker, and the click did not skip it.
    The executor workflow sends none of the three.
-   `nemar admin publish approve` refuses `--force`, `--acknowledge-identifier-screen` and `--skip-ci-check` while `NEMAR_APPROVAL_DISPATCH_TOKEN` is set, before it sends anything.
+   `nemar admin repo publish approve` refuses `--force`, `--acknowledge-identifier-screen` and `--skip-ci-check` while `NEMAR_APPROVAL_DISPATCH_TOKEN` is set, before it sends anything.
    `next` never reads the variable.
 3. **The order of the checks changes.**
    In `/approve` it is now: the outdated-client refusal (426), the request read (404), `request_mismatch`, `request_blocked`,
@@ -1097,7 +1097,7 @@ A sentence is called web-safe here when it names no terminal command, flag or pl
    Mailing the depositor a comment from the page is not done.
    The strict parity path was left out of the continuous integration workflow until the website file was on `staging`; it is there now (#1787).
    The executor workflow edit of Phase 3 stays the maintainer's, as the Phase 3 amendment says.
-   `description.next` shows `nemar admin publish start <id>` for a clean sandbox (`xx`) request, although `start_offered` is false for it and the route refuses a start there.
+   `description.next` shows `nemar admin repo publish start <id>` for a clean sandbox (`xx`) request, although `start_offered` is false for it and the route refuses a start there.
    That is CLI behavior from before this phase, tracked in #1773, and the page never prints `description.next`.
    The neutral cure of a reason whose cure is "start it" has the same limit, because the cure and `command` decide from whether the request is `requested` alone, while `start_offered` also needs a restartable row, no hard reason standing, and a screen with a clear or acknowledgeable result and a head.
    So the cure can say to start the review while `start_offered` is false: beside any standing hard reason (the commonest case: `review_not_started` beside `submission_minimum_failed` or `identifier_screen_pending`), for a report that no longer parses (`review_could_not_run`, whose stored review is no longer restartable), for a sandbox request, and for a screen with no head.
@@ -1125,9 +1125,111 @@ Where the two differ, this is the later text.
 3. **A failed dispatch claim is released on every way out.**
    The web approval's claim is released if anything throws between the claim and the dispatch (a failed acknowledgment or override write, a failed read), not only on the failures the route names.
    From the moment the dispatch is attempted a throw keeps the claim, because the event may be queued.
-4. **`nemar admin publish screen` exits 1 when the Worker answers 202 with status `error`.**
+4. **`nemar admin repo publish screen` exits 1 when the Worker answers 202 with status `error`.**
    The screen could not be started, nothing is running, and item 12 of the Phase 2 amendment (every failure exits non-zero) holds for it.
    The text no longer says the admins have been mailed this result as a fact about the call.
 5. **An approval that leaves the request `approving` is not a success.**
    See ADR 0105, decision 12: `approve` exits 1 and `next` counts it as failed.
 
+
+## Amendment 2026-11-25 (owner, epic #2182): the platform cap is 150, and production is lit
+
+The owner raised the platform's allowance (judgment call 9) from 50 to 150 model calls in any 24 hours, so the publication queue (363 requests on 2026-11-25) can be reviewed in days rather than weeks.
+The per-depositor allowance stays at 5, and an administrator's start still skips it.
+In the same change, `PUBLICATION_REVIEW_ENABLED = "1"` joins production `[vars]`.
+The items of "Before it is switched on" that remained open are listed in that pull request, and it merged only after the owner confirmed each one.
+ADR 0139 builds on this review.
+
+## Amendment 2026-11-27 (owner, #2441): the review signs in to an Anthropic organization of its own
+
+"Before it is switched on", item 2, shared the organization and workspace variables between the reviews.
+The owner created the publication review's federation rule and service account in a separate Anthropic organization, with its own issuer configuration, so nothing about its sign-in is shared with the pull-request review.
+The workflow reads four variables of its own: `ANTHROPIC_PUBLICATION_REVIEW_FEDERATION_RULE_ID`, `ANTHROPIC_PUBLICATION_REVIEW_SERVICE_ACCOUNT_ID`, `ANTHROPIC_PUBLICATION_REVIEW_ORGANIZATION_ID` and `ANTHROPIC_PUBLICATION_REVIEW_WORKSPACE_ID`.
+Each review's federation check also reads the other review's rule and service account variables, only to refuse a rule or an account that is the same as its own.
+Where this and item 2 differ, this is the later text.
+
+## Amendment 2026-11-27 (owner): Sonnet 5.5 and Opus 5.5 are accepted models
+
+The review still calls Haiku 5.5 at high effort (the first entry of `PUBLICATION_REVIEW_MODELS`).
+The Worker now also accepts a first run's report made on Sonnet 5.5 or Opus 5.5, at any recorded effort, so the owner can compare models and efforts on the real queue without a release: a branch of the review script that calls another model, checked out by the workflow in `nemarDatasets/.github`, reports results the Worker accepts.
+A first run in the confirming run's exact shape (ADR 0139: Sonnet 5.5 at `max`) is still refused, so a confirming report cannot pass as a first run.
+A first run made on Sonnet 5.5, at any effort, never starts a confirming run: the automatic denial rests on two different models agreeing, and the depositor's mail says so.
+
+*Superseded in part by ADR 0139's amendment of 2026-11-29:* both runs are Opus 5.5 at `medium`, Haiku 5.5 and Sonnet 5.5 are retired for new reports, a first run in the confirming run's shape is stored as a first run, and a first run on the confirming model is confirmed.
+Every record names its model and effort, so the comparison is readable from the stored reviews.
+
+## Amendment 2026-11-27 (owner): the platform cap is 500
+
+The owner raised the platform's allowance from 150 to 500 model calls in any 24 hours, so the whole publication queue (more than 360 requests) and the model comparison on it can run in a day.
+The per-depositor allowance stays at 5, and an administrator's start still skips it.
+
+## Amendment 2026-11-27 (owner): an administrator may re-review a reported review
+
+An administrator's start may pass `again`, so the owner can compare models and efforts on the same request at the same commit (migration 0161).
+A review that has reported is then superseded, never overwritten: it keeps its row and its words, gains `superseded_at` and `superseded_by`, and stays in the history; a new first run of the same commit and release kind takes its place.
+The review in force is the newest unsuperseded first run, which every read, the approval gate and an override look at, and the new run counts against the platform's allowance like any administrator's start (the superseded call still counts too).
+It is refused while the automatic denial is confirming that review or has acted on it or is waiting on its daily cap and digest (`auto_deny_active`), and a confirming row is never superseded.
+The re-review also counts in the depositor's 24-hour tally (`DEPOSITOR_RANK_SQL`), so repeated comparisons can decline that depositor's next screen-started review with `depositor_limit`; an administrator's own start is not held by it.
+If the new run cannot be handed over or is declined, the old review stays superseded and the approval gate blocks until the new review is restarted (`start <dataset-id>` restarts it); nothing is rolled back.
+Where section 8 says a reported review is never started again, this is the later text for an administrator who passes `again`; every start without it is unchanged.
+
+## Amendment 2026-11-27 (owner): the review calls Haiku 5.5 at max effort
+
+The owner compared three settings on the same 37 queue requests at the same commits: Haiku 5.5 at `high`, Haiku 5.5 at `max` and Opus 5.5 at `medium`.
+Haiku at `max` gave the same verdict as Opus on all 37 (Haiku at `high` differed on one), at a small fraction of the price, so the review now calls Haiku 5.5 at `max`.
+Thinking counts toward the output budget, so the call streams with the model's whole 128,000 tokens and the confirming run's 12-minute deadline; 64,000 cut a review off before it answered.
+The confirming run (ADR 0139) gets the same 128,000 tokens, since it also thinks at `max`.
+The 12-minute call deadline now applies to every first run; a job that still passes the workflow's 20-minute limit is cancelled and reports `workflow_failed`, with the 30-minute watchdog behind it.
+Where this differs from the model decision above (`claude-haiku-5-5` at effort `high`), from call 6, and from the earlier 2026-11-27 amendment that says the review "still calls Haiku 5.5 at high effort", this is the later text.
+
+## Amendment 2026-11-27 (owner, epic #2449): ADR 0142 identifies LICENSE
+
+ADR 0142 partially supersedes section 3's LICENSE bullet and section 5's lowering rule for a cut LICENSE.
+The review job identifies the root LICENSE with a pinned ScanCode toolkit release; for a conclusive identification the model receives only the text left over after the matched license, under the same pre-send rules and cap,
+and a LICENSE that matches the `License` field no longer lowers `authors_and_license` to `unknown`.
+Every other LICENSE state keeps the rule above.
+Section 7's "Bounds, in one place" gains two: the ScanCode install (about 153 MB of hashed wheels, fresh on every run, inside the job's limit, which rises from 20 to 28 minutes when the step deploys)
+and the scan (`--timeout 120` for the file, under a step timeout of 5 minutes); a bound that is hit gives `unreadable` and this section's rule, never a failed review.
+ADR 0142 is the later text.
+
+## Amendment 2026-11-27 (owner): the Name follows the upstream dataset's title
+
+The owner's rule (ADR 0107's amendment of this date): a dataset derived from an upstream dataset keeps the upstream's name, and an author-year may follow it.
+Section 5's reasons gain two, both platform facts the model never decides:
+
+- **`name_differs_from_upstream`** (fail class, cleared by an override): every declared upstream source was read, at least one is a dataset with a title, none was resolved to a later version than the one declared, and the `Name` follows none of them (ADR 0107's amendment of this date says what follows: virtually identical after folding, and the closed suffix).
+  It fails the request whatever the model answered.
+- **`name_upstream_unconfirmed`** (unknown class, cleared by an override): what decides it could not be read (the Name, or a declared source whose record or title was not read, or whose lineage is `unresolved`), or the Name differs from a source that is not fixed to the version declared (a version-less OpenNeuro, figshare or PhysioNet reference read at its latest version, a Zenodo concept DOI, whose record follows its latest version, or an OSF node, whose title is edited in place): the upstream may have been renamed since the copy. The lineage marks such a source `resolved_latest`; a DOI's cached record is keyed `doi2:` so one cached before the Zenodo flag is read again.
+  An administrator decides, and nobody is mailed: never a guess in either direction.
+
+The evidence carries the closed word as `name_upstream` (`matches`, `differs`, `not_applicable`, `unknown`), an optional key of a version-3 block that has a lineage; a block written before it reads as it was written and derives neither reason.
+The job computes it with `nameFollowsUpstream` from the whole raw `Name` and the `Authors` at the reviewed commit and the sources the Worker served it (with their creators and the `resolved_latest` flag, which an older job ignores), as it computes `credited` from the same sources, so the Worker's inputs body is unchanged.
+As with ADR 0142's version 3, the Worker accepts the key one release before the job emits it: the release carrying the parser, the reasons and the card comes first (#2495), and the job's one line that passes the sources comes in a later release (#2495's follow-up, merged after that release); until then every report reads as today.
+It is never sent to the model and never lowers `name_adequate`, so the model's answer about the name stays its own (ADR 0139's amendment of this date depends on that).
+Publications and README candidates are not upstream datasets: only a declared source (SourceDatasets, the enrichment's relations, the attestation) can make a `matches`, a `differs` or an `unknown`, and a Name that follows only a README candidate is `not_applicable`.
+
+## Amendment 2026-11-29 (owner, #2554): a run counts once its inputs are served
+
+The allowances count a model call from the point one can be made: a claimed run counts against the depositor's and the platform's allowance only once the Worker has served it its inputs (`inputs_served_at`), because the job builds the prompt from them and calls no model before (ADR 0139, decision 6).
+A run that stopped after its claim and before its inputs (a `main` that moved since the dispatch, a checkout that failed) is free, as an unclaimed one is; a `stale_head` from such a run is stored as `stale_head`, and after a serve it is stored as `workflow_failed` and counts, as before.
+On 2026-11-29 the earlier rule (the claim as the point of spend) let 87 moved branches spend 87 of the platform's 500 daily reviews.
+`inputs_served_at` keeps the first serve, so a restarted row that was once served counts, which over-counts and never under-counts.
+
+## Amendment 2026-11-30 (owner): the platform cap is 1,000
+
+`PLATFORM_DAILY_CAP` is 1,000 model calls in any 24 hours (it was 500 from 2026-11-27), so the Opus 5.5 re-review of the whole waiting queue (about 320 requests, with their confirming runs) finishes in one night.
+The depositor's allowance stays 5.
+
+## Amendment 2026-12-01 (#2574): the depositor's allowance becomes the dataset's, 5 in any 7 days
+
+The automatic review's second allowance is no longer the depositor's (5 model calls in 24 hours, `depositor_limit`) but the dataset's: the screen-started reviews of one `dataset_id` may cost 5 model calls in any rolling 7 days (`REPOSITORY_REVIEW_CAP`, `REPOSITORY_WINDOW_DAYS`, `REPOSITORY_RANK_SQL`), and one over it is `declined` / `repository_limit`, shown as `review_limit_reached`.
+`dataset_id` names the dataset's one repository (`nemarDatasets/<dataset_id>`), and the tally binds the request's stored `dataset_id`, never a caller's: every request, commit, release kind and depositor of the dataset shares it, and a depositor's other datasets do not.
+The per-account rule let one repository whose branch kept moving spend a slot for every screened commit each day, and held a depositor with several datasets by the others' reviews.
+
+Unchanged: the platform's allowance (`PLATFORM_DAILY_CAP`, 1,000 in any 24 hours) and its accounting; the ranking after the insert, so concurrent starts cannot all slip under; what counts as a call (the amendment of 2026-11-29: a run counts once its inputs are served); the duplicate rule; an administrator's start by name is held by the platform's allowance only and still counts in the dataset's tally; a confirming run (ADR 0139) is left out of the dataset's tally and counted by the platform's.
+
+The window is read on `created_at`, to the second, and inclusive; a restart re-stamps `created_at` and keeps its earlier calls in `attempts`, so a restarted row's earlier calls count from the restart (an over-count, never an under-count).
+
+Migration 0170 rebuilds `publication_reviews` to admit the word (a CHECK cannot be widened in place) and adds `idx_publication_reviews_dataset (dataset_id, created_at)`.
+`depositor_limit` stays a valid stored word that nothing writes: rows declined under it are copied verbatim, read and worded as the earlier rule, and not started again; a screen result never restarts a declined row, and an administrator's `start` may, as before.
+Where this ADR says "a depositor's requests may cost 5 model calls in any 24 hours", "the depositor's tally" or `depositor_limit` for a new decline, this is the later text.

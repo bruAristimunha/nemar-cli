@@ -45,14 +45,18 @@ import {
 } from "../../../shared/contract/publication-review-admin.js";
 import { screenGate } from "../../../shared/identifier-screen-report.js";
 import { isOneOf } from "../../../shared/pr-review.js";
+import { CONFIRMING_EFFORT, CONFIRMING_MODEL } from "../../../shared/publication-auto-deny.js";
 import {
-  DEPOSITOR_DAILY_CAP,
   NEVER_REACHED_MODEL,
   PLATFORM_DAILY_CAP,
   PUBLICATION_REVIEW_DEADLINE_MINUTES,
+  PUBLICATION_REVIEW_MODELS,
   type PublicationCallbackOutcome,
-  type PublicationDeclineDetail,
+  type PublicationReviewReport,
   type PublicationReviewState,
+  REPOSITORY_REVIEW_CAP,
+  REPOSITORY_WINDOW_DAYS,
+  type WrittenDeclineDetail,
   reportReasons,
   verdictOf,
 } from "../../../shared/publication-review.js";
@@ -66,6 +70,7 @@ import { approvalDispatchEnvironment, triggerPublicationReviewRun } from "./gith
 import { readStoredReport, readStoredState } from "./identifier-screen-stored.js";
 import { notifyAdminsOfScreen } from "./identifier-screen.js";
 import { ownedHere } from "./pr-review-queue.js";
+import { screenRecordOf } from "./publication-review-inputs.js";
 import { SHA40, errorWords } from "./publication-review-log.js";
 import {
   type PublicationReviewRow,
@@ -142,14 +147,18 @@ async function tryMailAfterAnswer(
  * failed dispatch, the watchdog giving up) can change what the calls before it cost.
  *
  * An attempt reached a model, or may yet, when it is still `dispatched` (the job may claim it) or
- * has reported, or a claim was taken and it did not end in a word that says no model was reached.
- * The claim precedes any model spend, so a row nobody claimed (the workflow undeployed, Actions
- * down) held no model: it does not count, and five of them do not exhaust a depositor.
- * Derived from `NEVER_REACHED_MODEL`, so the cap and the restart rule cannot disagree about which
- * attempts were free.
+ * has reported, or its claim was taken AND the Worker served it its inputs, and it did not end in a
+ * word that says no model was reached. The job builds the prompt from the inputs the Worker serves
+ * (ADR 0139, decision 6), so no model is called before `inputs_served_at`: a row nobody claimed
+ * (the workflow undeployed, Actions down), or one claimed whose job stopped before its inputs (a
+ * `main` that moved since the dispatch, a checkout that failed), held no model. It does not count,
+ * and five of them do not exhaust a dataset's allowance (#2554: 87 moved branches spent 87 slots on
+ * 2026-11-29). `inputs_served_at` keeps the first serve of a row, so a restart of a row that was
+ * once served counts, which over-counts and never under-counts. Derived from `NEVER_REACHED_MODEL`,
+ * so the cap and the restart rule cannot disagree about which attempts were free.
  */
 const ATTEMPT_REACHED_SQL = `(state IN ('dispatched', 'reported')
-    OR (claimed_at IS NOT NULL AND (state = 'unreported'
+    OR (claimed_at IS NOT NULL AND inputs_served_at IS NOT NULL AND (state = 'unreported'
         OR (state = 'errored' AND detail NOT IN (${NEVER_REACHED_MODEL.map(sqlWord).join(", ")})))))`;
 
 /**
@@ -165,34 +174,47 @@ export const CAP_CALLS_SQL = `COALESCE(SUM(attempts), 0)
  * slots in the same write), so two starts that race each see the other and at most the cap
  * survive; checking before inserting let a burst all pass the same check.
  *
- * The depositor's tally includes calls an administrator started on the depositor's requests, and
- * it is intended: an administrator is not held by the depositor's allowance (it exists to stop a
- * depositor spending the platform's money), but the call still costs the platform, so it bounds
- * the depositor's own next request. See `capDecision`.
+ * The repository's tally (#2574) is keyed by `dataset_id`, the dataset's one repository, so every
+ * request, commit, release kind and depositor of the dataset shares it, and a depositor's other
+ * datasets do not. It includes calls an administrator started on the dataset, and it is intended:
+ * an administrator is not held by the repository's allowance (it exists to stop automatic reviews
+ * of one repository spending the platform's money), but the call still costs the platform, so it
+ * bounds the dataset's next automatic review. See `capDecision`. A confirming run (ADR 0139,
+ * `confirm_of` set) is the platform's own check, so it is left out of the repository's tally; the
+ * platform's allowance still counts it.
+ *
+ * The window is read on `created_at`, which D1 stamps to the second, and the bound is inclusive:
+ * a call stamped exactly seven days ago, to the second, still counts. A restart re-stamps its row's
+ * `created_at` and keeps its earlier calls in `attempts`, so a restarted row's earlier calls are
+ * counted from the restart, not from when they were made: the tally can over-count, never
+ * under-count. A superseded row keeps its stamp and its calls.
  */
-export const DEPOSITOR_RANK_SQL = `SELECT ${CAP_CALLS_SQL} AS n FROM publication_reviews
-  WHERE requested_by = ? AND created_at >= datetime('now', '-1 day') AND id <= ?`;
+export const REPOSITORY_RANK_SQL = `SELECT ${CAP_CALLS_SQL} AS n FROM publication_reviews
+  WHERE dataset_id = ? AND confirm_of IS NULL
+    AND created_at >= datetime('now', '-${REPOSITORY_WINDOW_DAYS} days')
+    AND id <= ?`;
 export const PLATFORM_RANK_SQL = `SELECT ${CAP_CALLS_SQL} AS n FROM publication_reviews
   WHERE created_at >= datetime('now', '-1 day') AND id <= ?`;
 
 /**
  * Which allowance, if any, the row just inserted (or restarted) is over. An administrator who
- * starts a review by name is held by the platform's allowance only: the depositor's exists to
- * stop a depositor spending the platform's money, and an administrator is not one. The call still
- * counts toward the depositor's tally (see {@link DEPOSITOR_RANK_SQL}).
+ * starts a review by name, and a confirming run, are held by the platform's allowance only: the
+ * repository's exists to stop automatic reviews of one repository spending the platform's money.
+ * An administrator's call still counts toward the repository's tally (see
+ * {@link REPOSITORY_RANK_SQL}). The dataset is the request's stored `dataset_id`, never a caller's.
  */
 async function capDecision(
   db: Db,
-  row: { requestedBy: number },
+  row: { datasetId: string },
   rankId: number,
-  skipDepositorCap: boolean,
-): Promise<PublicationDeclineDetail | null> {
-  if (!skipDepositorCap) {
-    const depositor = await db
-      .prepare(DEPOSITOR_RANK_SQL)
-      .bind(row.requestedBy, rankId)
+  skipRepositoryCap: boolean,
+): Promise<WrittenDeclineDetail | null> {
+  if (!skipRepositoryCap) {
+    const repository = await db
+      .prepare(REPOSITORY_RANK_SQL)
+      .bind(row.datasetId, rankId)
       .first<{ n: number }>();
-    if ((depositor?.n ?? 0) > DEPOSITOR_DAILY_CAP) return "depositor_limit";
+    if ((repository?.n ?? 0) > REPOSITORY_REVIEW_CAP) return "repository_limit";
   }
   const platform = await db.prepare(PLATFORM_RANK_SQL).bind(rankId).first<{ n: number }>();
   if ((platform?.n ?? 0) > PLATFORM_DAILY_CAP) return "platform_limit";
@@ -208,12 +230,20 @@ function endedBeforeAModel(row: PublicationReviewRow): boolean {
 
 /**
  * Whether a row's attempt reached a model, as far as a restart can tell. A restart replaces the
- * nonce, so an attempt that is not claimed by then never can be: a `dispatched` row counts here
- * only once a claim was taken. (The allowance counts a `dispatched` row whole, because there the
- * job may still claim it.)
+ * nonce, so an attempt that is not claimed and served by then never can be: a `dispatched` row
+ * counts here only once a claim was taken and its inputs served, as in {@link ATTEMPT_REACHED_SQL}.
+ * (The allowance counts a `dispatched` row whole, because there the job may still claim it.)
  */
 function attemptReachedModel(row: PublicationReviewRow): boolean {
-  return row.claimedAt !== null && row.state !== "declined" && !endedBeforeAModel(row);
+  // A report was made by a model, whatever the row's serve stamp says (rows from before migration
+  // 0152 have none).
+  if (row.state === "reported") return true;
+  return (
+    row.claimedAt !== null &&
+    row.inputsServedAt !== null &&
+    row.state !== "declined" &&
+    !endedBeforeAModel(row)
+  );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -224,8 +254,8 @@ function attemptReachedModel(row: PublicationReviewRow): boolean {
  * Every word a start can answer with: the admin contract's (a run went, a request that cannot be
  * started, a hand-over that failed), plus two that belong to a screen result's start alone.
  * `duplicate`: a screen result found a review of its commit and release kind already on record,
- * which is not an error and buys nothing. `depositor_limit`: the depositor's allowance, which holds
- * a screen result's start and never an administrator's, because an administrator is held by the
+ * which is not an error and buys nothing. `repository_limit`: the dataset's allowance (#2574),
+ * which holds a screen result's start and never an administrator's, because an administrator is held by the
  * platform's allowance only. An administrator's start restarts what can be restarted and names
  * what cannot (`running`, `has_result`), so it answers neither of the two.
  */
@@ -234,7 +264,7 @@ export const START_RESULTS = [
   ...START_REFUSED_REASONS,
   ...START_NOT_HANDED_OVER_REASONS,
   "duplicate",
-  "depositor_limit",
+  "repository_limit",
 ] as const;
 export type StartResult = (typeof START_RESULTS)[number];
 
@@ -248,8 +278,8 @@ export type StartNotStartedReason = Exclude<StartResult, StartStartedReason>;
  * the review it concerns.
  */
 export type StartOutcome =
-  | { started: true; reason: StartStartedReason; reviewId: number }
-  | { started: false; reason: StartNotStartedReason; reviewId: number | null };
+  | { started: true; reason: StartStartedReason; reviewId: number; superseded?: number }
+  | { started: false; reason: StartNotStartedReason; reviewId: number | null; superseded?: number };
 
 /**
  * The one place a {@link StartOutcome} is made. The overloads keep a started word from being
@@ -282,15 +312,19 @@ interface RequestRow {
 type Plan =
   | { kind: "insert" }
   | { kind: "restart"; row: PublicationReviewRow; extraCalls: number }
+  | { kind: "supersede"; row: PublicationReviewRow }
   | { kind: "refuse"; reason: StartNotStartedReason };
 
 /**
  * A screen result starts a review only for a commit that has none, or whose last attempt never
  * reached a model (a new result is the retry). An administrator's start also restarts a row that
  * was declined, ended in an error, never reported, or is past its deadline and so is read as
- * never reported; it never restarts one that is running or has a result.
+ * never reported; it never restarts one that is running or has a result, except that an
+ * administrator who asks to start `again` supersedes a row that has reported (ADR 0102, amendment
+ * of 2026-11-27): the row is kept as history and a new first run takes its place. `again` changes
+ * nothing for any other row: it restarts under the rules above.
  */
-function planFor(existing: PublicationReviewRow | null, admin: boolean): Plan {
+function planFor(existing: PublicationReviewRow | null, admin: boolean, again: boolean): Plan {
   if (existing === null) return { kind: "insert" };
   // A call the row already spent is a second one when the attempt is made again.
   const extraCalls = attemptReachedModel(existing) ? 1 : 0;
@@ -298,7 +332,9 @@ function planFor(existing: PublicationReviewRow | null, admin: boolean): Plan {
   if (!admin) return { kind: "refuse", reason: "duplicate" };
   switch (existing.state) {
     case "reported":
-      return { kind: "refuse", reason: "has_result" };
+      return again
+        ? { kind: "supersede", row: existing }
+        : { kind: "refuse", reason: "has_result" };
     default:
       // A `dispatched` row is restarted only once overdue, which the compare-and-set decides in
       // SQL on the clock the watchdog uses ({@link restartGuard}); a fresh row matches nothing.
@@ -307,8 +343,10 @@ function planFor(existing: PublicationReviewRow | null, admin: boolean): Plan {
 }
 
 /**
- * What a restart's write is conditioned on: the row is the one that was read (state, word and
- * claim, so the call it is charged for is the call that was made), and a `dispatched` row is past
+ * What a restart's write is conditioned on: the row is the one that was read (state, word, claim
+ * and serve, so the call it is charged for is the call that was made: a serve that lands between
+ * the read and the write would otherwise let the old job call the model uncounted), and a
+ * `dispatched` row is past
  * its deadline. One rule for every restart, whether it hands the review over or records that it
  * cannot be handed over.
  */
@@ -321,8 +359,8 @@ function restartGuard(row: PublicationReviewRow): {
       ? ` AND created_at < datetime('now', '-${PUBLICATION_REVIEW_DEADLINE_MINUTES} minutes')`
       : "";
   return {
-    sql: `id = ? AND state = ? AND detail IS ? AND claimed_at IS ?${overdue}`,
-    binds: [row.id, row.state, row.detail, row.claimedAt],
+    sql: `id = ? AND state = ? AND detail IS ? AND claimed_at IS ? AND inputs_served_at IS ?${overdue}`,
+    binds: [row.id, row.state, row.detail, row.claimedAt, row.inputsServedAt],
   };
 }
 
@@ -349,7 +387,7 @@ export async function startPublicationReviewForScreen(
     // repeat), which would otherwise print a line for every screen result.
     if (
       out.started ||
-      out.reason === "depositor_limit" ||
+      out.reason === "repository_limit" ||
       out.reason === "platform_limit" ||
       out.reason === "dispatch_failed" ||
       out.reason === "dispatch_unconfigured"
@@ -372,6 +410,58 @@ export async function startPublicationReviewForScreen(
 export interface StartOptions {
   /** Try the request's admin mail when a start ends in a state that is final. Default true. */
   mail?: boolean;
+  /**
+   * An administrator's re-review (ADR 0102, amendment of 2026-11-27): when the review of the
+   * request's screened commit has reported, supersede it with a new first run instead of refusing
+   * `has_result`. Only an administrator's start may pass it (a screen result's never does); any
+   * other row is started under the ordinary rules. Default false.
+   */
+  again?: boolean;
+}
+
+/**
+ * The automatic denial's words that still let an administrator review a reported first run again:
+ * nothing happened (`none`, with no confirming run on record, see {@link SUPERSEDE_GUARD_SQL}), or
+ * the automatic denial ended with a person to decide and no action taken. Every other word means a
+ * confirmed `fail` was acted on or is waiting on the 24-hour limit or the digest (`denied`,
+ * `would_deny`, `capped`, `no_service_account`, `restored`), and superseding that review would
+ * hide it.
+ */
+// `would_deny` is shadow mode's record of an agreement: nothing was denied, so the administrator may
+// review the commit again (owner, 2026-11-27).
+const SUPERSEDE_AUTO_DENY_STATES = [
+  "none",
+  "not_eligible",
+  "disagreed",
+  "confirm_failed",
+  "would_deny",
+] as const;
+
+/**
+ * What a supersede's first write is conditioned on, in one statement, so it is decided in the same
+ * transaction as the write: the row is the reported first run that was read, not yet superseded,
+ * the request is still waiting for its decision (one that has just become `approving` is not
+ * reviewed again), and the automatic denial is neither in progress (a confirming run is on record while the word is
+ * still `none`) nor acted.
+ */
+const SUPERSEDE_GUARD_SQL = `id = ? AND state = 'reported' AND superseded_at IS NULL
+    AND confirm_of IS NULL
+    AND EXISTS (SELECT 1 FROM publication_requests AS q
+                 WHERE q.id = publication_reviews.request_id AND q.status = 'requested')
+    AND auto_deny_state IN (${SUPERSEDE_AUTO_DENY_STATES.map(sqlWord).join(", ")})
+    AND (auto_deny_state <> 'none'
+         OR NOT EXISTS (SELECT 1 FROM publication_reviews AS c
+                         WHERE c.confirm_of = publication_reviews.id))`;
+
+/** Whether the automatic denial holds a reported first run: see {@link SUPERSEDE_GUARD_SQL}. */
+async function autoDenyHolds(db: Db, row: PublicationReviewRow): Promise<boolean> {
+  if (!(SUPERSEDE_AUTO_DENY_STATES as readonly string[]).includes(row.autoDenyState)) return true;
+  if (row.autoDenyState !== "none") return false;
+  const confirming = await db
+    .prepare("SELECT 1 AS found FROM publication_reviews WHERE confirm_of = ?")
+    .bind(row.id)
+    .first<{ found: number }>();
+  return confirming !== null;
 }
 
 /**
@@ -388,6 +478,9 @@ export async function startPublicationReview(
   const db = env.DB;
   const admin = args.adminUserId !== undefined;
   const mail = options.mail !== false;
+  const again = options.again === true;
+  // A caller's bug, not a request's state: the re-review is the administrator's alone.
+  if (again && !admin) throw new TypeError("a re-review is an administrator's start");
 
   if (!reviewEnabled(env)) return answer("review_disabled");
   // The `nemarDatasets` org is shared between the two Workers and their D1s are not: each starts
@@ -425,8 +518,69 @@ export async function startPublicationReview(
   // an administrator, the watchdog, a report). Each lost race is re-read and planned again.
   for (let attempt = 0; attempt < 3; attempt++) {
     const existing = await readReviewByKey(db, request.id, head, anonymous);
-    const plan = planFor(existing, admin);
+    const plan = planFor(existing, admin, again);
     if (plan.kind === "refuse") return answer(plan.reason, existing?.id ?? null);
+
+    if (plan.kind === "supersede") {
+      if (await autoDenyHolds(db, plan.row)) return answer("auto_deny_active", plan.row.id);
+      if (missing.length > 0 || !secret) {
+        // Nothing is written: the review in force stays the one that reported.
+        console.warn(
+          `[publication-review] ${request.dataset_id} request ${request.id}: re-review not started (${missing.join(", ")})`,
+        );
+        return answer("dispatch_unconfigured");
+      }
+      // The new row is held by the platform's allowance after it is written, as every start is.
+      // Asked before as well, so a spent allowance does not replace a review that reported with a
+      // declined one; a start that races past this check is still declined by the later count.
+      const spent = await db
+        .prepare(PLATFORM_RANK_SQL)
+        .bind(Number.MAX_SAFE_INTEGER)
+        .first<{ n: number }>();
+      if ((spent?.n ?? 0) + 1 > PLATFORM_DAILY_CAP) return answer("platform_limit", plan.row.id);
+
+      const nonce = crypto.randomUUID();
+      const created = await supersede(
+        db,
+        plan.row,
+        request,
+        head,
+        anonymous,
+        args.adminUserId,
+        nonce,
+      );
+      // Another writer moved the old row first (a second re-review, or the automatic denial): it is
+      // read again and planned again, and a re-review that won answers `running`.
+      if (created === null) {
+        // Or the request stopped waiting (an approval began): that is the answer, not a retry.
+        const now = await db
+          .prepare("SELECT status FROM publication_requests WHERE id = ?")
+          .bind(request.id)
+          .first<{ status: string }>();
+        if (now?.status !== "requested") return answer("request_not_requested", plan.row.id);
+        continue;
+      }
+      try {
+        // The old row is history from here on, whatever the hand-over comes to: the answer names
+        // it, so a caller can say that a review was replaced.
+        const handed = await handOver(env, {
+          reviewId: created,
+          rankId: created,
+          restarted: false,
+          request,
+          head,
+          anonymous,
+          nonce,
+          secret,
+          admin,
+          mail,
+        });
+        return { ...handed, superseded: plan.row.id };
+      } catch (err) {
+        await markDispatchFailed(db, created, nonce);
+        throw err;
+      }
+    }
 
     if (missing.length > 0 || !secret) {
       return await recordUnconfigured(
@@ -450,7 +604,8 @@ export async function startPublicationReview(
           `INSERT INTO publication_reviews
              (request_id, dataset_id, head_sha, anonymous, requested_by, started_by, state, nonce)
            VALUES (?, ?, ?, ?, ?, ?, 'dispatched', ?)
-           ON CONFLICT (request_id, head_sha, anonymous) DO NOTHING`,
+           ON CONFLICT (request_id, head_sha, anonymous)
+             WHERE confirm_of IS NULL AND superseded_at IS NULL DO NOTHING`,
         )
         .bind(
           request.id,
@@ -526,6 +681,76 @@ export async function startPublicationReview(
 }
 
 /**
+ * An administrator's re-review, atomically (one D1 batch, one transaction): the reported first run
+ * is marked superseded, a new first run of the same commit and release kind is inserted in its
+ * place, and the old row names it. The insert and the naming are conditioned on the first write
+ * having landed in this same batch, so a second re-review that lost the race changes nothing
+ * (the key is the new row's now, and the partial unique index would refuse a second one anyway).
+ * Returns the new row's id, or null when nothing was written.
+ */
+async function supersede(
+  db: Db,
+  old: PublicationReviewRow,
+  request: RequestRow,
+  head: string,
+  anonymous: boolean,
+  adminUserId: number | undefined,
+  nonce: string,
+): Promise<number | null> {
+  const [marked, inserted, named] = await db.batch([
+    db
+      .prepare(
+        `UPDATE publication_reviews SET superseded_at = datetime('now') WHERE ${SUPERSEDE_GUARD_SQL}`,
+      )
+      .bind(old.id),
+    db
+      .prepare(
+        `INSERT INTO publication_reviews
+           (request_id, dataset_id, head_sha, anonymous, requested_by, started_by, state, nonce)
+         SELECT ?, ?, ?, ?, ?, ?, 'dispatched', ?
+          WHERE EXISTS (SELECT 1 FROM publication_reviews
+                         WHERE id = ? AND superseded_at IS NOT NULL AND superseded_by IS NULL)
+         ON CONFLICT (request_id, head_sha, anonymous)
+           WHERE confirm_of IS NULL AND superseded_at IS NULL DO NOTHING`,
+      )
+      .bind(
+        request.id,
+        request.dataset_id,
+        head,
+        anonymous ? 1 : 0,
+        request.requested_by,
+        adminUserId ?? null,
+        nonce,
+        old.id,
+      ),
+    db
+      .prepare(
+        `UPDATE publication_reviews
+            SET superseded_by = (SELECT id FROM publication_reviews
+                                  WHERE request_id = ? AND head_sha = ? AND anonymous = ?
+                                    AND confirm_of IS NULL AND superseded_at IS NULL)
+          WHERE id = ? AND superseded_at IS NOT NULL AND superseded_by IS NULL`,
+      )
+      .bind(request.id, head, anonymous ? 1 : 0, old.id),
+  ]);
+  if ((marked.meta.changes ?? 0) !== 1) return null;
+  if ((inserted.meta.changes ?? 0) !== 1) {
+    // Not reachable while the key is free (the first write freed it), but a review that reported
+    // must never be left superseded by nothing: give it its place back.
+    await db
+      .prepare(
+        "UPDATE publication_reviews SET superseded_at = NULL WHERE id = ? AND superseded_by IS NULL",
+      )
+      .bind(old.id)
+      .run();
+    return null;
+  }
+  // The same batch named the new row; a missing name would leave the old row superseded by nothing.
+  if ((named.meta.changes ?? 0) !== 1) throw new Error("a superseded review names no successor");
+  return Number(inserted.meta.last_row_id);
+}
+
+/**
  * What the Worker lacks to hand a review over, as fixed words for a log line: the callback secret
  * (`callback_secret unset`) and a credential for the `nemarDatasets` org (`github_credential
  * unusable`, with the words of the error that said so, never its message). Empty when it can.
@@ -567,7 +792,8 @@ async function recordUnconfigured(
            (request_id, dataset_id, head_sha, anonymous, requested_by, started_by, state, detail,
             nonce, decided_at)
          VALUES (?, ?, ?, ?, ?, ?, 'errored', 'dispatch_unconfigured', NULL, datetime('now'))
-         ON CONFLICT (request_id, head_sha, anonymous) DO NOTHING`,
+         ON CONFLICT (request_id, head_sha, anonymous)
+           WHERE confirm_of IS NULL AND superseded_at IS NULL DO NOTHING`,
       )
       .bind(
         request.id,
@@ -633,6 +859,89 @@ async function markDispatchFailed(db: Db, reviewId: number, nonce: string): Prom
   }
 }
 
+/**
+ * Start the confirming run of a first run whose `fail` is eligible for an automatic denial (ADR
+ * 0139, decision 1): a row of its own (`confirm_of` = the first run), dispatched like any review
+ * with the same coordinates, which the job reviews on the confirming model over the same inputs
+ * (the inputs route tells it which model, so the workflow and its payload are unchanged).
+ *
+ * At most one per first run (the partial unique index of migration 0153). The platform's allowance
+ * holds it and the repository's does not: the call is the platform's own check, not the dataset's
+ * automatic spend, so it is left out of the repository's tally too (`REPOSITORY_RANK_SQL`). The
+ * request's mail is never tried here: the caller tries it next, and the live row holds it until the
+ * confirming run decides. Writes and dispatches nothing when the Worker cannot hand a review over.
+ */
+export async function startConfirmingReview(
+  env: Bindings,
+  first: PublicationReviewRow,
+): Promise<StartOutcome> {
+  const db = env.DB;
+  if (first.confirmOf !== null) return answer("not_applicable");
+  if (!reviewEnabled(env)) return answer("review_disabled");
+  if (!ownedHere(env, first.datasetId)) return answer("not_owned_here");
+  const request = await db
+    .prepare(
+      `SELECT pr.id, pr.dataset_id, pr.status, pr.anonymous, pr.requested_by,
+              pr.identifier_screen_status, pr.identifier_screen_report, d.source, d.is_exemplar
+         FROM publication_requests pr JOIN datasets d ON d.dataset_id = pr.dataset_id
+        WHERE pr.id = ? AND pr.dataset_id = ?`,
+    )
+    .bind(first.requestId, first.datasetId)
+    .first<RequestRow>();
+  if (!request || request.status !== "requested") return answer("request_not_requested");
+  const secret = env.PRESCREEN_CALLBACK_SECRET;
+  const missing = missingConfiguration(env);
+  if (missing.length > 0 || !secret) {
+    console.warn(
+      `[publication-review] review ${first.id}: confirming run not started (${missing.join(", ")})`,
+    );
+    return answer("dispatch_unconfigured");
+  }
+  const nonce = crypto.randomUUID();
+  const inserted = await db
+    .prepare(
+      `INSERT INTO publication_reviews
+         (request_id, dataset_id, head_sha, anonymous, requested_by, started_by, state, nonce,
+          confirm_of)
+       SELECT ?, ?, ?, ?, ?, NULL, 'dispatched', ?, ?
+        WHERE EXISTS (SELECT 1 FROM publication_reviews WHERE id = ? AND superseded_at IS NULL)
+       ON CONFLICT (confirm_of) WHERE confirm_of IS NOT NULL DO NOTHING`,
+    )
+    .bind(
+      first.requestId,
+      first.datasetId,
+      first.headSha,
+      first.anonymous ? 1 : 0,
+      first.requestedBy,
+      nonce,
+      first.id,
+      first.id,
+    )
+    .run();
+  // Nothing inserted: a confirming run is already on record, or an administrator's re-review
+  // superseded this first run since it was read, so no call is spent confirming a history row.
+  // Neither marks the first run (the caller treats `duplicate` as no failure).
+  if ((inserted.meta.changes ?? 0) !== 1) return answer("duplicate");
+  const reviewId = Number(inserted.meta.last_row_id);
+  try {
+    return await handOver(env, {
+      reviewId,
+      rankId: reviewId,
+      restarted: false,
+      request,
+      head: first.headSha,
+      anonymous: first.anonymous,
+      nonce,
+      secret,
+      admin: true,
+      mail: false,
+    });
+  } catch (err) {
+    await markDispatchFailed(db, reviewId, nonce);
+    throw err;
+  }
+}
+
 interface HandOver {
   reviewId: number;
   rankId: number;
@@ -649,7 +958,7 @@ interface HandOver {
 /** Everything after the row is written: the allowances, then the dispatch. */
 async function handOver(env: Bindings, h: HandOver): Promise<StartOutcome> {
   const db = env.DB;
-  const over = await capDecision(db, { requestedBy: h.request.requested_by }, h.rankId, h.admin);
+  const over = await capDecision(db, { datasetId: h.request.dataset_id }, h.rankId, h.admin);
   if (over) {
     await db
       .prepare(
@@ -940,23 +1249,79 @@ export const STORE_RESULT_SQL_MARKER = "SET state = ?, verdict = ?";
 /**
  * The write of a result, keyed on the nonce and on the state the row waits in.
  *
- * `stale_head` is the word for an attempt that was refused its claim, and so never reached a model
- * (it is in `NEVER_REACHED_MODEL`, which gives the attempt's slot back to the caps). A job can post
- * it, because it is not a Worker-only word, but only before it has claimed: once `claimed_at` is
- * set the run may have called the model, and the word would make that call free. The word is read
- * against the row in the same statement (so a claim that lands between the read and the write is
- * seen) and a claimed row records `workflow_failed` instead, which counts.
+ * `stale_head` is the word for an attempt whose `main` moved since the dispatch, and so never
+ * reached a model (it is in `NEVER_REACHED_MODEL`, which gives the attempt's slot back to the caps).
+ * A job can post it, because it is not a Worker-only word, and the job checks the head before it
+ * asks for its inputs, after its claim (#2554). Once the Worker has served the inputs
+ * (`inputs_served_at`) the run may have called the model, and the word would make that call free,
+ * so a served row records `workflow_failed` instead, which counts. The word is read against the
+ * row in the same statement, so a serve that lands between the read and the write is seen.
  *
- * Binds, in order: the state, the verdict, the detail (twice), the report, then `waitingRow`'s.
+ * The reproducibility record (ADR 0139, decision 9) is written in the same statement, so a stored
+ * report and its record cannot part: the seven columns of migration 0152 and migration 0162's
+ * license matcher, NULL for a run error.
+ *
+ * The same holds for `inputs_unavailable` (in `NEVER_REACHED_MODEL` too): it is the job's word for
+ * inputs it could not read, and once the Worker has served them (`inputs_served_at`) the run may
+ * have called the model, so the word is stored as `workflow_failed`, which counts.
+ *
+ * Binds, in order: the state, the verdict, the detail (three times), the report, the record's
+ * columns ({@link RECORD_COLUMNS}), then `waitingRow`'s.
  */
 function storeSql(from: "unreported" | "dispatched", needsClaim: boolean): string {
   return `UPDATE publication_reviews
       ${STORE_RESULT_SQL_MARKER},
-          detail = CASE WHEN claimed_at IS NOT NULL AND ? = 'stale_head'
-                        THEN 'workflow_failed' ELSE ? END,
+          detail = CASE WHEN inputs_served_at IS NOT NULL AND ? = 'stale_head'
+                          THEN 'workflow_failed'
+                        WHEN inputs_served_at IS NOT NULL AND ? = 'inputs_unavailable'
+                          THEN 'workflow_failed'
+                        ELSE ? END,
           report = ?, nonce = NULL,
+          ${RECORD_COLUMNS.map((c) => `${c} = ?`).join(", ")},
           decided_at = datetime('now')
     WHERE ${waitingRow([from], needsClaim)}`;
+}
+
+/** The record's columns, in the order {@link storeSql} binds them. */
+const RECORD_COLUMNS = [
+  "scanner_id",
+  "reader_versions",
+  "resolver_version",
+  "models",
+  "prompt_version",
+  "input_digest",
+  "enrichment_source",
+  "license_matcher",
+] as const;
+
+/**
+ * The record of a stored report, in {@link RECORD_COLUMNS} order: the job's part from the report's
+ * own record (none for a version-1 report) and the screen's part from the request's stored screen
+ * report, read by the Worker, of the reviewed commit only. All NULL for a run error.
+ */
+async function recordBinds(
+  db: Db,
+  requestId: number,
+  head: string,
+  report: PublicationReviewReport | null,
+): Promise<(string | null)[]> {
+  if (report === null) return RECORD_COLUMNS.map(() => null);
+  const request = await db
+    .prepare("SELECT identifier_screen_report FROM publication_requests WHERE id = ?")
+    .bind(requestId)
+    .first<{ identifier_screen_report: string | null }>();
+  const screen = screenRecordOf(request?.identifier_screen_report ?? null, head);
+  const r = report.record;
+  return [
+    screen.scanner_id,
+    screen.reader_versions,
+    r?.resolver_version ?? null,
+    r === null ? null : JSON.stringify(r.models),
+    r?.prompt_version ?? null,
+    r?.input_digest ?? null,
+    r?.enrichment_source ?? null,
+    r?.license_matcher ?? null,
+  ];
 }
 
 /**
@@ -994,6 +1359,7 @@ export async function storePublicationReviewResult(
   nonce: string,
   result: PublicationCallbackOutcome,
   defer?: Defer,
+  afterStore?: AfterStore,
 ): Promise<{
   stored: boolean;
   state: PublicationReviewState | null;
@@ -1014,13 +1380,25 @@ export async function storePublicationReviewResult(
     );
     outcomeToStore = { kind: "error", error: "report_invalid" };
   }
+  // A first run answers on the review's model and a confirming run on the confirming model at its
+  // effort (ADR 0139, decision 1; since 2026-11-29 the same call): a report on a retired model, or a
+  // confirming report in another shape, is not the review this row is, so it is refused like any
+  // report about something else.
+  if (outcomeToStore.kind === "reported" && !reportFitsRow(outcomeToStore.report, row)) {
+    console.warn(
+      `[publication-review] review ${reviewId} (${datasetId}): report refused (model_mismatch)`,
+    );
+    outcomeToStore = { kind: "error", error: "report_invalid" };
+  }
   const reported = outcomeToStore.kind === "reported" ? outcomeToStore.report : null;
   const binds = [
     reported ? "reported" : "errored",
     reported ? verdictOf(reportReasons(reported)) : null,
     outcomeToStore.kind === "error" ? outcomeToStore.error : null,
     outcomeToStore.kind === "error" ? outcomeToStore.error : null,
+    outcomeToStore.kind === "error" ? outcomeToStore.error : null,
     reported ? JSON.stringify(reported) : null,
+    ...(await recordBinds(db, row.requestId, row.headSha, reported)),
     reviewId,
     datasetId,
     nonce,
@@ -1075,8 +1453,46 @@ export async function storePublicationReviewResult(
       `[publication-review] review ${reviewId} (${datasetId}): request ${row.requestId} blocked (min_requirements_failed)`,
     );
   }
-  await tryMailAfterAnswer(env, row.requestId, defer);
+  // The automatic denial's step (ADR 0139) runs BEFORE the mail and in the same deferred task: a
+  // first run's eligible fail dispatches its confirming run, whose live row then holds the mail
+  // until it decides, and a confirming run's result decides before the mail says anything.
+  const after = afterStore;
+  if (after) {
+    const task = (async () => {
+      try {
+        await after(env, reviewId);
+      } catch (err) {
+        console.error(
+          `[publication-review] review ${reviewId} (${datasetId}): automatic denial step failed (${errorWords(err)})`,
+        );
+      }
+      await tryMail(env, row.requestId);
+    })();
+    if (!defer?.(task)) await task;
+  } else {
+    await tryMailAfterAnswer(env, row.requestId, defer);
+  }
   return { stored: true, state: reported ? "reported" : "errored" };
+}
+
+/** What runs after a result is stored and before the request's mail; it may throw, and is logged. */
+export type AfterStore = (env: Bindings, reviewId: number) => Promise<void>;
+
+/**
+ * Whether a report was made on the model and effort its row asks for: a first run on one of the
+ * review's models; a confirming run on {@link CONFIRMING_MODEL} at {@link CONFIRMING_EFFORT},
+ * recorded as its one call. Since 2026-11-29 both runs are Opus 5.5 at medium, so the row, not the
+ * report's shape, says which run a report is: the callback's nonce binds it to its row.
+ */
+function reportFitsRow(report: PublicationReviewReport, row: PublicationReviewRow): boolean {
+  if (row.confirmOf === null) return isOneOf(PUBLICATION_REVIEW_MODELS, report.model);
+  const calls = report.record?.models ?? [];
+  return (
+    report.model === CONFIRMING_MODEL &&
+    calls.length === 1 &&
+    calls[0]?.model === CONFIRMING_MODEL &&
+    calls[0]?.effort === CONFIRMING_EFFORT
+  );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1120,23 +1536,23 @@ export async function sweepPublicationReviews(
   const db = env.DB;
   const overdue = `created_at < datetime('now', '-${PUBLICATION_REVIEW_DEADLINE_MINUTES} minutes')`;
 
-  let rows: { id: number; request_id: number }[];
+  let rows: { id: number; request_id: number; confirm_of: number | null }[];
   try {
     rows = (
       await db
         .prepare(
-          `SELECT id, request_id FROM publication_reviews
+          `SELECT id, request_id, confirm_of FROM publication_reviews
             WHERE state = 'dispatched' AND ${overdue} ORDER BY id LIMIT ?`,
         )
         .bind(SWEEP_LIMIT)
-        .all<{ id: number; request_id: number }>()
+        .all<{ id: number; request_id: number; confirm_of: number | null }>()
     ).results;
   } catch (err) {
     result.errors++;
     console.error(`[publication-review-sweep] overdue query failed (${errorWords(err)})`);
     return result;
   }
-  for (const { id, request_id } of rows) {
+  for (const { id, request_id, confirm_of } of rows) {
     try {
       const moved = await db
         .prepare(
@@ -1148,6 +1564,18 @@ export async function sweepPublicationReviews(
       if ((moved.meta.changes ?? 0) !== 1) continue;
       result.timedOut++;
       console.warn(`[publication-review-sweep] review ${id} did not report in time`);
+      // A confirming run that never reported confirms nothing (ADR 0139): its first run says so,
+      // before the mail it was holding goes, and the digest lists it. Never a deny.
+      if (confirm_of !== null) {
+        await db
+          .prepare(
+            `UPDATE publication_reviews SET auto_deny_state = 'confirm_failed',
+                    auto_deny_at = datetime('now')
+              WHERE id = ? AND confirm_of IS NULL AND auto_deny_state = 'none'`,
+          )
+          .bind(confirm_of)
+          .run();
+      }
       if ((await tryMail(env, request_id)) === "sent") result.mailed++;
     } catch (err) {
       result.errors++;

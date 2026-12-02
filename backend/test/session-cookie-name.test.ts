@@ -27,10 +27,9 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Server } from "bun";
 import { Hono } from "hono";
 import { authOrcidRoutes } from "../src/routes/auth-orcid";
 import { authWebRoutes } from "../src/routes/auth-web";
@@ -40,57 +39,31 @@ import { PENDING_COOKIE_NAME, encodeState, signPending } from "../src/services/o
 import { issueSession } from "../src/services/web-session";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
 const APP = "https://app.nemar.org";
 const ENCRYPTION_KEY = "session-cookie-test-encryption-key-0123456";
 const CSRF = "csrf-session-cookie";
 const SIGN_IN_EMAIL = "cookie-signin@nemar.test";
 const SIGNUP_EMAIL = "cookie-signup@nemar.test";
-const LINKED_ORCID = "0000-0001-5109-353X";
-const NEW_ORCID = "0000-0002-1825-0097";
 const PROD_DOMAIN = "app.nemar.org";
 
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
-let orcidToken: Server;
-let orcidPub: Server;
-let realFetch: typeof fetch;
-
-beforeAll(() => {
-  orcidToken = Bun.serve({
-    port: 0,
-    fetch(req) {
-      if (new URL(req.url).pathname === "/oauth/token") {
-        return Response.json({ orcid: LINKED_ORCID, name: "Ada Lovelace", access_token: "x" });
-      }
-      return new Response("not found", { status: 404 });
-    },
-  });
-  // ORCID's public record API, read behind the response by the name refresh. Served locally so
-  // nothing leaves the machine.
-  orcidPub = Bun.serve({
-    port: 0,
-    fetch: () =>
-      Response.json({
-        name: { "given-names": { value: "Ada" }, "family-name": { value: "Lovelace" } },
-      }),
-  });
-  realFetch = globalThis.fetch;
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-    const req = input instanceof Request ? input : new Request(input, init);
-    const url = new URL(req.url);
-    if (url.hostname.endsWith("orcid.org")) {
-      const local = new URL(url.pathname + url.search, `http://127.0.0.1:${orcidPub.port}`);
-      return realFetch(new Request(local, req));
-    }
-    return realFetch(input as RequestInfo, init);
-  }) as typeof fetch;
+// ORCID's token endpoint and its public record API, which the name refresh reads behind the
+// response: orcid-mock, so nothing leaves the machine.
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
 });
+/** The record the signed-in account holds, and a brand-new one; minted once, only read. */
+let linkedOrcid: string;
+let newOrcid: string;
 
-afterAll(() => {
-  globalThis.fetch = realFetch;
-  orcidToken.stop(true);
-  orcidPub.stop(true);
+beforeAll(async () => {
+  linkedOrcid = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
+  newOrcid = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
 });
 
 interface Mode {
@@ -109,7 +82,8 @@ function env(mode: Mode): Bindings {
     HOST_PREFIXED_SESSION_COOKIE: mode.flag,
     ORCID_CLIENT_ID: "APP-TEST",
     ORCID_CLIENT_SECRET: "test-secret",
-    ORCID_API_BASE: `http://localhost:${orcidToken.port}`,
+    ORCID_API_BASE: orcid.url,
+    ORCID_PUB_API_BASE: orcid.url,
     APP_BASE_URL: APP,
   } as unknown as Bindings;
 }
@@ -291,20 +265,23 @@ const WRITERS: Writer[] = [
     maxAge: undefined,
     clears: false,
     async run(mode, carry = false) {
-      const id = seedWebUser(SIGN_IN_EMAIL, LINKED_ORCID);
+      const id = seedWebUser(SIGN_IN_EMAIL, linkedOrcid);
       db.run(
         "INSERT INTO oauth_identities (user_id, provider, provider_subject, display_name) VALUES (?, 'orcid', ?, 'Ada')",
-        [id, LINKED_ORCID],
+        [id, linkedOrcid],
       );
       return app.request(
-        new Request(`${APP}/auth/orcid/callback?state=${CSRF}&code=fake-code`, {
-          headers: {
-            Cookie: withCarried(
-              carry,
-              `__Host-nemar_oauth_state=${encodeState({ csrf: CSRF, mode: "login", next: "/dashboard" })}`,
-            ),
+        new Request(
+          `${APP}/auth/orcid/callback?state=${CSRF}&code=${await orcid.code(linkedOrcid)}`,
+          {
+            headers: {
+              Cookie: withCarried(
+                carry,
+                `__Host-nemar_oauth_state=${encodeState({ csrf: CSRF, mode: "login", next: "/dashboard" })}`,
+              ),
+            },
           },
-        }),
+        ),
         undefined,
         env(mode),
       );
@@ -316,7 +293,7 @@ const WRITERS: Writer[] = [
     clears: false,
     async run(mode, carry = false) {
       const pending = await signPending(
-        { orcid: NEW_ORCID, name: "Ada Lovelace", exp: Date.now() + 60_000 },
+        { orcid: newOrcid, name: "Ada Lovelace", exp: Date.now() + 60_000 },
         ENCRYPTION_KEY,
       );
       return app.request(

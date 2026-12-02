@@ -1,5 +1,5 @@
 /**
- * `nemar admin publish list | show | start` with the publication review (ADR 0102, section 8),
+ * `nemar admin dataset publish list | show | start` with the publication review (ADR 0102, section 8),
  * the real command against the real backend app (`helpers/admin-publish-cli.ts`).
  *
  * Every answer a test reads is one the Worker itself made from rows seeded the way the Worker
@@ -122,7 +122,7 @@ function seedPassing(datasetId: string) {
   return { requestId, reviewId };
 }
 
-const LIST = ["admin", "publish", "list"];
+const LIST = ["admin", "dataset", "publish", "list"];
 
 // ---------------------------------------------------------------------------------------------
 // list
@@ -192,7 +192,9 @@ describe("list with the review", () => {
     expect(blockOf(r.stdout, "nm000483")[0]).toContain("(approval running)");
 
     expect(r.stdout).toContain("7 requests, 3 you can act on.");
-    expect(r.stdout).toContain("nemar admin publish next | show <dataset> | approve <dataset>");
+    expect(r.stdout).toContain(
+      "nemar admin dataset publish next | show <dataset> | approve <dataset>",
+    );
     // The review is on, so nothing says it is off.
     expect(r.stdout).not.toContain("The automated review is off");
   });
@@ -427,7 +429,7 @@ function seedRich(datasetId: string): { requestId: number; reviewId: number } {
 
 /** The detail as the Worker answered it: the oracle for the words `show` must print as they are. */
 async function detailOf(datasetId: string): Promise<PublicationReviewDetail> {
-  const r = await h.cli(["admin", "publish", "show", datasetId, "--json"]);
+  const r = await h.cli(["admin", "dataset", "publish", "show", datasetId, "--json"]);
   expect(r.exitCode).toBe(0);
   return JSON.parse(r.stdout) as PublicationReviewDetail;
 }
@@ -451,7 +453,7 @@ describe("show", () => {
     expect(detail.description.next).not.toBeNull();
 
     const before = h.requests.length;
-    const r = await h.cli(["admin", "publish", "show", "nm000480"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000480"]);
 
     expect(r.exitCode).toBe(0);
     const questionFailed = REASONS.question_failed.sentence.replace(/\.$/, "");
@@ -470,7 +472,7 @@ describe("show", () => {
       "Platform facts that lowered an answer:",
       `complete_and_honest: ${QUESTION_FACT_TEXT.readme_absent}`,
       "Findings (written by the model; the depositor's text can steer them):",
-      `[concern] ${PUBLICATION_FINDING_LABEL.ethics_statement_inadequate} (dataset_description.json): ${NOTE_SENTINEL}`,
+      `[recommended] ${PUBLICATION_FINDING_LABEL.ethics_statement_inadequate} (dataset_description.json): ${NOTE_SENTINEL}`,
       "Summary (written by the model; the depositor's text can steer it):",
       SUMMARY_SENTINEL,
       "Evidence: version 1.2.0 (tag absent), BIDS pass, minimums met, 4 subjects, 0 sessions, 4 recordings (.edf 4), datatypes eeg, sampling rates 256 Hz, channel counts 32, sidecars read 4 of 4",
@@ -497,7 +499,7 @@ describe("show", () => {
   test("the model's words are printed once, under their labels, and nowhere else", async () => {
     seedRich("nm000480");
 
-    const r = await h.cli(["admin", "publish", "show", "nm000480"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000480"]);
 
     const lines = r.stdout.split("\n");
     expect(lines.filter((l) => l.includes(SUMMARY_SENTINEL))).toHaveLength(1);
@@ -515,7 +517,7 @@ describe("show", () => {
   test("a passing review prints its pass, no findings and no reason, and the approve command", async () => {
     seedPassing("nm000484");
 
-    const r = await h.cli(["admin", "publish", "show", "nm000484"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000484"]);
 
     expect(r.exitCode).toBe(0);
     const detail = await detailOf("nm000484");
@@ -541,7 +543,7 @@ describe("show", () => {
     h.setEnv({ PUBLICATION_REVIEW_ENABLED: "0" });
     seedScreenedRequest(h.db, { datasetId: "nm000480" });
 
-    const r = await h.cli(["admin", "publish", "show", "nm000480"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000480"]);
 
     expect(r.exitCode).toBe(0);
     const detail = await detailOf("nm000480");
@@ -561,15 +563,37 @@ describe("show", () => {
       blockReason: "min_requirements_failed",
     });
 
-    const r = await h.cli(["admin", "publish", "show", "nm000480"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000480"]);
 
     expect(r.stdout).toContain("blocked (min_requirements_failed)");
+  });
+
+  test("show opens with the request, then the decision card, then the review (ADR 0142, decision 4)", async () => {
+    seedPassing("nm000484");
+
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000484"]);
+
+    expect(r.exitCode).toBe(0);
+    const detail = await detailOf("nm000484");
+    expect(detail.decision_card?.next_action.action).toBeDefined();
+    expectInOrder(r.stdout, [
+      "nm000484  request",
+      "Decision card",
+      `  Next: ${detail.decision_card?.next_action.sentence}`,
+      "  License: ",
+      "  The dataset's own words (written by the depositor)",
+      "  Questions:",
+      "Identifier screen:",
+      "Publication review: pass",
+    ]);
+    const json = await h.cli(["admin", "dataset", "publish", "show", "nm000484", "--json"]);
+    expect(JSON.parse(json.stdout).decision_card).toEqual(detail.decision_card);
   });
 
   test("an anonymous release says so up front", async () => {
     seedScreenedRequest(h.db, { datasetId: "nm000480", anonymous: true });
 
-    const r = await h.cli(["admin", "publish", "show", "nm000480"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000480"]);
 
     expect(r.stdout.split("\n")[1]).toContain("ANONYMOUS RELEASE");
   });
@@ -578,7 +602,7 @@ describe("show", () => {
     h.setEnv({ ENVIRONMENT: "staging" });
     seedScreenedRequest(h.db, { datasetId: "nm000480" });
 
-    const r = await h.cli(["admin", "publish", "show", "nm000480"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000480"]);
 
     expect(r.stdout).toContain("This is the non-production Worker.");
     const production = await h.cli(LIST);
@@ -588,7 +612,7 @@ describe("show", () => {
   test("--json prints the detail and nothing else", async () => {
     seedRich("nm000480");
 
-    const r = await h.cli(["admin", "publish", "show", "nm000480", "--json"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000480", "--json"]);
 
     expect(r.exitCode).toBe(0);
     const body = JSON.parse(r.stdout) as PublicationReviewDetail;
@@ -618,7 +642,7 @@ describe("show", () => {
       claimed: true,
     });
 
-    const r = await h.cli(["admin", "publish", "show", "nm000480"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000480"]);
 
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toContain("Summary (written by the model;");
@@ -630,7 +654,7 @@ describe("show", () => {
   test("a dataset with no active request exits 1 with the Worker's sentence and no bug-report hint", async () => {
     seedScreenedRequest(h.db, { datasetId: "nm000480", requestStatus: "published" });
 
-    const r = await h.cli(["admin", "publish", "show", "nm000480"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000480"]);
 
     expect(r.exitCode).toBe(1);
     expect(output(r)).toContain("nm000480 has no active publication request.");
@@ -639,7 +663,7 @@ describe("show", () => {
   });
 
   test("a malformed id exits 1 before any request is made", async () => {
-    const r = await h.cli(["admin", "publish", "show", "not-a-dataset"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "not-a-dataset"]);
 
     expect(r.exitCode).toBe(1);
     expect(output(r)).toContain('"not-a-dataset" is not a dataset id');
@@ -650,11 +674,13 @@ describe("show", () => {
   test("signed out exits 1 and says so on standard output, or on standard error under --json", async () => {
     seedScreenedRequest(h.db, { datasetId: "nm000480" });
 
-    const text = await h.cli(["admin", "publish", "show", "nm000480"], { signedOut: true });
+    const text = await h.cli(["admin", "dataset", "publish", "show", "nm000480"], {
+      signedOut: true,
+    });
     expect(text.exitCode).toBe(1);
     expect(text.stdout).toContain("Not authenticated");
 
-    const json = await h.cli(["admin", "publish", "show", "nm000480", "--json"], {
+    const json = await h.cli(["admin", "dataset", "publish", "show", "nm000480", "--json"], {
       signedOut: true,
     });
     expect(json.exitCode).toBe(1);
@@ -671,7 +697,7 @@ describe("show", () => {
       },
     });
 
-    const r = await h.cli(["admin", "publish", "show", "nm000484"]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000484"]);
 
     expect(r.exitCode).toBe(1);
     expect(h.requests.at(-1)?.status).toBe(500);
@@ -684,7 +710,7 @@ describe("show", () => {
 // start
 // ---------------------------------------------------------------------------------------------
 
-const START = ["admin", "publish", "start"];
+const START = ["admin", "dataset", "publish", "start"];
 
 /** The reviews of the platform's database, newest last. */
 const reviewRows = () =>
@@ -730,7 +756,7 @@ describe("start", () => {
 
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toContain("nm000480: review started.");
-    expect(r.stdout).toContain("nemar admin publish show nm000480");
+    expect(r.stdout).toContain("nemar admin dataset publish show nm000480");
     expect(dispatchedDatasets()).toEqual(["nm000480"]);
     const rows = reviewRows();
     expect(rows).toHaveLength(1);
@@ -760,6 +786,7 @@ describe("start", () => {
     expect(r.exitCode).toBe(0);
     expect(output(r)).toContain(START_REFUSALS.has_result.error);
     expect(output(r)).toContain("(has_result)");
+    expect(output(r)).toContain("nemar admin dataset publish start nm000480 --again");
     expect(dispatchedDatasets()).toEqual([]);
   });
 
@@ -914,6 +941,76 @@ describe("start", () => {
     expect(refused.exitCode).toBe(1);
     expect(refused.stdout).toBe("");
     expect(refused.stderr).toContain(START_REFUSALS.screen_not_ready.error);
+  });
+
+  test("--again replaces a review that reported: the earlier one is kept in the history, marked", async () => {
+    const { reviewId } = seedPassing("nm000480");
+
+    const r = await h.cli([...START, "nm000480", "--again"]);
+
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("nm000480: review started.");
+    expect(r.stdout).toContain(`The earlier review (#${reviewId}) is kept in the history`);
+    expect(r.stdout).toContain("is the review in force");
+    expect(dispatchedDatasets()).toEqual(["nm000480"]);
+    const rows = reviewRows();
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ state: "dispatched" });
+
+    // `show` prints both, the old one marked superseded by the new one, the new one in force.
+    const shown = await h.cli(["admin", "dataset", "publish", "show", "nm000480"]);
+    const history = shown.stdout.slice(shown.stdout.indexOf("History"));
+    expect(history).toContain(`superseded by #${rows[1].id}`);
+    expect(history.split("\n").find((l) => l.includes(`#${rows[1].id} `))).toContain("in force");
+  });
+
+  test("--again on a review that has not reported starts it as usual and says nothing was replaced", async () => {
+    const { requestId } = seedScreenedRequest(h.db, { datasetId: "nm000480" });
+    seedPublicationReview(h.db, {
+      requestId,
+      datasetId: "nm000480",
+      state: "errored",
+      detail: "dispatch_failed",
+    });
+
+    const r = await h.cli([...START, "nm000480", "--again"]);
+
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("nm000480: review started again.");
+    expect(r.stdout).not.toContain("kept in the history");
+    expect(reviewRows()).toHaveLength(1);
+  });
+
+  test("--again is refused with --all, and with no dataset id, and sends nothing", async () => {
+    seedPassing("nm000480");
+
+    const all = await h.cli([...START, "--all", "--again", "--yes"]);
+    expect(all.exitCode).toBe(1);
+    expect(output(all)).toContain(
+      "--again takes one dataset id and cannot be combined with --all.",
+    );
+
+    const none = await h.cli([...START, "--again"]);
+    expect(none.exitCode).toBe(1);
+    expect(output(none)).toContain("Give a dataset id, or --all.");
+
+    expect(h.requests).toEqual([]);
+    expect(reviewRows()).toHaveLength(1);
+  });
+
+  test("a start refused while the automatic denial holds the review says so and exits 1", async () => {
+    const { reviewId } = seedPassing("nm000480");
+    h.db.run(
+      "UPDATE publication_reviews SET auto_deny_state = 'denied', auto_deny_at = datetime('now') WHERE id = ?",
+      [reviewId],
+    );
+
+    const r = await h.cli([...START, "nm000480", "--again"]);
+
+    expect(r.exitCode).toBe(1);
+    expect(output(r)).toContain(START_REFUSALS.auto_deny_active.error);
+    expect(output(r)).toContain("(auto_deny_active)");
+    expect(reviewRows()).toHaveLength(1);
   });
 
   test("--dry-run goes with --all", async () => {
