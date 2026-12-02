@@ -5,7 +5,7 @@
  * Real git-annex and a real `directory` special remote named nemar-s3 (no S3, no NEMAR API).
  */
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, utimesSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { collectFileManifest } from "../src/lib/git-annex/transfer";
 import {
@@ -156,6 +156,55 @@ describe("a re-run after success does not re-track (#2141)", () => {
     expect(added3).not.toContain("sub-01/eeg/b.edf");
     const pending = await run(["git", "annex", "find", "--not", "--in", S3_REMOTE_NAME], dir);
     expect(pending.stdout.trim()).toBe("");
+  });
+
+  test("(D) a file added after success is tracked alone", async () => {
+    const dir = await newDatasetRepo(scratch.root, "retain-added");
+    ensureGitignoreHasNemar(dir);
+    writeFile(dir, "dataset_description.json", '{"Name":"t","BIDSVersion":"1.9.0"}\n');
+    for (const p of ["sub-01/eeg/a.edf", "sub-01/eeg/b.edf"]) {
+      writeFile(dir, p, `${p}:`.padEnd(5000, "x"));
+    }
+    const first = await runOnce(dir, join(scratch.root, "added-1.log"));
+    expect(first.result.status).toBe("ok");
+    printUploadSuccess(dir, info, "configured");
+
+    writeFile(dir, "sub-02/eeg/c.edf", "sub-02/eeg/c.edf:".padEnd(5000, "x"));
+    const log = join(scratch.root, "added-2.log");
+    const second = await runOnce(dir, log);
+    expect(second.result.status).toBe("ok");
+    expect(second.filesToUpload.map((f) => f.path)).toEqual(["sub-02/eeg/c.edf"]);
+    const added = readFileSync(`${log}.stdin`, "utf8");
+    expect(added).toContain("sub-02/eeg/c.edf");
+    expect(added).not.toContain("sub-01/eeg/a.edf");
+    expect(added).not.toContain("sub-01/eeg/b.edf");
+    expect(await listAnnexedPaths(dir, S3_REMOTE_NAME)).toEqual(
+      new Set(["sub-01/eeg/a.edf", "sub-01/eeg/b.edf", "sub-02/eeg/c.edf"]),
+    );
+  });
+
+  test("(E) a file removed after success: no re-track, and the removal is saved", async () => {
+    const dir = await newDatasetRepo(scratch.root, "retain-removed");
+    ensureGitignoreHasNemar(dir);
+    writeFile(dir, "dataset_description.json", '{"Name":"t","BIDSVersion":"1.9.0"}\n');
+    for (const p of ["sub-01/eeg/a.edf", "sub-01/eeg/b.edf", "sub-02/eeg/c.edf"]) {
+      writeFile(dir, p, `${p}:`.padEnd(5000, "x"));
+    }
+    const first = await runOnce(dir, join(scratch.root, "removed-1.log"));
+    expect(first.result.status).toBe("ok");
+    printUploadSuccess(dir, info, "configured");
+
+    rmSync(join(dir, "sub-01/eeg/b.edf"));
+    const log = join(scratch.root, "removed-2.log");
+    const second = await runOnce(dir, log);
+    expect(second.result.status).toBe("ok");
+    expect(second.filesToUpload).toHaveLength(0);
+    expect(addCalls(log)).toBe(0);
+    const tree = await run(["git", "ls-tree", "-r", "--name-only", "HEAD"], dir);
+    expect(tree.stdout.split("\n")).not.toContain("sub-01/eeg/b.edf");
+    expect(await listAnnexedPaths(dir, S3_REMOTE_NAME)).toEqual(
+      new Set(["sub-01/eeg/a.edf", "sub-02/eeg/c.edf"]),
+    );
   });
 
   test("retainTrackingAfterSuccess keeps files and the tracking stamp, drops the rest", () => {
