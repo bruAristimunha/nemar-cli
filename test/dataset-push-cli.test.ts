@@ -1,6 +1,8 @@
 /**
  * `nemar dataset push` end to end, and the `pushToGitHub` contract it relies on (#2141).
  *
+ * CI TIER: unit-pure. Hermetic: the CLI is spawned with an environment built from nothing.
+ *
  * Real git and git-annex: the dataset is an unlocked adjusted-branch repository built by the
  * production init path, `origin` is a local bare repository, and the data remote is git-annex's
  * own `directory` special remote named nemar-s3. The CLI runs as a subprocess

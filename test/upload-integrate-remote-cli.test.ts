@@ -3,6 +3,8 @@
  * point, before the identifier preflight and the BIDS validation, and never for a new dataset or
  * a dry run.
  *
+ * CI TIER: unit-pure. Hermetic: the CLI is spawned with an environment built from nothing.
+ *
  * A real subprocess (`bun run src/index.ts dataset upload <dir>`) with an environment built from
  * nothing, an isolated NEMAR_CONFIG_DIR, and an account pointed at a local stand-in API that
  * records every request. Its PATH holds only git and git-annex, so a run that gets past the
