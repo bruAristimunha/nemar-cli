@@ -116,6 +116,49 @@ async function repoState(repo: string) {
   return { head, branch, mergeHead, unmerged, status, markers: markers.exitCode === 0, files };
 }
 
+/**
+ * Annexed data changed on both sides, integrated with a git that has no
+ * `merge-tree --write-tree`, so git-annex's .variant- resolution happens and is rolled back.
+ * The shim answers that one call with exit 129 (git's usage error), runs `extraShim` (shell
+ * lines that may answer other calls), and hands every other call to the real git.
+ */
+async function variantRollback(name: string, extraShim: string) {
+  const { root, repo, bot } = await depositWithRemote(name);
+  await botCommit(
+    bot,
+    {
+      "data1.edf":
+        "/annex/objects/SHA256E-s5--0000000000000000000000000000000000000000000000000000000000000000.edf\n",
+    },
+    "remote data edit",
+  );
+  await ok(["git", "rm", "-q", "--cached", "data1.edf"], repo);
+  writeFile(repo, "data1.edf", bytes(21000, 4));
+  await ok(["git", "annex", "add", "data1.edf"], repo);
+  await ok(["git", "commit", "-qm", "local data edit"], repo);
+  const before = await repoState(repo);
+  const mainBefore = (await ok(["git", "rev-parse", "refs/heads/main"], repo)).trim();
+  const realGit = (await ok(["bash", "-c", "command -v git"])).trim();
+  const shimDir = join(root, "shim");
+  mkdirSync(shimDir);
+  writeFile(
+    shimDir,
+    "git",
+    `#!/usr/bin/env bash\nif [ "$1" = merge-tree ]; then echo "usage: shim" >&2; exit 129; fi\n${extraShim}exec ${realGit} "$@"\n`,
+  );
+  chmodSync(join(shimDir, "git"), 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${shimDir}:${savedPath}`;
+  let r: Awaited<ReturnType<typeof integrateRemoteIntoAdjustedBranch>>;
+  try {
+    r = await integrateRemoteIntoAdjustedBranch(repo, "origin", ADJ, "main");
+  } finally {
+    if (savedPath === undefined) Reflect.deleteProperty(process.env, "PATH");
+    else process.env.PATH = savedPath;
+  }
+  return { repo, r, before, mainBefore };
+}
+
 beforeAll(async () => {
   if ((await run(["git", "annex", "version"])).exitCode !== 0) {
     throw new Error("git-annex is required for this test file");
@@ -220,41 +263,7 @@ describe("#2140 adjusted-branch push integrates a moved main", () => {
   }, 120_000);
 
   test("(B3) without the merge-tree pre-check (git < 2.38): git-annex's .variant- resolution is undone", async () => {
-    const { root, repo, bot } = await depositWithRemote("variant-rollback");
-    await botCommit(
-      bot,
-      {
-        "data1.edf":
-          "/annex/objects/SHA256E-s5--0000000000000000000000000000000000000000000000000000000000000000.edf\n",
-      },
-      "remote data edit",
-    );
-    await ok(["git", "rm", "-q", "--cached", "data1.edf"], repo);
-    writeFile(repo, "data1.edf", bytes(21000, 4));
-    await ok(["git", "annex", "add", "data1.edf"], repo);
-    await ok(["git", "commit", "-qm", "local data edit"], repo);
-    const before = await repoState(repo);
-    const mainBefore = (await ok(["git", "rev-parse", "refs/heads/main"], repo)).trim();
-    // A git that has no `merge-tree --write-tree`: the shim answers that one call with exit 129
-    // (git's usage error) and hands every other call to the real git.
-    const realGit = (await ok(["bash", "-c", "command -v git"])).trim();
-    const shimDir = join(root, "shim");
-    mkdirSync(shimDir);
-    writeFile(
-      shimDir,
-      "git",
-      `#!/usr/bin/env bash\nif [ "$1" = merge-tree ]; then echo "usage: shim" >&2; exit 129; fi\nexec ${realGit} "$@"\n`,
-    );
-    chmodSync(join(shimDir, "git"), 0o755);
-    const savedPath = process.env.PATH;
-    process.env.PATH = `${shimDir}:${savedPath}`;
-    let r: Awaited<ReturnType<typeof integrateRemoteIntoAdjustedBranch>>;
-    try {
-      r = await integrateRemoteIntoAdjustedBranch(repo, "origin", ADJ, "main");
-    } finally {
-      if (savedPath === undefined) Reflect.deleteProperty(process.env, "PATH");
-      else process.env.PATH = savedPath;
-    }
+    const { repo, r, before, mainBefore } = await variantRollback("variant-rollback", "");
     expect(r.success).toBe(false);
     if (!r.success) {
       expect(r.kind).toBe("conflict");
@@ -269,6 +278,32 @@ describe("#2140 adjusted-branch push integrates a moved main", () => {
     expect(after.mergeHead).toBe(false);
     expect(after.status).toBe("");
     expect((await ok(["git", "rev-parse", "refs/heads/main"], repo)).trim()).toBe(mainBefore);
+  }, 120_000);
+
+  test("(B4) a rollback whose git-annex steps silently do nothing is not reported as unchanged", async () => {
+    // `git annex smudge --update` and `git annex restage` exit 0 and do nothing: only the
+    // work-tree check can tell that the annexed file was not put back cleanly.
+    const { r } = await variantRollback(
+      "variant-silent",
+      'if [ "$1" = annex ] && { [ "$2" = smudge ] || [ "$2" = restage ]; }; then exit 0; fi\n',
+    );
+    expect(r.success).toBe(false);
+    if (!r.success) {
+      expect(r.error).toContain("NOT back in its previous state");
+      expect(r.error).not.toContain("the branch and work tree are unchanged");
+    }
+  }, 120_000);
+
+  test("(B5) a git-annex without restage: the step is skipped and the message says why", async () => {
+    const { r } = await variantRollback(
+      "variant-no-restage",
+      'if [ "$1" = annex ] && [ "$2" = restage ]; then echo "Invalid argument restage" >&2; exit 1; fi\n',
+    );
+    expect(r.success).toBe(false);
+    if (!r.success) {
+      expect(r.error).toContain("git annex restage was skipped: this git-annex predates it");
+      expect(r.error).not.toContain("the branch and work tree are unchanged");
+    }
   }, 120_000);
 
   test("remote tip already in HEAD: up-to-date, nothing changes", async () => {

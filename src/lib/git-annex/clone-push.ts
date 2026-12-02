@@ -1138,6 +1138,45 @@ function conflictPathsFromOutput(output: string): string[] {
 }
 
 /**
+ * `git status --porcelain`, read twice: an unlocked annexed file left as a pointer is filled in
+ * by the first git command's filter process, which cannot update the index then, so only a
+ * later read shows it as modified (git-annex 10.20251029 on Linux). Null when status fails.
+ */
+async function settledStatus(path: string): Promise<string | null> {
+  await runCommand(["git", "status", "--porcelain"], { cwd: path });
+  const res = await runCommand(["git", "status", "--porcelain"], { cwd: path });
+  return res.exitCode === 0 ? res.stdout : null;
+}
+
+/**
+ * After `git reset` in a rollback: `git reset` writes unlocked annexed files back as pointer
+ * files and leaves their content to git-annex (smudge.log), and runs none of the hooks that
+ * would put it in. The next git command's filter process then does, while git holds the index
+ * lock, so git-annex cannot record the new size and git lists the file as modified although its
+ * content is unchanged. This puts the content back and restages, as the post-checkout hook
+ * does. Returns notes for the failure message; empty when both steps worked.
+ */
+async function repopulateAnnexedFiles(path: string): Promise<string[]> {
+  const notes: string[] = [];
+  const populate = await runCommand(["git", "annex", "smudge", "--update"], { cwd: path });
+  if (populate.exitCode !== 0) {
+    notes.push(
+      `git annex smudge --update failed: ${populate.stderr.trim() || `exit ${populate.exitCode}`}`,
+    );
+  }
+  const restage = await runCommand(["git", "annex", "restage"], { cwd: path });
+  if (restage.exitCode !== 0) {
+    // `restage` arrived in git-annex 10.20220927; the documented minimum is 10.0.
+    notes.push(
+      /Invalid argument [`'"]?restage/.test(restage.stderr)
+        ? "git annex restage was skipped: this git-annex predates it (added in 10.20220927), so git status may list annexed files as modified although their content is as it was"
+        : `git annex restage failed: ${restage.stderr.trim() || `exit ${restage.exitCode}`}`,
+    );
+  }
+  return notes;
+}
+
+/**
  * Adjusted-branch integration (#2140). Integrates `<remote>/<base>` into the git-annex
  * adjusted branch `adjustedBranch` (e.g. `adjusted/main(unlocked)`) the git-annex way, so a
  * push refused because NEMAR's pipeline (or anyone) committed to main can be retried.
@@ -1229,6 +1268,10 @@ export async function integrateRemoteIntoAdjustedBranch(
   const remotePaths = await listTreePaths(path, remoteTip);
   if (!headPaths || !remotePaths) return fail("state", "the trees to merge could not be read");
 
+  // What the work tree looked like, to check the rollback against (uncommitted work that
+  // `git reset --keep` keeps is part of it).
+  const statusBefore = await settledStatus(path);
+
   const merge = await runCommand(["git", "annex", "merge", `${remoteName}/${baseBranch}`], {
     cwd: path,
   });
@@ -1288,19 +1331,10 @@ export async function integrateRemoteIntoAdjustedBranch(
   }
   if ((await readRefOid(path, "HEAD")) !== head) {
     const keep = await runCommand(["git", "reset", "--keep", head], { cwd: path });
-    if (keep.exitCode !== 0) notes.push(`git reset --keep ${head} failed: ${keep.stderr.trim()}`);
-    // The reset writes unlocked annexed files back as pointer files and leaves their content
-    // to git-annex (smudge.log), and `git reset` runs none of the hooks that would put it in.
-    // The next git command's filter process then does, after git has the index locked, so
-    // git-annex cannot record the new size and git lists the file as modified although its
-    // content is unchanged (seen on Linux, git-annex 10.20251029). Put the content back and
-    // restage now, as the post-checkout hook does, so the work tree is exactly as it was.
-    const populate = await runCommand(["git", "annex", "smudge", "--update"], { cwd: path });
-    const restage = await runCommand(["git", "annex", "restage"], { cwd: path });
-    if (populate.exitCode !== 0 || restage.exitCode !== 0) {
-      notes.push(
-        "git-annex could not put the annexed files' content back in place; run `git annex smudge --update` then `git annex restage`",
-      );
+    if (keep.exitCode !== 0) {
+      notes.push(`git reset --keep ${head} failed: ${keep.stderr.trim()}`);
+    } else {
+      notes.push(...(await repopulateAnnexedFiles(path)));
     }
   }
   for (const [ref, saved] of [
@@ -1315,10 +1349,13 @@ export async function integrateRemoteIntoAdjustedBranch(
     if (restore.exitCode !== 0) notes.push(`${ref} could not be restored to ${saved ?? "absent"}`);
   }
   const leftUnmerged = await runCommand(["git", "ls-files", "-u"], { cwd: path });
+  const statusAfter = await settledStatus(path);
   const clean =
     (await readRefOid(path, "MERGE_HEAD")) === null &&
     leftUnmerged.stdout.trim().length === 0 &&
-    (await readRefOid(path, "HEAD")) === head;
+    (await readRefOid(path, "HEAD")) === head &&
+    statusBefore !== null &&
+    statusAfter === statusBefore;
   if (!clean) notes.push("the repository is NOT back in its previous state; inspect `git status`");
   const suffix =
     notes.length > 0 ? ` (${notes.join("; ")})` : "; the branch and work tree are unchanged";
