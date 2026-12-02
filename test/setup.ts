@@ -144,6 +144,57 @@ if (!TEST_CONFIG.adminApiKey || !TEST_CONFIG.userApiKey) {
   console.warn("Create test/.env.test with TEST_ADMIN_API_KEY and TEST_USER_API_KEY");
 }
 
+/** Attempts and spacing for `fetchRetryingReset` (issue #1798). */
+export const RESET_RETRY_ATTEMPTS = 3;
+export const RESET_RETRY_BACKOFF_MS = 2000;
+
+/** Methods that cannot change state, so a replay after a reset is harmless. */
+const RESET_RETRY_METHODS = new Set(["GET", "HEAD"]);
+
+/** True for the one transport failure retried: the peer reset the connection. */
+function isConnectionReset(err: unknown): boolean {
+  for (let e: unknown = err, depth = 0; e && depth < 3; depth++) {
+    const { code, message, cause } = e as { code?: unknown; message?: unknown; cause?: unknown };
+    if (code === "ECONNRESET") return true;
+    if (typeof message === "string" && message.startsWith("ECONNRESET")) return true;
+    e = cause;
+  }
+  return false;
+}
+
+/**
+ * `fetch`, retrying a connection reset for GET and HEAD only.
+ *
+ * A merge to `dev` starts the push run of `Tests` and, within the minute, the dev
+ * Worker deploy; a live request that lands on the old isolate as it is swapped is
+ * reset (issue #1798). The retry is deliberately narrow: only `ECONNRESET`, never
+ * an HTTP status (a 5xx is an answer, not a transport fault), never `ECONNREFUSED`
+ * (the harness points a blocked run at a dead loopback address and relies on that
+ * refusal), and never a method that can change state, because a reset after the
+ * request was sent does not say whether the server acted on it.
+ *
+ * The request #1798 reported, the validation-only `POST /admin/notify`, is therefore
+ * deliberately not retried; ordering the push run's live jobs after the dev deploy of
+ * the same commit (option 2 in #1798) is the remaining fix for it.
+ */
+export async function fetchRetryingReset(
+  url: string,
+  init: RequestInit = {},
+  opts: { attempts?: number; backoffMs?: number } = {},
+): Promise<Response> {
+  const attempts = opts.attempts ?? RESET_RETRY_ATTEMPTS;
+  const backoffMs = opts.backoffMs ?? RESET_RETRY_BACKOFF_MS;
+  const retryable = RESET_RETRY_METHODS.has((init.method ?? "GET").toUpperCase());
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      if (!retryable || attempt >= attempts || !isConnectionReset(err)) throw err;
+      await sleep(backoffMs);
+    }
+  }
+}
+
 /**
  * Make a test API request
  */
@@ -177,7 +228,7 @@ export async function testRequest<T>(
     headers.Authorization = `Bearer ${apiKey}`;
   }
 
-  const response = await fetch(url, {
+  const response = await fetchRetryingReset(url, {
     ...options,
     headers,
   });

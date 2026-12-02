@@ -607,7 +607,9 @@ describe("when the write after the code is consumed fails", () => {
     expect(
       db.query<{ email: string }, [number]>("SELECT email FROM users WHERE id = ?").get(id)?.email,
     ).toBe(NEW_EMAIL);
-  });
+    // 10 s, not the 5 s default: #1885 saw this take 5,113 ms in a starved
+    // shared test process against about 200 ms when quiet.
+  }, 10_000);
 
   test("/auth/code/verify does not burn a code when the account read fails", async () => {
     // The window this closes: the code used to be consumed immediately after

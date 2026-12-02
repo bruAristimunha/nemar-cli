@@ -563,7 +563,9 @@ describe("upload-access request: asking twice", () => {
     const res = await requestWithToken();
     expect(res.status).toBe(200);
     expect((await res.json()).already_requested).toBe(true);
-  });
+    // 10 s, not the 5 s default: #1885 saw this take 5,055 ms in a starved
+    // shared test process against about 250 ms when quiet.
+  }, 10_000);
 });
 
 describe("upload-access request: the GitHub handle on the card", () => {
