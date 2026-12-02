@@ -8,7 +8,11 @@
 
 import { timingSafeEqual } from "../../lib/constant-time.js";
 import { isValidDatasetId } from "../../services/datasetId.js";
-import { isGenericImportError, lastErrorAssignmentSql } from "../../services/import-error.js";
+import {
+  isCascadingFinalizeError,
+  isGenericImportError,
+  lastErrorAssignmentSql,
+} from "../../services/import-error.js";
 import { fileImportFailureIssueIfNeeded } from "../../services/import-failure-issue.js";
 import {
   IMPORT_STATUSES,
@@ -152,7 +156,7 @@ export function registerImportStateRoutes(webhooks: WebhookRouter): void {
              -- the async waitUntil recovery. A fresh attempt clears it via the
              -- 'preparing' branch above.
              last_error = ${lastErrorAssignmentSql(
-               isGenericImportError(errorMsg),
+               isGenericImportError(errorMsg) || isCascadingFinalizeError(stage, errorMsg),
                "import_jobs.last_error",
                "excluded.last_error",
              )},

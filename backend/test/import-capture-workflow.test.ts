@@ -26,6 +26,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyImportFailure } from "../src/services/import-failure-cause";
+import { classifyRecovery } from "../src/services/import-recovery";
 
 /**
  * Every temporary directory a test makes comes from here, so `afterEach` can remove it. A bare
@@ -332,5 +333,95 @@ describe("the reporters survive a log with no failure marker", () => {
     expect(code).toBe(0);
     expect(out).toContain("[openneuro-upstream-inaccessible]");
     expect(out).toContain("not anonymously readable");
+  });
+
+  test("copyShard upstream 403 failure survives the copy reporter, classifies upstream_inaccessible, and quarantines instead of rolling back", async () => {
+    // Run the real `copyShard` (with a real loopback HTTP 403 server and a PATH
+    // `aws` stand-in) in a child process with ANSI enabled, feed the captured
+    // output into the workflow's real copy reporter, and verify both
+    // classification and recovery.
+    const repo = join(import.meta.dir, "..", "..");
+    const dir = tempDir("copy-403-");
+    const binDir = join(dir, "bin");
+    const { chmodSync, mkdirSync } = await import("node:fs");
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(
+      join(binDir, "aws"),
+      [
+        "#!/bin/sh",
+        'case "$1 $2" in',
+        '  "s3api list-objects-v2") echo \'{"Contents":[]}\'; exit 0 ;;',
+        '  *) echo "fatal error: An error occurred (403) when calling the HeadObject operation: Forbidden" >&2; exit 1 ;;',
+        "esac",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(join(binDir, "aws"), 0o755);
+
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return new Response("Access Denied", { status: 403 });
+      },
+    });
+    const script = join(dir, "copy-fail.ts");
+    writeFileSync(
+      script,
+      [
+        `import { copyShard } from ${JSON.stringify(join(repo, "src/lib/import-openneuro.ts"))};`,
+        'await copyShard("ds008798", { index: 0, count: 1 }, {}, {',
+        '  openneuroId: "ds008798",',
+        '  nemarId: "on008798",',
+        '  nemarUuid: "00000000-0000-0000-0000-000000000001",',
+        "  items: [{",
+        '    key: "SHA256E-s100--a.snirf",',
+        `    sourceUrl: "http://127.0.0.1:${server.port}/sub-01/nirs/a.snirf",`,
+        '    source: { bucket: "openneuro.org", key: "ds008798/sub-01/nirs/a.snirf" },',
+        '    destUri: "s3://nemar/on008798/objects/SHA256E-s100--a.snirf",',
+        "  }],",
+        "});",
+      ].join("\n"),
+    );
+    let childOut: string;
+    let childErr: string;
+    try {
+      const child = Bun.spawn(["bun", script], {
+        env: {
+          ...process.env,
+          FORCE_COLOR: "1",
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      [childOut, childErr] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      expect(await child.exited).toBe(1);
+    } finally {
+      server.stop(true);
+    }
+
+    const { code, out } = await runReporter("copy", childOut + childErr);
+    expect(code).toBe(0);
+    const msg = out.trim();
+    expect(msg.startsWith("[openneuro-upstream-inaccessible] [copy 0/1] 1 of 1 files failed")).toBe(
+      true,
+    );
+    expect(classifyImportFailure({ stage: "copy", lastError: msg }).cause).toBe(
+      "upstream_inaccessible",
+    );
+    expect(
+      classifyRecovery(msg, {
+        exists: true,
+        visibility: "private",
+        conceptDoi: null,
+        latestVersionDoi: null,
+        versionCount: 0,
+        ownerUserId: 1,
+        importReachedComplete: false,
+      }),
+    ).toEqual({ action: "quarantine", reason: "upstream_inaccessible" });
   });
 });

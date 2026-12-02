@@ -2052,6 +2052,26 @@ async function prepareImportSteps(
 }
 
 /**
+ * Format the `✖` failure line `copyShard` prints when objects fail to copy.
+ * When any item was refused with HTTP 403 on the unauthenticated OpenNeuro URL,
+ * prefix {@link OPENNEURO_UPSTREAM_MARKER} so `onboard-openneuro.yml`'s copy
+ * reporter forwards it, the Worker classifies `upstream_inaccessible` instead
+ * of `unknown`, and recovery quarantines (retryable) instead of rolling back
+ * into permanent `rolled_back` limbo.
+ */
+export function formatCopyFailureMessage(
+  tag: string,
+  failed: ReadonlyArray<{ upstreamDenied?: boolean }>,
+  total: number,
+): string {
+  const denied = failed.filter((f) => f.upstreamDenied).length;
+  if (denied > 0) {
+    return `${OPENNEURO_UPSTREAM_MARKER} [${tag}] ${failed.length} of ${total} files failed (${denied} returned HTTP 403 from OpenNeuro; objects not anonymously readable)`;
+  }
+  return `[${tag}] ${failed.length} of ${total} files failed`;
+}
+
+/**
  * Phase 2 (copy, sharded): server-side copy this shard's slice of the manifest
  * from OpenNeuro S3 to NEMAR S3, resuming past objects already present at the
  * destination. Pure S3 — no git, no filesystem state. Re-running a shard is
@@ -2114,7 +2134,7 @@ export async function copyShard(
     );
   }
   if (result.failed.length > 0) {
-    spinner.fail(`[${tag}] ${result.failed.length} of ${toCopy.length} files failed`);
+    spinner.fail(formatCopyFailureMessage(tag, result.failed, toCopy.length));
     for (const f of result.failed.slice(0, 5)) {
       console.error(chalk.red(`    ${f.key}: ${f.error}`));
     }

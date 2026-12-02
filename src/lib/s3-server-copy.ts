@@ -262,9 +262,12 @@ export async function curlStreamCopy(
   sourceUrl: string,
   destUri: string,
   region: string,
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; upstreamDenied?: boolean }> {
   const declaredSize = annexKeyDeclaredSize(destUri);
   if (declaredSize !== null && declaredSize > MAX_FALLBACK_BUFFER_BYTES) {
+    // shortcut: oversize objects refuse before curl runs, so they do not probe
+    // upstream HTTP 403; upgrade by issuing a lightweight HEAD here if a
+    // dataset ever consists solely of >5 GiB 403 objects.
     return {
       success: false,
       error: `declared size ${declaredSize} bytes exceeds the ${MAX_FALLBACK_BUFFER_BYTES}-byte runner-buffered-fallback limit; needs large-disk/manual copy`,
@@ -273,11 +276,19 @@ export async function curlStreamCopy(
   const dir = mkdtempSync(join(tmpdir(), "nemar-curl-"));
   const tempFile = join(dir, "blob");
   try {
-    const curlResult = await runCommand(["curl", "-sfL", "-o", tempFile, sourceUrl], {});
+    // -S prints the HTTP status on stderr (instead of silent exit 22) while -s
+    // suppresses the progress bar; -w %{http_code} gives the exact status code
+    // on stdout independent of curl wording. Only the unauthenticated upstream
+    // download sets upstreamDenied, never the authenticated destination upload.
+    const curlResult = await runCommand(
+      ["curl", "-sfSL", "-w", "%{http_code}", "-o", tempFile, sourceUrl],
+      {},
+    );
     if (curlResult.exitCode !== 0) {
       return {
         success: false,
         error: curlResult.stderr.trim() || `curl exit ${curlResult.exitCode}`,
+        ...(curlResult.stdout.trim() === "403" ? { upstreamDenied: true } : {}),
       };
     }
     const actualSize = existsSync(tempFile) ? statSync(tempFile).size : 0;
@@ -332,21 +343,29 @@ export async function batchServerSideCopy(
   concurrency: number,
   onProgress?: (done: number, total: number, key: string) => void,
   attempts = 3,
-): Promise<{ copied: number; fellBack: number; failed: Array<{ key: string; error: string }> }> {
+): Promise<{
+  copied: number;
+  fellBack: number;
+  failed: Array<{ key: string; error: string; upstreamDenied?: boolean }>;
+}> {
   let copied = 0;
   let fellBack = 0;
-  const failed: Array<{ key: string; error: string }> = [];
+  const failed: Array<{ key: string; error: string; upstreamDenied?: boolean }> = [];
   // Bounds concurrent curl-fallback downloads independent of `concurrency`
   // (which governs the server-side-copy path, safe to run wide -- see
   // CURL_FALLBACK_CONCURRENCY's doc comment).
   const fallbackLimiter = createSemaphore(CURL_FALLBACK_CONCURRENCY);
 
-  const copyOne = async (item: CopyItem): Promise<"ok" | "fallback"> => {
+  type CopyOutcome =
+    | { outcome: "ok" | "fallback" }
+    | { outcome: "failed"; error: string; upstreamDenied?: boolean };
+
+  const copyOne = async (item: CopyItem): Promise<CopyOutcome> => {
     let lastError = "no S3 source";
     if (item.source) {
       for (let attempt = 1; attempt <= attempts; attempt++) {
         const r = await serverSideS3Copy(item.source, item.destUri, destRegion);
-        if (r.success) return "ok";
+        if (r.success) return { outcome: "ok" };
         lastError = r.error ?? "unknown server-side copy error";
         // AccessDenied on the source is deterministic (the CI identity can't
         // GetObject on the OpenNeuro bucket; #822) -- don't burn the remaining
@@ -362,13 +381,17 @@ export async function batchServerSideCopy(
       await fallbackLimiter.acquire();
       try {
         const fb = await curlStreamCopy(item.httpUrl, item.destUri, destRegion);
-        if (fb.success) return item.source ? "fallback" : "ok";
-        throw new Error(`server-side failed (${lastError}); fallback failed (${fb.error})`);
+        if (fb.success) return { outcome: item.source ? "fallback" : "ok" };
+        return {
+          outcome: "failed",
+          error: `server-side failed (${lastError}); fallback failed (${fb.error})`,
+          ...(fb.upstreamDenied ? { upstreamDenied: true } : {}),
+        };
       } finally {
         fallbackLimiter.release();
       }
     }
-    throw new Error(lastError);
+    return { outcome: "failed", error: lastError };
   };
 
   for (let i = 0; i < items.length; i += concurrency) {
@@ -377,8 +400,16 @@ export async function batchServerSideCopy(
     for (let j = 0; j < results.length; j++) {
       const r = results[j];
       if (r.status === "fulfilled") {
-        copied++;
-        if (r.value === "fallback") fellBack++;
+        if (r.value.outcome === "failed") {
+          failed.push({
+            key: batch[j].key,
+            error: r.value.error,
+            ...(r.value.upstreamDenied ? { upstreamDenied: true } : {}),
+          });
+        } else {
+          copied++;
+          if (r.value.outcome === "fallback") fellBack++;
+        }
       } else {
         failed.push({
           key: batch[j].key,

@@ -69,6 +69,23 @@ export function isGenericImportError(message: string | null | undefined): boolea
 }
 
 /**
+ * True when `stage === "finalize"` reports `verifyManifestObjects`'s missing-objects
+ * line. Under `onboard-openneuro.yml`'s `if: !cancelled()`, finalize still runs after
+ * copy fails; if async recovery has not settled yet, this cascading symptom must not
+ * overwrite the root-cause diagnosis `copy` already recorded, while still being stored
+ * as specific when nothing earlier was recorded (e.g. an OOM-killed copy shard).
+ */
+export function isCascadingFinalizeError(
+  stage: string,
+  message: string | null | undefined,
+): boolean {
+  return (
+    stage === "finalize" &&
+    /^\d+ of \d+ objects missing or wrong size at the destination\./.test(message?.trim() ?? "")
+  );
+}
+
+/**
  * Decide which of two messages `last_error` should end up holding. Pure, and the
  * reference implementation of the rule -- {@link lastErrorAssignmentSql} is the same
  * decision expressed in SQL.
