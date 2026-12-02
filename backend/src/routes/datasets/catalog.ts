@@ -428,6 +428,15 @@ export function parseMinScore(c: FilterQueryContext): number {
 }
 
 /**
+ * `correct=0` asks `GET /datasets/search` to search the words as typed: no
+ * misspelling is corrected and the response carries no `corrected_query`.
+ * Absent or any other value keeps the correction (ADR 0116 item 5).
+ */
+export function parseCorrect(c: FilterQueryContext): boolean {
+  return c.req.query("correct") !== "0";
+}
+
+/**
  * Parse every filter query param -- the legacy bespoke filters (nine as of
  * epic #1144 phase 3, #1147, D6; has_zarr added by issue #1062;
  * has_zarr_verified added by issue #1068, epic #1181 phase 8) plus the
@@ -1310,6 +1319,7 @@ export function registerCatalogRoutes(datasetRoutes: DatasetsRouter): void {
         limit,
         offset,
         minScore,
+        correct: parseCorrect(c),
         // The caller's own visibility (GET /datasets/:id's rule). The default
         // `no-store` above stays on EVERY response, because any of them may now
         // carry a private row.

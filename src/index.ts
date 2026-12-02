@@ -41,12 +41,14 @@ import {
   bindShadowedOptionValues,
 } from "./lib/argv-shadowing.js";
 import { runComplete } from "./lib/completion/run.js";
+import { ConfigCorruptError } from "./lib/config.js";
 import { NO_DESCRIPTION, NO_OPTION, YES_DESCRIPTION, YES_OPTION } from "./lib/confirm.js";
 import { isLocalOnlyCommand, isLocalOnlyInvocation } from "./lib/dataset-screen.js";
 import {
   enableDebug,
   getLastWriteFailureReason,
   isDebugEnabled,
+  markReportedExit,
   markUsageExit,
   primeEnvironmentSnapshot,
   shouldEnableDebug,
@@ -431,6 +433,9 @@ main().catch((err) => {
     printMaintenanceBanner(err);
     process.exit(1);
   }
+  // A corrupt config.json is a user-state problem whose message already says what to do:
+  // the exit hook's invitation to file a bug would only mislead.
+  if (err instanceof ConfigCorruptError) markReportedExit();
   console.error(errorDetail(err));
   process.exit(1);
 });

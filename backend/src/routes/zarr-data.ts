@@ -150,15 +150,12 @@ export function isRedirectCandidate(method: string, path: string, origin: string
   if (!match) return false;
   const [, datasetId, rawRest] = match;
   if (!isValidDatasetId(datasetId)) return false;
-  let rest: string | null;
-  try {
-    rest = normalizeBidsPath(decodeURIComponent(rawRest ?? ""));
-  } catch {
-    // Malformed percent-encoding: fall through to the proxied path, which
-    // hits the same decodeURIComponent call and 500s via onError -- the
-    // same failure mode as today, not a new one.
-    return false;
-  }
+  const decoded = decodeZarrRest(rawRest ?? "");
+  // Malformed percent-encoding is never a candidate: serve() answers it 400
+  // before it reaches the redirect decision, so this only keeps the rate
+  // limiter counting it against the shared bucket.
+  if (decoded === null) return false;
+  const rest = normalizeBidsPath(decoded);
   // index.json is always top-level (the producer never nests a store under
   // that name) and stays proxied/edge-cached/D1-gated -- the contract entry
   // point (#1061). catalog.json (phase 2, #1062) is a SEPARATE route
@@ -277,6 +274,26 @@ export function cacheControlFor(key: string, opts: { tokened: boolean }): string
  *  be pinned for long even where it IS cached at the edge (see the
  *  missing-object branch in serve() below). */
 const NOT_FOUND_CACHE_CONTROL = "public, max-age=60";
+
+/**
+ * Decode the part of the request path after `/<id>/zarr/` exactly once, to
+ * the S3 key suffix; null when it holds a malformed escape such as a stray
+ * `%` (#2150).
+ *
+ * `rawRest` must come from `c.req.path`, never from a second decode of it.
+ * Hono has already applied `decodeURI` there and deliberately keeps every
+ * `%25` escaped (hono/utils/url `getPath` rewrites it to `%2525` first), so
+ * this single `decodeURIComponent` is the only further decode: `%2525` is
+ * the two characters `%25`, and the reserved escapes `decodeURI` leaves
+ * alone (`%2B`, `%2F`, `%23`) decode here, once.
+ */
+function decodeZarrRest(rawRest: string): string | null {
+  try {
+    return decodeURIComponent(rawRest);
+  } catch {
+    return null;
+  }
+}
 
 /** Header carrying the real upstream Content-Range while a range entry is
  *  stored at the edge as a synthetic 200 (the Cache API refuses to store a
@@ -502,7 +519,13 @@ async function serve(c: Context<{ Bindings: Bindings }>, isHead: boolean, deps: 
   const prefix = `/${datasetId}/zarr/`;
   const idx = c.req.path.indexOf(prefix);
   const rawRest = idx === -1 ? "" : c.req.path.slice(idx + prefix.length);
-  const rest = normalizeBidsPath(decodeURIComponent(rawRest));
+  const decodedRest = decodeZarrRest(rawRest);
+  if (decodedRest === null) {
+    // A stray `%` is not an escape; refuse it before any D1 or cache work
+    // rather than throwing a URIError that surfaced as a 500 (#2150).
+    return c.body(null, 400, { ...cors, "Cache-Control": "no-store" });
+  }
+  const rest = normalizeBidsPath(decodedRest);
   if (rest === null || rest === "") {
     return c.body(null, 404, { ...cors, "Cache-Control": NOT_FOUND_CACHE_CONTROL });
   }

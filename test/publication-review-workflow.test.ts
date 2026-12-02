@@ -15,7 +15,7 @@
  * pull-request review.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -24,6 +24,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -66,6 +67,21 @@ import { emptyInputs } from "./helpers/review-inputs";
 const REPO_ROOT = join(import.meta.dir, "..");
 const LOCAL = join(REPO_ROOT, ".github", "dataset-workflows", "run-publication-review.yml");
 const SRC = readFileSync(LOCAL, "utf8");
+
+/**
+ * Every temporary directory a test makes comes from here, so `afterEach` can remove it. A bare
+ * `mkdtempSync` left them in $TMPDIR for good (issue #1876), and a failing test left its own too,
+ * because the removal sits in a hook and not at the end of the test.
+ */
+const madeDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  madeDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of madeDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 interface Step {
   name?: string;
@@ -753,7 +769,7 @@ describe("the shell steps, run for real", () => {
   };
 
   async function runStepScript(name: string, env: Record<string, string>, into?: string) {
-    const dir = into ?? mkdtempSync(join(tmpdir(), "publication-review-step-"));
+    const dir = into ?? tempDir("publication-review-step-");
     const out = join(dir, "output");
     const genv = join(dir, "env");
     writeFileSync(out, "");
@@ -790,7 +806,7 @@ describe("the shell steps, run for real", () => {
   }
 
   async function runFederationCheck(env: Record<string, string>) {
-    const dir = mkdtempSync(join(tmpdir(), "publication-review-federation-"));
+    const dir = tempDir("publication-review-federation-");
     // A stand-in for the reporter the validate step writes: it records the word it was given.
     writeFileSync(
       join(dir, "report-error.sh"),
@@ -1037,7 +1053,7 @@ describe("the shell steps, run for real", () => {
    * hosting service has. `put` writes a file (creating its directories), `run` is the real git.
    */
   function servedRepo(prefix: string) {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const dir = tempDir(prefix);
     const env = {
       PATH: process.env.PATH ?? "",
       HOME: dir,
@@ -1155,7 +1171,7 @@ describe("the shell steps, run for real", () => {
    * commands were given it and which of the step's commands could have read the environment variable.
    */
   function commandSpy() {
-    const dir = mkdtempSync(join(tmpdir(), "publication-review-spy-"));
+    const dir = tempDir("publication-review-spy-");
     const log = join(dir, "calls.txt");
     const where = (name: string) =>
       execFileSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).trim();
@@ -1459,7 +1475,7 @@ describe("the shell steps, run for real", () => {
 
   /** A `gh` on the PATH that stands in for the GitHub boundary: it records its arguments. */
   function ghShim(behaviour: "ok" | "fail", body = "{}") {
-    const dir = mkdtempSync(join(tmpdir(), "publication-review-gh-"));
+    const dir = tempDir("publication-review-gh-");
     const log = join(dir, "calls.txt");
     const script =
       behaviour === "ok"
@@ -1511,7 +1527,7 @@ describe("the shell steps, run for real", () => {
     expect(bidsState(kept, GOOD.HEAD_SHA)).toBe("unknown");
 
     // With no gh on the PATH the shell cannot even start it, which is the same answer.
-    const bareDir = mkdtempSync(join(tmpdir(), "publication-review-bare-"));
+    const bareDir = tempDir("publication-review-bare-");
     for (const tool of ["bash", "echo", "cat"]) {
       const found = execFileSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
       if (found.startsWith("/")) execFileSync("ln", ["-s", found, join(bareDir, tool)]);
@@ -1590,7 +1606,7 @@ describe("the shell steps, run for real", () => {
   test("the chain: the fetch step's output, the validation-runs step's output and the Review step's own arguments run the script end to end", async () => {
     const remote = servedDataset();
     // One runner temp directory for the whole chain, as on a runner.
-    const temp = mkdtempSync(join(tmpdir(), "publication-review-chain-"));
+    const temp = tempDir("publication-review-chain-");
     const fetched = await runStepScript(FETCH, fetchEnv(remote), temp);
     expect(fetched.status, fetched.stderr).toBe(0);
     // The review needs no remote: what it reads was fetched by the fetch step, so the clone is cut off

@@ -88,8 +88,9 @@ async function overBinding(
   target: "API" | "REPORTER",
   path: string,
   headers: Record<string, string> = {},
+  world: Miniflare = mf,
 ): Promise<Seen> {
-  const caller = await mf.getWorker("caller");
+  const caller = await world.getWorker("caller");
   const res = await caller.fetch("http://caller.test/", {
     method: "POST",
     body: JSON.stringify({ target, path, headers }),
@@ -305,5 +306,67 @@ describe("the real limiter, in workerd, over the default entrypoint of the real 
     expect(refused?.status).toBe(429);
     expect(refused?.bucket).toBe("auth-ip");
     expect(refused?.caller).toBe("unattributed");
+  });
+});
+
+describe("the persistence canary in workerd (#1716)", () => {
+  // Its own Miniflare, so its API isolate is fresh: the limiter's once-per-window
+  // read-back has not been claimed by any earlier call, and the request below is
+  // the one that reads its record back. Local workerd's cache is not the edge's:
+  // this says the read-back right after a put finds the record here, not that it
+  // will in production.
+  let world: Miniflare;
+  let output = "";
+
+  beforeAll(async () => {
+    const { date, flags } = wranglerCompatibility();
+    world = new Miniflare({
+      handleRuntimeStdio(stdout, stderr) {
+        stdout.on("data", (chunk) => {
+          output += String(chunk);
+        });
+        stderr.on("data", (chunk) => {
+          output += String(chunk);
+        });
+      },
+      workers: [
+        {
+          name: "nemar-api",
+          modules: bundleWorkerModules(),
+          compatibilityDate: date,
+          compatibilityFlags: flags,
+          d1Databases: { DB: "nemar-db-site-binding-canary-test" },
+          bindings: { ENVIRONMENT: "production" },
+        },
+        {
+          name: "caller",
+          modules: true,
+          script: CALLER,
+          compatibilityDate: date,
+          serviceBindings: { API: "nemar-api" },
+        },
+      ],
+    });
+    await world.ready;
+  }, 60_000);
+
+  afterAll(async () => {
+    await world?.dispose();
+  }, 30_000);
+
+  test("the first site call reads its record back and finds it, so the canary stays quiet", async () => {
+    output = "";
+    const seen = await overBinding("API", "/health", { "X-Forwarded-For": "203.0.113.40" }, world);
+    expect(seen.bucket).toBe("site-ip");
+    expect(seen.remaining).toBe(String(__limits.SITE_IP_MAX_REQUESTS - 1));
+    // The identity line is logged by this same request (the first site call in a
+    // fresh isolate), so the output read here is this request's: the canary's
+    // silence is not an unread stream or another request's window.
+    const deadline = Date.now() + 2_000;
+    while (!output.includes("by its forwarded visitor") && Date.now() < deadline) {
+      await Bun.sleep(25);
+    }
+    expect(output).toContain("by its forwarded visitor");
+    expect(output).not.toContain("[rate-limit] counter did not persist");
   });
 });

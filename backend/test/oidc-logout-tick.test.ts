@@ -18,7 +18,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { DEV_CRON_ALLOWLIST } from "../src/index";
+import { DEV_CRON_ALLOWLIST } from "../src/services/cron-safety";
 import {
   LOGOUT_ROWS_PER_RUN,
   attemptDueLogouts,

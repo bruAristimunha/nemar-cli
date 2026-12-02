@@ -1217,6 +1217,7 @@ measured figures above, and reproducible with `bun run backend/scripts/read-wind
   dataset; the p95 CPU budget itself is still open, pending real traffic
   once the host is live -- the smoke run's per-call timings are the
   starting measurement.
+  **Resolved by #2613:** the blocker described next is gone (the real `index.ts` now exports only its default handler); the smoke keeps its throwaway entry for isolation.
   **The workerd smoke now runs, via a throwaway entry, not `index.ts`.**
   `wrangler dev --local` cannot start the real `backend/src/index.ts` in
   this environment at all -- `Uncaught TypeError: Incorrect type for map

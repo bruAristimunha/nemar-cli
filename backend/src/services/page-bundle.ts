@@ -40,7 +40,7 @@ import {
 } from "./data-router";
 import { parseNemarMetadata } from "./datacite";
 import { ORG_NAME } from "./github";
-import { type PresignedUrlOptions, loadSummary } from "./s3";
+import { loadSummary, s3OptionsFromEnv } from "./s3";
 
 export interface CatalogRow {
   dataset_id: string;
@@ -121,15 +121,6 @@ async function loadCatalogRow(env: Bindings, datasetId: string): Promise<Catalog
   ) as unknown as CatalogRow & { anonymous?: number | null };
   const { anonymous: _anonymous, ...catalogRow } = withheld;
   return catalogRow;
-}
-
-function s3OptionsFromEnv(env: Bindings): PresignedUrlOptions {
-  return {
-    bucket: env.S3_BUCKET,
-    region: env.AWS_REGION,
-    accessKeyId: env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: env.AWS_SECRET_ACCESS_KEY,
-  };
 }
 
 /**

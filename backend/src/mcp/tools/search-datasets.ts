@@ -26,8 +26,9 @@
  *
  * `has_zarr` means converted (`zarr_status === 'ready' && store_count > 0`),
  * never fidelity-verified -- the same predicate `buildZarrCatalog` defends.
- * A `count` of 0 is not an error; the tool description points a caller at
- * `describe_dataset` for facet vocabulary.
+ * A `count` of 0 is not an error. When it follows a `modality` filter the
+ * `note` carries the modality vocabulary sentence (#1744), because no hit
+ * exists to call `describe_dataset` on.
  */
 
 import {
@@ -38,6 +39,7 @@ import {
   searchDatasetsOutputSchema,
 } from "../../../../shared/contract/mcp.js";
 import { FACETS } from "../../../../shared/facets.js";
+import { MODALITY_VOCABULARY_NOTE } from "../../../../shared/modality-filter.js";
 import { RangeParseError } from "../../../../shared/range.js";
 import { parseLicenseTierFilter } from "../../lib/license.js";
 import { CONCEPT_DOI_SQL } from "../../services/anonymity";
@@ -417,6 +419,14 @@ export async function searchDatasetsTool(
       has_hed: flagToBoolean(row.has_hed),
       has_zarr: isConverted(row.zarr_status, row.zarr_store_count),
     }));
+  }
+
+  // #1744: a whole-token modality filter that matches nothing looks the same as
+  // an empty catalog, and the tool text used to send a caller to describe_dataset
+  // on a hit, which does not exist yet. Say what the values are, in the one
+  // sentence the CLI prints too.
+  if (count === 0 && args.modality) {
+    note = note ? `${note} ${MODALITY_VOCABULARY_NOTE}` : MODALITY_VOCABULARY_NOTE;
   }
 
   const output = searchDatasetsOutputSchema.parse({

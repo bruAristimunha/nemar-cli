@@ -4264,10 +4264,13 @@ def _h5_eeglab_header(path: str) -> dict[str, Any]:
         else:
             raise ValueError("no 'EEG' group and no flat nbchan/srate/pnts/data")
         out: dict[str, Any] = {"nbchan": None, "data": None}
-        if "nbchan" in eeg:
-            value = np.asarray(eeg["nbchan"][()]).ravel()
-            if value.size == 1:
-                out["nbchan"] = float(value[0])
+        # Size first: `Dataset.size` comes from the header, and `[()]` on a
+        # compressed N-element dataset allocates N elements (a 5.8 KB file made
+        # it 408 MB, #1566). The classic path's `math.prod(dims) != 1` twin.
+        # A group has no `size`, so it is not a count either.
+        node = eeg["nbchan"] if "nbchan" in eeg else None
+        if getattr(node, "size", None) == 1:
+            out["nbchan"] = float(np.asarray(node[()]).ravel()[0])
         if "data" in eeg and eeg["data"].size:
             ds = eeg["data"]
             if ds.dtype.kind != "f":

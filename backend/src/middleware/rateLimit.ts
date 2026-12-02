@@ -447,10 +447,11 @@ export function __cacheBreakerForTests(): { open: boolean; stallsRemembered: num
 }
 
 /** Where in a counter's work a fault happened: `match` the lookup, `read` the
- *  record's body, `decide` the limiter's own logic, `put` the write. A `TypeError`
- *  in `decide` is a limiter bug; the same in `match` or `put` is the runtime
- *  refusing a call, and the two want different people. */
-type FaultPhase = "match" | "read" | "decide" | "put";
+ *  record's body, `decide` the limiter's own logic, `put` the write, `verify` the
+ *  persistence canary's read-back (#1716). A `TypeError` in `decide` is a limiter
+ *  bug; the same in `match` or `put` is the runtime refusing a call, and the two
+ *  want different people. */
+type FaultPhase = "match" | "read" | "decide" | "put" | "verify";
 
 /**
  * Log a fault in the enforcement path (which fails open) once per window per
@@ -487,10 +488,71 @@ function logCacheFault(
   });
 }
 
+/**
+ * The persistence canary's read-back (#1716): read the record a counted `put` has
+ * just written and log `[rate-limit] counter did not persist` if nothing is there.
+ * The caller decides when it runs (`persistenceCheckDue`), so this costs one
+ * `match` per isolate per window. The line goes through `logOncePerWindow` like
+ * every other, without milestones: the read-back already runs once per window.
+ * A read-back that fails is a fault in the `verify` phase and nothing more: the
+ * request was counted and keeps its answer. A record that is present is not
+ * compared with the count just written, since a concurrent request in another
+ * isolate may have written over it.
+ */
+async function verifyPersisted(
+  cache: Cache,
+  cacheKey: Request,
+  keyKind: string,
+  route: string,
+): Promise<void> {
+  try {
+    const readBack = await cacheCall("match", () => cache.match(cacheKey));
+    if (readBack) {
+      await readBack.body?.cancel();
+      return;
+    }
+    logOncePerWindow(
+      `persist:${keyKind}`,
+      (suppressed, sinceMs) => {
+        console.error("[rate-limit] counter did not persist", {
+          keyKind,
+          caller: "site",
+          route,
+          suppressed,
+          sinceMs,
+        });
+      },
+      { milestones: false },
+    );
+  } catch (err) {
+    logCacheFault(keyKind, route, err, "verify");
+  }
+}
+
 /** Test-only: let a test see the very next log lines again rather than waiting
  *  out a real window. Clears every once-per-window slot. */
 export function __resetRateLimitLogsForTests(): void {
   logSlots.clear();
+  persistenceCheckedAt = null;
+}
+
+/**
+ * When this isolate last read a site caller's counter back (#1716), or null.
+ * Module-level so it persists across requests in a warm isolate.
+ */
+let persistenceCheckedAt: number | null = null;
+
+/**
+ * Whether this counted request is the one that reads its record back: the first
+ * site-sourced counted request in each window, per isolate, whatever its bucket or
+ * visitor. Claims the slot when it answers yes. A clock that went backwards opens
+ * a new window, as in `logOncePerWindow`.
+ */
+function persistenceCheckDue(now: number): boolean {
+  const last = persistenceCheckedAt;
+  if (last !== null && now >= last && now - last < WINDOW_MS) return false;
+  persistenceCheckedAt = now;
+  return true;
 }
 
 /**
@@ -1835,6 +1897,15 @@ export async function rateLimiter(
         "X-RateLimit-Bucket": keyKind,
         "X-RateLimit-Caller": caller.source,
       };
+      // The persistence canary (#1716). The Cache API's `put` resolves whether or
+      // not it stored anything, and nothing documents it for a call that arrived
+      // over a service binding: if a site caller's record never persists, every
+      // answer reads one request spent, for ever, and nothing else says so. Once
+      // per isolate per window, the first counted site request reads its record
+      // back. Not the data plane, whose write is deferred and may not have landed.
+      if (caller.source === "site" && keyKind !== "data-ip" && persistenceCheckDue(Date.now())) {
+        await verifyPersisted(cache, cacheKey, keyKind, loggedPath);
+      }
     }
   } catch (error) {
     // Fail open so a cache outage doesn't block all traffic, but emit a

@@ -54,7 +54,6 @@ jobs:
       cli: ${{ steps.filter.outputs.cli }}
       backend: ${{ steps.filter.outputs.backend }}
       tests: ${{ steps.filter.outputs.tests }}
-      email: ${{ steps.filter.outputs.email }}
       zarr: ${{ steps.filter.outputs.zarr }}
       shared: ${{ steps.filter.outputs.shared }}
       decisions: ${{ steps.filter.outputs.decisions }}
@@ -169,7 +168,7 @@ jobs:
               # member it does not know (KNOWN_BENIGN in scripts/scrub/s3/zarr-json.ts), so a
               # converter change surfaces when an operator runs the stage, never as a silent
               # pass, and the Hallu converter changes often.
-              # Self-reference, mirroring the `email` filter below: the sharded job and its
+              # Self-reference: the sharded job and its
               # aggregator are defined in this file, and editing only them left `scrub` false,
               # so the one change that could break the scrub CI never ran the scrub CI.
               - '.github/workflows/test.yml'
@@ -181,28 +180,8 @@ jobs:
             # backend-facing jobs below.
             shared:
               - 'shared/**'
-            # Email + passwordless auth surface (#569 / #572 / #595).
-            # Gates the passwordless-auth-test job below — that suite
-            # triggers real Resend API calls and burns the daily quota,
-            # so it must not run on unrelated PRs. Keep this list in
-            # lockstep with the modules that produce or consume the
-            # passwordless cookie / email send paths.
-            email:
-              - 'backend/src/services/email.ts'
-              - 'backend/src/services/auth-code.ts'
-              - 'backend/src/services/web-session.ts'
-              - 'backend/src/middleware/webSession.ts'
-              - 'backend/src/middleware/auth.ts'
-              - 'backend/src/routes/auth-web.ts'
-              # admin/users.ts hosts the /admin/test-fixtures/seed-web-user
-              # endpoint the passwordless suite depends on; if the
-              # fixture changes alone, the suite must still run.
-              - 'backend/src/routes/admin/users.ts'
-              - 'backend/src/db/migrations/0026_passwordless_auth.sql'
-              - 'backend/src/db/migrations/0015_email_preferences.sql'
-              - 'backend/src/db/migrations/0017_broadcast_emails.sql'
-              - 'test/auth-passwordless.test.ts'
-              - '.github/workflows/test.yml'
+            # The passwordless suite's `email` filter moved to passwordless-auth.yml, which
+            # runs the suite after the dev deploy (#1318).
             # ADRs and the index that lists them. `test/adr-index.unit.test.ts`
             # exists to validate exactly these files -- gapless numbering, every
             # file present in README.md and vice versa, a superseded ADR naming a
@@ -271,7 +250,7 @@ jobs:
               # generate_zarr.write_store (#1626), so a new script anywhere
               # under scripts/ must run that scan on the pull request adding it.
               - 'scripts/**/*.py'
-              # Self-reference, mirroring the `email` filter above: without it,
+              # Self-reference: without it,
               # editing only these jobs (a python bump, a new step, a typo in the
               # install line) leaves zarr == 'false' and skips them silently.
               - '.github/workflows/test.yml'
@@ -1807,49 +1786,3 @@ jobs:
           ZENODO_SANDBOX_API_KEY: ${{ secrets.ZENODO_SANDBOX_API_KEY }}
         run: bun test test/zenodo-sandbox.test.ts
 
-  # Passwordless email-code auth tests - only on PRs/pushes to main.
-  # Each run triggers real Resend API calls (even to .test addresses),
-  # so running on every dev PR exhausts the daily email quota quickly.
-  #
-  # Path-gated on the `email` filter so PRs that don't touch the
-  # passwordless or email surface (the vast majority of nemar-cli
-  # changes) skip the suite entirely. Without the filter, a backend
-  # change in any unrelated file would re-trigger this job on the dev
-  # branch and burn the daily Resend quota even though no email code
-  # was touched. The main-branch / PR-base-main gate stays in place as
-  # a second backstop.
-  passwordless-auth-test:
-    runs-on: ubuntu-latest
-    # p95 0.5 min (2 green runs to 2026-10-13); 10 is the floor.
-    timeout-minutes: 10
-    needs: changes
-    if: |
-      needs.changes.outputs.email == 'true' &&
-      (github.ref == 'refs/heads/main' || github.base_ref == 'main')
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.3
-
-      - name: Setup Deno
-        uses: denoland/setup-deno@v2
-        with:
-          deno-version: v2.x
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Run passwordless auth tests
-        env:
-          TEST_API_URL: https://nemar-api-dev.sccn-org.workers.dev
-          TEST_BYPASS_TOKEN: ${{ secrets.TEST_BYPASS_TOKEN }}
-          # Required by the #595 / #572 cases: `seedWebUser` and the
-          # no-row-created admin /users lookup both authenticate as
-          # admin via TEST_ADMIN_API_KEY. Without it the helper 401s
-          # before the test body runs.
-          TEST_ADMIN_API_KEY: ${{ secrets.TEST_ADMIN_API_KEY }}
-        run: bun test test/auth-passwordless.test.ts

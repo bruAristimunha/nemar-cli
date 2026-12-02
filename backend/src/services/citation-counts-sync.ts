@@ -14,9 +14,17 @@
  *     num_dataset_citations, num_datapaper_citations }, ...] }
  */
 
+import { readResponseTextCapped } from "./capped-body";
+
 const MANIFEST_URL = "https://dashboard.nemar.org/citations/api/index.json";
 const FETCH_TIMEOUT_MS = 30_000;
 const BATCH_SIZE = 10; // D1 bound-parameter batch limit
+// Same bounds as data-papers-sync (#1573). The live manifest is about 36 KB and
+// lists about 900 datasets, so both caps leave a wide margin.
+/** A manifest body over this many bytes is refused whole. */
+export const MAX_MANIFEST_BYTES = 1024 * 1024;
+/** A manifest listing more datasets than this is refused whole, before any row is validated. */
+export const MAX_MANIFEST_ROWS = 5000;
 
 export interface CitationCountRow {
   dataset_id: string;
@@ -39,7 +47,8 @@ function isCitationCountRow(value: unknown): value is CitationCountRow {
 
 /**
  * Fetch + validate the citation counts manifest. Returns [] on any failure
- * (non-2xx, timeout, bad shape) — the caller logs and proceeds; counts simply
+ * (non-2xx, timeout, a body over MAX_MANIFEST_BYTES, a list over
+ * MAX_MANIFEST_ROWS, bad shape) — the caller logs and proceeds; counts simply
  * are not refreshed this run.
  */
 export async function fetchCitationManifest(
@@ -53,9 +62,22 @@ export async function fetchCitationManifest(
       console.warn(`[citation-sync] manifest fetch ${res.status} from ${url}`);
       return [];
     }
-    const body = (await res.json()) as { datasets?: unknown };
+    const read = await readResponseTextCapped(res, MAX_MANIFEST_BYTES);
+    if ("tooBig" in read) {
+      console.error(
+        `[citation-sync] manifest ${read.tooBig} (limit ${MAX_MANIFEST_BYTES} bytes); skipping the run`,
+      );
+      return [];
+    }
+    const body = JSON.parse(read.text) as { datasets?: unknown };
     if (!Array.isArray(body.datasets)) {
       console.warn("[citation-sync] manifest missing datasets array");
+      return [];
+    }
+    if (body.datasets.length > MAX_MANIFEST_ROWS) {
+      console.error(
+        `[citation-sync] manifest lists ${body.datasets.length} datasets (limit ${MAX_MANIFEST_ROWS}); skipping the run`,
+      );
       return [];
     }
     return body.datasets.filter(isCitationCountRow);

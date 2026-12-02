@@ -1503,10 +1503,10 @@
           {
             "schema": {
               "type": "string",
-              "description": "Filter by modality: a whole-token, case-insensitive match against the dataset's modality list, so `eeg` does not match `ieeg`. A comma-separated list matches a dataset holding any of its modalities, at most 32 distinct values; more is refused."
+              "description": "Filter by modality: a whole-token, case-insensitive match against the dataset's modality list, so `eeg` does not match `ieeg`. A comma-separated list matches a dataset holding any of its modalities, at most 32 distinct values; more is refused. Values are whole tokens such as eeg, ieeg, meg, emg, nirs, motion, beh, anat; a partial name (`ee`, `mot`) matches nothing."
             },
             "required": false,
-            "description": "Filter by modality: a whole-token, case-insensitive match against the dataset's modality list, so `eeg` does not match `ieeg`. A comma-separated list matches a dataset holding any of its modalities, at most 32 distinct values; more is refused.",
+            "description": "Filter by modality: a whole-token, case-insensitive match against the dataset's modality list, so `eeg` does not match `ieeg`. A comma-separated list matches a dataset holding any of its modalities, at most 32 distinct values; more is refused. Values are whole tokens such as eeg, ieeg, meg, emg, nirs, motion, beh, anat; a partial name (`ee`, `mot`) matches nothing.",
             "name": "modality",
             "in": "query"
           },
@@ -1894,7 +1894,7 @@
     "/datasets/search": {
       "get": {
         "summary": "Hybrid dataset search (exact id, semantic, full text)",
-        "description": "Combines exact dataset-id lookup, Vectorize semantic similarity (when configured), and D1 FTS5 text search. A phrase of two or more content words is judged for relevance and returns only the datasets judged to answer it (`reranked: true`); a single word is not cut. A misspelled word is corrected and reported as `corrected_query`; a modality named in the query lists its datasets first (`modality_boost`). Shares the same filter table as GET /datasets, minus `search` (the free text here is `q` instead).",
+        "description": "Combines exact dataset-id lookup, Vectorize semantic similarity (when configured), and D1 FTS5 text search. A phrase of two or more content words is judged for relevance and returns only the datasets judged to answer it (`reranked: true`); a single word is not cut. A misspelled word is corrected and reported as `corrected_query` (send correct=0 to search the words as typed); a modality named in the query lists its datasets first (`modality_boost`). Shares the same filter table as GET /datasets, minus `search` (the free text here is `q` instead).",
         "tags": [
           "Datasets"
         ],
@@ -1947,10 +1947,20 @@
           {
             "schema": {
               "type": "string",
-              "description": "Filter by modality: a whole-token, case-insensitive match against the dataset's modality list, so `eeg` does not match `ieeg`. A comma-separated list matches a dataset holding any of its modalities, at most 32 distinct values; more is refused."
+              "description": "Send \"0\" to search the words as typed: no misspelled word is replaced and the response carries no `corrected_query`. Absent or any other value keeps the correction."
             },
             "required": false,
-            "description": "Filter by modality: a whole-token, case-insensitive match against the dataset's modality list, so `eeg` does not match `ieeg`. A comma-separated list matches a dataset holding any of its modalities, at most 32 distinct values; more is refused.",
+            "description": "Send \"0\" to search the words as typed: no misspelled word is replaced and the response carries no `corrected_query`. Absent or any other value keeps the correction.",
+            "name": "correct",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "Filter by modality: a whole-token, case-insensitive match against the dataset's modality list, so `eeg` does not match `ieeg`. A comma-separated list matches a dataset holding any of its modalities, at most 32 distinct values; more is refused. Values are whole tokens such as eeg, ieeg, meg, emg, nirs, motion, beh, anat; a partial name (`ee`, `mot`) matches nothing."
+            },
+            "required": false,
+            "description": "Filter by modality: a whole-token, case-insensitive match against the dataset's modality list, so `eeg` does not match `ieeg`. A comma-separated list matches a dataset holding any of its modalities, at most 32 distinct values; more is refused. Values are whole tokens such as eeg, ieeg, meg, emg, nirs, motion, beh, anat; a partial name (`ee`, `mot`) matches nothing.",
             "name": "modality",
             "in": "query"
           },

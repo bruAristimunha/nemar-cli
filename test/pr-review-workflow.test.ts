@@ -11,13 +11,14 @@
  * SKIPS VISIBLY when there is none, so the check is enforced in CI and optional locally.
  */
 
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -43,6 +44,21 @@ import { isRunError, parseCallbackOutcome } from "../shared/pr-review";
 const REPO_ROOT = join(import.meta.dir, "..");
 const LOCAL = join(REPO_ROOT, ".github", "dataset-workflows", "run-pr-review.yml");
 const SRC = readFileSync(LOCAL, "utf8");
+
+/**
+ * Every temporary directory a test makes comes from here, so `afterEach` can remove it. A bare
+ * `mkdtempSync` leaked about 49 directories into $TMPDIR per run (issue #1876), and a failing
+ * test leaked its own too, because the removal sits in a hook and not at the end of the test.
+ */
+const madeDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  madeDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of madeDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 interface Step {
   name?: string;
@@ -693,7 +709,7 @@ describe("the shell steps, run for real", () => {
   };
 
   async function runStepScript(name: string, env: Record<string, string>, into?: string) {
-    const dir = into ?? mkdtempSync(join(tmpdir(), "pr-review-step-"));
+    const dir = into ?? tempDir("pr-review-step-");
     const out = join(dir, "output");
     const genv = join(dir, "env");
     writeFileSync(out, "");
@@ -730,7 +746,7 @@ describe("the shell steps, run for real", () => {
   }
 
   async function runFederationCheck(env: Record<string, string>) {
-    const dir = mkdtempSync(join(tmpdir(), "pr-review-federation-"));
+    const dir = tempDir("pr-review-federation-");
     // A stand-in for the reporter the validate step writes: it records the word it was given.
     writeFileSync(
       join(dir, "report-error.sh"),
@@ -934,7 +950,7 @@ describe("the shell steps, run for real", () => {
 
   /** A dataset repository as GitHub would serve it: `main`, and a pull request's head under refs/pull. */
   function servedDataset(prNumber: number) {
-    const dir = mkdtempSync(join(tmpdir(), "pr-review-remote-"));
+    const dir = tempDir("pr-review-remote-");
     const run = (...args: string[]) =>
       execFileSync("git", args, {
         cwd: dir,

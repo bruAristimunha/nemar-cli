@@ -27,16 +27,50 @@
  */
 export const MAX_MODALITY_FILTER_TOKENS = 32;
 
+/**
+ * Example modality values, declared once. The filter is a whole-token match, so
+ * a partial name (`ee`, `mot`) matches nothing, and a caller who has never seen
+ * the vocabulary cannot guess it: these are the values the OpenAPI document, the
+ * MCP tool schema, the CLI help and the zero-result notes all name, so none of
+ * them can list a different set (#1744). They are examples, not the whole
+ * vocabulary (a test ties each to the BIDS datatype list, so a typo fails).
+ */
+export const MODALITY_FILTER_EXAMPLES = [
+  "eeg",
+  "ieeg",
+  "meg",
+  "emg",
+  "nirs",
+  "motion",
+  "beh",
+  "anat",
+] as const;
+
+const MODALITY_EXAMPLES_TEXT = MODALITY_FILTER_EXAMPLES.join(", ");
+
 /** What the filter does, in one sentence, for the OpenAPI document and the MCP
  *  tool schema. */
 export const MODALITY_FILTER_DESCRIPTION = [
   "Filter by modality: a whole-token, case-insensitive match against the dataset's modality",
   "list, so `eeg` does not match `ieeg`. A comma-separated list matches a dataset holding any",
   `of its modalities, at most ${MAX_MODALITY_FILTER_TOKENS} distinct values; more is refused.`,
+  `Values are whole tokens such as ${MODALITY_EXAMPLES_TEXT};`,
+  "a partial name (`ee`, `mot`) matches nothing.",
 ].join(" ");
 
 /** The `--modality` option's help text on the CLI's `list` and `search`. */
 export const MODALITY_FILTER_CLI_HELP = [
-  "Filter by modality (eeg, emg, meg, etc.), matched as a whole token;",
+  `Filter by modality (${MODALITY_EXAMPLES_TEXT}), matched as a whole token;`,
   `a comma list matches any of up to ${MAX_MODALITY_FILTER_TOKENS}`,
+].join(" ");
+
+/**
+ * The one sentence the CLI and the MCP `search_datasets` tool print when a
+ * request carried a modality filter and nothing matched, so a caller who typed
+ * a partial or misspelled name learns what the values are. Both surfaces print
+ * this exact text (a test compares them).
+ */
+export const MODALITY_VOCABULARY_NOTE = [
+  "A modality filter matches whole tokens only, so a partial or misspelled name matches nothing.",
+  `Values look like ${MODALITY_EXAMPLES_TEXT}.`,
 ].join(" ");

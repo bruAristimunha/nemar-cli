@@ -26,6 +26,7 @@ import {
   describeDatasetOutputSchema,
   searchDatasetsOutputSchema,
 } from "../../shared/contract/mcp";
+import { MODALITY_VOCABULARY_NOTE } from "../../shared/modality-filter";
 import { __limits } from "../src/middleware/rateLimit";
 import { createMcpRoutes } from "../src/routes/mcp";
 import type { Bindings } from "../src/types/bindings";
@@ -237,6 +238,17 @@ describe("MCP sub-app: full protocol + tool surface (epic #1065 phase 2)", () =>
     ]);
     expect(body.result?.ttlMs).toBe(86_400_000);
     expect(body.result?.cacheScope).toBe("public");
+  });
+
+  // #1744: the advertised tool text names the modality values itself and no
+  // longer sends a caller to describe_dataset on a hit that a zero-result
+  // modality filter never produced.
+  test("search_datasets text carries the modality vocabulary, not circular advice", async () => {
+    const { body } = await postModern(app, env(db), 2, "tools/list");
+    const tools = body.result?.tools as Array<{ name: string; description: string }>;
+    const description = tools.find((t) => t.name === "search_datasets")?.description ?? "";
+    expect(description).toContain(MODALITY_VOCABULARY_NOTE);
+    expect(description).not.toContain("call describe_dataset on a hit");
   });
 
   describe("search_datasets", () => {

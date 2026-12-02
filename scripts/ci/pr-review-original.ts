@@ -874,10 +874,14 @@ export interface ProseFacts {
    * paragraph, is a footnote definition (which takes the lines after it as its text) or a link
    * definition whose next head line starts with `"`, `'` or `(` (CommonMark takes that line, and
    * every line to the closing mark, as the definition's title, which renders as nothing), or when
-   * it starts with such a line right under a kept link definition. The title test is coarse, the
+   * it starts with such a line right under a kept link definition, or when one of its new lines
+   * opens an image (`![`) or an inline link or image title (`](dest "`) it does not close on the
+   * line, inside an original paragraph (the paragraph becomes the alt text or the title when a
+   * later line closes it). The title test is coarse, the
    * safe side: a title closed before the end of its line is none, and still counts. And each
    * minor edit counts once when its new text can hide the line it replaces
-   * ({@link minorEditHides}). Wrapping original paragraphs in such markup keeps every protected
+   * ({@link minorEditHides}: it adds a bracket or an angle bracket, or a code fence marker the old
+   * line did not open one with). Wrapping original paragraphs in such markup keeps every protected
    * line verbatim or within a minor edit, so without this fact it would read as preserved. A
    * complete link definition followed by any other line, and an image line, next to an original
    * paragraph are ordinary and not counted (the definition cannot take a plain line, and cannot
@@ -967,12 +971,99 @@ function wrappingCounts(line: string): number[] {
  * link destination in angle brackets, an image's brackets or a tag around the line would each make
  * an original line render as nothing and still read as a minor edit. `!`, `(` and `)` are not
  * counted: an exclamation mark or a parenthesis added to prose is the edit a minor edit is for.
+ * A fence marker is counted only where it opens a code fence the old line did not ({@link
+ * opensFence}): a prefixed marker makes the old text the fence's info string, which renders as
+ * nothing, while a backtick or a tilde elsewhere in prose is a code span or a strike.
  */
 export function minorEditHides(before: string, after: string): boolean {
   if (definesOrIsAnImage(after)) return true;
+  if (opensFence(after) && !opensFence(before)) return true;
   const was = wrappingCounts(before);
   const now = wrappingCounts(after);
   return now.some((count, at) => count > (was[at] as number));
+}
+
+/**
+ * A line that starts a fenced code block: optional blanks and block quote or list markers, then
+ * three or more backticks or tildes, then the info string. Indentation is read loosely (four
+ * spaces make a code block, not a fence), the safe side for a tripwire.
+ */
+const FENCE_OPENER = /^[ \t]*(?:(?:>|[-+*]|\d{1,9}[.)])[ \t]*)*(`{3,}|~{3,})(.*)$/;
+
+/**
+ * Whether a line opens a code fence. The old text of a line that gains a fence marker becomes the
+ * fence's info string, which renders as nothing. An info string after backticks may not hold a
+ * backtick (the line is then a code span, not a fence); one after tildes may hold anything.
+ */
+function opensFence(line: string): boolean {
+  const found = FENCE_OPENER.exec(line);
+  if (found === null) return false;
+  return !((found[1] as string).startsWith("`") && (found[2] as string).includes("`"));
+}
+
+/**
+ * Whether a line opens an image and leaves it open: some `![` has no `]` that closes it on the
+ * line, so its alt text runs on into the next lines until a closer (`](x.png)`) on a later line,
+ * and every line between them renders as the alt text, which shows nothing. The same shape as an
+ * open link definition ({@link opensLinkDefinition}). One left-to-right pass with a stack of open
+ * brackets: `![` and `[` push, `]` pops one, and a backslash escapes the next character, so a
+ * later bracket (`![ [x]`) or a closed image (`![a ![b](c.png)`) does not stand for the opener.
+ */
+function opensImage(line: string): boolean {
+  const open: boolean[] = []; // true for an image opener, false for a plain bracket
+  for (let i = 0; i < line.length; i++) {
+    const unit = line.charCodeAt(i);
+    if (unit === 0x5c) i++;
+    else if (unit === 0x21 && line.charCodeAt(i + 1) === 0x5b) {
+      open.push(true);
+      i++;
+    } else if (unit === 0x5b) open.push(false);
+    else if (unit === 0x5d) open.pop();
+  }
+  return open.includes(true);
+}
+
+/**
+ * Whether a line opens an inline link or image title and leaves it open: a `](`, a destination, a
+ * blank, then `"`, `'` or `(` with no closing mark on the line. A later line closes the title
+ * (`")`), and every line between them is the title attribute, which renders as nothing. The
+ * destination is read as `<...>` or as the run up to the next blank, as a link takes it, and a
+ * `)` that balances no `(` in it closes the link (no title follows).
+ */
+function opensLinkTitle(line: string): boolean {
+  let from = 0;
+  for (;;) {
+    const at = line.indexOf("](", from);
+    if (at < 0) return false;
+    from = at + 2;
+    let end = from;
+    while (end < line.length && (line.charCodeAt(end) === 0x20 || line.charCodeAt(end) === 0x09))
+      end++;
+    if (line.charCodeAt(end) === 0x3c) {
+      const close = line.indexOf(">", end + 1);
+      if (close < 0) continue;
+      end = close + 1;
+    } else {
+      let depth = 0;
+      let closed = false;
+      while (end < line.length && line.charCodeAt(end) !== 0x20 && line.charCodeAt(end) !== 0x09) {
+        const unit = line.charCodeAt(end);
+        if (unit === 0x28) depth++;
+        else if (unit === 0x29 && depth-- === 0) {
+          closed = true;
+          break;
+        }
+        end++;
+      }
+      if (closed) continue;
+    }
+    const gap = end;
+    while (end < line.length && (line.charCodeAt(end) === 0x20 || line.charCodeAt(end) === 0x09))
+      end++;
+    const opener = line.charAt(end);
+    if (end === gap || (opener !== '"' && opener !== "'" && opener !== "(")) continue;
+    if (line.indexOf(opener === "(" ? ")" : opener, end + 1) < 0) return true;
+  }
 }
 
 /** Whether a UTF-16 code unit is an ASCII letter. */
@@ -1295,8 +1386,9 @@ export function proseFacts(input: {
   const isDefinition = (line: number): boolean =>
     head[line] !== undefined && DEFINITION.test((head[line] as ProseLine).text);
   // A run of lines not kept hides when its markup does, or, inside an original paragraph, when one
-  // of its new lines is a footnote definition or a link definition a title line follows, or when
-  // it starts with a title line under a kept link definition; a minor edit hides on its own.
+  // of its new lines is a footnote definition, a link definition a title line follows or an image
+  // left open, or when it starts with a title line under a kept link definition; a minor edit
+  // hides on its own.
   const hidingRuns = runsOf((line) => notKept.has(line)).filter(([first, last]) => {
     if (hidesText(head.slice(first, last + 1).map((line) => line.text))) return true;
     if (attached(first) && isTitle(first) && isDefinition(first - 1)) return true;
@@ -1304,6 +1396,10 @@ export function proseFacts(input: {
       if (!isNew(line) || !attached(line)) continue;
       const text = (head[line] as ProseLine).text;
       if (FOOTNOTE.test(text) || (isDefinition(line) && isTitle(line + 1))) return true;
+      // An image or a link title opened here and not closed on the line makes the original
+      // paragraph below it (and any new line between) the alt text or the title that a later line
+      // closes.
+      if (opensImage(text) || opensLinkTitle(text)) return true;
     }
     return false;
   }).length;

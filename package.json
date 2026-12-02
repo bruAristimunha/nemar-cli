@@ -1,7 +1,7 @@
 {
   "name": "nemar-cli",
   "packageManager": "bun@1.4.3",
-  "version": "0.10.68-dev6",
+  "version": "0.10.68-dev25",
   "description": "CLI for NEMAR (Neuroelectromagnetic Data Archive and Tools Resource) dataset management",
   "type": "module",
   "main": "dist/index.js",
@@ -11,7 +11,7 @@
   },
   "scripts": {
     "dev": "bun run src/index.ts",
-    "build": "bun build src/index.ts src/git-annex-remote-nemar.ts --outdir dist --target bun --minify && sed '1s|#!/usr/bin/env node|#!/usr/bin/env bun|' dist/index.js > dist/index.js.tmp && mv dist/index.js.tmp dist/index.js",
+    "build": "bun build src/index.ts src/git-annex-remote-nemar.ts --outdir dist --target bun --minify && sed '1s|#!/usr/bin/env node|#!/usr/bin/env bun|' dist/index.js > dist/index.js.tmp && mv dist/index.js.tmp dist/index.js && chmod +x dist/index.js",
     "test": "bun test",
     "lint": "biome check src/",
     "lint:scrub": "biome check scripts/scrub shared/identifier-scrub.ts test/scrub",

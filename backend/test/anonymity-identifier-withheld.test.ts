@@ -20,13 +20,14 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { dataRoutes } from "../src/routes/data";
 import { datasetRoutes } from "../src/routes/datasets";
 import { hydrateDatasetsByIds } from "../src/services/dataset-search";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { type S3ManifestStandin, startS3ManifestStandin } from "./helpers/s3-manifest-standin";
 
 const REAL_DOI = "10.82901/nemar.nm000103";
 
@@ -90,8 +91,26 @@ describe("search does not hand out a reserved identifier", () => {
  * rule applied to the FIELDS rather than to the row.
  */
 describe("the raw columns a whole-row select carries", () => {
+  // A unit-tier test must not reach the network (#1548). The manifest reads of the metadata.json
+  // route go to this local stand-in through `S3_ENDPOINT_URL`, so they answer at once and the
+  // same way on every runner, instead of resolving a real S3 host. The stand-in holds no object,
+  // which is the "manifest unavailable" path the assertions below were already written for.
+  let s3: S3ManifestStandin;
+  beforeAll(() => {
+    s3 = startS3ManifestStandin();
+  });
+  afterAll(() => {
+    s3.stop();
+  });
+
   function env(db: Database): Bindings {
-    return { DB: realD1(db), ENVIRONMENT: "test" } as Bindings;
+    return {
+      DB: realD1(db),
+      ENVIRONMENT: "test",
+      S3_ENDPOINT_URL: s3.url,
+      S3_BUCKET: "nemar",
+      AWS_REGION: "us-east-2",
+    } as Bindings;
   }
 
   function app(
@@ -214,6 +233,10 @@ describe("the raw columns a whole-row select carries", () => {
     const named = await app(dataRoutes).request("/nm000878/metadata.json", {}, env(db));
     expect(blinded.status).toBe(200);
     expect(named.status).toBe(200);
+    // The manifest read went to the local stand-in, not to a real S3 host (#1548).
+    for (const id of ["nm000877", "nm000878"]) {
+      expect(s3.log.some((r) => r.path === `/${id}/version/v1.0.0.json`)).toBe(true);
+    }
 
     const blindedVersions = (await blinded.json()).extensions.nemar.versions as Array<{
       version: string;
@@ -296,15 +319,27 @@ describe("the raw columns a whole-row select carries", () => {
               ('nm000884', '1.0.0', ?, 'ezid', datetime('now'))`,
     ).run(`${REAL_DOI}.v1.0.0`, `${REAL_DOI}.v1.0.0`);
 
+    // A stored summary on the stand-in, so the bundle's summary load is a real, answered read of
+    // the local origin (the shared `s3OptionsFromEnv` forwards `S3_ENDPOINT_URL`, #633/#1548)
+    // and never a DNS lookup of the real bucket host.
+    const summaryBody = JSON.stringify({ marker: "stored-summary-1548", paths: ["README"] });
+    s3.put("/nm000883/version/v1.0.0-summary.json", summaryBody);
+    s3.put("/nm000884/version/v1.0.0-summary.json", summaryBody);
+
     const blinded = await app(dataRoutes).request("/nm000883/page-bundle.json", {}, env(db));
     const named = await app(dataRoutes).request("/nm000884/page-bundle.json", {}, env(db));
     expect(blinded.status).toBe(200);
     expect(named.status).toBe(200);
+    expect(s3.log.some((r) => r.path === "/nm000883/version/v1.0.0-summary.json")).toBe(true);
+    expect(s3.log.some((r) => r.path === "/nm000884/version/v1.0.0-summary.json")).toBe(true);
 
     // On the serialized body: the bundle carries the version rows twice, once
     // under `landing` and once under `metadata.extensions`, and a key-level
     // check on one of them misses the other.
     const blindedRaw = await blinded.text();
+    // The summary component carried the stored object, so the assertions below ran on a bundle
+    // whose summary loaded rather than on one that degraded.
+    expect(blindedRaw).toContain("stored-summary-1548");
     expect(blindedRaw).not.toContain(REAL_DOI);
     expect(blindedRaw).toContain("v1.0.0");
     expect(await named.text()).toContain(`${REAL_DOI}.v1.0.0`);

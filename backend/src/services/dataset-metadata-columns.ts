@@ -578,7 +578,8 @@ export async function writeDatasetCatalogFields(
        WHERE dataset_id = ?`,
     )
     .bind(
-      fields.name ?? null,
+      // Trimmed here, the one writer of the column (#1479); a name that is only whitespace preserves the existing one.
+      fields.name?.trim() || null,
       fields.description ?? null,
       ANONYMOUS_AUTHORS_LABEL,
       fields.authors ?? null,

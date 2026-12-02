@@ -58,7 +58,10 @@ import {
   licenseEvidenceRefusalHeadline,
 } from "../../shared/license-permission.js";
 import { LICENSE_TIERS } from "../../shared/license-tiers.js";
-import { MODALITY_FILTER_CLI_HELP } from "../../shared/modality-filter.js";
+import {
+  MODALITY_FILTER_CLI_HELP,
+  MODALITY_VOCABULARY_NOTE,
+} from "../../shared/modality-filter.js";
 import { stepsForRelease } from "../../shared/publication-steps.js";
 import { RangeParseError } from "../../shared/range.js";
 import { README_CANDIDATES } from "../../shared/readme-candidates.js";
@@ -2823,6 +2826,9 @@ Examples:
       } else {
         console.log(chalk.yellow("No datasets found."));
       }
+      // #1744: a whole-token filter returns nothing for a partial name, which
+      // looks the same as an empty catalog; say what the values are.
+      if (options.modality) console.log(chalk.dim(MODALITY_VOCABULARY_NOTE));
       triggerOpportunisticRefresh();
       return;
     }
@@ -3003,6 +3009,7 @@ Examples:
         console.log(
           theme.muted("Try different search terms or use 'nemar dataset list' for browsing."),
         );
+        if (options.modality) console.log(theme.muted(MODALITY_VOCABULARY_NOTE));
         triggerOpportunisticRefresh();
         return;
       }

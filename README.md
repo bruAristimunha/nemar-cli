@@ -41,6 +41,8 @@ bun install -g nemar-cli
 bunx nemar-cli
 ```
 
+If `nemar` then fails with "permission denied", see [Installation Issues](#installation-issues) under Troubleshooting.
+
 ### Prerequisites
 
 For dataset operations:
@@ -540,6 +542,19 @@ TEST_USER_API_KEY      # User API key for tests
 ```
 
 ## Troubleshooting
+
+### Installation Issues
+
+**`nemar: permission denied` right after `bun install -g nemar-cli`**
+
+Some Bun versions link the `nemar` command without setting its executable bit.
+Set it once, then run `nemar` again:
+
+```bash
+chmod +x "$(bun pm bin -g)/nemar"
+```
+
+If your shell reports `command not found: nemar` instead, add Bun's global bin directory to your `PATH` (`bun pm bin -g` prints it, usually `~/.bun/bin`).
 
 ### Upload Issues
 

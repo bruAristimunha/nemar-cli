@@ -27,17 +27,17 @@
 
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-// The queries are imported from the production module, NOT retyped here, so a
-// change to the real SQL cannot silently leave this test asserting stale text.
-import {
-  NON_PROD_SANDBOX_CLEANUP_QUERY as NON_PROD_SANDBOX_QUERY,
-  PROD_SANDBOX_CLEANUP_QUERY as PROD_SANDBOX_QUERY,
-} from "../src/index";
 import { runAccessReportCron } from "../src/services/access-attributes";
 import { archiveRetrySweep } from "../src/services/archive-retry";
 import { runComputeAdvanceCron, sweepComputeCancellations } from "../src/services/compute-advance";
 import { reapExpiredHolds } from "../src/services/compute-hold-reaper";
 import { runUploadExpiryCron } from "../src/services/compute-uploads";
+// The queries are imported from the production module, NOT retyped here, so a
+// change to the real SQL cannot silently leave this test asserting stale text.
+import {
+  NON_PROD_SANDBOX_CLEANUP_QUERY as NON_PROD_SANDBOX_QUERY,
+  PROD_SANDBOX_CLEANUP_QUERY as PROD_SANDBOX_QUERY,
+} from "../src/services/cron-safety";
 import {
   DEV_EPHEMERAL_BAND_END,
   DEV_EPHEMERAL_BAND_START,

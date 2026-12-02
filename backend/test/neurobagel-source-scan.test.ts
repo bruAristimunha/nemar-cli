@@ -25,7 +25,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import ts from "typescript";
-import { DEV_CRON_ALLOWLIST } from "../src/index";
+import { DEV_CRON_ALLOWLIST } from "../src/services/cron-safety";
 import {
   BUCKET_MUTATORS,
   HOLE,

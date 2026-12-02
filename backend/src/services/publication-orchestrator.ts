@@ -2286,17 +2286,32 @@ export interface ApproveRunArgs {
  * over-answering here is the cheap direction. What bounds the work is the
  * `created_at` filter in {@link completeConcealedEraVersionDois}, not this.
  *
- * Reads nothing on failure: a D1 error here is reported by the caller that
- * matters. Swallowing it would be wrong at `repo_public`, where a false negative
- * skips a restoration, which is why that site asks the question directly and
- * lets the step fail.
+ * Reads nothing on failure, and says so: a D1 error here answers `false`, which is
+ * what keeps both tail jobs non-fatal, but it is logged as a lookup failure so it
+ * can be told from "this dataset never asked for the blind". Without the line, a
+ * failed lookup left version identifiers minted during a blind `reserved` forever
+ * with nothing in Worker Logs to correlate against (#1472). Swallowing it would be
+ * wrong at `repo_public`, where a false negative skips a restoration, which is why
+ * that site asks the question directly and lets the step fail.
  */
 async function hadAnonymousRequest(db: D1Database, datasetId: string): Promise<boolean> {
-  const priorAnonymous = await db
-    .prepare(PRIOR_ANONYMOUS_REQUEST_SQL)
-    .bind(datasetId)
-    .first<{ found: number }>()
-    .catch(() => null);
+  let priorAnonymous: { found: number } | null;
+  try {
+    priorAnonymous = await db
+      .prepare(PRIOR_ANONYMOUS_REQUEST_SQL)
+      .bind(datasetId)
+      .first<{ found: number }>();
+  } catch (err) {
+    console.warn(
+      `[publish] ${JSON.stringify({
+        event: "prior_anonymous_request_lookup_failed",
+        dataset_id: datasetId,
+        error: errorMessage(err),
+        consequence: "treated as no prior anonymous request; tail jobs skipped",
+      })}`,
+    );
+    return false;
+  }
   return priorAnonymous?.found === 1;
 }
 
@@ -2348,9 +2363,18 @@ export async function stampZarrRequeue(
         resourceId: datasetId,
         details: JSON.stringify({ error: message }),
       }).run();
-    } catch {
-      // The warning below is then the only record, which is why it is returned
-      // to the caller rather than logged.
+    } catch (auditErr) {
+      // The incident itself is logged above; only the audit row is lost, and the
+      // warning below still reaches the approving admin. Log the lost row too,
+      // so an audit-log outage is not silent (#1472).
+      console.error(
+        `[publish] ${JSON.stringify({
+          event: "zarr_requeue_audit_write_failed",
+          dataset_id: datasetId,
+          error: errorMessage(auditErr),
+          requeue_error: message,
+        })}`,
+      );
     }
     return `${datasetId} was de-anonymized but its Zarr rebuild could not be requested: ${message}. Approve the request again to retry the stamp -- a run whose steps are all complete still re-requests it. Its viewer keeps the blinded citation until then, and nothing else re-checks a de-anonymized row.`;
   }
@@ -2578,9 +2602,18 @@ async function concealedEraVersionWarning(
       resourceId: datasetId,
       details: JSON.stringify({ problems }),
     }).run();
-  } catch {
-    // The returned warning is then the only record, which is why it is returned
-    // to the caller rather than logged.
+  } catch (err) {
+    // The returned warning still reaches the approving admin, but an audit-log
+    // outage would otherwise leave nothing to establish afterwards that this
+    // happened (#1472).
+    console.error(
+      `[publish] ${JSON.stringify({
+        event: "concealed_era_version_doi_audit_write_failed",
+        dataset_id: datasetId,
+        error: errorMessage(err),
+        problems,
+      })}`,
+    );
   }
   return `${datasetId} was de-anonymized but a version identifier minted during the blind may still be RESERVED: ${joined}. A reserved DOI does not resolve, and the dataset page now links it. Approve the request again to retry -- a run whose steps are all complete still retries this.`;
 }

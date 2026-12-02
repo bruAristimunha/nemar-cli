@@ -219,6 +219,16 @@ export const userSchema = z
     given_name: z.string().nullable().optional(),
     family_name: z.string().nullable().optional(),
     /**
+     * The profile fields `GET /auth/me` also carries, echoed here so a CLI can read back what it just
+     * wrote (#1303, ADR 0045), and when upload access was asked for (ADR 0042). Optional for the same
+     * reason as the rest: a backend deployed before #1303 omits the keys, and absence means "this API
+     * cannot say", never "blank" or "never asked". Personal fields: the route returns them only to the
+     * account itself.
+     */
+    city: z.string().nullable().optional(),
+    country: z.string().nullable().optional(),
+    upload_access_requested_at: z.string().nullable().optional(),
+    /**
      * What this account is still missing, and what each absence blocks (#1268,
      * ADR 0045). `.optional()` like everything else added since #1254: a
      * backend that predates phase 8 sends no such key, and an ABSENT list is

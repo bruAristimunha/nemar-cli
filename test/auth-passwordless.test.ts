@@ -25,6 +25,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import "./setup";
+import { signInWithCode } from "./helpers/passwordless-sign-in";
 import { deleteSeededAccounts, rememberSeededAccount } from "./helpers/seeded-account-teardown";
 import { sessionCookiePair } from "./helpers/session-cookie";
 import { LIVE_TARGET_BLOCKED, TEST_CONFIG } from "./setup";
@@ -587,57 +588,51 @@ describe.skipIf(PROD_GUARD_ACTIVE)("passwordless email-code auth (#569)", () => 
   });
 });
 
+/**
+ * Sign a seeded web user in and return the session cookie pair. A 429 fails with a message that
+ * names the per-address code budget (5 an hour), not a bare status mismatch (#1427). Every caller
+ * signs in as a `freshEmail()` address except the GitHub-handle test, which needs a stable row.
+ */
+function signIn(email: string): Promise<string> {
+  return signInWithCode(email, { api: API, headers: baseHeaders, origin: ORIGIN });
+}
+
+interface PatchResponse {
+  ok?: boolean;
+  user?: { id: number; email: string } & Partial<PublicUserProfile>;
+  error?: string;
+}
+
+async function patchProfile(
+  cookieValue: string | null,
+  body: unknown,
+  origin: string | null = ORIGIN,
+): Promise<{ status: number; body: PatchResponse }> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...baseHeaders,
+  };
+  if (origin) headers.Origin = origin;
+  if (cookieValue) headers.Cookie = cookieValue;
+  const r = await fetch(`${API}/auth/profile`, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify(body),
+  });
+  return { status: r.status, body: (await r.json()) as PatchResponse };
+}
+
 describe.skipIf(PROD_GUARD_ACTIVE)("PATCH /auth/profile (#912)", () => {
-  interface PatchResponse {
-    ok?: boolean;
-    user?: { id: number; email: string } & Partial<PublicUserProfile>;
-    error?: string;
-  }
-
-  async function patchProfile(
-    cookieValue: string | null,
-    body: unknown,
-    origin: string | null = ORIGIN,
-  ): Promise<{ status: number; body: PatchResponse }> {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...baseHeaders,
-    };
-    if (origin) headers.Origin = origin;
-    if (cookieValue) headers.Cookie = cookieValue;
-    const r = await fetch(`${API}/auth/profile`, {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify(body),
-    });
-    return { status: r.status, body: (await r.json()) as PatchResponse };
-  }
-
-  async function signIn(email: string): Promise<string> {
-    const req = await requestCode(email);
-    expect(req.status).toBe(200);
-    const code = req.body.dev_code as string;
-    const v = await verifyCode(email, code, false);
-    expect(v.status).toBe(200);
-    const m = sessionCookiePair(v.setCookie);
-    expect(m).toBeTruthy();
-    return m as string;
-  }
-
-  // FIXED email, deliberately not freshEmail(): the GitHub-handle test below
-  // stores a real handle ("octocat"), and github_username is unique across
-  // users (COLLATE NOCASE dedup). With a fresh email each run, run N's row
-  // would keep the handle and 409 every later run. A fixed email means the
-  // handle only ever lives on this one row, and the dedup check excludes
-  // self — so the suite is rerun-safe with no cleanup step. Costs one
-  // /code/request per run on this address (per-email limit is 5/hour, so
-  // more than ~5 local runs in an hour will see a 429 here).
-  const PROFILE_EMAIL = "pl-profile-patch@nemar.test";
+  // A fresh address per run (#1427): this block used to sign in as the fixed
+  // address the GitHub-handle test needs, so every run spent that address's
+  // 5-an-hour code budget, and a release PR's reruns exhausted it. Only the
+  // handle test, in its own block below, still signs in as a fixed address.
+  const profileEmail = freshEmail("profile-patch");
   let cookie: string;
 
   beforeAll(async () => {
-    await seedWebUser(PROFILE_EMAIL, "approved");
-    cookie = await signIn(PROFILE_EMAIL);
+    await seedWebUser(profileEmail, "approved");
+    cookie = await signIn(profileEmail);
   });
 
   test("happy path: city/country/affiliation land and ride /auth/me", async () => {
@@ -693,36 +688,6 @@ describe.skipIf(PROD_GUARD_ACTIVE)("PATCH /auth/profile (#912)", () => {
     expect(r.body.user?.affiliation).toBeNull();
     expect(r.body.user?.city).toBe("San Diego");
     expect(r.body.user?.country).toBe("USA");
-  });
-
-  test("github handle: clear, then set a real handle via the live GitHub check", async () => {
-    // Clear first so the set below is a *changed* handle every run — a
-    // same-handle re-save deliberately skips the GitHub existence call,
-    // and rerun N+1 would otherwise test nothing.
-    //
-    // NOT "octocat": test/api.test.ts asserts /auth/check-github reports
-    // octocat as UNregistered, so parking it on this fixture row turns the
-    // api-test CI job red. "mojombo" is equally real and unasserted-on.
-    const cleared = await patchProfile(cookie, { github_username: "" });
-    expect(cleared.status).toBe(200);
-    expect(cleared.body.user?.github_username).toBeNull();
-
-    const set = await patchProfile(cookie, { github_username: "@Mojombo" });
-    expect(set.status).toBe(200);
-    // "@" stripped, and GitHub's canonical casing stored, not what was typed.
-    expect(set.body.user?.github_username).toBe("mojombo");
-
-    // Re-saving the stored handle takes the unchanged-skip path (no GitHub
-    // call, no dedup) and must still 200 with the value intact.
-    const resave = await patchProfile(cookie, { github_username: "mojombo" });
-    expect(resave.status).toBe(200);
-    expect(resave.body.user?.github_username).toBe("mojombo");
-
-    // Leave the fixture row with no handle: a real handle parked on a
-    // persistent dev-DB row is exactly how the octocat incident broke CI.
-    const teardown = await patchProfile(cookie, { github_username: "" });
-    expect(teardown.status).toBe(200);
-    expect(teardown.body.user?.github_username).toBeNull();
   });
 
   test("nonexistent github handle is a 400 from the live existence check", async () => {
@@ -818,6 +783,54 @@ describe.skipIf(PROD_GUARD_ACTIVE)("PATCH /auth/profile (#912)", () => {
   });
 });
 
+describe.skipIf(PROD_GUARD_ACTIVE)("PATCH /auth/profile: a real GitHub handle (#912)", () => {
+  // FIXED email, deliberately not freshEmail(): this test stores a real handle
+  // ("mojombo"), and github_username is unique across users (COLLATE NOCASE
+  // dedup). With a fresh email each run, a run that failed before its teardown
+  // would park the handle on an orphaned row and 409 every later run. A fixed
+  // email means the handle only ever lives on this one row, and the dedup check
+  // excludes self, so the test is rerun-safe. It is the ONLY fixed-address
+  // sign-in in this file (#1427): it costs one /code/request per run on this
+  // address, against a budget of 5 an hour, and a 429 here names that budget.
+  const HANDLE_EMAIL = "pl-profile-patch@nemar.test";
+  let cookie: string;
+
+  beforeAll(async () => {
+    await seedWebUser(HANDLE_EMAIL, "approved");
+    cookie = await signIn(HANDLE_EMAIL);
+  });
+
+  test("github handle: clear, then set a real handle via the live GitHub check", async () => {
+    // Clear first so the set below is a *changed* handle every run — a
+    // same-handle re-save deliberately skips the GitHub existence call,
+    // and rerun N+1 would otherwise test nothing.
+    //
+    // NOT "octocat": test/api.test.ts asserts /auth/check-github reports
+    // octocat as UNregistered, so parking it on this fixture row turns the
+    // api-test CI job red. "mojombo" is equally real and unasserted-on.
+    const cleared = await patchProfile(cookie, { github_username: "" });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.user?.github_username).toBeNull();
+
+    const set = await patchProfile(cookie, { github_username: "@Mojombo" });
+    expect(set.status).toBe(200);
+    // "@" stripped, and GitHub's canonical casing stored, not what was typed.
+    expect(set.body.user?.github_username).toBe("mojombo");
+
+    // Re-saving the stored handle takes the unchanged-skip path (no GitHub
+    // call, no dedup) and must still 200 with the value intact.
+    const resave = await patchProfile(cookie, { github_username: "mojombo" });
+    expect(resave.status).toBe(200);
+    expect(resave.body.user?.github_username).toBe("mojombo");
+
+    // Leave the fixture row with no handle: a real handle parked on a
+    // persistent dev-DB row is exactly how the octocat incident broke CI.
+    const teardown = await patchProfile(cookie, { github_username: "" });
+    expect(teardown.status).toBe(200);
+    expect(teardown.body.user?.github_username).toBeNull();
+  });
+});
+
 describe.skipIf(PROD_GUARD_ACTIVE)("email change flow (#911)", () => {
   async function post(
     path: string,
@@ -833,16 +846,6 @@ describe.skipIf(PROD_GUARD_ACTIVE)("email change flow (#911)", () => {
     if (cookieValue) headers.Cookie = cookieValue;
     const r = await fetch(`${API}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
     return { status: r.status, body: (await r.json()) as Record<string, unknown> };
-  }
-
-  async function signIn(email: string): Promise<string> {
-    const req = await requestCode(email);
-    expect(req.status).toBe(200);
-    const v = await verifyCode(email, req.body.dev_code as string, false);
-    expect(v.status).toBe(200);
-    const m = sessionCookiePair(v.setCookie);
-    expect(m).toBeTruthy();
-    return m as string;
   }
 
   const originalEmail = freshEmail("emailchange");

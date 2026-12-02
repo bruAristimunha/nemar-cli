@@ -144,7 +144,9 @@ const attestationSchema = z
 
 // Create dataset schema
 const createDatasetSchema = z.object({
-  name: z.string().min(1, "Name is required").max(200),
+  // Trimmed before the length checks (#1479): a stored name with a leading space sorts ahead of every title, and dedup
+  // below compares names exactly, so the value written is the value compared. A whitespace-only name is "required" again.
+  name: z.string().trim().min(1, "Name is required").max(200),
   description: z.string().optional(),
   files: z.array(fileSchema).optional(),
   sandbox: z.boolean().optional(), // If true, creates sandbox dataset (xx000XXX)
@@ -481,7 +483,7 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
                 `SELECT d.dataset_id, d.github_repo
            FROM datasets d
            WHERE d.owner_user_id = ?
-             AND d.name = ?
+             AND trim(d.name, ' ' || char(9, 10, 11, 12, 13, 160, 65279)) = ?
              AND d.is_sandbox = ?
              AND d.visibility = 'private'
              AND d.concept_doi IS NULL

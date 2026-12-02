@@ -243,6 +243,7 @@ userRoutes.get("/me", async (c) => {
       city,
       country,
       affiliation,
+      upload_access_requested_at,
       compute_access,
       compute_access_requested_at,
       compute_access_granted_at,
@@ -283,6 +284,8 @@ userRoutes.get("/me", async (c) => {
       // Read for the compute-access gap (epic #2021 phase D1): without it every account would be
       // reported as missing an affiliation.
       affiliation: string | null;
+      // When this account asked for upload access (ADR 0042), echoed as `GET /auth/me` does (#1303).
+      upload_access_requested_at: string | null;
       // Compute access (migration 0131): its own grant, never `service_access`.
       compute_access: ComputeAccessState;
       compute_access_requested_at: string | null;
@@ -331,6 +334,13 @@ userRoutes.get("/me", async (c) => {
       orcid_verified: !!userDetails?.orcid_verified,
       given_name: userDetails?.given_name ?? null,
       family_name: userDetails?.family_name ?? null,
+      // The same three values and names `GET /auth/me` carries (#1303, ADR 0045): the two endpoints
+      // echo one account shape, and a CLI that has just written a profile reads it back here. Personal
+      // fields: this route answers only for the credential's own account. Null when the row was read
+      // and holds NULL; absent only when the row could not be read.
+      city: userDetails ? userDetails.city : undefined,
+      country: userDetails ? userDetails.country : undefined,
+      upload_access_requested_at: userDetails ? userDetails.upload_access_requested_at : undefined,
       created_at: userDetails?.created_at,
       approved_at: userDetails?.approved_at,
       dataset_count: userDetails?.dataset_count || 0,

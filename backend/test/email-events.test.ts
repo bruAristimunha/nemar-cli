@@ -6,12 +6,12 @@
 
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { dispatchQueueBatch } from "../src/index";
 import {
   eventRetryDelaySeconds,
   handleEmailEventBatch,
   pruneEmailDeliveryEvents,
 } from "../src/services/email-events";
+import { dispatchQueueBatch } from "../src/services/queue-dispatch";
 import type { Bindings } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
 import { recordingBatch } from "./helpers/queue-binding";
@@ -117,8 +117,7 @@ describe("handleEmailEventBatch", () => {
 
   test("acks an unknown event type and malformed bodies", async () => {
     const { db } = setup();
-    const noId = event("bounced");
-    delete (noId.payload as Record<string, unknown>).eventId;
+    const noId = event("bounced", {}, { eventId: undefined });
     const out = await run(db, [
       event("bounced", { type: "cf.email.sending.message.future" }),
       noId,

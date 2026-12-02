@@ -24,7 +24,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "bun";
 import { FACETS, type FacetDefinition } from "../shared/facets";
-import { MAX_MODALITY_FILTER_TOKENS, MODALITY_FILTER_CLI_HELP } from "../shared/modality-filter";
+import {
+  MAX_MODALITY_FILTER_TOKENS,
+  MODALITY_FILTER_CLI_HELP,
+  MODALITY_FILTER_EXAMPLES,
+  MODALITY_VOCABULARY_NOTE,
+} from "../shared/modality-filter";
+import { BIDS_DATATYPES } from "../src/lib/import-openneuro";
 
 const CLI_ENTRY = join(import.meta.dir, "..", "src", "index.ts");
 const REPO_ROOT = join(import.meta.dir, "..");
@@ -543,6 +549,46 @@ describe("--modality (#1711)", () => {
     }
     expect(MODALITY_FILTER_CLI_HELP).toContain("whole token");
     expect(MODALITY_FILTER_CLI_HELP).toContain(String(MAX_MODALITY_FILTER_TOKENS));
+  });
+
+  // #1744: a partial name matches nothing, which reads like an empty catalog.
+  test("a zero-result modality filter prints the vocabulary on list and search", async () => {
+    const cases: [string[], unknown][] = [
+      [["dataset", "list", "--modality", "ee"], EMPTY_LIST_ENVELOPE],
+      [["dataset", "search", "resting", "--modality", "ee"], EMPTY_SEARCH_ENVELOPE],
+    ];
+    for (const [args, envelope] of cases) {
+      const server = startCaptureServer(envelope);
+      try {
+        const result = await runCli(args, server.url);
+        expect(result.exitCode).toBe(0);
+        expect(collapse(result.stdout)).toContain(collapse(MODALITY_VOCABULARY_NOTE));
+      } finally {
+        server.stop();
+      }
+    }
+  });
+
+  test("a zero result without a modality filter prints no vocabulary", async () => {
+    const server = startCaptureServer(EMPTY_LIST_ENVELOPE);
+    try {
+      const result = await runCli(["dataset", "list", "--task", "nothing"], server.url);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).not.toContain("GET /datasets/facets");
+    } finally {
+      server.stop();
+    }
+  });
+
+  test("every declared example is a BIDS datatype, so a typo fails", () => {
+    for (const value of MODALITY_FILTER_EXAMPLES) expect(BIDS_DATATYPES).toContain(value);
+  });
+
+  test("the help and the note name every declared example", () => {
+    for (const value of MODALITY_FILTER_EXAMPLES) {
+      expect(MODALITY_FILTER_CLI_HELP).toContain(value);
+      expect(MODALITY_VOCABULARY_NOTE).toContain(value);
+    }
   });
 
   test("a comma list is sent to the server as typed", async () => {

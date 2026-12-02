@@ -14,7 +14,7 @@
 
 import type { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
-import { PROD_SANDBOX_CLEANUP_QUERY } from "../src/index";
+import { PROD_SANDBOX_CLEANUP_QUERY } from "../src/services/cron-safety";
 import { buildReindexFilterQuery } from "../src/services/dataset-reindex";
 import { hydrateDatasetsByIds, lookupDatasetById } from "../src/services/dataset-search";
 import { seedFromBids } from "../src/services/llm-enrich";

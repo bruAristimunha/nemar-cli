@@ -307,6 +307,33 @@ function migrateConfigPath(targetDir: string): void {
 }
 
 /**
+ * The account config file exists but is not valid JSON (a truncated write, a
+ * hand edit). The message names the file and the recovery; the file itself is
+ * never touched, because it may hold the only copy of the user's account
+ * entries (#2143).
+ *
+ * This is a user-state problem with its own instructions, not a defect to file, so the
+ * top-level handler (src/index.ts) marks the exit as reported when it escapes. The library
+ * does not: callers that swallow the error (the --debug environment report) must not hide
+ * the bug-report hint of an unrelated failure.
+ */
+export class ConfigCorruptError extends Error {
+  readonly path: string;
+
+  constructor(path: string, cause: unknown) {
+    super(
+      [
+        `The NEMAR config file is not valid JSON: ${path}`,
+        `The file was left as it is. Move it aside (for example mv "${path}" "${path}.bak") and run "nemar auth login" again; the moved file keeps your old account entries.`,
+      ].join("\n"),
+      { cause },
+    );
+    this.name = "ConfigCorruptError";
+    this.path = path;
+  }
+}
+
+/**
  * Conf instance cache, keyed by the config dir that produced it. When the
  * env var changes between calls (test isolation flips NEMAR_CONFIG_DIR), we
  * detect the mismatch and rebuild against the new dir, then re-run schema
@@ -322,31 +349,38 @@ function getStore(): Conf<StoreSchema> {
 
   migrateConfigPath(dir);
 
-  cachedStore = new Conf<StoreSchema>({
-    projectName: "nemar",
-    // The config holds a live API key (epic #1272 phase 3): conf 13 honors
-    // this regardless of umask, writing through `atomically` (secureConfigFile
-    // below migrates a file an OLDER build already wrote with conf's 0o666
-    // default).
-    configFileMode: CONFIG_FILE_MODE,
-    schema: {
-      activeAccount: { type: "string" },
-      accounts: { type: "object" },
-      apiKey: { type: "string" },
-      // Top-level apiUrl is a legacy flat field consumed only by migrateConfig()
-      // when converting pre-multi-account configs. No schema default: with one,
-      // every Conf construction (i.e. every CLI start) merges the default into
-      // the on-disk store when the key is absent, fighting migrateApiUrl()'s
-      // cleanup. Without the default, once cleanup runs the field stays gone.
-      apiUrl: { type: "string" },
-      username: { type: "string" },
-      email: { type: "string" },
-      githubUsername: { type: "string" },
-      sandboxCompleted: { type: "boolean" },
-      sandboxDatasetId: { type: "string" },
-    },
-    cwd: dir,
-  });
+  try {
+    cachedStore = new Conf<StoreSchema>({
+      projectName: "nemar",
+      // The config holds a live API key (epic #1272 phase 3): conf 13 honors
+      // this regardless of umask, writing through `atomically` (secureConfigFile
+      // below migrates a file an OLDER build already wrote with conf's 0o666
+      // default).
+      configFileMode: CONFIG_FILE_MODE,
+      schema: {
+        activeAccount: { type: "string" },
+        accounts: { type: "object" },
+        apiKey: { type: "string" },
+        // Top-level apiUrl is a legacy flat field consumed only by migrateConfig()
+        // when converting pre-multi-account configs. No schema default: with one,
+        // every Conf construction (i.e. every CLI start) merges the default into
+        // the on-disk store when the key is absent, fighting migrateApiUrl()'s
+        // cleanup. Without the default, once cleanup runs the field stays gone.
+        apiUrl: { type: "string" },
+        username: { type: "string" },
+        email: { type: "string" },
+        githubUsername: { type: "string" },
+        sandboxCompleted: { type: "boolean" },
+        sandboxDatasetId: { type: "string" },
+      },
+      cwd: dir,
+    });
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new ConfigCorruptError(join(dir, "config.json"), err);
+    }
+    throw err;
+  }
   cachedStoreDir = dir;
 
   // Run structural migrations once per dir. Re-entrancy is gated by the

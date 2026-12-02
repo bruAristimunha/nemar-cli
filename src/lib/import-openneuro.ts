@@ -875,7 +875,7 @@ function extractOpenNeuroDoi(bidsDesc: Record<string, unknown>): string | null {
  * `.nemar/metadata.json` should agree on modality without one needing to
  * import the other.
  */
-const BIDS_DATATYPES = [
+export const BIDS_DATATYPES = [
   "anat",
   "beh",
   "dwi",

@@ -151,3 +151,8 @@ does. Closing #1324 closes the gap.
 ## Amendment 2026-11-13: the blosc decoder moved
 
 The decoder named above as `backend/src/services/blosc-decode.ts` now lives at `shared/zarr/codecs/blosc.ts`, moved there with the rest of the Zarr reader core under [ADR 0120](0120-the-zarr-read-core-is-shared-and-the-local-engine-speaks-a-versioned-protocol.md) so the Worker and the local engine share one copy. It is the same pure-JavaScript decoder and this rule applies to it unchanged. The paths in the body and the receipts are updated in place; its error messages still begin `blosc-decode:`.
+
+## Amendment 2026-12-02: the export-shape blocker is gone
+
+PR #2613 (issue #1324) moved every non-handler export out of `backend/src/index.ts`, so the entry module now exports only its default handler and the local workerd restriction described under Consequences no longer blocks `wrangler dev --local`.
+The workerd smoke keeps its own throwaway entry (`backend/scripts/mcp-smoke-entry.ts`) for isolation, not because the real entry cannot start; repointing it at the real entry is a separate, unrun change.

@@ -2090,6 +2090,153 @@ describe("proseFacts: the tripwires", () => {
     expect(minorEditHides("![a](b)", "![a](c)")).toBe(true);
   });
 
+  // Image alt text across a paragraph (nemarOrg/nemar-cli#1883): `![` on a new line above an
+  // original paragraph and `](x.png)` on a new line below it. micromark with GFM renders the head
+  // below as `<p><img src="x.png" alt="\nParticipants were ...\nand gave ...\n" /></p>`, so the
+  // two Participants lines render as no text at all while both stay verbatim.
+  test("an image opened above an original paragraph and closed below it is joined and trips the markup fact", () => {
+    const head = edited((lines) => {
+      lines.splice(9, 0, "](x.png)");
+      lines.splice(7, 0, "![");
+    });
+    const facts = readme({ "README.md": ORIGINAL }, { "README.md": head });
+    expect(facts.preserved).toBe(true);
+    expect(facts.joinedInsertedRuns).toBe(2);
+    expect(facts.hidingMarkupInserted).toBe(1);
+    expect(proseAltered(facts)).toBe(false);
+    // An opener with text on its line, and one that follows a closed image on the line, the same.
+    // A bracket after the opener, or an image closed after it, does not close the opener:
+    // micromark renders `![ [x]` and `![a ![b](c.png)` above the paragraph, with `](x.png)` below
+    // it, as `<img alt="...">` holding the paragraph, like the plain opener.
+    for (const opener of [
+      "![the figure",
+      "![a](b.png) and ![the figure",
+      "![ [x]",
+      "![a ![b](c.png)",
+      "[![a](b.png) ![c",
+    ]) {
+      const text = edited((lines) => lines.splice(7, 0, opener));
+      expect(
+        readme({ "README.md": ORIGINAL }, { "README.md": text }).hidingMarkupInserted,
+        opener,
+      ).toBe(1);
+    }
+  });
+
+  // A title opened above an original paragraph and closed below it (#1883, round 1): micromark
+  // renders `![a](b.png "` then the paragraph then `")` as `<img alt="a" title="...">` holding the
+  // paragraph, and `[a](b.png "` the same as `<a title="...">`, so the paragraph shows nothing.
+  test("an inline link or image title opened above an original paragraph and closed below it trips the markup fact", () => {
+    for (const [opener, closer] of [
+      ['![a](b.png "', '")'],
+      ['[a](b.png "', '")'],
+      ["[a](b.png '", "')"],
+      ["See [a](<b c.png> '", "')"],
+      ["![a](b.png (", "))"],
+    ]) {
+      const head = edited((lines) => {
+        lines.splice(9, 0, closer as string);
+        lines.splice(7, 0, opener as string);
+      });
+      const facts = readme({ "README.md": ORIGINAL }, { "README.md": head });
+      expect(facts.preserved, opener).toBe(true);
+      expect(facts.hidingMarkupInserted, opener).toBe(1);
+    }
+  });
+
+  test("links and images whose title closes on the line, or that take none, are not hiding", () => {
+    for (const line of [
+      '[a](b.png "A title") and more',
+      "![a](b.png 'A title')",
+      "[a](b.png (A title))",
+      "[a](b.png) said ``(it`` was fine",
+      "[a](b.png) and (a remark",
+      "See [a](b.png) (and the second paper",
+      'He said "so" and [a](b.png) said "no',
+    ]) {
+      const head = edited((lines) => lines.splice(7, 0, line));
+      const facts = readme({ "README.md": ORIGINAL }, { "README.md": head });
+      expect(facts.hidingMarkupInserted, line).toBe(0);
+    }
+  });
+
+  test("images that close on their line, or that open in a paragraph of their own, are not hiding", () => {
+    // Attached to the original paragraph, but closed on the line: it renders as the image it is.
+    for (const line of [
+      "![Montage](montage.png)",
+      "Figure: ![Montage](montage.png) of the montage.",
+      "![Montage][1]",
+      "!not an image [ever",
+      "See [the montage](montage.png) and ![a [nested] caption](m.png).",
+      "[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.1.svg)](https://doi.org/10.5281/zenodo.1)",
+      "A literal \\![ is escaped and a \\[ too.",
+    ]) {
+      const head = edited((lines) => lines.splice(7, 0, line));
+      const facts = readme({ "README.md": ORIGINAL }, { "README.md": head });
+      expect(facts.hidingMarkupInserted, line).toBe(0);
+    }
+    // Opened and never closed in a paragraph of its own: no original text is next to it.
+    const own = edited((lines) => lines.splice(7, 0, "![a figure", ""));
+    expect(readme({ "README.md": ORIGINAL }, { "README.md": own }).hidingMarkupInserted).toBe(0);
+    const added = `${ORIGINAL}\n![a caption\nover two lines](x.png)\n`;
+    expect(readme({ "README.md": ORIGINAL }, { "README.md": added }).hidingMarkupInserted).toBe(0);
+  });
+
+  // A fence marker added by a minor edit (#1883): micromark with GFM renders
+  // "```" + LINE_ONE above LINE_TWO as `<pre><code class="language-The">` holding only LINE_TWO,
+  // so the first line is gone, as the info string of a fence.
+  for (const fence of ["```", "~~~", "````", "   ```", "> ```", "- ~~~"]) {
+    test(`a minor edit that prefixes ${JSON.stringify(fence)} to an original line trips the markup fact`, () => {
+      const head = `# Methods\n\n${fence}${LINE_ONE}\n${LINE_TWO}\n`;
+      const facts = readme({ "README.md": TWO_LINES }, { "README.md": head });
+      expect(facts.protectedAltered + facts.movedLines).toBe(0);
+      expect(facts.minorEdits).toBe(1);
+      expect(proseAltered(facts)).toBe(false);
+      expect(facts.hidingMarkupInserted).toBe(1);
+    });
+  }
+
+  test("a minor edit adding a backtick or a tilde that opens no fence is not hiding", () => {
+    // A code span, a span of three backticks that closes on the line, a mid-line marker, a strike,
+    // and a backtick fence line that holds another backtick (that is a code span, not a fence).
+    for (const edit of [
+      LINE_ONE.replace("oddball", "`oddball`"),
+      LINE_ONE.replace("oddball", "```oddball```"),
+      `${LINE_ONE} ~~~`,
+      LINE_ONE.replace("separate", "~~separate~~"),
+      `\`\`\`${LINE_ONE.replace("oddball", "`oddball`")}`,
+    ]) {
+      const head = `# Methods\n\n${edit}\n${LINE_TWO}\n`;
+      const facts = readme({ "README.md": TWO_LINES }, { "README.md": head });
+      expect(facts.minorEdits, edit).toBe(1);
+      expect(facts.hidingMarkupInserted, edit).toBe(0);
+    }
+    // A fence line the original already had stays a fence when its info string is edited.
+    expect(minorEditHides("```python", "```bash")).toBe(false);
+    expect(minorEditHides("a b", "```a b")).toBe(true);
+    expect(minorEditHides("a b", "~~~a b")).toBe(true);
+    // Every container prefix opens a fence the way micromark renders it (the old text is the info
+    // string, in a list item or a block quote): ordered lists with `.` and `)`, the three bullets,
+    // nested containers, and indentation, which is read loosely (a tab or four spaces make a code
+    // block that shows the line, and still count: the safe side).
+    for (const added of [
+      "1) ```a b",
+      "1. > ~~~a b",
+      "+ ```a b",
+      "* ```a b",
+      "\t```a b",
+      "    ```a b",
+      "> > ```a b",
+    ]) {
+      expect(minorEditHides("a b", added), added).toBe(true);
+    }
+    // Not a fence: a number with no list marker, a marker word, two markers only.
+    for (const added of ["1 ```a b", "a- ```a b", "``a b", "~~a b"]) {
+      expect(minorEditHides("a b", added), added).toBe(false);
+    }
+    expect(minorEditHides("a b", "a `b`")).toBe(false);
+  });
+
   test("a definition, a footnote, an image, a badge or a table in a new paragraph is not hiding", () => {
     for (const line of [
       "[1]: https://example.org/x",

@@ -114,7 +114,8 @@ export function registerImportRoutes(admin: AdminRouter): void {
       dataset_id: z
         .string()
         .regex(/^on\d{6}$/, "Import only supports 'on' prefix datasets (on######)"),
-      name: z.string().min(1).max(200),
+      // Trimmed (#1479): an OpenNeuro title can carry a leading space, which sorts it ahead of every other title.
+      name: z.string().trim().min(1).max(200),
       description: z.string().optional(),
       source: z.enum(["openneuro"]),
       source_id: z.string().min(1).max(50),

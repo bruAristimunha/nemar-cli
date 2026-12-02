@@ -21,7 +21,7 @@
  * already uses for its summary fan-in.
  */
 import type { Bindings } from "../types/bindings";
-import { type PresignedUrlOptions, loadSummary } from "./s3";
+import { loadSummary, s3OptionsFromEnv } from "./s3";
 
 export type SchemaState =
   | { kind: "ok"; schema_version: string }
@@ -85,15 +85,6 @@ const PROBE_TIMEOUT_MS = 8_000;
  * `kind: "error"`.
  */
 export type SummaryFetcher = (datasetId: string, version: string) => Promise<string | null>;
-
-function s3OptionsFromEnv(env: Bindings): PresignedUrlOptions {
-  return {
-    bucket: env.S3_BUCKET,
-    region: env.AWS_REGION,
-    accessKeyId: env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: env.AWS_SECRET_ACCESS_KEY,
-  };
-}
 
 function defaultSummaryFetcher(env: Bindings): SummaryFetcher {
   const opts = s3OptionsFromEnv(env);

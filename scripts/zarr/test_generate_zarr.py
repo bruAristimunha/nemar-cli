@@ -4611,6 +4611,44 @@ class TestEeglabDeclaredChannelCount(unittest.TestCase):
                 self.assertGreater(loadmat_peak, data_bytes * 0.9)
                 self.assertLess(header_peak, data_bytes / 16)
 
+    def test_a_huge_v73_nbchan_is_never_read(self):
+        """The v7.3 twin of the classic path's `math.prod(dims) != 1` guard
+        (#1566): a 5.8 KB file whose `nbchan` is a gzip-compressed 50M-element
+        dataset made `eeg["nbchan"][()]` allocate 408 MB, scaling with the
+        declared shape. The header read must look at the shape first, answer
+        None with the usual warning, and stay bounded, in both layouts."""
+        import tracemalloc
+
+        import h5py
+        import numpy as np
+
+        declared = 50_000_000
+        for wrapped in (True, False):
+            with self.subTest(wrapped=wrapped):
+                p = build_eeglab_set(
+                    self.path(f"bomb{int(wrapped)}"), 4, v73=True, wrapped=wrapped
+                )
+                with h5py.File(p, "r+") as f:
+                    eeg = f["EEG"] if wrapped else f
+                    del eeg["nbchan"]
+                    # Unwritten chunks read back as the fill value, so the file
+                    # stays tiny while a full read costs declared * 8 bytes.
+                    eeg.create_dataset(
+                        "nbchan", shape=(declared,), dtype="f8",
+                        chunks=(1 << 20,), compression="gzip", fillvalue=4.0,
+                    )
+                self.assertLess(os.path.getsize(p), 1 << 20)
+                tracemalloc.start()
+                try:
+                    log = self.quiet_none(p)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertIn("nbchan is None", log)
+                self.assertLess(peak, (declared * 8) // 16)
+        # A (1, 1) dataset, MATLAB's own scalar shape, still counts.
+        self.assert_counts(build_eeglab_set(self.path("scalar"), 4, v73=True), 4)
+
     def test_a_store_short_of_the_set_header_is_still_truncated(self):
         # biosigIO keeps every row, so a short store cannot be produced through
         # the importer; the gate is driven with a real store built from fewer

@@ -11,6 +11,7 @@
     "test/scrub/git/fresh-clone.test.ts": 5092,
     "test/scrub/git/git-scrub.test.ts": 10511,
     "test/scrub/git/location-logs-at.test.ts": 2801,
+    "test/scrub/git/location-logs-escaped-key.test.ts": 1037,
     "test/scrub/git/provenance.test.ts": 4225,
     "test/scrub/github-switch.test.ts": 5942,
     "test/scrub/hash/hash-stage.test.ts": 18408,

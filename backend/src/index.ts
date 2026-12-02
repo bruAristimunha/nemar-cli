@@ -53,7 +53,6 @@ import { runAnonymitySweepCron } from "./services/anonymity-sweep";
 import { archiveRetrySweep } from "./services/archive-retry";
 import { AUTO_IMPORT_CRON, autoImportTick } from "./services/auto-import";
 import { runAvailabilityReportSweepCron } from "./services/availability-report";
-import type { BroadcastOutboxMessage } from "./services/broadcast";
 import { fetchAndSyncCitationCounts } from "./services/citation-counts-sync";
 import {
   cancellationsLogLine,
@@ -76,6 +75,7 @@ import { runnerLeaseLogLine, sweepRunnerLeases } from "./services/compute-runner
 import { sweepTenantJobs, tenantLogLine } from "./services/compute-tenant-sweep";
 import { runUploadExpiryCron, uploadExpiryLogLine } from "./services/compute-uploads";
 import { isNemarWebOrigin, isOscOrigin } from "./services/cors-origins";
+import { NON_PROD_SANDBOX_CLEANUP_QUERY, PROD_SANDBOX_CLEANUP_QUERY } from "./services/cron-safety";
 import { sweepLogLines } from "./services/cron-sweep-log";
 import { fetchAndSyncDataPapers } from "./services/data-papers-sync";
 import { drainEmbeddingDirty, embedsNonPublic } from "./services/dataset-search";
@@ -89,12 +89,7 @@ import {
   sendStalenessAdminReviewEmail,
   sendStalenessWarningEmail,
 } from "./services/email";
-import {
-  handleEmailEventBatch,
-  isEmailEventMessage,
-  pruneEmailDeliveryEvents,
-} from "./services/email-events";
-import { handleOutboxBatch, isBroadcastOutboxMessage } from "./services/email-outbox";
+import { pruneEmailDeliveryEvents } from "./services/email-events";
 import { isNonProductionEnv } from "./services/environment";
 import { resolveHostRoute } from "./services/host-routing";
 import { sweepIdentifierScreens } from "./services/identifier-screen";
@@ -128,6 +123,7 @@ import { sweepStalePrReviews } from "./services/pr-review";
 import { resumeCappedDenials, sendAutoDenyDigest } from "./services/publication-auto-deny";
 import { sweepPublicationReviews } from "./services/publication-review";
 import { sweepBlockedBidsValidationRequests } from "./services/publication-sweep";
+import { dispatchQueueBatch } from "./services/queue-dispatch";
 import { runRecordingStatsSweepCron } from "./services/recording-stats-sweep";
 import { runSignalDefaultsSweepCron } from "./services/signal-defaults-sweep";
 import {
@@ -149,6 +145,7 @@ import {
   repullSchedulerLogLine,
   runRepullSchedulerCron,
 } from "./services/upstream-repull-scheduler";
+import { setWorkerRouteSource } from "./services/worker-route-table";
 import { publishZarrCatalog } from "./services/zarr-catalog";
 import { runZarrFidelitySweep } from "./services/zarr-fidelity-sweep";
 import type { Bindings, Variables } from "./types/bindings";
@@ -451,20 +448,7 @@ app.route("/", api);
 // 404 that does not look like the others is a 404 that identifies itself.
 app.notFound(notFoundResponse);
 
-/**
- * The Worker's whole route table, for the test that calls every route with an OpenID Connect access
- * token and requires the answer an unknown API key gets (epic #2014 phase #2018; ADR 0119 rule 4):
- * built from this table, a route added later is in that test without anyone listing it. A function
- * and not the app itself, because a named export that is an object with a `fetch` method could be
- * read by the runtime as an entrypoint.
- */
-export function __workerRouteTable(): ReadonlyArray<{
-  method: string;
-  path: string;
-  handler: unknown;
-}> {
-  return app.routes;
-}
+setWorkerRouteSource(() => app.routes);
 
 /**
  * Scheduled cleanup handler (Cloudflare Workers cron trigger).
@@ -477,58 +461,6 @@ export function __workerRouteTable(): ReadonlyArray<{
  *   delete manually via `nemar admin dataset delete`. Real archive data is only
  *   ever removed by a deliberate human action.
  */
-/**
- * Sandbox-cleanup candidate queries, exported so the tests assert against the
- * REAL SQL instead of a hand-copied duplicate that can silently drift (the
- * pattern ARCHIVE_RETRY_SWEEP_QUERY already uses).
- *
- * The non-production form pins the candidate set to the dev ephemeral band via
- * bound parameters; the production form keeps the original whole-xx sweep.
- */
-export const NON_PROD_SANDBOX_CLEANUP_QUERY = `SELECT dataset_id FROM datasets
-   WHERE dataset_id >= ? AND dataset_id < ?
-     AND is_exemplar = 0 AND created_at < datetime('now', '-14 days')
-     AND status = 'active' LIMIT ?`;
-
-export const PROD_SANDBOX_CLEANUP_QUERY =
-  "SELECT dataset_id FROM datasets WHERE dataset_id LIKE 'xx%' AND is_exemplar = 0 AND created_at < datetime('now', '-14 days') AND status = 'active' LIMIT ?";
-
-/**
- * Daily-cron jobs INTENTIONALLY driven from OUTSIDE the `if (prodOnlyJobs)`
- * block below, i.e. also on the dev/staging worker's tick, not just
- * production's (PR #1201 review, item 6). This exists so that decision is a
- * greppable, named declaration -- not only inferable from where a call site
- * happens to sit in the file -- mirroring AGENTS.md's "a new daily job is
- * production-only BY DEFAULT" default: a name only belongs in this list
- * after confirming it cannot email a real user, dispatch GitHub work
- * against the shared `nemarDatasets` org, or mutate a real DOI or the PROD
- * bucket -- `publishZarrCatalog` (services/zarr-catalog.ts) qualifies
- * because it only ever reads/writes the CALLING env's own D1 and S3 bucket.
- * `runZarrFidelitySweep` (services/zarr-fidelity-sweep.ts, issue #1068,
- * epic #1181 phase 8) qualifies for the same reason PLUS one more: its
- * dataset-repo reads go through the public, credential-free
- * `raw.githubusercontent.com` content host, never the GitHub API/App/PAT --
- * see that module's doc comment for why that is a materially different,
- * dev-safe exposure from `signal-defaults-sweep.ts`'s GitHub-API-based
- * `getBidsTreeStats` (which IS prod-only, in the guarded block below).
- * `fetchAndSyncDataPapers` (services/data-papers-sync.ts, ADR 0077) qualifies
- * because it only GETs a public manifest from the citations dashboard and
- * UPDATEs the CALLING env's own D1: no email, no GitHub, no DOI, no bucket.
- * (`fetchAndSyncCitationCounts`, which it mirrors, is also driven outside the
- * guarded block but was never named here; it is not in this list.)
- * `purgeExpiredTickets` (services/ticket-retention.ts, epic #1893 phase 6a) qualifies because it
- * only reads and writes the CALLING env's own D1 mail tables: no email, no GitHub, no DOI, no
- * bucket (it never touches R2), and it deletes nothing without a valid MAIL_RETENTION_DAYS.
- * `backend/test/cron-sweep-wiring.test.ts` pins that every name here is
- * both actually called and called outside the guarded block.
- */
-export const DEV_CRON_ALLOWLIST = [
-  "publishZarrCatalog",
-  "runZarrFidelitySweep",
-  "fetchAndSyncDataPapers",
-  "purgeExpiredTickets",
-] as const;
-
 async function scheduledCleanup(env: Bindings): Promise<void> {
   const db = env.DB;
   const now = new Date();
@@ -1004,30 +936,6 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   console.log(
     `Scheduled cleanup: ${deleted} deleted, ${failed} failed; staleness warned=${staleness.warned} adminNotified=${staleness.adminNotified} reset=${staleness.reset}; importsSwept=${importsSwept}; blockedSweep unblocked=${blockedSweep.unblocked} reblocked=${blockedSweep.reblocked} errors=${blockedSweep.errors} deferred=${blockedSweep.deferred} skipped=${blockedSweep.skipped}; testAccountSweep ran=${testAccountSweep.ran} tombstoned=${testAccountSweep.tombstoned} skipped=${testAccountSweep.skipped} errors=${testAccountSweep.errors}`,
   );
-}
-
-/**
- * Queue consumer entry (epic #1893). One Worker consumes several queues, and a batch holds
- * messages of one queue, so dispatch is per message on its body. A branch is added here for
- * each kind of message; anything unrecognised is acked and logged, never retried, because a
- * retry of a message nobody handles only delays its dead-lettering.
- */
-export async function dispatchQueueBatch(batch: MessageBatch<unknown>, env: Bindings) {
-  const broadcasts: Message<BroadcastOutboxMessage>[] = [];
-  const emailEvents: Message<unknown>[] = [];
-  for (const message of batch.messages) {
-    if (isBroadcastOutboxMessage(message.body)) {
-      broadcasts.push(message as Message<BroadcastOutboxMessage>);
-    } else if (isEmailEventMessage(message.body)) {
-      emailEvents.push(message);
-    } else {
-      // Stable tag: alert on "[queue] unrecognised message".
-      console.warn(`[queue] unrecognised message queue=${batch.queue}; acking`);
-      message.ack();
-    }
-  }
-  if (broadcasts.length > 0) await handleOutboxBatch(broadcasts, env);
-  if (emailEvents.length > 0) await handleEmailEventBatch(emailEvents, env);
 }
 
 export default {
@@ -2102,7 +2010,7 @@ export default {
     );
     // #1062 (epic #1181 phase 2): republish the top-level Zarr discovery
     // catalog (zarr-catalog.json), after the sweeps above. ALLOWED ON THE
-    // NON-PROD CRON -- listed in DEV_CRON_ALLOWLIST above: it only reads
+    // NON-PROD CRON -- listed in DEV_CRON_ALLOWLIST in services/cron-safety.ts: it only reads
     // this env's own D1 and writes this env's own S3 bucket (env.S3_BUCKET)
     // -- no email, no GitHub dispatch against the shared nemarDatasets org,
     // no DOI mutation -- so a dev-worker run can never touch the production
@@ -2119,7 +2027,7 @@ export default {
     );
     // Issue #1068 (epic #1181 phase 8): the standing Zarr fidelity
     // verification sweep. ALLOWED ON THE NON-PROD CRON -- listed in
-    // DEV_CRON_ALLOWLIST above: it only reads this env's own S3 bucket plus
+    // DEV_CRON_ALLOWLIST in services/cron-safety.ts: it only reads this env's own S3 bucket plus
     // the public, credential-free raw.githubusercontent.com content host,
     // and writes only this env's own D1 -- no email, no GitHub App/PAT
     // dispatch against the shared nemarDatasets org, no DOI mutation.
