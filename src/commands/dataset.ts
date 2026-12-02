@@ -825,7 +825,7 @@ Examples:
         process.exit(1);
       }
 
-      // Local patch (#2140): a dataset that already exists has its remote main integrated
+      // #2140: a dataset that already exists has its remote main integrated
       // first (git annex merge, clean stop on conflict), so the identifier preflight and the
       // validation below read the tree that will be pushed. Every gate still runs after it.
       if ((await integrateRemoteBeforeValidationStep(absolutePath, options)).status === "fail") {
@@ -5967,7 +5967,7 @@ Examples:
       }
     }
 
-    // Local patch (#2141 ii): copy annex content to S3 FIRST (if enabled and a remote exists),
+    // #2141: copy annex content to S3 FIRST (if enabled and a remote exists),
     // with the upload's renewing, location-log-driven copy; git is pushed only after it
     // succeeds, so the pushed git-annex branch already records the copies.
     let spinner: ReturnType<typeof ora>;

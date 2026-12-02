@@ -325,8 +325,8 @@ export function clearUploadProgress(datasetPath: string): boolean {
 }
 
 /**
- * Local patch for nemarOrg/nemar-cli#2141 (i): what a SUCCESSFUL upload leaves behind,
- * instead of deleting the progress file. The per-file records (path, size, mtime, status)
+ * What a SUCCESSFUL upload leaves behind (#2141), instead of deleting the progress file.
+ * The per-file records (path, size, mtime, status)
  * and the "tracking" stamp are kept; every other step stamp and the remote-check stamp
  * are dropped. A re-run with an unchanged data-file list then has nothing to add
  * (computeFilesToUpload is empty), skips `git annex add`, and goes straight to the

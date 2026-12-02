@@ -2392,7 +2392,7 @@ export type PushCopyResult =
   | { success: false; error: string; hint?: string };
 
 /**
- * Local patch for nemarOrg/nemar-cli#2141 (ii): the data copy of `nemar dataset push`,
+ * The data copy of `nemar dataset push` (#2141),
  * through the upload's renewing path instead of one `git annex copy --to <remote> .` under one
  * 2 h credential. The location log says what is pending (`listPendingAtRemote`); the pending
  * paths go out in bounded batches with the upload's lease (renewed through the same

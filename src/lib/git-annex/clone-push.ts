@@ -1138,7 +1138,7 @@ function conflictPathsFromOutput(output: string): string[] {
 }
 
 /**
- * Local patch for nemarOrg/nemar-cli#2140. Integrates `<remote>/<base>` into the git-annex
+ * Adjusted-branch integration (#2140). Integrates `<remote>/<base>` into the git-annex
  * adjusted branch `adjustedBranch` (e.g. `adjusted/main(unlocked)`) the git-annex way, so a
  * push refused because NEMAR's pipeline (or anyone) committed to main can be retried.
  *
@@ -1377,7 +1377,7 @@ export async function pushToGitHub(
     // Detached HEAD (HEAD:main) has no local branch to rebase, and adjusted
     // (DataLad) branches must not be rebased -- both keep the plain push behavior.
     const canRebase = !branchToPush.startsWith("adjusted/") && branchToPush !== "HEAD:main";
-    // #2140 (local patch): an adjusted branch is integrated with `git annex merge` instead.
+    // #2140: an adjusted branch is integrated with `git annex merge` instead.
     const adjustedLocal =
       branchToPush.startsWith("adjusted/") && branchToPush.includes(":")
         ? branchToPush.slice(0, branchToPush.indexOf(":"))

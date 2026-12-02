@@ -225,7 +225,7 @@ const INTERNAL_WIRING = [
   "replaceDefaultAnnexDescription",
   // Annex-only guarded push used after S3 copy has advanced git-annex.
   "pushAnnexBranchToGitHub",
-  // Local patch for nemar-cli#2140: the adjusted-branch integration used by pushToGitHub's
+  // #2140: the adjusted-branch integration used by pushToGitHub's
   // retry and by the upload before validation (upload/integrate-remote.ts), and its message.
   "integrateRemoteIntoAdjustedBranch",
   "describeIntegrationFailure",

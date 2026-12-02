@@ -1,5 +1,5 @@
 /**
- * Local patch for nemarOrg/nemar-cli#2141 (i): a successful upload keeps the per-file records
+ * Retained tracking record (#2141): a successful upload keeps the per-file records
  * and the tracking stamp, so a re-run with an unchanged data-file list runs no `git annex add`
  * and goes straight to the location-log reconcile; a changed file is still tracked again.
  * Real git-annex and a real `directory` special remote named nemar-s3 (no S3, no NEMAR API).
@@ -100,7 +100,7 @@ function addCalls(log: string): number {
   return existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).length : 0;
 }
 
-describe("#2141 (i) a re-run after success does not re-track", () => {
+describe("a re-run after success does not re-track (#2141)", () => {
   test("(C) unchanged files: no git annex add on the second run; a changed file is re-added alone", async () => {
     const dir = await newDatasetRepo(scratch.root, "retain");
     ensureGitignoreHasNemar(dir);

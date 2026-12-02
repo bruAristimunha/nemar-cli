@@ -1,5 +1,5 @@
 /**
- * Local patch for nemarOrg/nemar-cli#2141 (ii): `nemar dataset push` copies through the upload's
+ * The renewing push copy (#2141): `nemar dataset push` copies through the upload's
  * renewing, location-log-driven path (copyAnnexedForPush -> copyAnnexedToRemote) and does so
  * BEFORE the git push. Real git-annex and a real `directory` special remote named nemar-s3; the
  * credential lease is a local value (a directory remote reads no credentials), so no S3, no NEMAR
@@ -48,7 +48,7 @@ async function pendingAtRemote(dir: string): Promise<string[]> {
   return r.stdout.split("\n").filter(Boolean);
 }
 
-describe("#2141 (ii) dataset push copy path", () => {
+describe("dataset push copy path (#2141)", () => {
   test("copies only what the location log lacks, renewing a lease that is about to expire", async () => {
     const files = ["sub-01/a.edf", "sub-01/b.edf", "sub-02/c.edf", "sub-02/d.edf", "sub-03/e.edf"];
     const dir = await repoWithData("renew", files);

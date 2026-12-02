@@ -1,5 +1,5 @@
 /**
- * Local patch for nemarOrg/nemar-cli#2140: a push from a git-annex adjusted branch that is
+ * Adjusted-branch push (#2140): a push from a git-annex adjusted branch that is
  * refused because the remote main moved is integrated with `git annex merge` and retried; a
  * conflict stops cleanly (paths named, no markers, no MERGE_HEAD, HEAD unchanged). Real git and
  * git-annex against a local bare remote; no network, no NEMAR.

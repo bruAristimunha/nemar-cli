@@ -397,7 +397,7 @@ export function printUploadSuccess(
   // Protection is applied when creating a DOI (admin dataset doi create) or making public.
 
   // Step 13: Success!
-  // Local patch (#2141 i): keep the per-file records and the tracking stamp (every other
+  // #2141: keep the per-file records and the tracking stamp (every other
   // step stamp is dropped), so a re-run with an unchanged file list does not re-track every
   // data file; then update the last upload timestamp.
   retainTrackingAfterSuccess(absolutePath);

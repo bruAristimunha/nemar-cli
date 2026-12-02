@@ -1,5 +1,5 @@
 /**
- * Local patch for nemarOrg/nemar-cli#2140: on a resumed upload of a dataset that already
+ * Pre-validation integration (#2140): on a resumed upload of a dataset that already
  * exists, integrate the remote's main into the git-annex adjusted branch BEFORE the identifier
  * preflight and the BIDS validation, so the tree those gates read is the tree that is pushed.
  * NEMAR's pipeline commits to main after every validated push, so a later batch otherwise
