@@ -2413,6 +2413,8 @@ export async function copyAnnexedForPush(args: {
   renewLease: () => Promise<CredentialLease>;
   onCredentialsRenewed?: (count: number, reason: string) => void;
   onPlan?: (plan: S3CopyPlan) => void;
+  /** Smaller batch cap, so a test can watch a renewal between two batches. */
+  batchMaxFiles?: number;
 }): Promise<PushCopyResult> {
   let keys: Map<string, string>;
   try {
@@ -2438,6 +2440,7 @@ export async function copyAnnexedForPush(args: {
       credentials: args.lease.credentials,
       lease: args.lease,
       renewLease: args.renewLease,
+      batchMaxFiles: args.batchMaxFiles,
       onCredentialsRenewed: (count, reason) => {
         renewals = count;
         args.onCredentialsRenewed?.(count, reason);
@@ -2469,6 +2472,8 @@ export async function copyAnnexedForPush(args: {
       };
     }
     case "blocked":
+      // Not reachable from here: `blocked` names add targets git-annex declined, and a push
+      // passes none (`addTargets: []`). Kept so the switch covers every outcome.
       return { success: false, error: "git-annex declined some data files (not annexed)" };
     default:
       return { success: false, error: outcome.error, hint: "Re-run the same command to retry." };
