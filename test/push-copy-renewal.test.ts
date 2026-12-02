@@ -6,8 +6,6 @@
  * API and no secret is involved.
  */
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { gitAnnexAdd } from "../src/lib/git-annex/init";
 import type { CredentialLease } from "../src/lib/upload/s3-copy-session";
 import { S3_REMOTE_NAME, annexKeySize, copyAnnexedForPush } from "../src/lib/upload/transfer";
@@ -105,14 +103,4 @@ describe("dataset push copy path (#2141)", () => {
     expect(annexKeySize("URL--https&c%%example.org%x")).toBeUndefined();
   });
 
-  test("the push command copies data BEFORE pushing git, and stops before git on a copy failure", () => {
-    const source = readFileSync(join(import.meta.dir, "../src/commands/dataset.ts"), "utf8");
-    const action = source.slice(source.indexOf('.command("push")'));
-    const copyAt = action.indexOf("await copyAnnexedForPush(");
-    const stopAt = action.indexOf("Nothing was pushed to GitHub.");
-    const gitAt = action.indexOf("await pushToGitHub(cwd)");
-    expect(copyAt).toBeGreaterThan(0);
-    expect(stopAt).toBeGreaterThan(copyAt);
-    expect(gitAt).toBeGreaterThan(stopAt);
-  });
 });

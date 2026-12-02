@@ -6148,12 +6148,20 @@ Examples:
       process.exit(1);
     }
 
+    // Main moved but the git-annex branch did not: the S3 copies are not recorded on GitHub, so
+    // a clone of main cannot get this data. That is a failure whatever this run copied (and with
+    // --no-s3), and it stops before any pull request is opened.
     if (gitResult.warning) {
-      spinner.warn("Git pushed with warning");
+      spinner.fail("Main branch pushed, but the git-annex branch was not");
       console.log(chalk.yellow(`  ${gitResult.warning}`));
-    } else {
-      spinner.succeed("Pushed to GitHub");
+      console.log(
+        chalk.yellow(
+          "  The S3 copies are not recorded on GitHub yet, so clones cannot get this data. Re-run 'nemar dataset push' (nothing is copied again; it pushes the git-annex branch). Do not push the git-annex branch by hand.",
+        ),
+      );
+      process.exit(1);
     }
+    spinner.succeed("Pushed to GitHub");
 
     // Create PR if --pr flag is set
     if (options.pr) {
@@ -6211,12 +6219,6 @@ Examples:
         }
       }
     }
-
-    // Surface the partial-failure exit code so callers and CI scripts can tell
-    // that data didn't ship even when git push (and optionally PR creation)
-    // succeeded. With --pr the PR is already open at this point, so users see
-    // both the URL and the nonzero exit.
-    if (s3PushFailed) process.exit(1);
   });
 
 // Drop command
