@@ -248,7 +248,8 @@ describe("#2140 adjusted-branch push integrates a moved main", () => {
     try {
       r = await integrateRemoteIntoAdjustedBranch(repo, "origin", ADJ, "main");
     } finally {
-      process.env.PATH = savedPath;
+      if (savedPath === undefined) Reflect.deleteProperty(process.env, "PATH");
+      else process.env.PATH = savedPath;
     }
     expect(r.success).toBe(false);
     if (!r.success) {
