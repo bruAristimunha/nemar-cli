@@ -4,9 +4,10 @@
  *
  * Real route tests in the shape of `orcid-relink-route.test.ts`: bun:sqlite behind `realD1` with
  * every migration, real sessions from `issueSession`, real state cookies from `encodeState`, the real
- * routes through `app.request`, and a real local server standing in for ORCID's token endpoint (the
- * only external boundary). Nothing here depends on the authorization endpoint, so the rules can ship
- * on their own; `oidc-authorize-sign-in-loop.test.ts` drives the same callback from the check route.
+ * routes through `app.request`, and orcid-mock standing in for ORCID (the only external boundary),
+ * which issues a real authorization code for each callback. Nothing here depends on the
+ * authorization endpoint, so the rules can ship on their own; `oidc-authorize-sign-in-loop.test.ts`
+ * drives the same callback from the check route.
  *
  *   1. A plain sign-in (`mode=login`) never attaches the finished iD to the account a cookie already
  *      in the browser names, under either cookie name and whether `HOST_PREFIXED_SESSION_COOKIE` is
@@ -21,48 +22,42 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { Server } from "bun";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { authOrcidRoutes } from "../src/routes/auth-orcid";
 import { decodeState, encodeState } from "../src/services/orcid-auth";
 import { hashCookieId, issueSession } from "../src/services/web-session";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
 const APP = "https://app.nemar.org";
 const CSRF = "csrf-callback-sign-in-test";
-const PERSON_ID = "0000-0002-1825-0097";
-const OTHER_ID = "0000-0001-5109-3700";
 
-/** The iD the stand-in's token endpoint returns for the next exchange. */
-let returnedOrcid = PERSON_ID;
-let orcid: Server;
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
+});
+/** Two ORCID records, minted once: the cases only sign them in. */
+let personId: string;
+let otherId: string;
+/** The iD the next callback signs in as. */
+let returnedOrcid: string;
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
 let flag: string | undefined;
 
-beforeAll(() => {
-  orcid = Bun.serve({
-    port: 0,
-    fetch(req) {
-      if (new URL(req.url).pathname === "/oauth/token") {
-        return Response.json({ orcid: returnedOrcid, name: "Ada Lovelace", access_token: "x" });
-      }
-      return new Response("not found", { status: 404 });
-    },
-  });
-});
-
-afterAll(() => {
-  orcid.stop(true);
+beforeAll(async () => {
+  personId = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
+  otherId = await orcid.mintUser({ given: "Grace", family: "Hopper" });
 });
 
 beforeEach(() => {
   db = freshDb();
   app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
   app.route("/auth", authOrcidRoutes);
-  returnedOrcid = PERSON_ID;
+  returnedOrcid = personId;
   flag = "1";
 });
 
@@ -72,8 +67,8 @@ function env(): Bindings {
     ENVIRONMENT: "test",
     ORCID_CLIENT_ID: "APP-TEST",
     ORCID_CLIENT_SECRET: "test-secret",
-    ORCID_API_BASE: `http://localhost:${orcid.port}`,
-    ORCID_PUB_API_BASE: `http://localhost:${orcid.port}`,
+    ORCID_API_BASE: orcid.url,
+    ORCID_PUB_API_BASE: orcid.url,
     APP_BASE_URL: APP,
     WEB_SESSION_COOKIE_DOMAIN: "",
     HOST_PREFIXED_SESSION_COOKIE: flag,
@@ -109,14 +104,14 @@ async function session(userId: number, name = "__Host-nemar_session"): Promise<s
 }
 
 /** The ORCID callback, as the browser reaches it after ORCID, with the state cookie start set. */
-function callback(
+async function callback(
   mode: "login" | "link" | "relink",
   next: string,
   cookies: string[] = [],
 ): Promise<Response> {
   const state = `__Host-nemar_oauth_state=${encodeState({ csrf: CSRF, mode, next })}`;
   return app.request(
-    `${APP}/auth/orcid/callback?state=${CSRF}&code=authcode`,
+    `${APP}/auth/orcid/callback?state=${CSRF}&code=${await orcid.code(returnedOrcid)}`,
     { headers: { Cookie: [state, ...cookies].join("; ") } },
     env(),
   );
@@ -201,9 +196,9 @@ function armedState(res: Response): Armed | null {
 }
 
 /** The callback, carrying the state cookie a real start response set. */
-function callbackFrom(armed: Armed, cookies: string[] = []): Promise<Response> {
+async function callbackFrom(armed: Armed, cookies: string[] = []): Promise<Response> {
   return app.request(
-    `${APP}/auth/orcid/callback?state=${encodeURIComponent(armed.state.csrf)}&code=authcode`,
+    `${APP}/auth/orcid/callback?state=${encodeURIComponent(armed.state.csrf)}&code=${await orcid.code(returnedOrcid)}`,
     { headers: { Cookie: [armed.cookie, ...cookies].join("; ") } },
     env(),
   );
@@ -228,7 +223,7 @@ for (const { flagValue, label } of FLAG_STATES) {
     for (const name of ["nemar_session", "__Host-nemar_session"]) {
       test(`an unclaimed iD is not attached to the account a ${name} cookie names`, async () => {
         const cookieOwner = seedPerson();
-        returnedOrcid = OTHER_ID;
+        returnedOrcid = otherId;
         const res = await callback("login", "/dashboard", [await session(cookieOwner, name)]);
         expect(identitiesOf(cookieOwner)).toEqual([]);
         expect(orcidOf(cookieOwner)).toBeNull();
@@ -239,7 +234,7 @@ for (const { flagValue, label } of FLAG_STATES) {
 
       test(`an iD that backs another account signs that account in, whatever a ${name} cookie names`, async () => {
         const cookieOwner = seedPerson();
-        const holder = seedPerson(PERSON_ID);
+        const holder = seedPerson(personId);
         const res = await callback("login", "/dashboard", [await session(cookieOwner, name)]);
         expect(identitiesOf(cookieOwner)).toEqual([]);
         const fresh = mintedSession(res);
@@ -250,7 +245,7 @@ for (const { flagValue, label } of FLAG_STATES) {
 
     test("signing in again with a live session for the same account mints a new session", async () => {
       // What the authorization endpoint waits for when it asks for a fresh sign-in.
-      const person = seedPerson(PERSON_ID);
+      const person = seedPerson(personId);
       const old = await session(person, sessionNameFor(flagValue));
       const res = await callback("login", "/oauth/authorize?client_id=x", [old]);
       expect(res.headers.get("Location")).toBe(`${APP}/oauth/authorize?client_id=x`);
@@ -317,8 +312,8 @@ describe("an explicit link attaches the iD to the session's account", () => {
     const person = seedPerson();
     const res = await callback("link", "/settings", [await session(person)]);
     expect(errorOf(res)).toBeNull();
-    expect(identitiesOf(person)).toEqual([PERSON_ID]);
-    expect(orcidOf(person)).toBe(PERSON_ID);
+    expect(identitiesOf(person)).toEqual([personId]);
+    expect(orcidOf(person)).toBe(personId);
   });
 
   test("with only a legacy-name session while the flag is on, nothing is attached", async () => {
@@ -345,10 +340,10 @@ describe("start to callback with the flag on", () => {
     const armed = armedState(await start("POST", "link", { Origin: APP, Cookie: hostCookie }));
     expect(armed?.state.mode).toBe("link");
     expect(errorOf(await callbackFrom(armed as Armed, [hostCookie]))).toBeNull();
-    expect(identitiesOf(person)).toEqual([PERSON_ID]);
+    expect(identitiesOf(person)).toEqual([personId]);
 
     const other = seedPerson();
-    returnedOrcid = OTHER_ID;
+    returnedOrcid = otherId;
     const legacy = await session(other, "nemar_session");
     const legacyArmed = armedState(await start("POST", "link", { Origin: APP, Cookie: legacy }));
     const res = await callbackFrom(legacyArmed as Armed, [legacy]);
@@ -385,7 +380,7 @@ describe("start to callback with the flag off", () => {
     expect(armed?.state.mode).toBe("link");
     const res = await callbackFrom(armed as Armed, [cookie]);
     expect(errorOf(res)).toBeNull();
-    expect(identitiesOf(person)).toEqual([PERSON_ID]);
-    expect(orcidOf(person)).toBe(PERSON_ID);
+    expect(identitiesOf(person)).toEqual([personId]);
+    expect(orcidOf(person)).toBe(personId);
   });
 });

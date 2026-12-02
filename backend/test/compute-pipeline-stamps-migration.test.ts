@@ -26,7 +26,13 @@ import {
   PIPELINE_STAMP_STATES,
   RECIPE_INPUTS,
 } from "../../shared/compute-recipes";
-import { HOLD_TUPLE_SQL, TUPLE_HELD_SQL } from "../src/services/compute-pipeline";
+import {
+  CLAIM_STAMP_SQL,
+  HOLD_TUPLE_SQL,
+  RERUN_CLAIM_STAMP_SQL,
+  SUCCEED_STAMP_SQL,
+  TUPLE_HELD_SQL,
+} from "../src/services/compute-pipeline";
 import { type Engine, startEngines } from "./helpers/compute-engines";
 import {
   MIGRATIONS_DIR,
@@ -39,6 +45,8 @@ const FILE = "0117_compute_pipeline_stamps.sql";
 const SQL = readFileSync(join(MIGRATIONS_DIR, FILE), "utf-8");
 const INPUT_FILE = "0141_compute_pipeline_stamps_input.sql";
 const INPUT_SQL = readFileSync(join(MIGRATIONS_DIR, INPUT_FILE), "utf-8");
+const RERUN_FILE = "0169_compute_pipeline_stamps_rerun.sql";
+const RERUN_SQL = readFileSync(join(MIGRATIONS_DIR, RERUN_FILE), "utf-8");
 
 type Row = Record<string, unknown>;
 
@@ -540,10 +548,12 @@ describe("the rule: one live or succeeded stamp per tuple", () => {
         "input_digest",
         "input_engine",
         "job_id",
+        "parent_key",
         "reader",
         "recipe",
         "recipe_version",
         "refusal_code",
+        "rerun_of",
         "state",
         "updated_at",
         "version",
@@ -561,12 +571,15 @@ describe("the rule: one live or succeeded stamp per tuple", () => {
  * Miniflare's D1 through the same call the other migrations reach it by.
  */
 interface Pre extends Engine {
-  /** Apply migration 0141 to this engine; the error text when it was refused. */
+  /** Apply the migration under test (0141 by default) to this engine; the error text when it was refused. */
   migrate(): Promise<string | null>;
 }
 
-async function preMigrationEngines(): Promise<{ engines: Pre[]; dispose(): Promise<void> }> {
-  const before = migrationFiles().filter((f) => f < INPUT_FILE);
+async function preMigrationEngines(
+  file = INPUT_FILE,
+  migration = INPUT_SQL,
+): Promise<{ engines: Pre[]; dispose(): Promise<void> }> {
+  const before = migrationFiles().filter((f) => f < file);
   const db = new Database(":memory:");
   for (const f of before) db.exec(readFileSync(join(MIGRATIONS_DIR, f), "utf-8"));
   const mf = new Miniflare({
@@ -594,7 +607,7 @@ async function preMigrationEngines(): Promise<{ engines: Pre[]; dispose(): Promi
       },
       async migrate() {
         try {
-          db.exec(INPUT_SQL);
+          db.exec(migration);
           return null;
         } catch (err) {
           return String(err);
@@ -625,7 +638,7 @@ async function preMigrationEngines(): Promise<{ engines: Pre[]; dispose(): Promi
       },
       async migrate() {
         try {
-          await d1.prepare(migrationCall(INPUT_SQL)).run();
+          await d1.prepare(migrationCall(migration)).run();
           return null;
         } catch (err) {
           return String(err);
@@ -789,6 +802,215 @@ describe("migration 0141 over rows that exist", () => {
         await asked("nemar-floor", "bids"),
         await asked("nemar-floor", "zarr"),
       ]).toEqual([e.name, 1, 0]);
+    }
+  });
+});
+
+describe("migration 0169: an administrator's rerun (ADR 0118, amendment of 2026-11-30)", () => {
+  test("the live index keeps the live states and puts rerun_of last in its key", () => {
+    const m =
+      /CREATE UNIQUE INDEX compute_pipeline_stamps_live\s+ON compute_pipeline_stamps \(([^)]*)\)\s+WHERE state IN \(([^)]*)\)/.exec(
+        RERUN_SQL,
+      );
+    expect([...(m?.[2] ?? "").matchAll(/'([a-z0-9_]+)'/g)].map((x) => x[1])).toEqual([
+      ...PIPELINE_LIVE_STAMP_STATES,
+    ]);
+    expect((m?.[1] ?? "").split(",").map((c) => c.trim())).toEqual([
+      "dataset_id",
+      "version",
+      "recipe",
+      "recipe_version",
+      "engine",
+      "input",
+      "rerun_of",
+    ]);
+    expect(RERUN_SQL).not.toMatch(/REFERENCES/i);
+  });
+
+  onEveryEngine("rerun_of is a whole number from 0, and 0 by default", async (e) => {
+    const row = stamp();
+    expect(await insertStamp(e, row)).toBeNull();
+    const [got] = await e.all<Row>(
+      "SELECT rerun_of FROM compute_pipeline_stamps WHERE dataset_id = ?",
+      row.dataset_id,
+    );
+    expect(got?.rerun_of).toBe(0);
+    // A text "1" is stored as the integer 1 (the column's affinity), so it is not a case here.
+    for (const bad of [-1, 1.5, "x"]) {
+      expect([bad, await insertStamp(e, stamp({ rerun_of: bad }))]).toEqual([
+        bad,
+        expect.stringMatching(NAMED("compute_pipeline_stamps_rerun_of")),
+      ]);
+    }
+  });
+
+  onEveryEngine(
+    "through the Worker's statements: a rerun passes a success and meets a live stamp, and an ordinary claim meets both (MUTATION: leave rerun_of out of the live index)",
+    async (e) => {
+      const dataset = `nm${String(next()).padStart(6, "0")}`;
+      const tuple = [dataset, "v1.0.0", "nemar-floor", "1.0.0", "eegprep@0.5.0", "bids"] as const;
+      const rows = () =>
+        e.all<{ id: number; attempt: number; state: string; rerun_of: number }>(
+          "SELECT id, attempt, state, rerun_of FROM compute_pipeline_stamps WHERE dataset_id = ? ORDER BY id",
+          dataset,
+        );
+      const succeed = async (id: number) => {
+        expect(
+          await e.run("UPDATE compute_pipeline_stamps SET job_id = ? WHERE id = ?", jobId(), id),
+        ).toBeNull();
+        expect(
+          await e.run(SUCCEED_STAMP_SQL, id, "1.0.0", "eegprep@0.5.0", null, null, null),
+        ).toBeNull();
+      };
+
+      // A rerun of a tuple that never succeeded is an ordinary claim.
+      expect(await e.run(RERUN_CLAIM_STAMP_SQL, ...tuple)).toBeNull();
+      const first = (await rows())[0]?.id as number;
+      expect(await e.run(CLAIM_STAMP_SQL, ...tuple)).toMatch(UNIQUE);
+      await succeed(first);
+
+      expect(await e.run(CLAIM_STAMP_SQL, ...tuple)).toMatch(UNIQUE);
+      expect(await e.run(RERUN_CLAIM_STAMP_SQL, ...tuple)).toBeNull();
+      // The rerun is live: another rerun and an ordinary claim both meet it.
+      expect(await e.run(RERUN_CLAIM_STAMP_SQL, ...tuple)).toMatch(UNIQUE);
+      expect(await e.run(CLAIM_STAMP_SQL, ...tuple)).toMatch(UNIQUE);
+      const second = (await rows())[1]?.id as number;
+      await succeed(second);
+      expect(await e.run(CLAIM_STAMP_SQL, ...tuple)).toMatch(UNIQUE);
+      expect(await e.run(RERUN_CLAIM_STAMP_SQL, ...tuple)).toBeNull();
+
+      expect((await rows()).map((r) => [r.attempt, r.state, r.rerun_of])).toEqual([
+        [1, "succeeded", 0],
+        [2, "succeeded", first],
+        [3, "dispatched", second],
+      ]);
+    },
+  );
+});
+
+describe("migration 0169 over rows that exist", () => {
+  const ROW_JOB = (n: number) => `job_${(0x900 + n).toString(16).padStart(24, "0")}`;
+  const tuple = (dataset: string) => ({
+    dataset_id: dataset,
+    version: "v1.0.0",
+    recipe: "nemar-floor",
+    recipe_version: "1.0.0",
+    engine: "eegprep@0.5.0",
+    input: "bids",
+  });
+  /** What the Worker wrote under 0168: a live run, a success, failed history and a hold. */
+  const before: Row[] = [
+    { ...tuple("nm000201"), attempt: 1, state: "dispatched", job_id: ROW_JOB(1) },
+    { ...tuple("nm000202"), attempt: 1, state: "failed", refusal_code: "launch_failed" },
+    { ...tuple("nm000202"), attempt: 2, state: "succeeded", job_id: ROW_JOB(2) },
+    {
+      ...tuple("nm000203"),
+      attempt: 1,
+      state: "failed",
+      job_id: ROW_JOB(3),
+      refusal_code: "tuple_mismatch",
+    },
+    { ...tuple("nm000203"), attempt: 2, state: "refused", refusal_code: "source_commit_deferred" },
+  ];
+
+  let started: Awaited<ReturnType<typeof preMigrationEngines>>;
+  beforeAll(async () => {
+    started = await preMigrationEngines(RERUN_FILE, RERUN_SQL);
+  }, 60_000);
+  afterAll(async () => {
+    await started?.dispose();
+  }, 30_000);
+
+  test("every row gets rerun_of 0 and keeps its columns, every skip gets no holder, the live index is rebuilt with rerun_of, and an ordinary claim is still refused on the succeeded and the live tuple (MUTATION: leave the old index in place)", async () => {
+    expect(started.engines).toHaveLength(2);
+    for (const e of started.engines) {
+      try {
+        for (const row of before) {
+          const cols = Object.keys(row);
+          expect(
+            await e.run(
+              `INSERT INTO compute_pipeline_stamps (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+              ...cols.map((c) => row[c]),
+            ),
+          ).toBeNull();
+        }
+        // A skip the derivative store wrote under 0168: a stamp and its word, no holder.
+        expect(
+          await e.run(
+            "INSERT INTO compute_derivative_skips (stamp_id, word) VALUES (?, 'duplicate_key'), (?, 'key_invalid')",
+            9001,
+            9002,
+          ),
+        ).toBeNull();
+        const readAll = () => e.all<Row>("SELECT * FROM compute_pipeline_stamps ORDER BY id");
+        const was = await readAll();
+        expect(was.every((r) => !("rerun_of" in r))).toBe(true);
+
+        expect(await e.migrate()).toBeNull();
+
+        // The skips keep their words and get no holder: theirs cannot be derived, so they read as not keyed.
+        expect(
+          await e.all(
+            "SELECT stamp_id, word, held_by FROM compute_derivative_skips WHERE stamp_id IN (9001, 9002) ORDER BY stamp_id",
+          ),
+        ).toEqual([
+          { stamp_id: 9001, word: "duplicate_key", held_by: null },
+          { stamp_id: 9002, word: "key_invalid", held_by: null },
+        ]);
+        // A holder is a stamp id, and only a duplicate has one.
+        const skip = (id: number, word: string, heldBy: unknown) =>
+          e.run(
+            "INSERT INTO compute_derivative_skips (stamp_id, word, held_by) VALUES (?, ?, ?)",
+            id,
+            word,
+            heldBy,
+          );
+        expect(await skip(9003, "duplicate_key", 7)).toBeNull();
+        for (const [id, word, heldBy] of [
+          [9004, "key_invalid", 7],
+          [9005, "duplicate_key", 0],
+          [9006, "duplicate_key", 1.5],
+        ] as const) {
+          expect([word, heldBy, await skip(id, word, heldBy)]).toEqual([
+            word,
+            heldBy,
+            expect.stringMatching(NAMED("compute_derivative_skips_held_by")),
+          ]);
+        }
+
+        const now = await readAll();
+        expect(now.map((r) => r.rerun_of)).toEqual(before.map(() => 0));
+        expect(now.map(({ rerun_of: _, ...rest }) => rest)).toEqual(was);
+        const cols = await e.all<{ name: string }>(
+          "SELECT name FROM pragma_index_info('compute_pipeline_stamps_live') ORDER BY seqno",
+        );
+        expect(cols.map((c) => c.name)).toEqual([
+          "dataset_id",
+          "version",
+          "recipe",
+          "recipe_version",
+          "engine",
+          "input",
+          "rerun_of",
+        ]);
+
+        const bind = (d: string) => Object.values(tuple(d));
+        // The live run and the success still refuse an ordinary claim; a rerun passes only the success.
+        expect(await e.run(CLAIM_STAMP_SQL, ...bind("nm000201"))).toMatch(UNIQUE);
+        expect(await e.run(CLAIM_STAMP_SQL, ...bind("nm000202"))).toMatch(UNIQUE);
+        expect(await e.run(RERUN_CLAIM_STAMP_SQL, ...bind("nm000201"))).toMatch(UNIQUE);
+        expect(await e.run(RERUN_CLAIM_STAMP_SQL, ...bind("nm000202"))).toBeNull();
+        // The held tuple's failed and refused rows block nothing, as before.
+        expect(await e.run(CLAIM_STAMP_SQL, ...bind("nm000203"))).toBeNull();
+        const succeeded = now.find((r) => r.state === "succeeded")?.id;
+        expect(
+          await e.all(
+            "SELECT attempt, rerun_of FROM compute_pipeline_stamps WHERE dataset_id = 'nm000202' AND state = 'dispatched'",
+          ),
+        ).toEqual([{ attempt: 3, rerun_of: succeeded }]);
+      } catch (err) {
+        throw new Error(`${e.name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   });
 });

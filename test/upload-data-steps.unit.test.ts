@@ -374,8 +374,8 @@ describe("what the copy step does with each outcome", () => {
     await run(["git", "config", "annex.security.allowed-ip-addresses", "all"], dir);
     // The dead proxy goes to git-annex's initremote ONLY, through the shim. Setting it on
     // process.env would also route every later `fetch` of this test run through it:
-    // Bun keeps the proxy setting after the variable is restored, and test/openneuro.test.ts
-    // then fails with ConnectionRefused when the files run in the same process.
+    // Bun keeps the proxy setting after the variable is restored, so any later test that
+    // fetches would fail with ConnectionRefused when the files run in the same process.
     const restore = installGitShim(scratch.root, [
       {
         match: "annex initremote",

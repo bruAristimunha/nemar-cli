@@ -21,11 +21,26 @@
  * read Actions logs and applied labels by hand.
  */
 
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyImportFailure } from "../src/services/import-failure-cause";
+
+/**
+ * Every temporary directory a test makes comes from here, so `afterEach` can remove it. A bare
+ * `mkdtempSync` left them in $TMPDIR for good (issue #1876), and a failing test left its own too,
+ * because the removal sits in a hook and not at the end of the test.
+ */
+const madeDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  madeDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of madeDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 const WORKFLOW = join(
   import.meta.dir,
@@ -216,7 +231,7 @@ describe("the reporters survive a log with no failure marker", () => {
     stage: "prepare" | "copy" | "finalize",
     logContents: string | null,
   ): Promise<{ code: number; out: string }> {
-    const dir = mkdtempSync(join(tmpdir(), "reporter-"));
+    const dir = tempDir("reporter-");
     const datasetId = "ds000001";
     if (logContents !== null) {
       const name = stage === "copy" ? `copy-${datasetId}-0.log` : `${stage}-${datasetId}.log`;

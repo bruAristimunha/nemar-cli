@@ -49,6 +49,7 @@
  */
 
 import {
+  COMPUTE_TENANT_POOL_REF,
   type ComputeFailureCode,
   type ComputeFailureDetail,
   type ComputeState,
@@ -70,6 +71,7 @@ import {
   resultsLauncherKey,
 } from "../../../shared/contract/compute-launch.js";
 import {
+  type ComputePool,
   type JobSpec,
   LAUNCHER_FILES,
   type LauncherFileName,
@@ -89,7 +91,15 @@ import {
   TERMINAL_STATES_SQL,
   getJob,
 } from "./compute-jobs.js";
-import { releaseStatements, settleStatements } from "./compute-ledger.js";
+import {
+  ensurePool,
+  platformPool,
+  releaseStatements,
+  settleStatements,
+  unreservedChargeStatements,
+} from "./compute-ledger.js";
+import { isRoutineDifference } from "./compute-observer.js";
+import { partnerCapNoteStatements, partnerExcessStatements } from "./compute-partner-excess.js";
 import { getPolicy } from "./compute-policy.js";
 import { submitMemoryForQueue } from "./compute-queues.js";
 import {
@@ -98,6 +108,7 @@ import {
   outputsBodyLimitBytes,
   putRecordOnce,
   recordKey,
+  resultMaxFilesFor,
   sha256Hex,
 } from "./compute-records.js";
 import { sendComputeResultsReadyEmail } from "./compute-results.js";
@@ -184,7 +195,9 @@ export const LIVE_TRANSITION_SQL = `UPDATE compute_jobs SET
  * reason (kept if one is recorded), `?7` platform failure 0 or 1, `?8` verified 0 or 1, `?9` mismatch 0
  * or 1, `?10` Tapis's status (or NULL), `?11` and `?12` and `?13` the submit, start and end times (or
  * NULL), `?14` the Slurm id (or NULL), `?15` the records retention as a SQLite modifier (`+7 years`),
- * `?16` 1 when the job must have no Tapis job (a job that was never submitted). The settlement that
+ * `?16` 1 when the job must have no Tapis job (a job that was never submitted), `?17` 1 when its records
+ * must still be unwritten (the release of an abandoned upload: a finalize that wrote them in the meantime
+ * wins, and this statement then changes nothing). The settlement that
  * follows it in the batch is gated on this row having taken `?3`.
  */
 export const TERMINAL_TRANSITION_SQL = `UPDATE compute_jobs SET
@@ -202,16 +215,17 @@ export const TERMINAL_TRANSITION_SQL = `UPDATE compute_jobs SET
     ended_at = COALESCE(?13, datetime('now')),
     slurm_job_id = COALESCE(slurm_job_id, ?14),
     retention_until = datetime(COALESCE(?13, datetime('now')), ?15)
-  WHERE id = ?1 AND state = ?2 AND (?16 = 0 OR tapis_uuid IS NULL)`;
+  WHERE id = ?1 AND state = ?2 AND (?16 = 0 OR tapis_uuid IS NULL)
+    AND (COALESCE(?17, 0) = 0 OR records_written_at IS NULL)`;
 
 /**
- * A RUNNER job's terminal transition: {@link TERMINAL_TRANSITION_SQL} plus the lease the writer READ (`?17`,
+ * A RUNNER job's terminal transition: {@link TERMINAL_TRANSITION_SQL} plus the lease the writer READ (`?18`,
  * compared with `IS`, so a row that had no lease must still have none). A writer that read a job under one
  * lease must not end it after the lease was released and the job claimed again (state is still `created`
  * across that), nor after a revoke cleared it: at most once acceptance (ADR 0121). Used by `commitTerminal`
  * for `executor = 'runner'` rows only; the Tapis statement is unchanged.
  */
-export const RUNNER_TERMINAL_TRANSITION_SQL = `${TERMINAL_TRANSITION_SQL} AND lease_id IS ?17`;
+export const RUNNER_TERMINAL_TRANSITION_SQL = `${TERMINAL_TRANSITION_SQL} AND lease_id IS ?18`;
 
 /**
  * The gate of the settlement statement: this job row has taken the terminal state `?` and has not been
@@ -399,15 +413,21 @@ export const CANCEL_PENDING_FAILED_MINUTES = 60;
 /**
  * Live rows whose recorded cancel is still not carried out {@link CANCEL_PENDING_FAILED_MINUTES} minutes
  * after it was asked for, on the cancel sweep's own list (so a partner's reservation, which is not the
- * sweep's, and a job of the tenant sweep are not counted). A cancel the sweep retries every 30 minutes has
+ * sweep's, and a job of the tenant sweep are not counted; an unverified `pending` row has no cancel to
+ * carry out, but a refused `mismatch` row's cancel is the reaper's and is counted from when it was REFUSED (`partner_refused_at`; a refusal records no cancel intent): a cancel at Tapis that
+ * does not take keeps the person's hold and slot, so it must be seen). A cancel the sweep retries every 30 minutes has
  * had at least one retry fail by then. The count the status view and the sweep's line carry as
  * `cancel_pending_failed`; never a row id.
  */
 export const CANCEL_PENDING_FAILED_SQL = `SELECT COUNT(*) AS n FROM compute_jobs
-  WHERE state IN (${LIVE_STATES_SQL}) AND cancel_requested_at IS NOT NULL
-    AND flag_unreserved = 0 AND executor = 'tapis'
+  WHERE state IN (${LIVE_STATES_SQL}) AND flag_unreserved = 0 AND executor = 'tapis'
     AND NOT (source = 'partner' AND tapis_uuid IS NULL)
-    AND cancel_requested_at < datetime('now', '-${CANCEL_PENDING_FAILED_MINUTES} minutes')`;
+    AND (
+      (cancel_requested_at IS NOT NULL AND (partner_state IS NULL OR partner_state IN ('verified', 'mismatch'))
+        AND cancel_requested_at < datetime('now', '-${CANCEL_PENDING_FAILED_MINUTES} minutes'))
+      OR (partner_state = 'mismatch'
+        AND partner_refused_at < datetime('now', '-${CANCEL_PENDING_FAILED_MINUTES} minutes'))
+    )`;
 
 /** {@link CANCEL_PENDING_FAILED_SQL} as a number. */
 export async function countCancelPendingFailed(db: D1Database): Promise<number> {
@@ -483,6 +503,23 @@ export function logSafeStatus(status: unknown): string {
 export const errorClassName = (err: unknown): string =>
   err instanceof Error ? err.name : typeof err;
 
+/**
+ * A partner's Tapis job that NEMAR has bound and NOT verified (`pending`), or refused (`mismatch`): the
+ * partner contract's own (`compute-report-verify.ts`). Nothing generic reads such a row back from
+ * Tapis, cancels it as an ordinary job or settles it, because the generic path charges the job's hold to
+ * the person and no path may charge a person for a job NEMAR has not bound AND verified (ADR 0118, phase
+ * D4). A `verified` partner job and a reservation are not this: the first is an ordinary live job, and the
+ * second has no Tapis job.
+ */
+export function isUnverifiedPartnerJob(
+  job: Pick<ComputeJobRow, "source" | "partner_state">,
+): boolean {
+  return (
+    job.source === "partner" &&
+    (job.partner_state === "pending" || job.partner_state === "mismatch")
+  );
+}
+
 /** The tag word of a Tapis error, for a log line: the kind and whether the outcome is unknown. */
 function tapisWord(err: unknown): string {
   if (err instanceof TapisError) return `${err.kind}${err.outcomeUnknown ? "_unknown" : ""}`;
@@ -528,8 +565,9 @@ export function tapisAccess(
 /**
  * Whether this Worker can submit a job to Tapis at all: the gate's and the submitter's one definition.
  * `submitComputeJob` answers `unconfigured` at its Tapis access check exactly when it is false (it can
- * answer `unconfigured` again later, when the launch itself is not configured), and a pipeline run's
- * refusal `tapis_unconfigured` (the route and `dispatchPipelineJob`) is decided here, so a run is never
+ * answer `unconfigured` again later, when the launch itself is not configured), and the refusal
+ * `tapis_unconfigured` of a pipeline run (the route and `dispatchPipelineJob`), a person's job
+ * (`submitPersonJob`) and a partner's new reservation (`reserveHold`) is decided here, so no Tapis job is
  * made that the submitter would leave waiting forever. It reads configuration only and makes no request.
  */
 export function tapisSubmitConfigured(env: Bindings): boolean {
@@ -644,6 +682,58 @@ export interface TerminalPlan {
   settlement: Provisional;
   /** The job was never submitted: the statement refuses a row that has a Tapis job. */
   unsubmittedOnly: boolean;
+  /** The statement refuses a row whose records are written (the release of an abandoned upload). */
+  recordsUnwrittenOnly?: boolean;
+  /**
+   * The ledger reason of a release (a word of `COMPUTE_LEDGER_REASONS`); the default is `released`. A
+   * partner's reservation that went unreported past the owner's wait is released with `expired`.
+   */
+  releaseReason?: "released" | "expired";
+}
+
+/**
+ * A PARTNER job's charge to the person never exceeds the hold the person made: the figure is capped at
+ * `held_milli`. What was used above it is the partner's, but the excess is written HERE only for a job with
+ * NO Slurm id (nothing will correct it); a job that reaches accounting has its excess written by the
+ * observer's final settlement, from Expanse's figure (`compute-partner-excess.ts`). It is written AFTER the
+ * stamp in the same batch, so the row's `charged_milli` stays the person's. Any other job is unchanged.
+ */
+async function capPartnerCharge(
+  env: Bindings,
+  job: ComputeJobRow,
+  settlement: Provisional,
+  hasSlurm: boolean,
+): Promise<{ settlement: Provisional; after: D1PreparedStatement[] }> {
+  if (
+    job.source !== "partner" ||
+    settlement.kind !== "charge" ||
+    settlement.milli <= job.held_milli
+  ) {
+    return { settlement, after: [] };
+  }
+  if (hasSlurm) {
+    // The excess is the final settlement's to write (from Expanse's figure), but the loss is not silent: the
+    // job is marked and one audit row says so until the final arrives; no ledger entry.
+    return {
+      settlement: { ...settlement, milli: job.held_milli },
+      after: partnerCapNoteStatements(env.DB, {
+        jobId: job.id,
+        client: job.client_id,
+        heldMilli: job.held_milli,
+      }),
+    };
+  }
+  const { policy } = await getPolicy(env.DB);
+  const after = await partnerExcessStatements(env.DB, {
+    jobId: job.id,
+    pool: job.pool,
+    client: job.client_id,
+    excessMilli: settlement.milli - job.held_milli,
+    routine: isRoutineDifference(settlement.milli, job.held_milli, policy.settle),
+    heldMilli: job.held_milli,
+    requireNoSlurmId: true,
+  });
+  return { settlement: { ...settlement, milli: job.held_milli }, after };
 }
 
 /**
@@ -661,15 +751,21 @@ export async function commitTerminal(
 ): Promise<boolean> {
   const db = env.DB;
   const gate = { sql: SETTLEMENT_GATE_SQL, binds: [job.id, plan.to] };
+  const capped = await capPartnerCharge(
+    env,
+    job,
+    plan.settlement,
+    plan.slurmJobId !== null || job.slurm_job_id !== null,
+  );
   // An `accounting = 'none'` job has no hold: no ledger statement is built, and its own stamp settles it
   // (ADR 0121). Everything else is the Tapis job's batch, byte for byte.
   const settlement =
     job.accounting === "none"
       ? [db.prepare(NONE_SETTLED_STAMP_SQL).bind(job.id, plan.to)]
       : [
-          ...(plan.settlement.kind === "release"
-            ? releaseStatements(db, { jobId: job.id }, gate)
-            : settleStatements(db, { jobId: job.id, chargeMilli: plan.settlement.milli }, gate)),
+          ...(capped.settlement.kind === "release"
+            ? releaseStatements(db, { jobId: job.id, reason: plan.releaseReason }, gate)
+            : settleStatements(db, { jobId: job.id, chargeMilli: capped.settlement.milli }, gate)),
           db.prepare(SETTLED_STAMP_SQL).bind(job.id, plan.to),
         ];
   // Fails closed, like the launcher routes: anything that is not a Tapis row carries the lease it read.
@@ -694,12 +790,14 @@ export async function commitTerminal(
         plan.slurmJobId,
         `+${recordsRetentionYears} years`,
         plan.unsubmittedOnly ? 1 : 0,
+        plan.recordsUnwrittenOnly ? 1 : 0,
         ...(runnerRow ? [job.lease_id ?? null] : []),
       ),
     ...settlement,
     // The report ACCESS is owed for a job whose record first shows its Slurm id at its END (phase A8,
     // #2013): the same batch as the write that gave the row the id, `OR IGNORE`, and no network call.
     ...(plan.slurmJobId === null ? [] : [db.prepare(ACCESS_REPORT_PENDING_SQL).bind(job.id)]),
+    ...capped.after,
   ]);
   return (results[0]?.meta?.changes ?? 0) === 1;
 }
@@ -712,11 +810,16 @@ async function commitSettlementOnly(
 ): Promise<void> {
   const db = env.DB;
   const gate = { sql: SETTLEMENT_GATE_SQL, binds: [job.id, job.state] };
+  const capped = await capPartnerCharge(env, job, settlement, job.slurm_job_id !== null);
   const settle =
-    settlement.kind === "release"
+    capped.settlement.kind === "release"
       ? releaseStatements(db, { jobId: job.id }, gate)
-      : settleStatements(db, { jobId: job.id, chargeMilli: settlement.milli }, gate);
-  await db.batch([...settle, db.prepare(SETTLED_STAMP_SQL).bind(job.id, job.state)]);
+      : settleStatements(db, { jobId: job.id, chargeMilli: capped.settlement.milli }, gate);
+  await db.batch([
+    ...settle,
+    db.prepare(SETTLED_STAMP_SQL).bind(job.id, job.state),
+    ...capped.after,
+  ]);
 }
 
 // --- Reading what ended --------------------------------------------------------------------------
@@ -725,10 +828,19 @@ export async function recordsRetentionYears(env: Bindings): Promise<number> {
   return (await getPolicy(env.DB)).policy.retention.recordsYears;
 }
 
-/** The byte bound for one launcher document: the outputs body's bound for the owner's `maxFiles`. */
-export async function launcherDocumentLimit(env: Bindings): Promise<number> {
+/**
+ * The byte bound for one launcher document of a job: the outputs body's bound for the `maxFiles` the job is
+ * held to (the owner's policy, or its pipeline recipe's own, `resultMaxFilesFor`).
+ */
+export async function launcherDocumentLimit(
+  env: Bindings,
+  job: { id: string; source: string },
+): Promise<number> {
   try {
-    return outputsBodyLimitBytes((await getPolicy(env.DB)).policy.resultLimits.maxFiles);
+    const { policy } = await getPolicy(env.DB);
+    return outputsBodyLimitBytes(
+      await resultMaxFilesFor(env.DB, job, policy.resultLimits.maxFiles),
+    );
   } catch {
     return OUTPUTS_BODY_CEILING_BYTES;
   }
@@ -759,7 +871,7 @@ async function resolveFailure(
     const docs = await readLauncherDocs(
       env.COMPUTE_RESULTS,
       job.id,
-      await launcherDocumentLimit(env),
+      await launcherDocumentLimit(env, job),
     );
     if (docs.result.kind === "ok") {
       const result = docs.result.value;
@@ -836,6 +948,10 @@ async function planFromTapis(
       mismatch: base.mismatch || failure.mismatch,
     };
   }
+  // A PARTNER'S job (phase D4, #2025) is the partner's own application, run under a reservation NEMAR
+  // verified from Tapis's record: it has no NEMAR launcher, so it uploads no launcher documents and there
+  // is nothing of the launcher's to verify. Its results are the partner's. Tapis's FINISHED stands.
+  if (job.source === "partner") return { ...base, to: "finished", verified: false };
   // Tapis says FINISHED: it stands only after the upload is verified.
   if (!env.COMPUTE_RESULTS || !env.COMPUTE_RECORDS) {
     return {
@@ -851,7 +967,7 @@ async function planFromTapis(
     env.COMPUTE_RECORDS,
     job,
     rec,
-    await launcherDocumentLimit(env),
+    await launcherDocumentLimit(env, job),
   );
   if (verdict.ok) return { ...base, to: "finished", verified: true };
   // A Worker-recorded refusal is the reason a launcher that was refused did not complete.
@@ -878,7 +994,8 @@ export type ApplyOutcome =
   | "stale"
   | "lost"
   | "unknown_status"
-  | "record_mismatch";
+  | "record_mismatch"
+  | "unverified";
 
 export interface ApplyResult {
   /** This call moved the row (or settled it). */
@@ -940,6 +1057,8 @@ async function applyOnce(
     becameFinished: false,
   });
   if (job.tapis_uuid !== null && rec.uuid !== job.tapis_uuid) return unchanged("record_mismatch");
+  // A partner's job that is not verified is never advanced, settled or charged from here.
+  if (isUnverifiedPartnerJob(job)) return unchanged("unverified");
 
   if (isTerminalComputeState(job.state)) {
     if (job.settled_provisional_at === null) {
@@ -1016,7 +1135,8 @@ export async function afterTerminal(
       `[compute-lifecycle] records_copy_failed job=${job.id} class=${errorClassName(err)}`,
     );
   }
-  if (plan.to === "finished") {
+  // A partner's job has no results in NEMAR's bucket: the mail links to a results page it does not have.
+  if (plan.to === "finished" && job.source !== "partner") {
     try {
       await sendComputeResultsReadyEmail(env, job);
     } catch (err) {
@@ -1057,7 +1177,7 @@ export async function copyResultRecords(env: Bindings, job: ComputeJobRow): Prom
     throw new Error("the compute buckets are not bound");
   }
   const results = env.COMPUTE_RESULTS;
-  const limit = await launcherDocumentLimit(env);
+  const limit = await launcherDocumentLimit(env, job);
   let written = 0;
 
   const files: Array<{ name: LauncherFileName; to: string; cap: number; truncate: boolean }> = [
@@ -1187,7 +1307,8 @@ export type BuildResult =
   | { ok: false; why: "unconfigured" | "unbuildable" };
 
 /**
- * Build the launch specification for a job (`nemar.launch-spec.v1`): from the job's RECORDED
+ * Build the launch specification for a job (`nemar.launch-spec.v2`, ADR 0141; never yet `derivative_inputs`,
+ * the one member version 3 adds, ADR 0148): from the job's RECORDED
  * specification (read back from the records bucket and accepted only if its bytes are the ones whose
  * digest the row holds), each dataset version as its data-plane tag (`dataTagForVersion`; a null
  * refuses the job here, never at the launcher), the image (the job's own for an `image` runtime, the
@@ -1239,6 +1360,11 @@ export async function buildLaunch(env: Bindings, job: ComputeJobRow): Promise<Bu
       ...(spec.bundle === undefined
         ? {}
         : { bundle: { sha256: spec.bundle.sha256, size: spec.bundle.size } }),
+      // The serving index the dispatcher staged and recorded (ADR 0141): the launcher fetches the copy with
+      // the job token and checks these two. A recorded word (none staged) is not part of the launch.
+      ...(spec.serving_index === undefined || !("sha256" in spec.serving_index)
+        ? {}
+        : { serving_index: { sha256: spec.serving_index.sha256, size: spec.serving_index.size } }),
       datasets,
       api_base: apiBase,
       image: { uri: imageRef, digest, sif },
@@ -1292,6 +1418,21 @@ function unsubmittedPlan(
   };
 }
 
+/**
+ * End a job whose code bundle was never finalized: `failed` with the SUBMITTER's code `upload_expired`,
+ * the hold released with no charge, as for any job that never started. Refused (false) for a row that
+ * has a Tapis job, that has moved on or whose records are written (the statement binds the state the
+ * caller read; a row that finished its upload in the meantime is not ended). True if this call did it.
+ */
+export async function endUploadExpired(env: Bindings, job: ComputeJobRow): Promise<boolean> {
+  if (job.state !== "uploading" || job.tapis_uuid !== null || job.records_written_at !== null) {
+    return false;
+  }
+  // The statement itself binds "records unwritten" too: the read above can be stale, and a finalize that
+  // wrote the records since must win (a job that was finalized with compute off waits for the backstop).
+  return endUnsubmitted(env, job, "failed", "upload_expired", null, { recordsUnwrittenOnly: true });
+}
+
 /** End a job that never reached Tapis: failed (the hold is released) or cancelled. True if this call did it. */
 async function endUnsubmitted(
   env: Bindings,
@@ -1299,11 +1440,15 @@ async function endUnsubmitted(
   to: "failed" | "cancelled",
   code: ComputeFailureCode | null,
   detail: ComputeFailureDetail | null,
+  options: { recordsUnwrittenOnly?: boolean } = {},
 ): Promise<boolean> {
   const won = await commitTerminal(
     env,
     job,
-    unsubmittedPlan(job, to, code, detail),
+    {
+      ...unsubmittedPlan(job, to, code, detail),
+      recordsUnwrittenOnly: options.recordsUnwrittenOnly,
+    },
     await recordsRetentionYears(env),
   );
   if (won) {
@@ -1632,8 +1777,20 @@ export async function submitComputeJob(
   } catch {
     return refused("unavailable");
   }
-  const overdue = ageMinutes(row.created_at, nowMs) > policy.reservationWaitMinutes;
-  if (row.records_written_at === null && !overdue) return refused("records_not_written");
+  // The reservation wait is the time NEMAR has to send a job once it is ready. For a job that waited for
+  // an upload, ready is the moment the upload was finalized (`records_written_at`), NOT the moment the
+  // job was made: the upload window (one hour, the release's clock) is the only clock before that.
+  const readySince =
+    row.state === "uploading" && row.records_written_at !== null
+      ? row.records_written_at
+      : row.created_at;
+  const overdue = ageMinutes(readySince, nowMs) > policy.reservationWaitMinutes;
+  // A job still UPLOADING its bundle (records not written) is the person's to finish within the upload
+  // window, and the abandoned-upload release's to end (`runUploadExpiryCron`, `upload_expired`, the
+  // submitter's failure): the reservation wait never turns it into `submit_timeout`, a PLATFORM failure.
+  if (row.records_written_at === null && (row.state === "uploading" || !overdue)) {
+    return refused("records_not_written");
+  }
 
   const ctx = tapisAccess(env, TICK_READ);
   if (ctx === null) return refused("unconfigured");
@@ -1902,12 +2059,16 @@ export async function driveCancel(
   // A job that skipped the reservation is the tenant sweep's, which cancels it and follows it to its end
   // (phase A7): the lifecycle's read-back would verify results a foreign job never uploaded.
   if (job.flag_unreserved === 1) return "skipped";
+  // A partner's job NEMAR has not verified is the partner contract's (`finishMismatch`, the verification
+  // tick): the generic cancel would settle its hold against the person.
+  if (isUnverifiedPartnerJob(job)) return "skipped";
   // A runner job is not at Tapis: its cancel is carried back to its runner on a heartbeat, and ending the row
   // here would end work a runner may be running (ADR 0121). The intent stays recorded.
   if (job.executor !== "tapis") return "skipped";
   if (job.tapis_uuid === null) {
     if (job.state !== "created" && job.state !== "uploading") return "skipped";
-    // A PARTNER'S RESERVATION is the partner contract's (phase D4), never ended here. NEMAR does not take
+    // A PARTNER'S RESERVATION is the partner contract's (phase D4, resolved by the hold reaper after a
+    // search of Tapis by its tag, `compute-hold-reaper.ts`), never ended here. NEMAR does not take
     // a submit lease or write a launch specification for a partner job (the partner launches its own
     // Tapis job under the reservation), so every test below, which proves that NEMAR's own submit never
     // reached Tapis, is true of such a row whether or not the partner has launched; ending it would
@@ -2043,6 +2204,8 @@ export async function advanceComputeJob(
   if (!job) return { outcome: "job_not_found", job: null };
   // The tenant sweep owns a job that skipped the reservation (phase A7): nothing here reads it back.
   if (job.flag_unreserved === 1) return { outcome: "nothing_to_do", job };
+  // A partner's unverified job is the partner contract's: nothing here reads it back (phase D4, #2025).
+  if (isUnverifiedPartnerJob(job)) return { outcome: "nothing_to_do", job };
   // A runner job is the runner protocol's: nothing here submits, reads back or repairs it (ADR 0121).
   if (job.executor !== "tapis") return { outcome: "nothing_to_do", job };
 
@@ -2181,6 +2344,147 @@ async function repairTerminal(
   return { outcome: "terminal", job: current, repair: done ? "finished" : "incomplete" };
 }
 
+// --- A partner's reservation (phase D4, #2025) -------------------------------------------------------
+
+/**
+ * Subscribe NEMAR's own webhook to a Tapis job it has verified the partner reported: a hint only, so a
+ * failure is a fixed word and nothing more (see {@link subscribe}). Called after the verification commits,
+ * never inside a batch.
+ */
+export async function subscribeVerifiedJob(
+  env: Bindings,
+  ctx: TapisContext,
+  job: ComputeJobRow,
+  uuid: string,
+): Promise<void> {
+  await subscribe(env, ctx, job, uuid);
+}
+
+/**
+ * End a partner's RESERVATION that has no Tapis job: `cancelled`, the whole hold released, nothing
+ * charged. `how` is the partner's own release or the reaper's expiry (which writes the ledger reason
+ * `expired`). The statement binds "no Tapis job" itself (`unsubmittedOnly`), so a report that bound a
+ * job in the meantime wins and this changes nothing: a job that may be running is never released. True
+ * when this call ended the row.
+ */
+export async function endPartnerReservation(
+  env: Bindings,
+  job: ComputeJobRow,
+  how: "partner_release" | "hold_expired",
+): Promise<boolean> {
+  if (job.source !== "partner" || job.tapis_uuid !== null || job.state !== "created") return false;
+  const plan: TerminalPlan = {
+    ...unsubmittedPlan(job, "cancelled", null, null),
+    cancelReason: job.cancel_reason ?? how,
+    releaseReason: how === "hold_expired" ? "expired" : "released",
+  };
+  const won = await commitTerminal(env, job, plan, await recordsRetentionYears(env));
+  if (won) {
+    try {
+      await copyResultRecords(env, (await getJob(env.DB, job.id)) ?? job);
+    } catch (err) {
+      console.error(
+        `[compute-lifecycle] records_copy_failed job=${job.id} class=${errorClassName(err)}`,
+      );
+    }
+  }
+  return won;
+}
+
+/**
+ * End a partner's job that did NOT match its reservation, after NEMAR cancelled it at Tapis: the row is
+ * `cancelled`, the person's hold is RELEASED in full (the person is never charged for a job NEMAR did not
+ * verify), and what the job actually used is an `overrun` of the partner's pool `tenant` (the ledger
+ * entry of a job that skipped the reservation, `unreservedChargeStatements`), counted against the
+ * `people` budget once. All in ONE batch: the terminal transition, the release, the charge (when the
+ * job ran) and the stamp. `settlement` prices what the Tapis record shows ran with the job's ACTUAL
+ * resources (`provisionalCharge`); a job nothing shows ran is released with no charge. The row's
+ * pseudonym is cleared (the person is not proven to have run it) and its `charged_milli` is 0, which is
+ * what the person is charged; the overrun is in the ledger. True when this writer ended the row.
+ */
+export async function commitPartnerMismatchEnd(
+  env: Bindings,
+  job: ComputeJobRow,
+  rec: TapisJob | null,
+  settlement: Provisional,
+  /** The word of the pool the use is charged to: the QUEUE the record shows, else the hold's. */
+  poolWord: ComputePool = job.pool,
+): Promise<boolean> {
+  const db = env.DB;
+  const years = await recordsRetentionYears(env);
+  const gate = { sql: SETTLEMENT_GATE_SQL, binds: [job.id, "cancelled"] };
+  const slurm =
+    typeof rec?.remoteJobId === "string" && rec.remoteJobId !== "" ? rec.remoteJobId : null;
+  const statements: D1PreparedStatement[] = [
+    // The transition binds the state the caller read BEFORE it asked Tapis and the row still being a
+    // refused job bound to that uuid, so a second writer (a retried tick, a concurrent report) that lost
+    // changes nothing and is told so, and never rewrites an ended row.
+    db
+      .prepare(PARTNER_MISMATCH_TERMINAL_SQL)
+      .bind(
+        job.id,
+        job.state,
+        "cancelled",
+        null,
+        null,
+        job.cancel_reason ?? "unreserved",
+        0,
+        0,
+        1,
+        rec?.status ?? null,
+        sqliteTime(rec?.remoteSubmitted),
+        sqliteTime(rec?.remoteStarted),
+        sqliteTime(rec?.remoteEnded) ?? sqliteTime(rec?.ended),
+        slurm,
+        `+${years} years`,
+        0,
+        0,
+        job.tapis_uuid,
+      ),
+    ...releaseStatements(db, { jobId: job.id }, gate),
+  ];
+  if (settlement.kind === "charge") {
+    const tenant = await ensurePool(db, "partner", COMPUTE_TENANT_POOL_REF, poolWord);
+    const people = await platformPool(db, "people", poolWord);
+    if (!people) throw new Error("the people budget is missing");
+    statements.push(
+      ...unreservedChargeStatements(
+        db,
+        {
+          jobId: job.id,
+          poolId: tenant.id,
+          budgetPoolId: people.id,
+          chargeMilli: settlement.milli,
+        },
+        gate,
+      ),
+    );
+  }
+  // No ACCESS report is owed for it: the pseudonym is cleared (attribution was not proven), so the report
+  // would be certain to fail `no_gateway_user`, a false alarm for a person to look at.
+  statements.push(
+    db.prepare(SETTLED_STAMP_SQL).bind(job.id, "cancelled"),
+    db.prepare(PARTNER_MISMATCH_PERSON_SQL).bind(job.id),
+  );
+  const results = await db.batch(statements);
+  return (results[0]?.meta?.changes ?? 0) === 1;
+}
+
+/** The terminal transition of a refused partner job: {@link TERMINAL_TRANSITION_SQL} bound to its state and uuid (`?18`). */
+export const PARTNER_MISMATCH_TERMINAL_SQL = `${TERMINAL_TRANSITION_SQL}
+    AND partner_state = 'mismatch' AND tapis_uuid = ?18`;
+
+/**
+ * The person's side of a refused partner job, after its settlement: the row names nobody (attribution
+ * was not proven, so ACCESS is not told a pseudonym for it) and the person's job view reads a charge of
+ * 0. Only a row that is a refused partner job. `?1` the job. `result_records_at` is stamped because there is
+ * nothing of NEMAR's launcher to copy and the output of a job that is not the person's must never be
+ * copied into the person's locked records (the copy tick and the "abandoned copy" alarm both read the stamp).
+ */
+export const PARTNER_MISMATCH_PERSON_SQL = `UPDATE compute_jobs SET gateway_user = NULL, charged_milli = 0,
+    result_records_at = datetime('now')
+  WHERE id = ?1 AND source = 'partner' AND partner_state = 'mismatch' AND state = 'cancelled'`;
+
 // --- What an administrator is shown ----------------------------------------------------------------
 
 /**
@@ -2200,7 +2504,9 @@ export function jobView(job: ComputeJobRow): ComputeJobView {
     failure_code: job.failure_code,
     failure_detail: job.failure_detail,
     platform_failure: job.platform_failure === 1,
-    cancel_requested: job.cancel_requested_at !== null,
+    cancel_requested:
+      job.cancel_requested_at !== null ||
+      (job.partner_refused_at !== null && job.ended_at === null),
     cancel_reason: job.cancel_reason,
     partition: job.partition,
     pool: job.pool,
@@ -2217,6 +2523,8 @@ export function jobView(job: ComputeJobRow): ComputeJobView {
     results_verified: job.results_verified_at !== null,
     results_bytes: job.results_bytes,
     records_copied: job.result_records_at !== null,
+    partner_state: job.partner_state,
+    partner_flag: job.partner_flag,
     executor: job.executor,
     accounting: job.accounting,
     runner_backend: job.runner_backend,

@@ -20,7 +20,7 @@ severity of a defect is not proportional to the size of the diff that carries it
 - **Every change reaches an integration branch through a pull request.** That
   includes an epic branch. Committing directly to one bypasses the review gate
   and is the same violation by another route.
-- The narrow carve-out is documentation that cannot affect behaviour: `.rules/`,
+- The narrow carve-out is documentation that cannot affect behavior: `.rules/`,
   `.context/`, and the gitignored epic-state file. Anything under `src/`,
   `backend/src/`, `shared/`, `scripts/`, `test/` or `backend/test/` is a PR.
   Tests are included deliberately: a bad test does not break production, it
@@ -86,7 +86,7 @@ Keep the GitHub issues and PRs and `.claude/epic.local.md` in step.
 
 ## Pull Request Process
 1. Create issue first (for significant changes)
-2. Branch from main
+2. Branch from `origin/dev`, the integration branch (`main` is production)
 3. Make atomic commits
 4. Push branch
 5. Create PR with:
@@ -106,7 +106,7 @@ git commit -m "feat: add user authentication"
 
 # Update branch
 git fetch origin
-git rebase origin/main
+git rebase origin/dev
 
 # Push and create PR
 git push -u origin feature/new-thing

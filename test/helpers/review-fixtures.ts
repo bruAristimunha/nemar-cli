@@ -43,6 +43,8 @@ export interface Spec {
   startOffered?: boolean;
   /** Overrides the derived `screen_gate` (see {@link detailOf}). */
   screenGate?: PublicationReviewDetail["screen_gate"];
+  /** The review's findings, as the Worker sends them; none by default. */
+  findings?: PublicationReviewRecord["findings"];
 }
 
 /** The screen gate the Worker reports for the screen reasons a spec lists, `clear` for none. */
@@ -72,7 +74,7 @@ export function recordOf(id: number, spec: Spec): PublicationReviewRecord {
     override: spec.override ?? null,
     questions: null,
     fact_notes: [],
-    findings: [],
+    findings: spec.findings ?? [],
     summary: null,
     evidence: spec.evidence ?? null,
   };

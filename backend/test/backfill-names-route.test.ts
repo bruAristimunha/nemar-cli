@@ -8,10 +8,10 @@
  *
  * Real engine: bun:sqlite behind realD1 with every migration applied, the
  * real admin router (authMiddleware + adminMiddleware, real hashed tokens),
- * real zod validation. ORCID's public API is a local `Bun.serve()` reached
- * through the ORCID_PUB_API_BASE binding, serving real personal-details
- * response shapes -- so `fetchOrcidName`'s own parse runs, and a per-iD
- * failure is a real HTTP failure rather than a thrown stub.
+ * real zod validation. ORCID's public API is orcid-mock, reached through the
+ * ORCID_PUB_API_BASE binding and serving the records each case mints -- so
+ * `fetchOrcidName`'s own parse runs on ORCID's response shapes, and a per-iD
+ * failure is ORCID's own HTTP error rather than a thrown stub.
  *
  * The load-bearing assertions are the ones about what is NOT written: a dry
  * run must write nothing, and a record publishing only half a name must not
@@ -19,48 +19,35 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { adminRoutes } from "../src/routes/admin";
 import { hashApiKey } from "../src/services/token";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
 const ADMIN_KEY = "backfill-admin-key-0123456789abcdef0123456789ab";
 
-/** ORCID iD -> what the local public API returns for it. */
-let records: Record<string, { status: number; body: unknown }>;
-let server: ReturnType<typeof Bun.serve>;
-let base: string;
+/** A checksum-valid iD with no record on the mock, which ORCID answers 404 (error 9016). */
+const UNKNOWN_ORCID = "0000-0002-1825-0097";
+
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: "https://app.nemar.org/auth/orcid/callback",
+});
+/** Two public records, minted once and only read. */
+let adaOrcid: string;
+let graceOrcid: string;
 
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
 
-function fullName(given: string, family: string) {
-  return {
-    status: 200,
-    body: { name: { "given-names": { value: given }, "family-name": { value: family } } },
-  };
-}
-
-beforeAll(() => {
-  server = Bun.serve({
-    port: 0,
-    fetch(req) {
-      const url = new URL(req.url);
-      const m = url.pathname.match(/\/v3\.0\/([^/]+)\/personal-details$/);
-      const record = m ? records[m[1]] : undefined;
-      if (!record) return new Response("not found", { status: 404 });
-      return new Response(JSON.stringify(record.body), {
-        status: record.status,
-        headers: { "Content-Type": "application/json" },
-      });
-    },
-  });
-  base = `http://localhost:${server.port}`;
+beforeAll(async () => {
+  adaOrcid = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
+  graceOrcid = await orcid.mintUser({ given: "Grace", family: "Hopper" });
 });
-
-afterAll(() => server.stop(true));
 
 async function seedAdmin() {
   db.query(
@@ -119,7 +106,7 @@ function nameOf(username: string) {
 }
 
 function env(): Bindings {
-  return { DB: realD1(db), ENVIRONMENT: "test", ORCID_PUB_API_BASE: base } as Bindings;
+  return { DB: realD1(db), ENVIRONMENT: "test", ORCID_PUB_API_BASE: orcid.url } as Bindings;
 }
 
 function backfill(body: Record<string, unknown> = {}): Promise<Response> {
@@ -138,16 +125,12 @@ beforeEach(async () => {
   db = freshDb();
   app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
   app.route("/admin", adminRoutes);
-  records = {
-    "0000-0002-1825-0097": fullName("Ada", "Lovelace"),
-    "0000-0001-5109-3519": fullName("Grace", "Hopper"),
-  };
   await seedAdmin();
 });
 
 describe("POST /admin/users/backfill-names", () => {
   test("dry run by default: reports the fill and writes nothing", async () => {
-    seedUser("nameless", { orcid: "0000-0002-1825-0097" });
+    seedUser("nameless", { orcid: adaOrcid });
 
     const res = await backfill();
     expect(res.status).toBe(200);
@@ -167,7 +150,7 @@ describe("POST /admin/users/backfill-names", () => {
   });
 
   test("apply: true writes the name and logs an audit row", async () => {
-    seedUser("nameless", { orcid: "0000-0002-1825-0097" });
+    seedUser("nameless", { orcid: adaOrcid });
 
     const res = await backfill({ apply: true });
     const body = await res.json();
@@ -186,7 +169,7 @@ describe("POST /admin/users/backfill-names", () => {
 
   test("fills a HALF-filled row too", async () => {
     // family_name set, given_name NULL: still not citable, still a candidate.
-    seedUser("halfnamed", { orcid: "0000-0002-1825-0097", family: "Lovelace" });
+    seedUser("halfnamed", { orcid: adaOrcid, family: "Lovelace" });
 
     const res = await backfill({ apply: true });
     expect((await res.json()).filled).toBe(1);
@@ -194,11 +177,8 @@ describe("POST /admin/users/backfill-names", () => {
   });
 
   test("writes NOTHING when the record publishes only half a name", async () => {
-    records["0000-0002-1825-0097"] = {
-      status: 200,
-      body: { name: { "given-names": { value: "Ada" }, "family-name": null } },
-    };
-    seedUser("nameless", { orcid: "0000-0002-1825-0097" });
+    const halfNamed = await orcid.mintUser({ given: "Ada", family: null });
+    seedUser("nameless", { orcid: halfNamed });
 
     const res = await backfill({ apply: true });
     const body = await res.json();
@@ -211,9 +191,9 @@ describe("POST /admin/users/backfill-names", () => {
   });
 
   test("a failing ORCID read is reported and leaves the row a candidate", async () => {
-    records["0000-0002-1825-0097"] = { status: 503, body: {} };
-    seedUser("unreadable", { orcid: "0000-0002-1825-0097" });
-    seedUser("readable", { orcid: "0000-0001-5109-3519" });
+    // The read fails with ORCID's own 404 for an iD it has no record of.
+    seedUser("unreadable", { orcid: UNKNOWN_ORCID });
+    seedUser("readable", { orcid: graceOrcid });
 
     const res = await backfill({ apply: true });
     const body = await res.json();
@@ -228,7 +208,7 @@ describe("POST /admin/users/backfill-names", () => {
 
   test("skips accounts that already have a full name", async () => {
     seedUser("named", {
-      orcid: "0000-0002-1825-0097",
+      orcid: adaOrcid,
       given: "Existing",
       family: "Name",
     });
@@ -248,15 +228,15 @@ describe("POST /admin/users/backfill-names", () => {
   });
 
   test("skips deleted accounts", async () => {
-    seedUser("tombstoned", { orcid: "0000-0002-1825-0097", deleted: true });
+    seedUser("tombstoned", { orcid: adaOrcid, deleted: true });
 
     const res = await backfill({ apply: true });
     expect((await res.json()).scanned).toBe(0);
   });
 
   test("limit bounds the batch and remaining reports the rest", async () => {
-    seedUser("first", { orcid: "0000-0002-1825-0097" });
-    seedUser("second", { orcid: "0000-0001-5109-3519" });
+    seedUser("first", { orcid: adaOrcid });
+    seedUser("second", { orcid: graceOrcid });
 
     const res = await backfill({ apply: true, limit: 1 });
     const body = await res.json();
@@ -267,7 +247,7 @@ describe("POST /admin/users/backfill-names", () => {
   });
 
   test("is idempotent: a second run has nothing left to do", async () => {
-    seedUser("nameless", { orcid: "0000-0002-1825-0097" });
+    seedUser("nameless", { orcid: adaOrcid });
 
     await backfill({ apply: true });
     const second = await backfill({ apply: true });
@@ -284,8 +264,8 @@ describe("POST /admin/users/backfill-names", () => {
     // took the report of every row already filled with it -- including the
     // fact that they HAD been filled, which is what tells an operator whether
     // to re-run.
-    const blocked = seedUser("blocked", { orcid: "0000-0002-1825-0097" });
-    seedUser("survivor", { orcid: "0000-0001-5109-3519" });
+    const blocked = seedUser("blocked", { orcid: adaOrcid });
+    seedUser("survivor", { orcid: graceOrcid });
     // A row-scoped fault: only this account's UPDATE fails, so the assertion
     // below is that the OTHER row still landed. Real engine -- the statement
     // genuinely aborts.
@@ -316,7 +296,7 @@ describe("POST /admin/users/backfill-names", () => {
   });
 
   test("requires an admin token", async () => {
-    seedUser("nameless", { orcid: "0000-0002-1825-0097" });
+    seedUser("nameless", { orcid: adaOrcid });
     const res = await app.request(
       "/admin/users/backfill-names",
       {

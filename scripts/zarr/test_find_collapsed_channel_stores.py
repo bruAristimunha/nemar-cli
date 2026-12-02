@@ -825,9 +825,10 @@ class TestRepoDir(unittest.TestCase):
         self.repo = os.path.join(self._tmp.name, "repo")
         os.makedirs(os.path.join(self.repo, REC_DIR))
 
-    def git(self, *args: str) -> str:
+    def git(self, *args: str, input_text: str | None = None) -> str:
         return subprocess.run(
-            ["git", "-C", self.repo, *args], check=True, capture_output=True, text=True
+            ["git", "-C", self.repo, *args], check=True, capture_output=True, text=True,
+            input=input_text,
         ).stdout.strip()
 
     def test_the_commit_is_read_not_the_working_tree(self):
@@ -842,6 +843,79 @@ class TestRepoDir(unittest.TestCase):
         commit = self.git("rev-parse", "HEAD")
         with open(path, "w") as fh:  # the working tree moves on; the store did not
             fh.write(tsv(CHB_LABELS[:4]))
+        self.site.publish(DATASET, [store(1, 4, ext="set")], {}, commit=commit)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = fc.main([
+                "--dataset", DATASET, "--repo-dir", self.repo,
+                "--zarr-base", self.site.zarr_base, "--github-raw-base", "http://127.0.0.1:9",
+            ])
+        report = json.loads(out.getvalue())
+        self.assertEqual(rc, 1)
+        self.assertEqual(report["findings"][0]["tsv_channels"], 6)
+
+    def test_a_non_ascii_recording_is_listed_from_the_tree(self):
+        # `git ls-tree` without -z C-quotes a non-ASCII path ("sub-caf\303\251/..."),
+        # so the sidecar was never found in the tree and the recording went
+        # unchecked (#1809). The name is NFC, which the converter keeps as is.
+        rec_dir = "sub-caf\u00e9/eeg"
+        stem = f"{rec_dir}/sub-caf\u00e9_task-rest_run-01_eeg"
+        os.makedirs(os.path.join(self.repo, rec_dir))
+        self.git("init", "-q")
+        self.git("config", "user.email", "t@example.org")
+        self.git("config", "user.name", "t")
+        self.git("config", "core.quotepath", "true")
+        with open(os.path.join(self.repo, f"{stem[:-4]}_channels.tsv"), "w", encoding="utf-8") as fh:
+            fh.write(tsv(CHB_LABELS))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "non-ascii recording")
+        commit = self.git("rev-parse", "HEAD")
+        quoted = subprocess.run(
+            ["git", "-C", self.repo, "ls-tree", "-r", "--name-only", commit],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        self.assertIn("\\303\\251", quoted)  # the premise: plain ls-tree quotes it
+        entry = {
+            "path": f"{stem}.set", "zarr": f"{stem}.zarr",
+            "groups": [{"name": "eeg_250hz", "n_channels": 4}],
+        }
+        self.site.publish(DATASET, [entry], {}, commit=commit)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = fc.main([
+                "--dataset", DATASET, "--repo-dir", self.repo,
+                "--zarr-base", self.site.zarr_base, "--github-raw-base", "http://127.0.0.1:9",
+            ])
+        report = json.loads(out.getvalue())
+        self.assertEqual(rc, 1)
+        self.assertEqual(report["datasets"][0]["no_channels_tsv"], 0)
+        self.assertEqual(report["findings"][0]["tsv_channels"], 6)
+
+    def test_tree_names_keep_a_non_utf8_path_matchable(self):
+        # Unit level, so it runs where the filesystem refuses byte names (APFS).
+        raw = b"sub-01/eeg/a_channels.tsv\0sub-01/eeg/caf\xe9.txt\0sub-caf\xc3\xa9/x.tsv\0"
+        names = fc.tree_names(raw)
+        self.assertEqual(len(names), 3)
+        self.assertIn("sub-caf\u00e9/x.tsv", names)
+        (odd,) = [n for n in names if n.startswith("sub-01/eeg/caf") and n.endswith(".txt")]
+        self.assertEqual(os.fsencode(odd), b"sub-01/eeg/caf\xe9.txt")
+
+    def test_a_non_utf8_path_in_the_tree_does_not_abort_the_run(self):
+        # A byte name that is not UTF-8 beside a normal recording: the strict
+        # decode raised UnicodeDecodeError out of TsvReader and killed the run.
+        self.git("init", "-q")
+        self.git("config", "user.email", "t@example.org")
+        self.git("config", "user.name", "t")
+        with open(os.path.join(self.repo, tsv_rel(1)), "w") as fh:
+            fh.write(tsv(CHB_LABELS))
+        self.git("add", "-A")
+        # Straight into the index, so the name never touches the filesystem
+        # (APFS refuses it): the tree holds a path that is not UTF-8.
+        blob = self.git("hash-object", "-w", "--stdin", input_text="x")
+        odd = os.fsdecode(b"sub-chb01/notes_caf\xe9.txt")
+        self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{odd}")
+        self.git("commit", "-q", "-m", "odd name")
+        commit = self.git("rev-parse", "HEAD")
         self.site.publish(DATASET, [store(1, 4, ext="set")], {}, commit=commit)
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):

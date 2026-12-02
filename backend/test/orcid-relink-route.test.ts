@@ -4,9 +4,9 @@
  *
  * Real engine throughout — bun:sqlite behind realD1 (every migration applied),
  * real session issuance via issueSession(), real state cookies via
- * encodeState(), real Hono dispatch via app.request(), and a real local
- * Bun.serve standing in for ORCID's /oauth/token (the only external boundary;
- * same approach as test/orcid-auth.test.ts's exchange tests). No mocks.
+ * encodeState(), real Hono dispatch via app.request(), and orcid-mock
+ * standing in for ORCID (the only external boundary), which issues a real
+ * authorization code for each callback. No mocks.
  *
  * These pin the properties the pure-helper tests cannot: that the callback
  * consults decideLinkOutcome (conflict) BEFORE the relink mode is ever
@@ -16,40 +16,32 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { Server } from "bun";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { authOrcidRoutes } from "../src/routes/auth-orcid";
 import { decodeState, encodeState } from "../src/services/orcid-auth";
 import { issueSession } from "../src/services/web-session";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
+/** The iD the account held before; only the database knows it. */
 const OLD_ID = "0000-0002-1825-0097";
-const NEW_ID = "0000-0001-5109-353X";
 const CSRF = "csrf-route-test-value";
 const APP = "https://app.nemar.org";
 
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
-let orcidServer: Server;
-
-beforeAll(() => {
-  // Local stand-in for ORCID's token endpoint: always exchanges the code
-  // for NEW_ID. Listens on an ephemeral port.
-  orcidServer = Bun.serve({
-    port: 0,
-    fetch(req) {
-      if (new URL(req.url).pathname === "/oauth/token") {
-        return Response.json({ orcid: NEW_ID, name: "New Name", access_token: "unused" });
-      }
-      return new Response("not found", { status: 404 });
-    },
-  });
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
 });
+/** The ORCID record every callback signs in as. */
+let newId: string;
 
-afterAll(() => {
-  orcidServer.stop(true);
+beforeAll(async () => {
+  newId = await orcid.mintUser({ given: "New", family: "Name" });
 });
 
 function env(): Bindings {
@@ -58,7 +50,8 @@ function env(): Bindings {
     ENVIRONMENT: "test",
     ORCID_CLIENT_ID: "APP-TEST",
     ORCID_CLIENT_SECRET: "test-secret",
-    ORCID_API_BASE: `http://localhost:${orcidServer.port}`,
+    ORCID_API_BASE: orcid.url,
+    ORCID_PUB_API_BASE: orcid.url,
     APP_BASE_URL: APP,
     WEB_SESSION_COOKIE_DOMAIN: "",
     ENCRYPTION_KEY: "route-test-encryption-key-0123456789",
@@ -163,8 +156,8 @@ describe("relink intent minting (#913)", () => {
 });
 
 describe("callback relink wiring (#913)", () => {
-  function callbackReq(cookies: string[]): Request {
-    return new Request(`${APP}/auth/orcid/callback?state=${CSRF}&code=fake-code`, {
+  async function callbackReq(cookies: string[]): Promise<Request> {
+    return new Request(`${APP}/auth/orcid/callback?state=${CSRF}&code=${await orcid.code(newId)}`, {
       method: "GET",
       headers: { Cookie: cookies.join("; ") },
     });
@@ -175,7 +168,7 @@ describe("callback relink wiring (#913)", () => {
     linkIdentity(user.id, OLD_ID);
 
     const res = await app.request(
-      callbackReq([stateCookie("relink"), await sessionCookie(user.id)]),
+      await callbackReq([stateCookie("relink"), await sessionCookie(user.id)]),
       undefined,
       env(),
     );
@@ -187,13 +180,13 @@ describe("callback relink wiring (#913)", () => {
         "SELECT provider_subject FROM oauth_identities WHERE user_id = ?",
       )
       .get(user.id);
-    expect(ident?.provider_subject).toBe(NEW_ID);
+    expect(ident?.provider_subject).toBe(newId);
     const u = db
       .query<{ orcid: string; orcid_verified: number }, [number]>(
         "SELECT orcid, orcid_verified FROM users WHERE id = ?",
       )
       .get(user.id);
-    expect(u?.orcid).toBe(NEW_ID);
+    expect(u?.orcid).toBe(newId);
     expect(u?.orcid_verified).toBe(1);
     // The audit row's from/to must come from the real DB read + token
     // exchange, in that argument order.
@@ -202,17 +195,17 @@ describe("callback relink wiring (#913)", () => {
         "SELECT details FROM audit_log WHERE action = 'orcid_relinked' AND user_id = ?",
       )
       .get(user.id);
-    expect(JSON.parse(audit?.details ?? "{}")).toEqual({ from: OLD_ID, to: NEW_ID });
+    expect(JSON.parse(audit?.details ?? "{}")).toEqual({ from: OLD_ID, to: newId });
   });
 
   test("conflict beats relink: an iD backing another account is refused in every mode", async () => {
-    const victim = seedUser("relink-victim@nemar.test", NEW_ID);
-    linkIdentity(victim.id, NEW_ID);
+    const victim = seedUser("relink-victim@nemar.test", newId);
+    linkIdentity(victim.id, newId);
     const attacker = seedUser("relink-attacker@nemar.test", OLD_ID);
     linkIdentity(attacker.id, OLD_ID);
 
     const res = await app.request(
-      callbackReq([stateCookie("relink"), await sessionCookie(attacker.id)]),
+      await callbackReq([stateCookie("relink"), await sessionCookie(attacker.id)]),
       undefined,
       env(),
     );
@@ -224,7 +217,7 @@ describe("callback relink wiring (#913)", () => {
       .query<{ user_id: number }, [string]>(
         "SELECT user_id FROM oauth_identities WHERE provider_subject = ?",
       )
-      .get(NEW_ID);
+      .get(newId);
     expect(victimIdent?.user_id).toBe(victim.id);
     const attackerRow = db
       .query<{ orcid: string }, [number]>("SELECT orcid FROM users WHERE id = ?")
@@ -237,7 +230,7 @@ describe("callback relink wiring (#913)", () => {
     linkIdentity(user.id, OLD_ID);
 
     const res = await app.request(
-      callbackReq([stateCookie("link"), await sessionCookie(user.id)]),
+      await callbackReq([stateCookie("link"), await sessionCookie(user.id)]),
       undefined,
       env(),
     );
@@ -247,7 +240,7 @@ describe("callback relink wiring (#913)", () => {
     // A plain sign-in never touches the session's account (ADR 0119 rule 10): the finished iD
     // belongs to nobody, so it is a new sign-up and the account keeps its own iD.
     const signIn = await app.request(
-      callbackReq([stateCookie("login"), await sessionCookie(user.id)]),
+      await callbackReq([stateCookie("login"), await sessionCookie(user.id)]),
       undefined,
       env(),
     );
@@ -264,10 +257,10 @@ describe("callback relink wiring (#913)", () => {
   test("relink with an expired session refuses loudly instead of signing into another account", async () => {
     // The finished iD belongs to someone else; without the guard the
     // no-session branch would silently sign the browser in as them.
-    const other = seedUser("relink-other@nemar.test", NEW_ID);
-    linkIdentity(other.id, NEW_ID);
+    const other = seedUser("relink-other@nemar.test", newId);
+    linkIdentity(other.id, newId);
 
-    const res = await app.request(callbackReq([stateCookie("relink")]), undefined, env());
+    const res = await app.request(await callbackReq([stateCookie("relink")]), undefined, env());
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toContain("error=orcid_relink_session");
     // And no session was issued.

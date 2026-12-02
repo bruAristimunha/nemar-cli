@@ -1,5 +1,5 @@
 /**
- * The rules of `nemar admin repo publish next` (ADR 0102, section 8), apart from the terminal, so they
+ * The rules of `nemar admin dataset publish next` (ADR 0102, section 8), apart from the terminal, so they
  * are tested without one.
  *
  * `next` walks the publication requests that need an administrator, oldest first, one card each,
@@ -31,11 +31,22 @@ import type {
 } from "../../shared/contract/publication-review-admin.js";
 import {
   type PublicationReviewEvidence,
+  RECOMMENDATION_TEXT,
   type ReasonCode,
   effectiveVersionOf,
+  recommendationsOf,
 } from "../../shared/publication-review.js";
 import type { PublishRequestsResponse } from "./api/publish.js";
+import { confirmingRunLines } from "./decision-card-display.js";
 import { type ReviewRead, decideApproval, reasonViewLine } from "./publication-review-approve.js";
+import {
+  type MissingItem,
+  holds,
+  holdsOfCodes,
+  missingItems,
+  outcomeWord,
+  suggestedWord,
+} from "./publication-review-card.js";
 import { toneColor } from "./publication-review-display.js";
 import { byOldestFirst, needsAdministrator } from "./publication-review-queue.js";
 import { ageOf, plain } from "./terminal-text.js";
@@ -90,7 +101,12 @@ export type YAnswer =
       override: PublicationReviewOverride | null;
       notes: string[];
     }
-  | { offered: false; why: string };
+  | {
+      offered: false;
+      why: string;
+      /** The review is not a pass and nothing else stands in the way: `--force` would offer `y`. */
+      needsForce?: true;
+    };
 
 /**
  * A stand-in for the acknowledgment `y` will ask for. `decideApproval` treats an acknowledgment
@@ -105,20 +121,22 @@ const ASKED_LATER = "(asked after the card)";
  * blocked request or a run that was not told to resume is not offered, and a review that is not a
  * pass is offered only with `--force`, which then asks about each approval over reasons.
  *
- * `resume` is the walk's own: a stopped run continues (`resumeOf`).
+ * `resume` is the walk's own: a stopped run continues (`resumeOf`). `caller` is the administrator
+ * walking the queue; a recorded acknowledgment clears the screen's reason only when it is theirs.
  */
 export function yAnswer(
   datasetId: string,
   read: ReviewRead,
   force: boolean,
   resume: boolean,
+  caller: number | null = null,
 ): YAnswer {
   // Asked first without an acknowledgment: that is the rule's own way of saying the screen's
   // reason stands and nobody has cleared it, so there is one place that knows.
-  const bare = decideApproval(datasetId, read, { force, acknowledge: undefined, resume });
+  const bare = decideApproval(datasetId, read, { force, acknowledge: undefined, resume, caller });
   const needsAck = bare.kind === "refuse" && bare.why === "needs_ack";
   const decision = needsAck
-    ? decideApproval(datasetId, read, { force, acknowledge: ASKED_LATER, resume })
+    ? decideApproval(datasetId, read, { force, acknowledge: ASKED_LATER, resume, caller })
     : bare;
 
   if (decision.kind === "proceed") {
@@ -132,10 +150,11 @@ export function yAnswer(
     };
   }
   if (decision.why === "needs_force") {
-    const approve = `nemar admin repo publish approve ${datasetId}${resume ? " --resume" : ""} --force`;
+    const approve = `nemar admin dataset publish approve ${datasetId}${resume ? " --resume" : ""} --force`;
     return {
       offered: false,
-      why: `this review is not a pass. Run 'nemar admin repo publish next --force' to be asked about it, or approve it with '${approve}'.`,
+      why: `this review is not a pass. Run 'nemar admin dataset publish next --force' to be asked about it, or approve it with '${approve}'.`,
+      needsForce: true,
     };
   }
   return { offered: false, why: decision.lines.map(plain).join(" ") };
@@ -223,13 +242,17 @@ export interface CardInput {
   force: boolean;
   /** The clock for "requested 2d ago", so a test can fix it. */
   now?: number;
+  /** The cross and the middle dot (true) or their ASCII stand-ins; default {@link glyphsAllowed}. */
+  unicode?: boolean;
 }
 
 /**
- * One card, as the lines to print. The detail it was built from is the one `d` shows and the one
- * an override is built from: a card never reads twice.
+ * The whole of the card as it was before the short one (`cardLines`): every reason in the Worker's
+ * words with its cure and command, the screen, the version, the size and what `y` will ask. `d`
+ * prints it, so nothing the card used to say is lost. The detail it was built from is the one the
+ * card and an override are built from: a card never reads twice.
  */
-export function cardLines(input: CardInput): string[] {
+export function fullCardLines(input: CardInput): string[] {
   const { row, read, answer } = input;
   const detail: PublicationReviewDetail | null = read.kind === "detail" ? read.detail : null;
   const anonymous = detail === null ? row.anonymous === 1 : detail.anonymous;
@@ -261,6 +284,8 @@ export function cardLines(input: CardInput): string[] {
     if (codes !== "") out.push(`${indent}${chalk.dim(codes)}`);
   }
 
+  out.push(...recommendedLines(detail));
+
   const size = detail === null ? null : sizeLine(detail.total_files);
   if (size !== null) out.push(`  Size:     ${size}`);
 
@@ -278,6 +303,157 @@ export function cardLines(input: CardInput): string[] {
     out.push(chalk.yellow(`  y is not offered: ${answer.why}`));
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The short card
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Whether the card may use the cross and the middle dot: a terminal that shows color. A pipe, a
+ * `NO_COLOR` run and `--no-color` get plain ASCII (`x`, `?`, `;`), so a log or a script's capture
+ * is readable anywhere.
+ */
+export function glyphsAllowed(): boolean {
+  return process.stdout.isTTY === true && !process.env.NO_COLOR && chalk.level > 0;
+}
+
+/** `v1.0.2`, or why no version is known; null when the review could not be read at all. */
+function versionTag(read: ReviewRead): string | null {
+  if (read.kind !== "detail") return null;
+  const evidence = read.detail.review?.evidence ?? null;
+  if (evidence === null) return null;
+  const version = effectiveVersionOf(evidence);
+  return version === null ? "version malformed" : `v${plain(version)}`;
+}
+
+/**
+ * What the rule for `y` says beside the card when it has something to say: a recorded override or
+ * an unreadable review (the rule's own notes), and what `y` will ask before it approves.
+ */
+function answerNotes(answer: YAnswer, force: boolean): string[] {
+  if (!answer.offered) return [];
+  const out = answer.notes.map((n) => chalk.yellow(`  ${plain(n)}`));
+  if (answer.askAcknowledgment) {
+    out.push(chalk.yellow("  y asks for your reason over the identifier screen"));
+  }
+  if (force && answer.overrideReasons.length > 0) {
+    out.push(chalk.red("  --force: y asks you to confirm each reason"));
+  }
+  return out;
+}
+
+/** What a list row's question code says when the review itself could not be read. */
+const QUESTION_CODE_WORDS: Record<string, string> = {
+  question_failed: "a question of the review failed",
+  question_unknown: "a question of the review could not be answered",
+};
+
+const MARK_WIDTH = 10;
+
+/**
+ * The review's recommendations, one "Recommended" line each (ADR 0139, amendment of 2026-11-28):
+ * apart from what is missing or wrong, so none reads as grounds for a denial.
+ */
+function recommendedLines(detail: PublicationReviewDetail | null): string[] {
+  const findings = detail?.review?.findings;
+  if (!Array.isArray(findings)) return [];
+  return recommendationsOf(findings).map(
+    (code) => `  Recommended: ${chalk.cyan(RECOMMENDATION_TEXT[code])}`,
+  );
+}
+
+/** The lines of "Missing or wrong": one per item, the model's note under it when there is one. */
+function missingLines(items: readonly MissingItem[], unicode: boolean): string[] {
+  if (items.length === 0) return ["  Missing or wrong: nothing"];
+  const width = Math.max(MARK_WIDTH, ...items.map((i) => i.subject.length));
+  const out = ["  Missing or wrong:"];
+  for (const i of items) {
+    const mark =
+      i.mark === "fail"
+        ? chalk.red(unicode ? "\u2717" : "x")
+        : i.mark === "noted"
+          ? chalk.dim(unicode ? "\u00b7" : "-")
+          : chalk.yellow("?");
+    out.push(`    ${mark} ${i.subject.padEnd(width)}  ${i.words}`);
+    if (i.detail !== "") out.push(chalk.dim(`        ${i.detail}`));
+  }
+  return out;
+}
+
+/**
+ * One card, short (owner request of 2026-11-28): who and what, the review's outcome and the
+ * suggested next action, what is missing or wrong (one line each, with the model's note under it),
+ * and what holds the approval apart from that. Built from closed fields; `d` has the rest
+ * ({@link fullCardLines}). The keys to press are the prompt's ({@link answerPrompt}).
+ */
+export function cardLines(input: CardInput): string[] {
+  const { row, read, answer } = input;
+  const unicode = input.unicode ?? glyphsAllowed();
+  const detail: PublicationReviewDetail | null = read.kind === "detail" ? read.detail : null;
+  const anonymous = detail === null ? row.anonymous === 1 : detail.anonymous;
+  const version = versionTag(read);
+  const who = [
+    chalk.bold(`[${input.position} of ${input.total}] ${plain(row.dataset_id)}`),
+    plain(row.requested_by_username),
+    ...(version === null ? [] : [version]),
+    ...(anonymous ? [chalk.yellow("ANONYMOUS RELEASE")] : []),
+    `requested ${requestedAge(row.requested_at, input.now)} ago`,
+  ];
+  const out: string[] = [who.join("  ")];
+
+  if (detail === null) {
+    const summary = row.publication_review;
+    const headline = summary ? toneColor(summary.tone)(plain(summary.headline)) : "not reported";
+    const why = read.kind === "unreadable" ? ` (could not be read: ${plain(read.why)})` : "";
+    out.push(`  Review: ${headline}${chalk.dim(why)}`);
+    const codes = Array.isArray(summary?.reasons) ? summary.reasons.map(String) : [];
+    const asked = codes.filter((c) => c in QUESTION_CODE_WORDS).map((c) => QUESTION_CODE_WORDS[c]);
+    if (asked.length > 0) out.push(`  Missing or wrong: ${asked.join("; ")}`);
+    const gates = holdsOfCodes(codes, []);
+    if (gates.length > 0) out.push(`  Holds approval:  ${gates.join(unicode ? " \u00b7 " : "; ")}`);
+    out.push(...answerNotes(answer, input.force));
+    return out;
+  }
+
+  const outcome = outcomeWord(detail.enabled ? detail.outcome : null);
+  const shown = detail.enabled ? outcome : "off (advice only)";
+  const next = detail.decision_card?.next_action?.action;
+  const suggested = typeof next === "string" ? `Suggested: ${suggestedWord(next)}` : "";
+  out.push(
+    `  Review: ${toneColor(detail.description.tone)(shown.padEnd(14))}${suggested === "" ? "" : `  ${suggested}`}`.trimEnd(),
+  );
+
+  const items = missingItems(detail, unicode);
+  out.push(...missingLines(items, unicode));
+  out.push(...recommendedLines(detail));
+  const gates = holds(detail, items);
+  if (gates.length > 0) out.push(`  Holds approval:  ${gates.join(unicode ? " \u00b7 " : "; ")}`);
+
+  // Two failing runs that did not confirm each other: a person decides, so what each found is shown.
+  const auto = detail.decision_card?.auto_deny;
+  if (auto?.state === "disagreed") {
+    const runs = confirmingRunLines(auto, unicode);
+    if (runs.length > 0)
+      out.push("  Automatic denial: the two runs disagreed", ...runs.map((l) => `    ${l}`));
+  }
+
+  const size = sizeLine(detail.total_files);
+  if (size !== null) out.push(`  Size: ${size}`);
+  out.push(...answerNotes(answer, input.force));
+  return out;
+}
+
+/** The prompt under a card: the keys, and why `y` is missing when it is. */
+export function answerPrompt(answer: YAnswer): string {
+  const keys = ["n deny", "d details", "c comment", "s skip", "q quit"];
+  if (answer.offered) keys.unshift("y approve");
+  const tail = answer.offered
+    ? ""
+    : answer.needsForce
+      ? "   (y needs --force)"
+      : "   (y not offered)";
+  return `\n  ${keys.join(", ")}${tail} > `;
 }
 
 // ---------------------------------------------------------------------------------------------

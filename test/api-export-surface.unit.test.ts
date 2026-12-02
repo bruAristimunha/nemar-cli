@@ -31,7 +31,7 @@ import { join } from "node:path";
 
 const MODULE_EXPORTS: Record<string, string[]> = {
   errors: ["ApiError", "MaintenanceError", "errorDetail", "isRouteNotFound"],
-  client: ["IS_DEV_BUILD", "checkHealth", "getApiUrl", "request"],
+  client: ["API_URL_OVERRIDE_ENV", "IS_DEV_BUILD", "checkHealth", "getApiUrl", "request"],
   auth: [
     "checkGitHubUsername",
     "checkOrcidName",
@@ -40,6 +40,7 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "completeSandbox",
     "createApiKey",
     "getCurrentUser",
+    "getMyEmailPreferences",
     "getSandboxStatus",
     "listApiKeys",
     "login",
@@ -57,6 +58,7 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "startOrcidCliLink",
     "suggestUsername",
     "unlinkOrcid",
+    "updateMyEmailPreferences",
     "updateProfile",
     "verifyEmailChange",
   ],
@@ -86,16 +88,21 @@ const MODULE_EXPORTS: Record<string, string[]> = {
   ],
   publish: [
     "PUBLICATION_STEPS",
+    "acknowledgeBatch",
     "approvePublication",
+    "closeScreenBatch",
     "commentOnPublication",
+    "createScreenBatch",
     "denyPublication",
     "getPublicationReview",
     "getPublishStatus",
     "isRetryablePublishError",
     "listPublishRequests",
+    "recordLicensePermission",
     "requestPublication",
     "rerunIdentifierScreen",
     "resendPublishNotification",
+    "restorePublication",
     "reviewErrorCode",
     "startPublicationReview",
     "stepIndexFor",
@@ -122,7 +129,6 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "availabilityReport",
     "availabilityReportSweep",
     "availabilityReportSweepReset",
-    "backfillUserNames",
     "backfillUsernames",
     "bulkDeleteDatasets",
     "changeUserRole",
@@ -150,6 +156,7 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "getEmailPreferences",
     "getFleetDrift",
     "getImportStatus",
+    "getLicenseLineage",
     "getMailAvailability",
     "getMailTicket",
     "getNeurobagelStatus",
@@ -173,7 +180,6 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "markMailTicketSpam",
     "neurobagelRegenerate",
     "neurobagelVerify",
-    "publishDataset",
     "publishVersionDoi",
     "publishZarrCatalog",
     "putMailAvailability",
@@ -254,29 +260,49 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "adjustAccountComputePool",
     "adjustPlatformComputePool",
     "advanceComputeJobAsAdmin",
+    "cancelComputeJob",
     "cancelComputeJobAsAdmin",
     "computeRefusalCode",
+    "finalizeComputeJob",
     "getAccountComputePools",
     "getComputeAccessReport",
     "getComputeAccountReport",
+    "getComputeLogs",
+    "getComputeMe",
+    "getComputePipelineGrid",
+    "getComputePipelineRun",
     "getComputePipelineStatus",
     "getComputePolicy",
     "getComputeRecord",
+    "getComputeResults",
+    "getComputeRunQuality",
     "getComputeStatus",
+    "getComputeUsage",
+    "getMyComputeJob",
     "grantAccountComputePool",
     "grantPlatformComputePool",
     "listComputeAccessReports",
     "listComputeHolds",
     "listComputeJobs",
     "listComputePools",
+    "listMyComputeJobs",
     "listUnmatchedComputeRows",
     "mintComputeObserverRun",
+    "moveComputeCharge",
     "placeComputeHold",
     "putComputePolicy",
     "readComputeRecord",
     "releaseComputeHold",
+    "renewComputeResults",
+    "requestComputeAccess",
     "requeueComputeAccessReport",
     "runComputePipeline",
+    "submitComputeJob",
+  ],
+  "compute-access-admin": [
+    "computeAccessAdminErrorCode",
+    "decideComputeAccess",
+    "listComputeAccess",
   ],
   // Portable compute, card DM-05: the owner's runner registry (`nemar admin compute runners`), and card S6's
   // usage report (`nemar admin compute runners usage`).
@@ -309,6 +335,8 @@ const INTERNAL_WIRING = ["request"];
  * protection every other symbol has.
  */
 const POST_SPLIT_ADDITIONS = [
+  "restorePublication", // epic #2182 card B5: POST /admin/publish/:id/restore (ADR 0139)
+  "recordLicensePermission", // epic #2182 card B6: POST /admin/publish/:id/license-permission (ADR 0139)
   "recordDepositAttestation", // epic #1610 phase 3, ADR 0087: PUT /datasets/:id/attestation
   "getApiUrl", // #1401: the data plane is this origin + /data (lib/http-download.ts)
   "mintDocsSession", // #1341, epic #1336 phase 3: POST /auth/docs/cli-session
@@ -316,7 +344,6 @@ const POST_SPLIT_ADDITIONS = [
   "approveUserById", // #1012, id-keyed approve for web/ORCID accounts
   "revokeUserById", // #1274, ADR 0040: id-keyed revoke, the approve twin's eraser
   "verifyUserById", // ADR 0103: owner force verify, POST /admin/users/by-id/:id/verify
-  "backfillUserNames", // #1255, epic #1250: POST /admin/users/backfill-names
   "backfillUsernames", // #1253, epic #1250: POST /admin/users/backfill-usernames
   "checkOrcidName", // #1255, epic #1250: GET /auth/orcid-name pre-signup lookup
   "clearIdentityConflict", // #1254, ADR 0043: POST /admin/users/:id/clear-identity-conflict
@@ -329,7 +356,7 @@ const POST_SPLIT_ADDITIONS = [
   "doctorScan", // #1130, CLI wrapper for POST /admin/doctor/scan
   "editAdminUser", // ADR 0096: PATCH /admin/users/by-id/:id, `nemar admin users edit`
   "getAdminUserById", // ADR 0096: GET /admin/users/by-id/:id, `nemar admin users show` and `edit`
-  "getAdminUserByUsername", // #1284 review, epic #1272 phase 4, ADR 0048: GET /admin/users/:username, read by `nemar admin doctor kinds`
+  "getAdminUserByUsername", // #1284 review, epic #1272 phase 4, ADR 0048: GET /admin/users/:username, read by `nemar admin users kind-check`
   "getBroadcastStatus", // epic #1893 phase 2: GET /admin/notify/:id, `nemar admin notify --status`
   "getFacets", // #1149, epic #1144 phase 5b: GET /datasets/facets for shell completion
   "getUserDuplicates", // #1254, ADR 0043: GET /admin/users/duplicates
@@ -349,6 +376,8 @@ const POST_SPLIT_ADDITIONS = [
   "updateProfile", // #1266, ADR 0044: PATCH /auth/profile
   "verifyEmailChange", // #1266, ADR 0044: POST /auth/email/change/verify
   "requestUploadAccess", // #1253, epic #1250: POST /users/me/upload-access/request
+  "getMyEmailPreferences", // #2264, epic #2260, ADR 0132: GET /users/me/email-preferences
+  "updateMyEmailPreferences", // #2264, epic #2260, ADR 0132: PUT /users/me/email-preferences
   "recordingStatsSweep", // #1194, CLI wrapper for POST /admin/datasets/recording-stats-sweep
   "recordingStatsSweepReset", // #1194, CLI wrapper for the recording-stats sweep reset
   "signalDefaultsSweep", // #1194, CLI wrapper for POST /admin/datasets/signal-defaults-sweep
@@ -356,6 +385,8 @@ const POST_SPLIT_ADDITIONS = [
   "uploadTierOf", // #1251, ADR 0040: upload / browse / unknown from a listed row
   "zarrFidelitySweep", // #1068, epic #1181 phase 8: POST /admin/datasets/zarr-fidelity-sweep
   "upstreamBackfill", // #1908, epic #1046 phase 2, ADR 0111: POST /admin/datasets/upstream-backfill
+  "getLicenseLineage", // epic #2182 card D1, ADR 0139: GET /admin/datasets/:id/license-lineage
+  "acknowledgeBatch", // epic #2182 card D3: POST /admin/publish/acknowledge-batch
   "upstreamStatus", // #1910, epic #1046 phase 4, ADR 0111: GET /admin/upstream-status
   "anonymitySweep", // #1409, epic #1406: POST /admin/datasets/anonymity-sweep
   "anonymitySweepReset", // the same route with ?reset=1
@@ -374,6 +405,8 @@ const POST_SPLIT_ADDITIONS = [
   "getPublicationReview", // ADR 0102: GET /admin/publish/:id/review
   "startPublicationReview", // ADR 0102: POST /admin/publish/:id/review/start
   "commentOnPublication", // ADR 0102: POST /admin/publish/:id/comment (mails the depositor an administrator's words)
+  "createScreenBatch", // ADR 0086 amendment of 2026-11-25: POST /admin/publish/screen-batches (a paced re-screen)
+  "closeScreenBatch", // ADR 0086 amendment of 2026-11-25: POST /admin/publish/screen-batches/:id/close (stop dispatching)
   "reviewErrorCode", // ADR 0102: the closed word of a review route's refusal (rawBody.code, not ApiError.code)
   "isRouteNotFound", // a backend that predates a route answers its not-found body: say so, do not call it a bug
   "hasReleasedVersion", // ADR 0111 decision 10: the import's upstream-moved guard asks GET /datasets/:id/versions
@@ -410,6 +443,20 @@ const POST_SPLIT_ADDITIONS = [
   "acceptRepullMergeTrailers", // #1996, ADR 0111 2026-10-29: POST /admin/repulls/:id/merge-trailers/accept
   "getRepullSwitches", // #1913 phase 7h: GET /admin/repulls/switches
   "listRepullDispatches", // #1913 phase 7h: GET /admin/repulls/dispatches
+  "requestComputeAccess", // epic #2021 phase D1: POST /users/me/compute-access/request
+  "getComputeMe", // epic #2021 phase D2: GET /compute/me
+  "getComputeUsage", // epic #2021 phase D2: GET /compute/me/usage
+  "listMyComputeJobs", // epic #2021 phase D2: GET /compute/me/jobs
+  "getMyComputeJob", // epic #2021 phase D2: GET /compute/me/jobs/:id
+  "submitComputeJob", // epic #2021 phase D3b: POST /compute/jobs
+  "finalizeComputeJob", // epic #2021 phase D3b: POST /compute/jobs/:id/finalize
+  "getComputeLogs", // epic #2021 phase D3b: GET /compute/jobs/:id/logs (plain text)
+  "getComputeResults", // epic #2021 phase D3b: GET /compute/jobs/:id/results
+  "renewComputeResults", // epic #2021 phase D3b: POST /compute/jobs/:id/results/renew
+  "cancelComputeJob", // epic #2021 phase D3b: POST /compute/jobs/:id/cancel
+  "listComputeAccess", // epic #2021 phase D1: GET /admin/compute/access
+  "decideComputeAccess", // epic #2021 phase D1: POST /admin/compute/access/{grant|deny|suspend|revoke}/...
+  "computeAccessAdminErrorCode", // epic #2021 phase D1: reads a compute-access refusal's word (no request)
   "getComputePolicy", // epic #2005 phase A2: GET /admin/compute/policy
   "putComputePolicy", // epic #2005 phase A2: PUT /admin/compute/policy
   "getComputeStatus", // epic #2005 phase A4: GET /admin/compute/status
@@ -417,6 +464,9 @@ const POST_SPLIT_ADDITIONS = [
   "advanceComputeJobAsAdmin", // epic #2005 phase A5: POST /admin/compute/jobs/:id/advance
   "runComputePipeline", // epic #2005 phase A6: POST /admin/compute/pipeline/run
   "getComputePipelineStatus", // epic #2005 phase A6: GET /admin/compute/pipeline/status
+  "getComputePipelineGrid", // epic #2324 phase 4a: GET /admin/compute/pipeline/grid
+  "getComputePipelineRun", // epic #2324 phase 4a: GET /admin/compute/pipeline/runs/:stamp
+  "getComputeRunQuality", // epic #2324 phase B3: GET /admin/compute/pipeline/runs/:stamp/quality
   "computeRefusalCode", // epic #2005 phase A6: reads a compute refusal's word (no request)
   "registerComputeRunner", // portable compute, DM-05: POST /admin/compute/runners
   "listComputeRunners", // portable compute, DM-05: GET /admin/compute/runners
@@ -443,6 +493,7 @@ const POST_SPLIT_ADDITIONS = [
   "listComputeAccessReports", // epic #2005 phase A7: reporting, holds, ACCESS reports and the observer (admin/compute)
   "requeueComputeAccessReport", // epic #2005 phase A7: reporting, holds, ACCESS reports and the observer (admin/compute)
   "mintComputeObserverRun", // epic #2005 phase A7: reporting, holds, ACCESS reports and the observer (admin/compute)
+  "moveComputeCharge", // epic #2021 phase D4: POST /admin/compute/jobs/:id/move-charge (owner)
   "createOidcClient", // epic #2014 phase #2016: POST /admin/oidc/clients (shared/contract/oidc-admin.ts)
   "listOidcClients", // epic #2014 phase #2016: GET /admin/oidc/clients
   "getOidcClient", // epic #2014 phase #2016: GET /admin/oidc/clients/:client_id
@@ -457,6 +508,7 @@ const POST_SPLIT_ADDITIONS = [
   "listOidcLogoutDeliveries", // epic #2014 phase #2019: GET /admin/oidc/logout-deliveries
   "lockS3Objects", // #1912 phase 6f: POST /admin/datasets/:id/s3-lock with an explicit list
   "OBJECTS_PER_EXPLICIT_LOCK", // #1912 phase 6f: the explicit lock's batch size
+  "API_URL_OVERRIDE_ENV", // #2144: the API URL override variable, named once for the Zarr engine's allowlist
 ];
 
 /** The api.ts monolith's runtime surface, captured at #908 commit 1. */
@@ -525,7 +577,6 @@ const MONOLITH_EXPORTS = [
   "listPublishRequests",
   "listUsers",
   "login",
-  "publishDataset",
   "publishVersionDoi",
   "registerSSHKey",
   "reindexBulk",

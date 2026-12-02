@@ -28,6 +28,7 @@
 
 import type { Bindings } from "../types/bindings.js";
 import { FIRST_PUBLICATION_STAMP_SQL, expectedRepoVisibility } from "./anonymity.js";
+import { purgeQualityCache } from "./cloudflare.js";
 import { getDatasetsToken } from "./github-auth.js";
 import { ensureRepoToSpec, getRepoPrivate, setRepoVisibility } from "./github.js";
 import { readReviewIntent } from "./pr-review-eligibility.js";
@@ -38,6 +39,7 @@ import {
   markDatasetPrivate,
   markDatasetPublic,
 } from "./s3.js";
+import { alertIfPolicyFull, notifyIfPolicyNearCap } from "./storage-policy-alert";
 
 export type VisibilityTransitionResult =
   | {
@@ -72,10 +74,15 @@ async function setDatasetPublicity(
   datasetId: string,
   visibility: "public" | "private",
 ): Promise<void> {
-  if (visibility === "public") {
-    await markDatasetPublic(s3Options(env), datasetId);
-  } else {
-    await markDatasetPrivate(s3Options(env), datasetId);
+  try {
+    if (visibility === "public") {
+      await markDatasetPublic(s3Options(env), datasetId);
+    } else {
+      await notifyIfPolicyNearCap(env, await markDatasetPrivate(s3Options(env), datasetId));
+    }
+  } catch (err) {
+    await alertIfPolicyFull(env, err);
+    throw err;
   }
 }
 
@@ -248,6 +255,11 @@ export async function applyDatasetVisibility(
       console.error(`CRITICAL: Exception updating database visibility for ${datasetId}:`, msg);
       return await revertAfterDbFailure(msg);
     }
+    // The row is private now: drop its quality views from Cloudflare's cache. After the write, best
+    // effort, never throws (ADR 0137 decision 7). This is the purge of an unpublish and of a withdrawal,
+    // both of which flip the row here first; a resumed withdrawal finds the row private and was purged
+    // by the flip of its first attempt.
+    if (visibility === "private") await purgeQualityCache(env, datasetId, "private");
   }
 
   // Enforce the target repo spec for the new visibility (epic #713): public ->

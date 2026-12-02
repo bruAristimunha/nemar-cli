@@ -1,5 +1,5 @@
 /**
- * The rules of `nemar admin repo publish next` (ADR 0102, section 8) that need no terminal and no
+ * The rules of `nemar admin dataset publish next` (ADR 0102, section 8) that need no terminal and no
  * server: what each typed answer means, whether `y` is offered for a card and what it will ask,
  * which requests the walk shows and in what order, the size line and the card.
  *
@@ -17,6 +17,7 @@ import {
   OVERRIDE_REASONS,
   type PublicationReviewEvidence,
   REASONS,
+  RECOMMENDATION_TEXT,
   type ReasonCode,
   cureOf,
   parsePublicationReviewEvidence,
@@ -28,9 +29,9 @@ import {
   OBJECTS_PER_LOCK_CALL,
   SIZE_LINE_THRESHOLD,
   type YAnswer,
-  cardLines,
   emptyTally,
   exitCodeOf,
+  fullCardLines,
   nextQueue,
   parseChoice,
   requestedAge,
@@ -47,8 +48,8 @@ import { ID, type Spec, read, row, summary } from "./helpers/review-fixtures";
 const uncolored = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "");
 
 /** `yAnswer` for a request that is not being resumed, unless the test says. */
-const answerOf = (spec: Spec, force = false, resume = false) =>
-  yAnswer(ID, read(spec), force, resume);
+const answerOf = (spec: Spec, force = false, resume = false, caller: number | null = null) =>
+  yAnswer(ID, read(spec), force, resume, caller);
 
 function offered(a: YAnswer) {
   if (!a.offered) throw new Error(`expected y to be offered, got: ${a.why}`);
@@ -103,13 +104,13 @@ describe("yAnswer: a review that is not a pass needs --force", () => {
 
   test("without --force y is not offered, and the words name both ways forward", () => {
     const a = refused(answerOf(spec));
-    expect(a.why).toContain("nemar admin repo publish next --force");
-    expect(a.why).toContain(`nemar admin repo publish approve ${ID} --force`);
+    expect(a.why).toContain("nemar admin dataset publish next --force");
+    expect(a.why).toContain(`nemar admin dataset publish approve ${ID} --force`);
   });
 
   test("a stopped run's cure carries --resume, as approve's does", () => {
     const a = refused(answerOf({ ...spec, status: "approving" }, false, true));
-    expect(a.why).toContain(`nemar admin repo publish approve ${ID} --resume --force`);
+    expect(a.why).toContain(`nemar admin dataset publish approve ${ID} --resume --force`);
   });
 
   test("with --force it is offered, naming exactly the override-class reasons shown", () => {
@@ -194,9 +195,17 @@ describe("yAnswer: the screen's acknowledgment is asked, never assumed", () => {
     expect(a.override).toBeNull();
   });
 
-  test("already on record: nothing to ask, and the screen gate decides", () => {
-    const a = offered(answerOf({ reasons: [ack], acknowledged: true }));
+  test("already on record by the caller: nothing to ask, and the screen gate decides", () => {
+    // The fixture's recorded acknowledgment is administrator 3's.
+    const a = offered(answerOf({ reasons: [ack], acknowledged: true }, false, false, 3));
     expect(a.askAcknowledgment).toBe(false);
+  });
+
+  test("on record by another administrator, or a caller not known: y asks for the caller's own", () => {
+    expect(
+      offered(answerOf({ reasons: [ack], acknowledged: true }, false, false, 4)).askAcknowledgment,
+    ).toBe(true);
+    expect(offered(answerOf({ reasons: [ack], acknowledged: true })).askAcknowledgment).toBe(true);
   });
 
   test("next to an override-class reason it needs --force as well, and with it asks both", () => {
@@ -398,12 +407,16 @@ describe("requestedAge", () => {
 // The card
 // ---------------------------------------------------------------------------------------------
 
-describe("cardLines", () => {
+describe("fullCardLines (what d prints after the review)", () => {
   const now = Date.parse("2026-10-14T09:14:03Z");
-  const card = (spec: Spec, force = false, over: Partial<Parameters<typeof cardLines>[0]> = {}) => {
+  const card = (
+    spec: Spec,
+    force = false,
+    over: Partial<Parameters<typeof fullCardLines>[0]> = {},
+  ) => {
     const r = read(spec);
     return uncolored(
-      cardLines({
+      fullCardLines({
         position: 1,
         total: 3,
         row: row(),
@@ -477,7 +490,7 @@ describe("cardLines", () => {
     };
     expect(old.detail.reasons[0].cure).toContain("--force");
     const text = uncolored(
-      cardLines({
+      fullCardLines({
         position: 1,
         total: 3,
         row: row(),
@@ -492,6 +505,28 @@ describe("cardLines", () => {
     );
     expect(text).not.toContain("participants_json");
     expect(text).not.toContain("readme");
+  });
+
+  test("a recommendation has its own Recommended line, not a reason (ADR 0139, amended 2026-11-28)", () => {
+    const findings = [
+      {
+        question: "meets_standards" as const,
+        severity: "note" as const,
+        code: "ethics_statement_inadequate" as const,
+        label: "Ethics statement inadequate",
+        document: "dataset_description" as const,
+        document_label: "dataset_description.json",
+        note: "The model's words.",
+      },
+    ];
+    const lines = card({ reasons: [], findings }).split("\n");
+    expect(lines.filter((l) => l.startsWith("  Recommended:"))).toEqual([
+      `  Recommended: ${RECOMMENDATION_TEXT.ethics_statement_inadequate}`,
+    ]);
+    // Not among the reasons, and the model's note is not on the card.
+    expect(lines.some((l) => /^ {12}\S/.test(l))).toBe(false);
+    expect(lines.join("\n")).not.toContain("The model's words.");
+    expect(card({}).includes("Recommended")).toBe(false);
   });
 
   test("at most six reasons, then how many more", () => {
@@ -558,7 +593,7 @@ describe("cardLines", () => {
   test("a review that could not be read still has a card, from the list row", () => {
     const unread: ReviewRead = { kind: "unreadable", why: "HTTP 500" };
     const text = uncolored(
-      cardLines({
+      fullCardLines({
         position: 2,
         total: 2,
         row: row({
@@ -581,7 +616,7 @@ describe("cardLines", () => {
     const hostile = `${String.fromCharCode(0x1b)}[2Jbob${String.fromCharCode(0x202e)}`;
     const r = read({});
     const text = uncolored(
-      cardLines({
+      fullCardLines({
         position: 1,
         total: 1,
         row: row({ requested_by_username: hostile }),

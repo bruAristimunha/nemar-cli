@@ -8,11 +8,14 @@
 
 import { AwsClient } from "aws4fetch";
 import { escapeXml, unescapeXml } from "../lib/escape.js";
+import type { Bindings } from "../types/bindings.js";
 import {
   type BucketPolicy,
   MAX_BUCKET_POLICY_BYTES,
+  POLICY_NEAR_CAP_TAG,
   addPrivateDataset,
   isDatasetPrivate,
+  isPolicyNearCap,
   policyByteSize,
   removePrivateDataset,
 } from "./bucket-policy.js";
@@ -30,6 +33,24 @@ export interface PresignedUrlOptions {
    * deployment, where the bucket's real endpoint is derived below.
    */
   endpointUrl?: string;
+}
+
+/**
+ * The one place a Worker's bindings become S3 read options (#633). `S3_ENDPOINT_URL` is the same
+ * test-only origin override `PresignedUrlOptions.endpointUrl` documents: unset in every
+ * deployment (it is not in any wrangler config), so production derives the bucket's real
+ * endpoint and a test points the read at a local stand-in. It is forwarded as is, exactly as
+ * `routes/data.ts` always did: the production-shaped neurobagel tests run the data routes with
+ * `ENVIRONMENT=production` against a stand-in, so an `ENVIRONMENT` fence here would break them.
+ */
+export function s3OptionsFromEnv(env: Bindings): PresignedUrlOptions {
+  return {
+    bucket: env.S3_BUCKET,
+    region: env.AWS_REGION,
+    accessKeyId: env.AWS_ACCESS_KEY_ID,
+    secretAccessKey: env.AWS_SECRET_ACCESS_KEY,
+    endpointUrl: env.S3_ENDPOINT_URL,
+  };
 }
 
 interface GenerateUrlsParams {
@@ -55,31 +76,51 @@ function createS3Client(options: PresignedUrlOptions): AwsClient {
 }
 
 /**
- * Generate presigned PUT URLs for uploading files
+ * Reject a traversal, an absolute path, a backslash, a NUL byte, `#` or `?` in
+ * an S3 key. Each is checked on the raw string and on its URL-decoded form,
+ * decoded once (so `%2e%2e` and `%23` are caught). A twice-encoded `%252e` or
+ * `%2523` is accepted: `new URL` does not decode it either, so it stays one
+ * literal path segment. A malformed escape (a bare `%`, as in `100%.txt`)
+ * cannot be decoded and is rejected with the same error.
+ *
+ * `#` and `?` are the WHATWG `URL` parser's fragment and query delimiters.
+ * {@link generatePresignedGetUrl}, {@link generatePresignedPutUrls} and
+ * {@link buildPublicObjectUrl} concatenate the key into a string before
+ * parsing it, so a key carrying either one would be truncated (or would
+ * corrupt the signed query string) instead of naming the object it claims to
+ * (#1530). {@link fetchS3Object} encodes each segment, so it is not exposed to
+ * that; it calls this anyway so all four refuse the same input.
+ *
+ * `label` only names the thing in the error message: `generatePresignedPutUrls`
+ * passes `"file path"` because the upload routes map that wording to a 400.
  */
-/**
- * Reject a traversal, an absolute path, a backslash or a NUL byte in an S3
- * key, checking both the raw string and its URL-decoded form so a
- * double-encoded traversal (`%252e%252e`) cannot slip past the raw check.
- * Shared by {@link generatePresignedGetUrl} and {@link buildPublicObjectUrl}:
- * both build the same `<datasetId>/objects/<annexKey>` shape of key, one
- * signed and one not, and both must refuse the same malformed input.
- */
-function assertValidS3Key(key: string): void {
-  const decoded = decodeURIComponent(key);
+function assertValidS3Key(key: string, label = "S3 key"): void {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(key);
+  } catch {
+    throw new Error(`Invalid ${label}: ${key}`);
+  }
   if (
     decoded.includes("..") ||
     decoded.startsWith("/") ||
     decoded.includes("\\") ||
     decoded.includes("\0") ||
+    decoded.includes("#") ||
+    decoded.includes("?") ||
     key.includes("..") ||
     key.startsWith("/") ||
-    key.includes("\\")
+    key.includes("\\") ||
+    key.includes("#") ||
+    key.includes("?")
   ) {
-    throw new Error(`Invalid S3 key: ${key}`);
+    throw new Error(`Invalid ${label}: ${key}`);
   }
 }
 
+/**
+ * Generate presigned PUT URLs for uploading files
+ */
 export async function generatePresignedPutUrls(
   options: PresignedUrlOptions,
   params: GenerateUrlsParams,
@@ -91,19 +132,7 @@ export async function generatePresignedPutUrls(
   const urls: Record<string, string> = {};
 
   for (const file of files) {
-    // Check both raw and URL-decoded forms to catch double-encoded traversal (e.g. %252e%252e)
-    const decoded = decodeURIComponent(file);
-    if (
-      decoded.includes("..") ||
-      decoded.startsWith("/") ||
-      decoded.includes("\\") ||
-      decoded.includes("\0") ||
-      file.includes("..") ||
-      file.startsWith("/") ||
-      file.includes("\\")
-    ) {
-      throw new Error(`Invalid file path: ${file}`);
-    }
+    assertValidS3Key(file, "file path");
     const key = `${prefix}/${file}`;
     // Include X-Amz-Expires in URL BEFORE signing so it's part of the signature
     const url = `https://${bucket}.s3.${region}.amazonaws.com/${key}?X-Amz-Expires=${expiresIn}`;
@@ -384,7 +413,7 @@ export async function listObjectsWithDelimiter(
   prefix: string,
   maxKeys = 1000,
 ): Promise<S3ListResult> {
-  const { bucket, region } = options;
+  const { bucket, region, endpointUrl } = options;
   const aws = createS3Client(options);
 
   const params = new URLSearchParams({
@@ -393,7 +422,12 @@ export async function listObjectsWithDelimiter(
     delimiter: "/",
     "max-keys": String(maxKeys),
   });
-  const url = `https://${bucket}.s3.${region}.amazonaws.com/?${params.toString()}`;
+  // `endpointUrl` is unset in every deployment; it lets a test list against a local server.
+  const origin = (endpointUrl ?? `https://${bucket}.s3.${region}.amazonaws.com`).replace(
+    /\/+$/,
+    "",
+  );
+  const url = `${origin}/?${params.toString()}`;
   const signed = await aws.sign(url, { method: "GET" });
   const res = await fetch(signed);
   if (!res.ok) {
@@ -804,10 +838,14 @@ async function loadVersionJson(
   suffix: "-summary" | "-records",
   label: string,
 ): Promise<string | null> {
-  const { bucket, region } = options;
+  const { bucket, region, endpointUrl } = options;
   const key = versionArtifactKey(datasetId, version, suffix);
   const encodedKey = key.split("/").map(encodeURIComponent).join("/");
-  const url = `https://${bucket}.s3.${region}.amazonaws.com/${encodedKey}`;
+  const origin = (endpointUrl ?? `https://${bucket}.s3.${region}.amazonaws.com`).replace(
+    /\/+$/,
+    "",
+  );
+  const url = `${origin}/${encodedKey}`;
 
   let response = await fetch(url);
   if (response.status === 403) {
@@ -1279,6 +1317,37 @@ export async function getZarrIndex(
 }
 
 /**
+ * The response of a signed GET of `<id>/zarr/index.json`, unread, for a caller that needs the exact
+ * bytes (the serving index a pipeline job is handed, ADR 0141): null on 404 (the index is absent),
+ * `"forbidden"` on 403, the response on 200, and a throw for any other status. Unlike {@link getZarrIndex},
+ * whose sweep must converge and so reads a 403 as absent, a 403 here is handed back as it is: the Worker's
+ * credentials lack `s3:ListBucket`, so a missing object answers 403 too, and only the caller can tell the
+ * two apart (the dataset row's copy). The caller bounds the read and the wait; this never reads the body.
+ */
+export async function getZarrIndexResponse(
+  options: PresignedUrlOptions,
+  datasetId: string,
+  signal?: AbortSignal,
+): Promise<Response | null | "forbidden"> {
+  const { bucket, region } = options;
+  const key = `${datasetId}/zarr/index.json`;
+  const encodedKey = key.split("/").map(encodeURIComponent).join("/");
+  const url = `https://${bucket}.s3.${region}.amazonaws.com/${encodedKey}`;
+  const aws = createS3Client(options);
+  const signed = await aws.sign(url, { method: "GET" });
+  const response = await fetch(signed, signal === undefined ? undefined : { signal });
+  if (response.status === 404 || response.status === 403) {
+    await response.body?.cancel().catch(() => {});
+    return response.status === 404 ? null : "forbidden";
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`getZarrIndexResponse ${response.status} (infra failure)`);
+  }
+  return response;
+}
+
+/**
  * Apply S3 Object Lock (Governance mode) to all objects under a dataset's
  * objects/ prefix. Uses a 100-year retention period to effectively make
  * data blobs immutable. Manifests (version/) and archives (archives/) are
@@ -1632,22 +1701,49 @@ export async function getBucketPolicy(options: PresignedUrlOptions): Promise<Buc
 }
 
 /**
- * Overwrite the bucket policy with the given document.
+ * A visibility transition refused because the policy it would write is over
+ * AWS's cap (#2497, ADR 0145). Making one id of a wildcard-covered decade or
+ * hundred public expands the wildcard into explicit entries (up to about 17
+ * for a hundred), so a removal can grow the policy too. Callers with an env
+ * pass it to `alertIfPolicyFull` (storage-policy-alert.ts).
  */
-async function putBucketPolicy(options: PresignedUrlOptions, policy: BucketPolicy): Promise<void> {
+export class BucketPolicyFullError extends Error {
+  constructor(
+    message: string,
+    readonly bytes: number,
+  ) {
+    super(message);
+    this.name = "BucketPolicyFullError";
+  }
+}
+
+/** Overwrite the bucket policy; returns the written document's size in bytes. */
+async function putBucketPolicy(
+  options: PresignedUrlOptions,
+  policy: BucketPolicy,
+): Promise<number> {
   const size = policyByteSize(policy);
   if (size > MAX_BUCKET_POLICY_BYTES) {
-    // Should be unreachable in the deny-list model (the policy scales with the
-    // small private set), but guard so we fail loudly rather than let AWS
-    // reject the PUT with an opaque MalformedPolicy error.
+    // Reached in production on 2026-11-27 (#2497): the private set grew to
+    // 628 entries. The policy is now compacted (bucket-policy.ts), and the
+    // create route checks headroom before claiming an id; this guard still
+    // fails loudly rather than letting AWS reject the PUT with an opaque
+    // MalformedPolicy error.
     throw new Error(
       `Bucket policy would be ${size} bytes, exceeding the ${MAX_BUCKET_POLICY_BYTES}-byte limit`,
     );
   }
 
-  const { bucket, region } = options;
+  const { bucket, region, endpointUrl } = options;
   const aws = createS3Client(options);
-  const url = `https://${bucket}.s3.${region}.amazonaws.com/?policy`;
+  // Same test-only origin override `getBucketPolicy` honors; callers pass it
+  // only through `testS3EndpointOverride`, so production always writes to the
+  // real bucket host.
+  const origin = (endpointUrl ?? `https://${bucket}.s3.${region}.amazonaws.com`).replace(
+    /\/+$/,
+    "",
+  );
+  const url = `${origin}/?policy`;
 
   const signed = await aws.sign(url, {
     method: "PUT",
@@ -1660,6 +1756,13 @@ async function putBucketPolicy(options: PresignedUrlOptions, policy: BucketPolic
     const errorText = await response.text();
     throw new Error(`Failed to update bucket policy: HTTP ${response.status} - ${errorText}`);
   }
+  if (isPolicyNearCap(size)) {
+    console.error(
+      `${POLICY_NEAR_CAP_TAG} bucket ${bucket} policy is ${size} of ${MAX_BUCKET_POLICY_BYTES} bytes ` +
+        `(${Math.round((size / MAX_BUCKET_POLICY_BYTES) * 100)}%); new private datasets will be refused at the cap (#2497)`,
+    );
+  }
+  return size;
 }
 
 /**
@@ -1675,7 +1778,7 @@ async function transitionDatasetVisibility(
   options: PresignedUrlOptions,
   datasetId: string,
   makePrivate: boolean,
-): Promise<void> {
+): Promise<number | null> {
   if (!isValidDatasetId(datasetId)) {
     throw new Error(`Invalid dataset ID for bucket policy: "${datasetId}"`);
   }
@@ -1690,14 +1793,27 @@ async function transitionDatasetVisibility(
     // rewrite (and the concurrent-write race it would invite) on idempotent
     // calls, e.g. deleting an already-public dataset.
     if (isDatasetPrivate(current, bucket, datasetId) === makePrivate) {
-      return;
+      return null;
     }
 
     const next = makePrivate
       ? addPrivateDataset(current, bucket, datasetId)
       : removePrivateDataset(current, bucket, datasetId);
+    // Price the write before making it: a removal from a covered decade or
+    // hundred expands the wildcard and can push the policy over the cap.
+    const nextBytes = policyByteSize(next);
+    if (nextBytes > MAX_BUCKET_POLICY_BYTES) {
+      const cause = makePrivate
+        ? ""
+        : " (its wildcard carve-out expands into the ids it still covers)";
+      throw new BucketPolicyFullError(
+        `Bucket policy full: making ${datasetId} ${makePrivate ? "private" : "public"} would write ${nextBytes} of ${MAX_BUCKET_POLICY_BYTES} bytes${cause}; free space in the bucket policy first (#2497, ADR 0145)`,
+        nextBytes,
+      );
+    }
+    let written: number;
     try {
-      await putBucketPolicy(options, next);
+      written = await putBucketPolicy(options, next);
     } catch (putErr) {
       const msg = putErr instanceof Error ? putErr.message : String(putErr);
       throw new Error(
@@ -1710,7 +1826,7 @@ async function transitionDatasetVisibility(
     const verifyPolicy = await getBucketPolicy(options);
     lastSeen = isDatasetPrivate(verifyPolicy, bucket, datasetId);
     if (lastSeen === makePrivate) {
-      return;
+      return written;
     }
     console.warn(
       `[s3] Bucket-policy ${makePrivate ? "private" : "public"} transition for ${datasetId} ` +
@@ -1734,8 +1850,10 @@ async function transitionDatasetVisibility(
 export async function markDatasetPrivate(
   options: PresignedUrlOptions,
   datasetId: string,
-): Promise<void> {
-  await transitionDatasetVisibility(options, datasetId, true);
+): Promise<number | null> {
+  // The written policy's size, or null when no write was needed; callers pass
+  // it to `notifyIfPolicyNearCap` (storage-policy-alert.ts, #2497).
+  return await transitionDatasetVisibility(options, datasetId, true);
 }
 
 /**

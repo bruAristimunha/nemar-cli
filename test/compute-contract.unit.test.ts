@@ -44,10 +44,14 @@ import {
   JOB_RUNTIMES,
   type JobSpec,
   JobSpecSchema,
+  LAUNCHER_DEVICE_CPU_REASONS,
+  LAUNCHER_DEVICE_CUDA_REASON,
   LAUNCHER_DIR,
   LAUNCHER_ENV,
   LAUNCHER_FILES,
   LAUNCHER_FILE_NAMES,
+  LAUNCHER_GPU_INDEX_MAX,
+  LAUNCHER_GPU_MEMORY_MB_MAX,
   LAUNCHER_OUTPUTS_DIR,
   LAUNCHER_WORK_DIR,
   LAUNCH_VARIABLE_BYTES_MAX,
@@ -1856,6 +1860,54 @@ describe("the launcher contract", () => {
     }
   });
 
+  test("provenance.json from a GPU runner job, with its device block as observed, is accepted", () => {
+    // A staging GPU runner's nemar-ica job (6 recordings, all ran) was failed as provenance_missing
+    // because the closed schema did not know `device` (nemar-process 240980d, L3). The `device` text
+    // is verbatim from that job; the other fields are this file's fixtures.
+    const observed = JSON.parse(
+      `{"job_id":"${JOB_ID}","launch_spec_digest":"${HEX_A}","bundle_digest":null,"image":{"uri":"docker://ghcr.io/nemarorg/nemar-ica","digest":"sha256:${HEX_B}"},"runtime_version":"docker 27.5.1","staging":[{"id":"nm099996","version":"1.0.2","mode":"download","files":6,"bytes":123456}],"timings":{"staging":3.2,"run":812.5,"upload":2.1},"slurm_job_id":null,"entry_exit_code":0,"device":{"device":"cuda","reason":"gpu_idle","gpu_index":0,"memory_mb":11258}}`,
+    );
+    const parsed = LauncherProvenanceSchema.safeParse(observed);
+    expect(parsed.success).toBe(true);
+    expect(parsed.data?.device).toEqual({
+      device: "cuda",
+      reason: "gpu_idle",
+      gpu_index: 0,
+      memory_mb: 11258,
+    });
+    // A job that asked for no GPU, or a Tapis or SLURM launch, writes no device at all, and stays
+    // accepted. (A GPU job the runner gave the CPU writes the `cpu` shape, with null index and limit.)
+    const { device: _device, ...cpuPath } = observed;
+    expect(LauncherProvenanceSchema.safeParse(cpuPath).success).toBe(true);
+  });
+
+  test("the device words and bounds are the launcher's, in the zod and the JSON Schema alike", () => {
+    // nemar-process launcher/nemar_launch/codes.py and settings.py (`_GPU_INDEX`, `_MEMORY_MB`).
+    expect(LAUNCHER_DEVICE_CUDA_REASON).toBe("gpu_idle");
+    expect([...LAUNCHER_DEVICE_CPU_REASONS]).toEqual([
+      "gpu_disabled",
+      "gpu_unsupported_runtime",
+      "gpu_reserved",
+      "gpu_check_failed",
+      "gpu_busy",
+      "gpu_memory_short",
+      "gpu_in_use",
+    ]);
+    const device = (launchSchema as Doc).$defs.provenance.properties.device;
+    const [cuda, cpu] = device.oneOf;
+    expect(cuda.properties.device.const).toBe("cuda");
+    expect(cuda.properties.reason.const).toBe(LAUNCHER_DEVICE_CUDA_REASON);
+    expect(cuda.properties.gpu_index.maximum).toBe(LAUNCHER_GPU_INDEX_MAX);
+    expect(cuda.properties.memory_mb.maximum).toBe(LAUNCHER_GPU_MEMORY_MB_MAX);
+    expect(cpu.properties.device.const).toBe("cpu");
+    expect(cpu.properties.reason.enum).toEqual([...LAUNCHER_DEVICE_CPU_REASONS]);
+    for (const branch of [cuda, cpu]) {
+      expect(branch.additionalProperties).toBe(false);
+      expect([...branch.required].sort()).toEqual(["device", "gpu_index", "memory_mb", "reason"]);
+    }
+    expect((launchSchema as Doc).$defs.provenance.required).not.toContain("device");
+  });
+
   test("provenance.json carries what the launcher recorded, from outside the container", () => {
     const doc = {
       job_id: JOB_ID,
@@ -1884,6 +1936,10 @@ describe("the launcher contract", () => {
       { timings: { "Bad Phase": 1 } },
       { timings: { run: -1 } },
       { extra: 1 },
+      { device: { device: "cuda", reason: "gpu_idle", gpu_index: 0, memory_mb: 11258, x: 1 } },
+      { device: { device: "cuda", reason: "gpu_busy", gpu_index: 0, memory_mb: 11258 } },
+      { device: { device: "cuda", reason: "gpu_idle", gpu_index: -1, memory_mb: 11258 } },
+      { device: { device: "cuda", reason: "gpu_idle", gpu_index: 0 } },
     ]) {
       expect(
         LauncherProvenanceSchema.safeParse({ ...doc, ...patch }).success,
@@ -1993,8 +2049,37 @@ const LAUNCH_CASES: readonly Case[] = [
   ["a hex job token", set(LAUNCH, "job_token", "ab".repeat(32)), true],
   ["a nested entry", set(LAUNCH, "entry", "src/analysis/run.py"), true],
   ["an entry of 240 characters", set(LAUNCH, "entry", `${"a".repeat(237)}.py`), true],
+  // Version 2 (ADR 0141): the staged serving index, its digest and size, at both ends of the size.
+  ["a staged serving index", { ...LAUNCH, serving_index: { sha256: HEX_A, size: 1 } }, true],
+  [
+    "a serving index of 64 MiB",
+    { ...LAUNCH, serving_index: { sha256: HEX_A, size: 64 * 1024 * 1024 } },
+    true,
+  ],
 
   ["an unknown top-level key", { ...LAUNCH, upload: {} }, false],
+  [
+    "a serving index over 64 MiB",
+    { ...LAUNCH, serving_index: { sha256: HEX_A, size: 64 * 1024 * 1024 + 1 } },
+    false,
+  ],
+  ["an empty serving index", { ...LAUNCH, serving_index: { sha256: HEX_A, size: 0 } }, false],
+  ["a serving index with no size", { ...LAUNCH, serving_index: { sha256: HEX_A } }, false],
+  [
+    "a serving index digest in capitals",
+    { ...LAUNCH, serving_index: { sha256: "A".repeat(64), size: 1 } },
+    false,
+  ],
+  [
+    "a serving index with a url",
+    { ...LAUNCH, serving_index: { sha256: HEX_A, size: 1, url: "https://x.test/i.json" } },
+    false,
+  ],
+  [
+    "a serving index that records a word",
+    { ...LAUNCH, serving_index: { reason: "no_index" } },
+    false,
+  ],
   // A trailing newline is the one input `$` lets Python's `re` accept and JavaScript's refuse; the
   // schema ends its patterns with `(?![\s\S])` so every engine agrees.
   ["an entry with a trailing newline", set(LAUNCH, "entry", "run.py\n"), false],
@@ -2438,8 +2523,10 @@ describe("the launcher's job-token header is a wire contract", () => {
 });
 
 describe("the launch specification", () => {
-  test("the version is nemar.launch-spec.v1 and the runtimes are python and image", () => {
-    expect(LAUNCH_SPEC_VERSION).toBe("nemar.launch-spec.v1");
+  test("the version is nemar.launch-spec.v3 and the runtimes are python and image", () => {
+    // Version 2 adds the optional serving_index and nothing else (ADR 0141); version 3 the optional
+    // derivative_inputs and nothing else (ADR 0148).
+    expect(LAUNCH_SPEC_VERSION).toBe("nemar.launch-spec.v3");
     expect([...LAUNCH_RUNTIMES]).toEqual(["python", "image"]);
     expect(LAUNCH_SPEC_MAX_BYTES).toBe(64 * 1024);
     // The value on the wire is the text in base64url: 87,382 characters for 65,536 bytes (A1c).
@@ -3902,6 +3989,9 @@ describe("the launch specification on the wire: base64url in the shell-inert alp
       // Everything but the text annotations, hashed. The SHA-256 is of the file as it stood before the
       // wire form was added, so a change to a key, a type, a pattern or a bound shows here, and a change
       // to a sentence does not. A structural change is nemar-process's to copy too: update this with it.
+      // Moved with version 2 (ADR 0141): the optional serving_index and the serving_index_response.
+      // Moved again for the provenance's optional `device`, a runner's GPU decision (nemar-process L3).
+      // Moved with version 3 (ADR 0148): the optional derivative_inputs and its route's request and response.
       const strip = (node: unknown): unknown =>
         Array.isArray(node)
           ? node.map(strip)
@@ -3916,7 +4006,7 @@ describe("the launch specification on the wire: base64url in the shell-inert alp
         createHash("sha256")
           .update(JSON.stringify(strip(launchSchema)))
           .digest("hex"),
-      ).toBe("684334303372be174ae9b2fd60f36ad57dde5d7fa6f870979e093136c54947af");
+      ).toBe("e022b7c9add1534bc616578d3fa0b45007146ecb88c10e6e9630d38e5c6cc25d");
     });
   });
 });
@@ -4296,6 +4386,8 @@ describe("the launcher's own documents in the schema's $defs", () => {
     slurm_job_id: "1234567",
     entry_exit_code: 0,
   };
+  const CUDA = { device: "cuda", reason: "gpu_idle", gpu_index: 0, memory_mb: 11258 };
+  const CPU = { device: "cpu", reason: "gpu_busy", gpu_index: null, memory_mb: null };
   const PROVENANCE_CASES: readonly Case[] = [
     ["provenance", PROVENANCE, true],
     ["a bundle digest", set(PROVENANCE, "bundle_digest", HEX_B), true],
@@ -4331,6 +4423,52 @@ describe("the launcher's own documents in the schema's $defs", () => {
     ],
     ["a timing named with a space", set(PROVENANCE, "timings", { "a b": 1 }), false],
     ["an extra key", { ...PROVENANCE, extra: 1 }, false],
+    // A runner's device decision (nemar-process `settings.Device.record`).
+    ["a cuda decision", { ...PROVENANCE, device: CUDA }, true],
+    ...LAUNCHER_DEVICE_CPU_REASONS.map(
+      (reason): Case => [
+        `a cpu decision, ${reason}`,
+        { ...PROVENANCE, device: { ...CPU, reason } },
+        true,
+      ],
+    ),
+    [
+      "a device with an unknown key",
+      { ...PROVENANCE, device: { ...CUDA, gpu_id: "GPU-0" } },
+      false,
+    ],
+    [
+      "a device that is neither cpu nor cuda",
+      { ...PROVENANCE, device: { ...CUDA, device: "rocm" } },
+      false,
+    ],
+    ["cuda with a cpu reason", { ...PROVENANCE, device: { ...CUDA, reason: "gpu_busy" } }, false],
+    ["cpu with gpu_idle", { ...PROVENANCE, device: { ...CPU, reason: "gpu_idle" } }, false],
+    [
+      "cpu with an unknown reason",
+      { ...PROVENANCE, device: { ...CPU, reason: "gpu_tired" } },
+      false,
+    ],
+    ["cuda without gpu_index", { ...PROVENANCE, device: set(CUDA, "gpu_index", undefined) }, false],
+    ["cuda without memory_mb", { ...PROVENANCE, device: set(CUDA, "memory_mb", undefined) }, false],
+    ["cuda with a null gpu_index", { ...PROVENANCE, device: { ...CUDA, gpu_index: null } }, false],
+    ["cuda with a null memory_mb", { ...PROVENANCE, device: { ...CUDA, memory_mb: null } }, false],
+    [
+      "cuda with a negative gpu_index",
+      { ...PROVENANCE, device: { ...CUDA, gpu_index: -1 } },
+      false,
+    ],
+    [
+      "cuda with a fractional memory_mb",
+      { ...PROVENANCE, device: { ...CUDA, memory_mb: 1.5 } },
+      false,
+    ],
+    ["cuda with a string gpu_index", { ...PROVENANCE, device: { ...CUDA, gpu_index: "0" } }, false],
+    ["cpu with a gpu_index", { ...PROVENANCE, device: { ...CPU, gpu_index: 0 } }, false],
+    ["cpu with memory_mb", { ...PROVENANCE, device: { ...CPU, memory_mb: 1024 } }, false],
+    ["cpu without gpu_index", { ...PROVENANCE, device: set(CPU, "gpu_index", undefined) }, false],
+    ["a device without a reason", { ...PROVENANCE, device: set(CUDA, "reason", undefined) }, false],
+    ["a null device", { ...PROVENANCE, device: null }, false],
   ];
 
   test("result.json", () => {
@@ -4397,6 +4535,8 @@ const RESULT_BASE = {
   entry_exit_code: 0,
 };
 const MANIFEST_BASE = { job_id: JOB_ID, files: [OUTPUT] };
+/** The `device` a staging GPU runner's launcher wrote for a nemar-ica job, as observed. */
+const CUDA_DEVICE = { device: "cuda", reason: "gpu_idle", gpu_index: 0, memory_mb: 11258 };
 const PROVENANCE_BASE = {
   job_id: JOB_ID,
   launch_spec_digest: HASH,
@@ -4824,6 +4964,34 @@ const MAIN_BOUNDS: readonly Bound[] = [
     kind: "min",
     at: -255,
     build: (n) => ({ ...PROVENANCE_BASE, entry_exit_code: n }),
+  },
+  {
+    label: "provenance device gpu_index",
+    target: "provenance",
+    kind: "max",
+    at: 999,
+    build: (n) => ({ ...PROVENANCE_BASE, device: { ...CUDA_DEVICE, gpu_index: n } }),
+  },
+  {
+    label: "provenance device gpu_index, at least",
+    target: "provenance",
+    kind: "min",
+    at: 0,
+    build: (n) => ({ ...PROVENANCE_BASE, device: { ...CUDA_DEVICE, gpu_index: n } }),
+  },
+  {
+    label: "provenance device memory_mb",
+    target: "provenance",
+    kind: "max",
+    at: 999_999_999,
+    build: (n) => ({ ...PROVENANCE_BASE, device: { ...CUDA_DEVICE, memory_mb: n } }),
+  },
+  {
+    label: "provenance device memory_mb, at least",
+    target: "provenance",
+    kind: "min",
+    at: 1,
+    build: (n) => ({ ...PROVENANCE_BASE, device: { ...CUDA_DEVICE, memory_mb: n } }),
   },
 ];
 
@@ -5387,6 +5555,8 @@ describe("the JSON Schema file read back against the constants it mirrors", () =
       "command",
       "args",
       "bundle",
+      "serving_index",
+      "derivative_inputs",
       "datasets",
       "api_base",
       "image",
@@ -5398,7 +5568,11 @@ describe("the JSON Schema file read back against the constants it mirrors", () =
     expect(Object.keys(schema.properties).sort()).toEqual([...keys].sort());
     expect(schema.additionalProperties).toBe(false);
     expect([...schema.required].sort()).toEqual(
-      keys.filter((k) => !["entry", "command", "bundle"].includes(k)).sort(),
+      keys
+        .filter(
+          (k) => !["entry", "command", "bundle", "serving_index", "derivative_inputs"].includes(k),
+        )
+        .sort(),
     );
     expect(Object.keys(LaunchSpecSchema.innerType().shape).sort()).toEqual([...keys].sort());
   });
@@ -5416,6 +5590,9 @@ describe("the JSON Schema file read back against the constants it mirrors", () =
     expect(Object.keys(schema.$defs).sort()).toEqual(
       [
         "bundle_response",
+        "serving_index_response",
+        "derivative_input_request",
+        "derivative_input_response",
         "manifest",
         "outputs_request",
         "outputs_response",
@@ -5446,14 +5623,16 @@ describe("the JSON Schema file read back against the constants it mirrors", () =
     expect(JSON.stringify(schema).split('"pattern"').length).toBeGreaterThan(30);
   });
 
-  // The three objects a launcher only ever READS: the two responses and each upload in the second.
+  // The five objects a launcher only ever READS: the four responses and each upload in the outputs one.
   const OPEN_BY_DESIGN = [
     "$.$defs.bundle_response",
+    "$.$defs.serving_index_response",
+    "$.$defs.derivative_input_response",
     "$.$defs.outputs_response",
     "$.$defs.outputs_response.properties.uploads.items",
   ];
 
-  test("every object in it is closed, except the three a launcher only reads", () => {
+  test("every object in it is closed, except the five a launcher only reads", () => {
     const open: string[] = [];
     const walk = (node: unknown, where: string) => {
       if (Array.isArray(node)) return node.forEach((n, i) => walk(n, `${where}[${i}]`));
@@ -5485,7 +5664,13 @@ describe("the JSON Schema file read back against the constants it mirrors", () =
       expect(String(node.description), path).toMatch(/ignores unknown keys/);
     }
     // And no closed definition is among them: the requests and documents stay strict.
-    for (const name of ["outputs_request", "result", "manifest", "provenance"]) {
+    for (const name of [
+      "outputs_request",
+      "derivative_input_request",
+      "result",
+      "manifest",
+      "provenance",
+    ]) {
       expect(schema.$defs[name].additionalProperties, name).toBe(false);
     }
   });

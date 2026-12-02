@@ -13,6 +13,7 @@ import { isNonProductionEnv } from "./environment.js";
 import { getDatasetsToken } from "./github-auth.js";
 import { deleteRepository } from "./github.js";
 import { type DeleteResult, deleteDatasetObjects, markDatasetPublic } from "./s3.js";
+import { alertIfPolicyFull } from "./storage-policy-alert.js";
 
 export interface DeletionSteps {
   github: { success: boolean; error?: string };
@@ -85,7 +86,7 @@ export async function deleteDatasetCascade(
   //
   // scheduledCleanup already fences its automated path by ID band; this is the
   // same fence at the single choke point every manual caller shares
-  // (admin delete-dataset, admin bulk-delete, draft delete, import rollback,
+  // (admin dataset delete, admin dataset bulk-delete, draft delete, import rollback,
   // and services/import-recovery.ts's auto-rollback, which is automated rather
   // than manual -- widening this fence widens it there too).
   // Non-production may only cascade ids it OWNS: the dev sandbox partition
@@ -169,6 +170,7 @@ export async function deleteDatasetCascade(
     try {
       await markDatasetPublic(s3Options, datasetId);
     } catch (err) {
+      await alertIfPolicyFull(env, err);
       const msg = err instanceof Error ? err.message : String(err);
       warnings.push(`Bucket-policy carve-out cleanup failed: ${msg}`);
     }
@@ -193,6 +195,11 @@ export async function deleteDatasetCascade(
         )
         .bind(datasetId),
       db.prepare("DELETE FROM user_s3_permissions WHERE s3_prefix = ?").bind(datasetId),
+      // The ethics recommendation's once-per-dataset claim (migration 0166): a dataset id that
+      // comes back is a new dataset, and is told afresh.
+      db
+        .prepare("DELETE FROM ethics_recommendations WHERE dataset_id = ?")
+        .bind(datasetId),
       // The record of an upstream re-pull has no foreign key to `datasets` (migration 0105), so it
       // is deleted here, its screens first (migration 0106): their foreign key cascades on D1, but
       // the delete does not rely on the pragma. Placed after the indexed results above so their
@@ -214,10 +221,21 @@ export async function deleteDatasetCascade(
       db.prepare("DELETE FROM upstream_repulls WHERE dataset_id = ?").bind(datasetId),
       // NEMAR's own pipeline stamps (migration 0117) have no foreign key and go with the dataset. The
       // JOB rows and the ledger of the runs stay, by design (design section 9): they are the record of
-      // what was spent, and carry no dataset-level data.
+      // what was spent, and carry no dataset-level data. The live progress and its run rows (migration
+      // 0156, ADR 0134; a run row keeps the run's link, 0160) and its runs' quality summaries (migration
+      // 0157, ADR 0137) go first, while the stamps still name them: none has a foreign key.
       db
-        .prepare("DELETE FROM compute_pipeline_stamps WHERE dataset_id = ?")
+        .prepare(
+          "DELETE FROM compute_pipeline_progress WHERE stamp_id IN (SELECT id FROM compute_pipeline_stamps WHERE dataset_id = ?)",
+        )
         .bind(datasetId),
+      db
+        .prepare(
+          "DELETE FROM compute_pipeline_progress_runs WHERE stamp_id IN (SELECT id FROM compute_pipeline_stamps WHERE dataset_id = ?)",
+        )
+        .bind(datasetId),
+      db.prepare("DELETE FROM compute_quality_documents WHERE dataset_id = ?").bind(datasetId),
+      db.prepare("DELETE FROM compute_pipeline_stamps WHERE dataset_id = ?").bind(datasetId),
       // The derivative store (migration 0143, ADR 0123 decision 5): a deleted dataset's `canary` and
       // `catalog` derivatives are due now (the store's next sync marks them `expired` and deletes their
       // objects, the rows staying), and its `published` ones are KEPT, never touched by code. The count of

@@ -7,7 +7,7 @@
  *
  *  (a) the registry: `nemar-floor` reads BIDS on Tapis and the Zarr serving copy on a runner (one entry,
  *      two inputs, one table of which input runs where), is sized with `shared` as a label inside its
- *      ceilings and the queue's memory; `nemar-ica` is BIDS on Tapis only; the Zarr argument vector is exact
+ *      ceilings and the queue's memory; `nemar-ica` likewise reads both, on a GPU; the Zarr argument vector is exact
  *      and a commit is 40 lowercase hex digits or an error;
  *  (b) the policy: `runners.maxLiveJobs` defaults to 64 and 8 when the key is absent and is validated
  *      strictly when stored;
@@ -137,6 +137,7 @@ import {
   type GithubCompareStandin,
   startGithubCompareStandin,
 } from "./helpers/github-compare-standin";
+import { GITHUB_TAGS_ENV, seedGithubTagsToken } from "./helpers/github-tags";
 
 // --- The fixture and the two engines ---------------------------------------------------------------
 
@@ -375,8 +376,8 @@ describe("the recipe registry", () => {
     const r = findRecipe("nemar-floor");
     expect(r).toMatchObject({
       name: "nemar-floor",
-      version: "1.0.0",
-      engine: "eegprep@0.5.0",
+      version: "1.0.0-b2",
+      engine: "eegprep@0.5.0+4df5bbe8cd4adcdcc9e1235b59d05854338778f4",
       partition: "shared",
       nodes: 1,
       cores: 4,
@@ -400,10 +401,14 @@ describe("the recipe registry", () => {
     expect(r?.memoryMb).toBeLessThanOrEqual(QUEUE_MAX_MEMORY_MB.shared);
   });
 
-  test("nemar-ica reads BIDS and lists Tapis only (MUTATION: nemar-ica lists runner)", () => {
+  test("nemar-ica reads BIDS on Tapis and Zarr on a runner, sized at 6 cores and 13312 MB with one GPU (MUTATION: leave runner out of nemar-ica; cores back to 10)", () => {
     const r = findRecipe("nemar-ica");
-    expect([...(r?.inputs ?? [])]).toEqual(["bids"]);
-    expect([...(r?.executors ?? [])]).toEqual(["tapis"]);
+    expect([...(r?.inputs ?? [])]).toEqual(["bids", "zarr"]);
+    expect([...(r?.executors ?? [])]).toEqual(["tapis", "runner"]);
+    expect([r?.cores, r?.memoryMb, r?.gpus]).toEqual([6, 13312, 1]);
+    expect(r?.memoryMb).toBeLessThanOrEqual(
+      QUEUE_MAX_MEMORY_MB[r?.partition as keyof typeof QUEUE_MAX_MEMORY_MB],
+    );
   });
 
   test("every executor a recipe lists is a word of the contract, and every recipe lists one", () => {
@@ -470,7 +475,7 @@ describe("the recipe registry", () => {
     }
   });
 
-  test("a Zarr input's job has no dataset and the vector; a BIDS input's job is what it was (MUTATION: stage the dataset anyway)", () => {
+  test("a Zarr input's job has no dataset and the vector; a BIDS input's job stages the dataset and hands the tag's commit (MUTATION: stage the dataset anyway)", () => {
     const image = {
       ref: `ghcr.io/example/nemar-python@sha256:${"b".repeat(64)}`,
       digest: `sha256:${"b".repeat(64)}`,
@@ -506,9 +511,9 @@ describe("the recipe registry", () => {
         env: production,
       }),
     ).toThrow();
-    // So is an input the recipe does not list.
+    // So is an input the recipe does not list (every registered recipe lists both, so a BIDS-only copy of one).
     expect(() =>
-      recipeJobSpec(findRecipe("nemar-ica") as never, {
+      recipeJobSpec({ ...(findRecipe("nemar-ica") as object), inputs: ["bids"] } as never, {
         datasetId: "nm000104",
         tag: "v1.0.0",
         input: "zarr",
@@ -524,13 +529,27 @@ describe("the recipe registry", () => {
       image,
       // Never read for a BIDS input.
       zarrSource: EXACT,
+      sourceCommit: COMMIT,
       env: production,
     });
     expect(bids.datasets).toEqual([{ id: "nm000104", version: "v1.0.0" }]);
-    expect(bids.args).toEqual(
-      recipeArguments({ datasetId: "nm000104", tag: "v1.0.0", imageDigest: image.digest }),
-    );
-    expect(bids.args).not.toContain("--source-commit");
+    // The archive's own arguments and the tag's commit (ADR 0143), and nothing of the Zarr attestation.
+    expect(bids.args).toEqual([
+      ...recipeArguments({ datasetId: "nm000104", tag: "v1.0.0", imageDigest: image.digest }),
+      "--source-commit",
+      COMMIT,
+    ]);
+    expect(bids.args).not.toContain("--tag-commit");
+    // A BIDS input with no commit is a programming error (MUTATION: hand none).
+    expect(() =>
+      recipeJobSpec(findRecipe("nemar-floor") as never, {
+        datasetId: "nm000104",
+        tag: "v1.0.0",
+        input: "bids",
+        image,
+        env: production,
+      }),
+    ).toThrow(RangeError);
     // The BIDS input is the recipe's default: its command is what it was before a recipe had two inputs.
     expect(bids.command).toEqual(["nemar-recipe", "run", "nemar-floor"]);
   });
@@ -580,8 +599,10 @@ const sha = async (text: string) => sha256Hex(new TextEncoder().encode(text));
 
 describe("what did not change", () => {
   test("JOB_INSERT_SQL, GATEWAY_USER_INSERT_SQL and the hold statement are byte for byte what they were", async () => {
+    // JOB_INSERT_SQL's hash is the third-party compute epic's text (#2116 at 82ddd0a0), which the runner
+    // branch leaves as it is.
     expect(await sha(JOB_INSERT_SQL)).toBe(
-      "60ae2c9f394758de682d4e76c7a4bff67bbe19400af452487637fbc11cbddcf5",
+      "6901f46667cf1a88a7fd3d5e86aee244e0e908ee909e3487337cf11c183207f8",
     );
     expect(await sha(GATEWAY_USER_INSERT_SQL)).toBe(
       "61ce8d69135699c950e2addea40409ff61ac1f3b2202153c1a12e5550f2b8d73",
@@ -601,7 +622,9 @@ describe("what did not change", () => {
       .replace(/ AND accounting = 'su'/g, "");
 
   test("each Tapis statement the change touched is its old text plus the one predicate (hashes of the base text, MUTATION: edit any other word of one)", async () => {
-    // The hashes are of the text at the epic base before this card (bc0ba1cf), taken by importing it.
+    // The hashes are of the text at the epic base before this card (bc0ba1cf), taken by importing it, except
+    // CANDIDATE_ROWS_SQL, CREATED_ROWS_SQL, CANCEL_ROWS_SQL and CANCEL_PENDING_FAILED_SQL, which are the
+    // third-party compute epic's text (#2116 at 82ddd0a0, merged with `dev`), taken the same way.
     const base: Array<[string, string, string]> = [
       [
         "PIPELINE_LIVE_JOBS_SQL",
@@ -626,17 +649,17 @@ describe("what did not change", () => {
       [
         "CANDIDATE_ROWS_SQL",
         CANDIDATE_ROWS_SQL,
-        "d58a2e31a5d3b33c1715763da1709b8504562c80a110e33e97eeea89dda1db25",
+        "4e098da92b83133ff748b28a9c85df511299666e737cd9534086a026b03dcb1d",
       ],
       [
         "CREATED_ROWS_SQL",
         CREATED_ROWS_SQL,
-        "6e23001935fab6191005933005f3a6f089184b39787fa3037804f6911f07f807",
+        "803028256d6a271e83af689b85d0c5b5479d6584ee3b5e77575cc946af564192",
       ],
       [
         "CANCEL_ROWS_SQL",
         CANCEL_ROWS_SQL,
-        "82282a66449c8d262096c75b08584c90e8b97bb2195208368138ed00ea8b0743",
+        "8c6494e64cdeee3b5a22360367a33ae77e1bff2eabbd6088f27fa82e42331a14",
       ],
       [
         "CLAIM_SUBMIT_SQL",
@@ -651,7 +674,7 @@ describe("what did not change", () => {
       [
         "CANCEL_PENDING_FAILED_SQL",
         CANCEL_PENDING_FAILED_SQL,
-        "f61155a920c3d64c99df5454c5232485d921509a4ff5710f66eb1060ecf7fac3",
+        "2c7b3c03c122d3d31021bad0c49874baa14586b7d99e2ce4be4a723ab1178dbd",
       ],
       [
         "MARK_COPY_ABANDONED_SQL",
@@ -758,15 +781,21 @@ describe("what did not change", () => {
   });
 
   test("a Tapis pipeline job is as it was: a hold, a ledger entry, su, tapis, submitted (MUTATION: write none for every job)", async () => {
-    const env = runnerEnv();
+    // A run of the archive reads its tag's commit first (ADR 0143): the App configuration and the tag.
+    const env = runnerEnv(GITHUB_TAGS_ENV);
+    seedGithubTagsToken();
+    github.tag("nm000104", "v1.0.0", COMMIT);
     await seedPipelinesAccount(env);
     await fundPipelines(env);
     await seedEegDataset(env, "nm000104");
     const before = await n(env, "compute_ledger");
-    const r = await call("POST", "/compute/pipeline/run", "admin", {
-      recipe: "nemar-floor",
-      dataset: "nm000104",
-    });
+    const r = await call(
+      "POST",
+      "/compute/pipeline/run",
+      "admin",
+      { recipe: "nemar-floor", dataset: "nm000104" },
+      env,
+    );
     expect(r.status).toBe(201);
     expect(r.body.executor).toBe("tapis");
     expect(r.body.results[0].submit).toBe("submitted");
@@ -851,7 +880,7 @@ describe("a runner job through the admin route", () => {
       state: "dispatched",
       job_id: job.id,
       recipe: "nemar-floor",
-      engine: "eegprep@0.5.0",
+      engine: "eegprep@0.5.0+4df5bbe8cd4adcdcc9e1235b59d05854338778f4",
       input: "zarr",
     });
     expect(fx.tapis.log).toEqual([]);

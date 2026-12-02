@@ -222,7 +222,7 @@ describe("onboard-openneuro pins the upstream tag", () => {
       chmodSync(join(bin, "nemar"), 0o755);
       // Cut where the import would start; print what it would have been given.
       const body = prepareStep.run as string;
-      const cut = body.indexOf('nemar admin import-openneuro "$DATASET_ID"');
+      const cut = body.indexOf('nemar admin import openneuro "$DATASET_ID"');
       expect(cut).toBeGreaterThan(0);
       const script = join(dir, "prepare.sh");
       writeFileSync(
@@ -241,7 +241,7 @@ describe("onboard-openneuro pins the upstream tag", () => {
         NEMAR_NO_UPDATE_CHECK: "1",
         DATASET_ID: "ds004362",
       };
-      const helpProc = Bun.spawn(["bun", cli, "admin", "import-openneuro", "--help"], {
+      const helpProc = Bun.spawn(["bun", cli, "admin", "import", "openneuro", "--help"], {
         env,
         stdout: "pipe",
         stderr: "pipe",
@@ -267,6 +267,27 @@ describe("onboard-openneuro pins the upstream tag", () => {
         expect(out + err).toContain("has no --tag");
       }
 
+      // Colored help is stripped before it is matched, so FORCE_COLOR changes nothing.
+      // Control: the help really is colored under FORCE_COLOR, so the strip is exercised.
+      const coloredHelp = Bun.spawn(["bun", cli, "admin", "import", "openneuro", "--help"], {
+        env: { ...env, FORCE_COLOR: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(await new Response(coloredHelp.stdout).text()).toContain("\u001b[");
+      await coloredHelp.exited;
+      const colored = Bun.spawn(["bash", "-e", script], {
+        env: { ...env, OPENNEURO_TAG: "1.0.1", FORCE_COLOR: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [coloredOut] = await Promise.all([
+        new Response(colored.stdout).text(),
+        new Response(colored.stderr).text(),
+      ]);
+      expect(await colored.exited).toBe(0);
+      expect(args(coloredOut)).toEqual(args(out));
+
       const without = Bun.spawn(["bash", "-e", script], {
         env: { ...env, OPENNEURO_TAG: "" },
         stdout: "pipe",
@@ -283,4 +304,190 @@ describe("onboard-openneuro pins the upstream tag", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test("an empty help capture with a tag requested fails the step; with no tag it proceeds", async () => {
+    // A `nemar` that prints nothing and fails, as a broken install would: the capture is empty
+    // and says nothing about --tag, so a requested tag must not be dropped silently.
+    const dir = mkdtempSync(join(tmpdir(), "prepare-empty-help-"));
+    try {
+      const bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "nemar"), "#!/bin/sh\nexit 1\n");
+      chmodSync(join(bin, "nemar"), 0o755);
+      const body = prepareStep.run as string;
+      const cut = body.indexOf('nemar admin import openneuro "$DATASET_ID"');
+      expect(cut).toBeGreaterThan(0);
+      // The step logs to /tmp; this run logs to its own directory instead.
+      // The step's own log path, as the workflow spells it; `dir` may itself sit under /tmp (it does
+      // on a Linux runner), so check for this literal rather than for any "/tmp/.
+      const stepLog = '"/tmp/prepare-${DATASET_ID}';
+      const original = body.slice(0, cut);
+      expect(original).toContain(stepLog);
+      const head = original.replaceAll('"/tmp/', `"${dir}/`);
+      expect(head).not.toContain(stepLog);
+      expect(head).toContain(`"${dir}/prepare-\${DATASET_ID}`);
+      const script = join(dir, "prepare.sh");
+      writeFileSync(
+        script,
+        `${head}for a in "\${tag_args[@]}"; do printf 'ARG:%s\\n' "$a"; done\necho REACHED_IMPORT\n`,
+      );
+      const run = async (tag: string) => {
+        const proc = Bun.spawn(["bash", "-e", script], {
+          env: {
+            PATH: `${bin}:${process.env.PATH ?? ""}`,
+            HOME: dir,
+            DATASET_ID: "ds004362",
+            OPENNEURO_TAG: tag,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [out, err] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+        ]);
+        return { code: await proc.exited, out: out + err };
+      };
+
+      const tagged = await run("1.0.1");
+      expect(tagged.code).not.toBe(0);
+      expect(tagged.out).toContain("::error::The installed nemar CLI printed no help");
+      expect(tagged.out).not.toContain("REACHED_IMPORT");
+      expect(tagged.out).not.toContain("has no --tag");
+      // The reason is in the log as a CLI failure line, where the prepare reporter reads it.
+      const log = readFileSync(join(dir, "prepare-ds004362.log"), "utf-8");
+      expect(log).toStartWith("✖ nemar admin import openneuro --help printed nothing");
+
+      const untagged = await run("");
+      expect(untagged.code).toBe(0);
+      expect(untagged.out).toContain("REACHED_IMPORT");
+      expect(untagged.out).not.toContain("ARG:");
+      expect(untagged.out).not.toContain("::error::");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+// ADR 0135, phase P4: `admin import-openneuro` moved to `admin import openneuro` (0.10.40), and the
+// old path is a moved-command stub that exits 1. The workflow is deployed to nemarDatasets/.github
+// and installs the CLI unpinned, so for one release it probed which path the installed CLI had and
+// fell back to the old one. npm `latest` has carried the new path since, so the probe and the
+// fallback are gone (#2348): every step calls `admin import openneuro` directly.
+describe("onboard-openneuro calls only paths the CLI has", () => {
+  type RunStep = { name?: string; run?: string };
+  const raw = readFileSync(
+    join(import.meta.dir, "..", ".github/dataset-workflows/onboard-openneuro.yml"),
+    "utf-8",
+  );
+  const doc = parse(raw) as { jobs: Record<string, { steps?: RunStep[] }> };
+  const runs = Object.values(doc.jobs).flatMap((j) => (j.steps ?? []).map((s) => s.run ?? ""));
+  const all = runs.join("\n");
+
+  type Cmd = import("commander").Command;
+  const childOf = (cmd: Cmd, word: string): Cmd | undefined =>
+    cmd.commands.find((c) => c.name() === word || c.aliases().includes(word));
+
+  /**
+   * The command path of each `nemar admin ...`, read by walking the real tree as the words are
+   * matched: a word that names a child of the current command extends the path, and the first one
+   * that does not ends it, so an operand after a command is never read as part of its path. The
+   * one exception is a word under a group that has no action of its own: such a group takes no
+   * operand, so the word can only be meant as a subcommand, and it is kept, which makes a
+   * misspelled or missing command fail the existence check below.
+   */
+  const pathsNamed = async (text: string): Promise<string[]> => {
+    const { adminCommand } = await import("../src/commands/admin");
+    const found = new Set<string>();
+    const starts = [...text.matchAll(/nemar admin((?: [^\s"'|\\;)]+)*)/g)].map((m) => m[1]);
+    for (const rest of starts) {
+      const words = rest.trim().split(/\s+/).filter(Boolean);
+      const path = ["admin"];
+      let cmd: Cmd = adminCommand;
+      for (const word of words) {
+        const next = childOf(cmd, word);
+        if (next) {
+          path.push(word);
+          cmd = next;
+          continue;
+        }
+        const isGroupWithoutAction =
+          cmd.commands.length > 0 &&
+          !(cmd as unknown as { _actionHandler: unknown })._actionHandler;
+        if (isGroupWithoutAction && /^[a-z][a-z0-9-]*$/.test(word)) path.push(word);
+        break;
+      }
+      found.add(path.join(" "));
+    }
+    return [...found];
+  };
+
+  const resolve = async (path: string) => {
+    const { adminCommand } = await import("../src/commands/admin");
+    const { isMovedCommandStub } = await import("../src/lib/moved-commands");
+    let cmd: Cmd | undefined = adminCommand;
+    for (const word of path.split(" ").slice(1)) {
+      cmd = cmd?.commands.find((c) => c.name() === word || c.aliases().includes(word));
+    }
+    return { exists: cmd !== undefined, stub: cmd !== undefined && isMovedCommandStub(cmd) };
+  };
+
+  test("the path reader stops at an operand and keeps a word a group can only mean as a command", async () => {
+    expect(
+      await pathsNamed(
+        [
+          "nemar admin import openneuro ds000001 --phase prepare",
+          "nemar admin import status on000001",
+          "nemar admin repull upstream-status --json",
+          "nemar admin import no-such-report",
+          "nemar admin improt openneuro",
+          "nemar admin import-openneuro ds000001",
+        ].join("\n"),
+      ),
+    ).toEqual([
+      "admin import openneuro",
+      "admin import status",
+      "admin repull upstream-status",
+      "admin import no-such-report",
+      "admin improt",
+      "admin import-openneuro",
+    ]);
+    // The two misspellings are what the existence check below rejects, and the old path is what
+    // its stub check rejects.
+    expect((await resolve("admin import no-such-report")).exists).toBe(false);
+    expect((await resolve("admin improt")).exists).toBe(false);
+    expect(await resolve("admin import-openneuro")).toEqual({ exists: true, stub: true });
+  });
+
+  test("every admin path the workflow runs is a live command, none of them a moved-command stub", async () => {
+    const paths = await pathsNamed(all);
+    expect(paths).toContain("admin import openneuro");
+    for (const path of paths) {
+      expect({ path, ...(await resolve(path)) }).toEqual({ path, exists: true, stub: false });
+    }
+  });
+
+  test("prepare, copy and finalize each call admin import openneuro directly", () => {
+    const calls = all.match(
+      /^\s*nemar admin import openneuro "\$DATASET_ID" --phase (prepare|copy|finalize) /gm,
+    );
+    expect(calls?.map((c) => c.trim().split(" ").pop())).toEqual(["prepare", "copy", "finalize"]);
+  });
+
+  test("the old path, the probe and its fallback do not come back", () => {
+    // The whole file, comments included: a comment naming the old path is how a fallback creeps
+    // back in. The one mention allowed is the stub warning in prepare's comment.
+    const oldMentions = raw.split("\n").filter((l) => l.includes("import-openneuro"));
+    expect(oldMentions.map((l) => l.trim())).toEqual([
+      "# test/import-openneuro-tag-option.unit.test.ts pins in the CLI. A help capture",
+      "# `admin import-openneuro` is a stub that exits 1. Its help is captured for the --tag",
+    ]);
+    // And no command line (a script line that is not a comment) names it at all.
+    const commandLines = all.split("\n").filter((l) => !l.trim().startsWith("#"));
+    expect(commandLines.filter((l) => l.includes("import-openneuro"))).toEqual([]);
+    expect(all).not.toContain("import_cmd");
+    expect(all).not.toContain("Usage: nemar admin import");
+    // prepare reads the help once, for --tag; copy and finalize read none.
+    expect(all.match(/\$\(nemar admin import openneuro --help/g)).toHaveLength(1);
+  });
 });

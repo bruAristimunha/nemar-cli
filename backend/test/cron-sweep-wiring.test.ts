@@ -175,6 +175,19 @@ const SWEEP_WIRING: Record<
   // 30-minute tick's production guard and is absent from DEV_CRON_ALLOWLIST; it also refuses outside
   // exact production on its own, and reads no switch (a job that ran is owed its report).
   runAccessReportCron: "tick-prod-only",
+  // Epic #2021 phase D3 (#2024, ADR 0118): the release of abandoned uploads. It fails a person's job
+  // whose code bundle was never finalized within the hour (`upload_expired`) and releases its hold, so
+  // it moves the allocation ledger: it rides the 30-minute tick's production guard and is absent from
+  // DEV_CRON_ALLOWLIST; it also refuses outside exact production on its own, and reads no switch.
+  runUploadExpiryCron: "tick-prod-only",
+  // Epic #2021 phase D4 (#2025, ADR 0118): the partner's hold reaper. It looks a reservation up in Tapis by
+  // its tag and releases it only when nothing is found (never on a Tapis error), verifies a report that
+  // could not be read back, and carries out a refusal (cancels in a tenant, moves the ledger), so it rides
+  // the 30-minute tick's production guard and is absent from DEV_CRON_ALLOWLIST; it also refuses outside
+  // exact production on its own, and reads no switch.
+  reapExpiredHolds: "tick-prod-only",
+  // Its one log line: a pure formatter the tick prints, never an entry point of its own.
+  holdReaperLogLine: "helper",
   // Epic #2005 phase A6 (#2011, ADR 0118): NEMAR's own pipelines. The daily dispatcher makes jobs that
   // take the allocation ledger's holds and reach a Tapis tenant, so it is production-only and absent
   // from DEV_CRON_ALLOWLIST; it also refuses outside exact production on its own, and does nothing
@@ -191,6 +204,11 @@ const SWEEP_WIRING: Record<
   // private bucket, so it is production-only, absent from DEV_CRON_ALLOWLIST and self-fenced to exact
   // production; with the bucket unbound it does nothing, and it reads no switch.
   runComputeDerivativesCron: "prod-only",
+  // Card C2 of the floor-then-ICA plan (#2584, ADR 0148 decision 9): the derivative store's storing tick, a
+  // smaller keying-and-copy pass every 30 minutes so a large product is stored in hours. It copies into and
+  // deletes from the same private bucket, so it rides the 30-minute tick's production guard, is absent from
+  // DEV_CRON_ALLOWLIST and is self-fenced to exact production.
+  runComputeDerivativesTickCron: "tick-prod-only",
   sweepBlockedBidsValidationRequests: "all-envs",
   // #1789: tombstones the live integration tests' accounts. It runs ONLY outside production,
   // from a section of scheduledCleanup (`cleanUpLiveTestAccounts`); the dedicated block at the
@@ -265,6 +283,9 @@ function discoverSweepExports(): string[] {
   const patterns = [
     /^export\s+(?:async\s+)?function\s+(\w*[Ss]weep\w*)\s*\(/gm,
     /^export\s+const\s+(\w*[Ss]weep\w*)\s*=/gm,
+    // ...and a reaper (epic #2021 phase D4, #2025): `reapExpiredHolds` is a cron entry point that carries
+    // neither "sweep" nor "Cron" in its name, which is the shape this test exists to catch.
+    /^export\s+(?:async\s+)?function\s+(\w*[Rr]eap\w*)\s*\(/gm,
     // ...and anything named *Cron, which by construction IS a cron entry point.
     // Added for #1312, whose job is a weekly REPORT rather than a sweep and so
     // carries no "sweep" in any of its names -- exactly the #1164 shape this test
@@ -348,6 +369,10 @@ function tickProdOnlyBlockLines(lines: string[]): string[] {
 
 const indexLines = readFileSync(INDEX_PATH, "utf-8").split("\n");
 const allCode = codeLines(indexLines).join("\n");
+// DEV_CRON_ALLOWLIST lives in services/cron-safety.ts: index.ts exports only its default handler (#1324).
+const allowlistCode = codeLines(
+  readFileSync(join(SERVICES_DIR, "cron-safety.ts"), "utf-8").split("\n"),
+).join("\n");
 const prodOnlyCode = codeLines(prodOnlyBlockLines(indexLines)).join("\n");
 const tickProdOnlyCode = codeLines(tickProdOnlyBlockLines(indexLines)).join("\n");
 
@@ -423,7 +448,7 @@ describe("every sweep service is declared and driven", () => {
       });
 
       test(`${name} is NOT in DEV_CRON_ALLOWLIST`, () => {
-        const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allCode)?.[0] ?? "";
+        const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allowlistCode)?.[0] ?? "";
         expect(allowlist).not.toContain(`"${name}"`);
       });
 
@@ -454,7 +479,7 @@ describe("every sweep service is declared and driven", () => {
       });
 
       test(`${name} is NOT in DEV_CRON_ALLOWLIST`, () => {
-        const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allCode)?.[0] ?? "";
+        const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allowlistCode)?.[0] ?? "";
         expect(allowlist).not.toContain(name);
       });
     }
@@ -486,7 +511,7 @@ describe("every sweep service is declared and driven", () => {
       test(`${name} is NOT in DEV_CRON_ALLOWLIST`, () => {
         // The allowlist is the declared set of daily jobs safe on the dev worker; a prod-only
         // job named there would be a declaration that contradicts its call site (#1913).
-        const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allCode)?.[0] ?? "";
+        const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allowlistCode)?.[0] ?? "";
         expect(allowlist).toContain("DEV_CRON_ALLOWLIST");
         expect(allowlist).not.toContain(`"${name}"`);
       });
@@ -557,12 +582,12 @@ describe("the prod-only gate keeps its polarity", () => {
 describe("publishZarrCatalog is wired into the daily cron (outside the sweep framework)", () => {
   const NAME = "publishZarrCatalog";
 
-  test("is declared in the DEV_CRON_ALLOWLIST named constant in index.ts", () => {
+  test("is declared in the DEV_CRON_ALLOWLIST named constant in cron-safety.ts", () => {
     // The constant is the greppable, human-visible form of the dev-cron
     // decision (PR #1201 review, item 6); this pins that the decision was
     // actually recorded, not just made in someone's head.
-    expect(allCode).toContain("DEV_CRON_ALLOWLIST");
-    expect(allCode).toContain(`"${NAME}"`);
+    expect(allowlistCode).toContain("DEV_CRON_ALLOWLIST");
+    expect(allowlistCode).toContain(`"${NAME}"`);
   });
 
   test("is called at least once in scheduled()", () => {
@@ -604,9 +629,9 @@ describe("publishZarrCatalog is wired into the daily cron (outside the sweep fra
 describe("runZarrFidelitySweep is wired into the daily cron (outside the sweep framework)", () => {
   const NAME = "runZarrFidelitySweep";
 
-  test("is declared in the DEV_CRON_ALLOWLIST named constant in index.ts", () => {
-    expect(allCode).toContain("DEV_CRON_ALLOWLIST");
-    expect(allCode).toContain(`"${NAME}"`);
+  test("is declared in the DEV_CRON_ALLOWLIST named constant in cron-safety.ts", () => {
+    expect(allowlistCode).toContain("DEV_CRON_ALLOWLIST");
+    expect(allowlistCode).toContain(`"${NAME}"`);
   });
 
   test("is called at least once in scheduled()", () => {
@@ -664,7 +689,7 @@ describe("the weekly summary's UNGUARDED entry point is never called from schedu
   });
 
   test("it is NOT in DEV_CRON_ALLOWLIST", () => {
-    const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allCode)?.[0] ?? "";
+    const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allowlistCode)?.[0] ?? "";
     expect(allowlist).not.toContain("WeeklyImportSummary");
   });
 
@@ -694,8 +719,8 @@ describe("the weekly summary's UNGUARDED entry point is never called from schedu
 describe("fetchAndSyncDataPapers is wired into the daily cron (outside the sweep framework)", () => {
   const NAME = "fetchAndSyncDataPapers";
 
-  test("is declared in the DEV_CRON_ALLOWLIST named constant in index.ts", () => {
-    const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allCode)?.[0] ?? "";
+  test("is declared in the DEV_CRON_ALLOWLIST named constant in cron-safety.ts", () => {
+    const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allowlistCode)?.[0] ?? "";
     expect(allowlist).toContain(`"${NAME}"`);
   });
 
@@ -739,8 +764,8 @@ describe("fetchAndSyncDataPapers is wired into the daily cron (outside the sweep
 describe("purgeExpiredTickets is wired into the daily cron (outside the sweep framework)", () => {
   const NAME = "purgeExpiredTickets";
 
-  test("is declared in the DEV_CRON_ALLOWLIST named constant in index.ts", () => {
-    const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allCode)?.[0] ?? "";
+  test("is declared in the DEV_CRON_ALLOWLIST named constant in cron-safety.ts", () => {
+    const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allowlistCode)?.[0] ?? "";
     expect(allowlist).toContain(`"${NAME}"`);
   });
 
@@ -866,7 +891,7 @@ describe("sweepCiTestAccounts is wired non-production only", () => {
   });
 
   test("it is not in the daily-job allowlist, which names jobs driven directly", () => {
-    const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allCode)?.[0] ?? "";
+    const allowlist = /DEV_CRON_ALLOWLIST[^;]*;/s.exec(allowlistCode)?.[0] ?? "";
     expect(allowlist).not.toContain(NAME);
     expect(allowlist).not.toContain(SECTION);
   });

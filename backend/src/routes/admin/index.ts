@@ -10,6 +10,7 @@
 import { Hono } from "hono";
 import { adminMiddleware, authMiddleware, cookieOriginGuard } from "../../middleware/auth";
 import { registerComputeAdminRoutes } from "./compute";
+import { registerComputeAccessAdminRoutes } from "./compute-access";
 import { registerComputeDerivativeAdminRoutes } from "./compute-derivatives";
 import { registerComputeJobAdminRoutes } from "./compute-jobs";
 import { registerComputePipelineAdminRoutes } from "./compute-pipeline";
@@ -24,6 +25,8 @@ import { registerImportCoverageRoutes } from "./import-coverage";
 import { registerImportIssueTriageRoutes } from "./import-issue-triage";
 import { registerImportWeeklyRoutes } from "./import-weekly";
 import { registerImportRoutes } from "./imports";
+import { registerLicenseLineageRoutes } from "./license-lineage";
+import { registerLicensePermissionRoutes } from "./license-permission";
 import { registerMailRoutes } from "./mail";
 import { registerNeurobagelRoutes } from "./neurobagel";
 import { registerNewsRoutes } from "./news";
@@ -33,8 +36,11 @@ import { registerPrReviewRoutes } from "./pr-reviews";
 import { registerPublicationReviewRoutes } from "./publication-review";
 import { registerPublishRoutes } from "./publish";
 import { registerPublishCommentRoutes } from "./publish-comment";
+import { registerScreenBatchRoutes } from "./publish-screen-batch";
+import { registerQualityViewAdminRoutes } from "./quality-views";
 import type { AdminRouter } from "./shared";
 import { registerUnpublishRoutes } from "./unpublish";
+import { registerUpstreamAckRoutes } from "./upstream-ack";
 import { registerUpstreamBackfillRoutes } from "./upstream-backfill";
 import { registerUpstreamRepullRoutes } from "./upstream-repulls";
 import { registerUpstreamStatusRoutes } from "./upstream-status";
@@ -72,8 +78,12 @@ registerUserKeyRoutes(adminRoutes);
 registerUserNameRoutes(adminRoutes);
 registerUserUsernameRoutes(adminRoutes);
 registerDoiRoutes(adminRoutes);
+registerLicenseLineageRoutes(adminRoutes);
+registerLicensePermissionRoutes(adminRoutes);
 registerFleetRoutes(adminRoutes);
 registerPublishRoutes(adminRoutes);
+registerUpstreamAckRoutes(adminRoutes);
+registerScreenBatchRoutes(adminRoutes);
 registerPublicationReviewRoutes(adminRoutes);
 registerPublishCommentRoutes(adminRoutes);
 registerDatasetLifecycleRoutes(adminRoutes);
@@ -101,7 +111,12 @@ registerMailRoutes(adminRoutes);
 registerComputeAdminRoutes(adminRoutes);
 registerComputeJobAdminRoutes(adminRoutes);
 registerComputePipelineAdminRoutes(adminRoutes);
+// A run's quality record and files by stamp, canaries included (epic #2324 phase B3b; ADR 0137): no
+// dataset gate and no cache, so registered after the run's quality page and never on a public router.
+registerQualityViewAdminRoutes(adminRoutes);
 registerComputeReportingRoutes(adminRoutes);
+// Compute access: the administrator's decisions on a person's request (epic #2021 phase D1; ADR 0118).
+registerComputeAccessAdminRoutes(adminRoutes);
 // Runner registrations (portable compute, card DM-05): owner only, behind the same router middleware.
 registerComputeRunnerAdminRoutes(adminRoutes);
 // The derivative store (portable compute, card V1b; ADR 0123): admin, with `published` the owner's alone

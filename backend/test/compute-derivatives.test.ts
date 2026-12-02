@@ -18,8 +18,17 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Miniflare } from "miniflare";
-import { findRecipe, recipeRequiredOutputs } from "../../shared/compute-recipes";
-import { resultsLauncherKey, resultsOutputKey } from "../../shared/contract/compute-launch";
+import {
+  RECIPE_SOURCE_COMMIT_FLAG,
+  findRecipe,
+  recipeArguments,
+  recipeRequiredOutputs,
+} from "../../shared/compute-recipes";
+import {
+  SERVING_INDEX_CONTAINER_PATH,
+  resultsLauncherKey,
+  resultsOutputKey,
+} from "../../shared/contract/compute-launch";
 import {
   CANARY_DAYS,
   SERVING_PROFILE_SENTENCE,
@@ -31,18 +40,32 @@ import {
 import { AUDIT_IF_PREVIOUS_CHANGED_SQL } from "../src/db/audit-log";
 import {
   ADVANCE_COPIED_SQL,
+  DERIVATIVE_TICK_MAX_OBJECTS,
+  DERIVATIVE_TICK_ROWS,
+  DERIVATIVE_TICK_STAMPS,
+  DERIVATIVE_TICK_SUBREQUEST_CEILING,
   INSERT_DERIVATIVE_SQL,
   PROMOTE_CATALOG_SQL,
+  RESTORE_KEY_SQL,
   SKIP_STAMP_SQL,
   STORE_ROW_SQL,
   SUPERSEDE_CATALOG_SQL,
   UNKEYABLE_WORDS,
+  derivativeTickWorstCase,
+  derivativeTickWorstCaseD1,
   derivativesLogLine,
   promoteDerivative,
   runComputeDerivativesCron,
+  runComputeDerivativesTickCron,
   syncDerivatives,
 } from "../src/services/compute-derivatives";
-import { dispatchPipelineJob, syncPipelineStamps } from "../src/services/compute-pipeline";
+import {
+  dispatchPipelineJob,
+  recipeJobSpec,
+  servingIndexForRun,
+  sourceCommitForRun,
+  syncPipelineStamps,
+} from "../src/services/compute-pipeline";
 import { recordKey, sha256Hex } from "../src/services/compute-records";
 import {
   ComputeS3Error,
@@ -60,7 +83,12 @@ import {
   seedComputeUsers,
 } from "./helpers/compute-app";
 import { HARNESS_BUCKETS } from "./helpers/compute-harness";
-import { type LifecycleFixture, startLifecycleFixture } from "./helpers/compute-lifecycle-fixture";
+import {
+  type LifecycleFixture,
+  RUNTIME_IMAGE,
+  RUNTIME_IMAGE_DIGEST,
+  startLifecycleFixture,
+} from "./helpers/compute-lifecycle-fixture";
 import {
   fundPipelines,
   recipeRecord,
@@ -69,6 +97,7 @@ import {
 } from "./helpers/compute-pipeline-fixture";
 import { type ComputeS3Standin, startComputeS3Standin } from "./helpers/compute-s3-standin";
 import { seedUser } from "./helpers/compute-seed";
+import { wrapD1 } from "./helpers/d1";
 import {
   type GithubCompareStandin,
   startGithubCompareStandin,
@@ -302,6 +331,8 @@ interface ZarrJobOptions {
   /** More product files, by relative path (a manifest that lists `derivative.json`, say). */
   names?: string[];
   process?: unknown;
+  /** Dispatch as an administrator's rerun (ADR 0118, amendment of 2026-11-30). */
+  rerun?: boolean;
 }
 
 interface Made {
@@ -357,7 +388,7 @@ async function zarrJob(o: ZarrJobOptions = {}): Promise<Made> {
   await seedPipelinesAccount(env, { reuse: true });
   await fundPipelines(env);
   const id = o.id ?? (await dataset());
-  const r = await dispatch(env, id, { executor: "runner" });
+  const r = await dispatch(env, id, { executor: "runner", rerun: o.rerun === true });
   if (!r.ok) throw new Error(`not dispatched: ${r.code}`);
   const version = r.version;
   const rows = o.rows ?? rowsOf(STORES);
@@ -426,16 +457,26 @@ async function zarrJob(o: ZarrJobOptions = {}): Promise<Made> {
   return { id, jobId: r.jobId, stampId: r.stampId, version, files };
 }
 
-/** A BIDS run (Tapis) of `nemar-floor`, finished the same way. */
-async function bidsJob(over: { sourceCommit?: string; stampDigest?: string } = {}): Promise<Made> {
+/**
+ * A BIDS run (Tapis) of `nemar-floor`, finished the same way. `sourceCommit` is the commit the record states: by
+ * default the one the dispatcher handed it (`--source-commit`, the tag's, `COMMIT`; ADR 0143), as nemar-process
+ * writes it; null is a record that states none.
+ */
+async function bidsJob(
+  over: { id?: string; sourceCommit?: string | null; stampDigest?: string } = {},
+): Promise<Made> {
   const env = envOf();
   await seedPipelinesAccount(env, { reuse: true });
   await fundPipelines(env);
-  const id = await dataset();
+  const id = over.id ?? (await dataset());
   const r = await dispatch(env, id);
   if (!r.ok) throw new Error(`not dispatched: ${r.code}`);
   const record = recipeRecord({
-    dataset: { id, version: r.version, source_commit: over.sourceCommit ?? SOURCE },
+    dataset: {
+      id,
+      version: r.version,
+      source_commit: over.sourceCommit === undefined ? COMMIT : over.sourceCommit,
+    },
   });
   const files = await finishJob(env, r.jobId, id, record, tableOf(), 1);
   const sync = await syncPipelineStamps(env);
@@ -446,6 +487,35 @@ async function bidsJob(over: { sourceCommit?: string; stampDigest?: string } = {
       .run();
   }
   return { id, jobId: r.jobId, stampId: r.stampId, version: r.version, files };
+}
+
+/** The arguments with every `--source-commit` and its value taken out. */
+const withoutSourceCommit = (args: readonly string[]): string[] => {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--source-commit") i++;
+    else out.push(args[i] as string);
+  }
+  return out;
+};
+
+/**
+ * Rewrite a job's RECORDED specification (what the dispatcher wrote before the job existed) and the digest the
+ * job row keeps of it, as a case needs a specification the dispatcher would have written otherwise.
+ */
+async function rewriteSpec(
+  env: Bindings,
+  jobId: string,
+  change: (spec: { args: string[]; serving_index?: unknown }) => void,
+): Promise<void> {
+  const key = recordKey(jobId, "spec.json");
+  const spec = JSON.parse((await (await fx.harness.records.get(key))?.text()) as string);
+  change(spec);
+  const bytes = enc(JSON.stringify(spec));
+  await fx.harness.records.put(key, bytes);
+  await env.DB.prepare("UPDATE compute_jobs SET spec_digest = ?1 WHERE id = ?2")
+    .bind(await sha256Hex(bytes), jobId)
+    .run();
 }
 
 // --- Reads -----------------------------------------------------------------------------------------------------
@@ -471,6 +541,7 @@ interface Der {
   job_id: string;
   image_digest: string;
   input_digest: string;
+  parent_key: string | null;
 }
 
 const all = async (env: Bindings, where = "1 = 1"): Promise<Der[]> =>
@@ -626,8 +697,8 @@ describe("a finished Zarr job becomes a stored derivative", () => {
         dataset: made.id,
         version: "v1.0.0",
         recipe: "nemar-floor",
-        recipe_version: "1.0.0",
-        engine: "eegprep@0.5.0",
+        recipe_version: "1.0.0-b2",
+        engine: "eegprep@0.5.0+4df5bbe8cd4adcdcc9e1235b59d05854338778f4",
         input: "zarr",
         profile: "serving",
         input_digest: row.input_digest,
@@ -635,7 +706,7 @@ describe("a finished Zarr job becomes a stored derivative", () => {
     );
     expect(description.GeneratedBy).toMatchObject({
       recipe: "nemar-floor",
-      recipe_version: "1.0.0",
+      recipe_version: "1.0.0-b2",
       image_digest: row.image_digest,
       job_id: made.jobId,
       process: { build: "nemar-process-test", image_tag: "test" },
@@ -646,7 +717,7 @@ describe("a finished Zarr job becomes a stored derivative", () => {
     expect(description.Profile).toBe("serving");
     expect(description.Description).toBe(SERVING_PROFILE_SENTENCE);
     expect(description.Citation).toBe(
-      `Derived from ${made.id} version v1.0.0 (DOI 10.82901/nemar.${made.id}.v1.0.0) by NEMAR's nemar-floor 1.0.0.`,
+      `Derived from ${made.id} version v1.0.0 (DOI 10.82901/nemar.${made.id}.v1.0.0) by NEMAR's nemar-floor 1.0.0-b2.`,
     );
     expect(description.files).toHaveLength(5);
     // It never states an archived recording's rate.
@@ -720,6 +791,48 @@ describe("a finished Zarr job becomes a stored derivative", () => {
       .first<{ word: string }>();
     expect(skip?.word).toBe("duplicate_key");
     expect(await syncAll(env)).toMatchObject({ examined: 0, duplicate: 0 });
+  });
+
+  test("an administrator's rerun that read the same input adds no row and overwrites nothing: the first derivative stands (MUTATION: remove the conflict clause on key)", async () => {
+    const env = envOf();
+    const first = await zarrJob();
+    await syncAll(env);
+    const row = await one(env);
+    expect(row.state).toBe("stored");
+    const stored = await keysUnder(row.key);
+    const copies = copiesMade();
+    // The first stamp stays succeeded: the rerun is dispatched past it, not after a repair.
+    const second = await zarrJob({ id: first.id, rerun: true });
+    const stamps = (
+      await env.DB.prepare(
+        "SELECT id, state, rerun_of FROM compute_pipeline_stamps WHERE dataset_id = ?1 ORDER BY id",
+      )
+        .bind(first.id)
+        .all<{ id: number; state: string; rerun_of: number }>()
+    ).results;
+    expect(stamps).toEqual([
+      { id: first.stampId, state: "succeeded", rerun_of: 0 },
+      { id: second.stampId, state: "succeeded", rerun_of: first.stampId },
+    ]);
+    expect(await keyOfStamp(env, second.stampId)).toBe(row.key);
+
+    expect(await syncAll(env)).toMatchObject({ examined: 1, created: 0, duplicate: 1, copied: 0 });
+    expect(await all(env)).toHaveLength(1);
+    expect(await one(env)).toMatchObject({
+      key: row.key,
+      stamp_id: first.stampId,
+      state: "stored",
+    });
+    expect(await keysUnder(row.key)).toEqual(stored);
+    expect(copiesMade()).toBe(copies);
+    const skip = await env.DB.prepare(
+      "SELECT word, held_by FROM compute_derivative_skips WHERE stamp_id = ?1",
+    )
+      .bind(second.stampId)
+      .first<{ word: string; held_by: number | null }>();
+    // The skip records the stamp whose derivative holds the key (MUTATION: drop held_by from the skip).
+    expect(skip?.held_by).toBe(first.stampId);
+    expect(skip?.word).toBe("duplicate_key");
   });
 
   test("a copy the bucket stored short ends the row failed with copy_mismatch and nothing is left under the key", async () => {
@@ -1188,11 +1301,12 @@ describe("dark until bound", () => {
     expect(await all(envOf())).toHaveLength(0);
     const ran = await runComputeDerivativesCron(envOf({ ENVIRONMENT: "production" }));
     expect(ran).toMatchObject({ available: true, created: 1, stored: 1 });
-    const line = derivativesLogLine(ran as NonNullable<typeof ran>);
+    const line = derivativesLogLine(ran as NonNullable<typeof ran>, "daily");
+    expect(line?.line).toContain("pass=daily");
     expect(line?.line).toContain("created=1");
     expect(line?.line).not.toMatch(/[0-9a-f]{40}|nm[0-9]{6}|jobs\//);
     const idle = await runComputeDerivativesCron(envOf({ ENVIRONMENT: "production" }));
-    expect(derivativesLogLine(idle as NonNullable<typeof idle>)).toBeNull();
+    expect(derivativesLogLine(idle as NonNullable<typeof idle>, "daily")).toBeNull();
   });
 });
 
@@ -1230,6 +1344,32 @@ describe("every keying check of the ADR, each failed alone", () => {
 
   test("a spec with --recording is a subset run (recording_subset)", () =>
     expectUnkeyable(() => zarrJob({ recording: true }), "recording_subset"));
+
+  /** A BIDS run whose recorded specification hands `handed` as --source-commit and whose record states `stated`. */
+  async function bidsHanded(handed: string[], stated: string): Promise<Made> {
+    const made = await bidsJob({ sourceCommit: stated });
+    await rewriteSpec(envOf(), made.jobId, (spec) => {
+      spec.args = [
+        ...withoutSourceCommit(spec.args),
+        ...handed.flatMap((c) => ["--source-commit", c]),
+      ];
+    });
+    return made;
+  }
+
+  test("a BIDS record that states another commit than the dispatcher handed is digest_mismatch (MUTATION: trust the record's git: digest)", () =>
+    expectUnkeyable(() => bidsHanded([COMMIT], SOURCE), "digest_mismatch"));
+
+  test("a BIDS specification that hands two commits is digest_mismatch, even when the record states one of them", () =>
+    expectUnkeyable(() => bidsHanded([SOURCE, COMMIT], SOURCE), "digest_mismatch"));
+
+  test("a BIDS record that states the commit it was handed is keyed by it", async () => {
+    const env = envOf();
+    const made = await bidsHanded([COMMIT], COMMIT);
+    expect(await syncAll(env)).toMatchObject({ created: 1, derivative_unkeyable: {}, errored: 0 });
+    expect((await one(env)).input_digest).toBe(`git:${COMMIT}`);
+    expect((await one(env)).stamp_id).toBe(made.stampId);
+  });
 
   test("a recording that ended out_of_memory is transient, and so are internal_error, disk_error and time_budget (transient_failure)", async () => {
     for (const code of ["out_of_memory", "internal_error", "disk_error", "time_budget"]) {
@@ -1321,7 +1461,14 @@ describe("every keying check of the ADR, each failed alone", () => {
 
   test("a bids stamp whose input digest is a sha256: one is key_invalid, field input_digest", () =>
     expectUnkeyable(
-      () => bidsJob({ stampDigest: `sha256:${"4".repeat(64)}` }),
+      async () => {
+        const made = await bidsJob({ stampDigest: `sha256:${"4".repeat(64)}` });
+        // A specification from before the dispatcher handed a commit: only the key's own validator can refuse it.
+        await rewriteSpec(envOf(), made.jobId, (spec) => {
+          spec.args = withoutSourceCommit(spec.args);
+        });
+        return made;
+      },
       "key_invalid",
       "input_digest",
     ));
@@ -1332,7 +1479,8 @@ describe("every keying check of the ADR, each failed alone", () => {
     const result = await syncAll(env);
     expect(result).toMatchObject({ created: 1, stored: 1, errored: 0 });
     const row = await one(env);
-    expect(row.input_digest).toBe(`git:${SOURCE}`);
+    // The commit the dispatcher handed the run, the tag's (ADR 0143), which its record states.
+    expect(row.input_digest).toBe(`git:${COMMIT}`);
     expect(row.key).toBe(await keyOfStamp(env, made.stampId));
     const description = JSON.parse(
       (await (await derivatives.get(`d/${row.key}/derivative.json`))?.text()) as string,
@@ -1340,7 +1488,7 @@ describe("every keying check of the ADR, each failed alone", () => {
     expect(description.Profile).toBe("archive");
     expect(description.Description).toBeUndefined();
     expect(JSON.stringify(description)).not.toContain(SERVING_PROFILE_SENTENCE);
-    expect(description.Citation).toContain("by NEMAR's nemar-floor 1.0.0.");
+    expect(description.Citation).toContain("by NEMAR's nemar-floor 1.0.0-b2.");
   });
 
   test("a row whose content_sha256 has 63 digits is undigestable, not stores_differ or digest_mismatch, and a keyable stamp after it is still stored (MUTATION: remove the catch that turns an inputDigestV2 throw into undigestable)", async () => {
@@ -1496,6 +1644,7 @@ describe("every keying check of the ADR, each failed alone", () => {
         "expired",
         "failed",
         "later",
+        "restored",
         "stored",
       ].sort(),
     );
@@ -1558,7 +1707,7 @@ describe("what an administrator reads", () => {
     await zarrJob();
     const bad = await call("POST", "/compute/derivatives/sync", "admin", { max_objects: 0 });
     expect(bad.status).toBe(400);
-    // A copy is four subrequests and a Worker invocation makes 1,000: 150 is the most, and 151 is refused.
+    // A copy is four subrequests, and one call copies at most DERIVATIVE_MAX_OBJECTS (150): 151 is refused.
     expect(
       (await call("POST", "/compute/derivatives/sync", "admin", { max_objects: 151 })).status,
     ).toBe(400);
@@ -2023,7 +2172,9 @@ describe("what the world does while a copy is in flight", () => {
     const env = envOf();
     const made = await zarrJob();
     await syncAll(env);
-    expect((await sql(env, SKIP_STAMP_SQL, made.stampId, "duplicate_key")).meta.changes).toBe(0);
+    expect((await sql(env, SKIP_STAMP_SQL, made.stampId, "duplicate_key", null)).meta.changes).toBe(
+      0,
+    );
     expect(
       (
         await env.DB.prepare("SELECT COUNT(*) AS n FROM compute_derivative_skips").first<{
@@ -2032,9 +2183,9 @@ describe("what the world does while a copy is in flight", () => {
       )?.n,
     ).toBe(0);
     // A stamp with no row of its own is remembered.
-    expect((await sql(env, SKIP_STAMP_SQL, made.stampId + 1000, "key_invalid")).meta.changes).toBe(
-      1,
-    );
+    expect(
+      (await sql(env, SKIP_STAMP_SQL, made.stampId + 1000, "key_invalid", null)).meta.changes,
+    ).toBe(1);
   });
 });
 
@@ -2145,6 +2296,62 @@ describe("what an administrator reads and sends", () => {
   });
 });
 
+describe("a derivative the store decided not to keep reads the same in the grid, the coverage and the run", () => {
+  /** What the three read-only views say of one dataset's floor run, with no stamp sync before them. */
+  async function views(env: Bindings, id: string, stampId: number) {
+    const path = `/compute/pipeline/grid?recipe=nemar-floor&dataset=${id}`;
+    const grid = await call("GET", path, "admin", undefined, env);
+    const coverage = await call("GET", "/compute/pipeline/coverage", "admin", undefined, env);
+    const run = await call("GET", `/compute/pipeline/runs/${stampId}`, "admin", undefined, env);
+    expect([grid.status, coverage.status, run.status]).toEqual([200, 200, 200]);
+    const row = (grid.body.rows as Record<string, unknown>[])[0] as {
+      cells: Record<string, { mark: string; counts: unknown; reconciled: boolean }>;
+    };
+    const card = (coverage.body.recipes as Record<string, unknown>[]).find(
+      (r) => r.recipe === "nemar-floor",
+    ) as { covered: number; complete: number };
+    const stored = (run.body.checkpoints as Record<string, unknown>[]).find(
+      (c) => c.checkpoint === "stored",
+    ) as { mark: string; counts: unknown; reconciled: boolean };
+    const cell = row.cells.stored as { mark: string; counts: unknown; reconciled: boolean };
+    return { cell, stored, covered: card.covered, complete: card.complete };
+  }
+
+  test("a run skipped for good (digest_mismatch) reads stored skipped in the grid and the run, and is not complete, right after the store's pass (MUTATION: leave the stored row to the next stamp sync; count complete from the last checkpoint alone)", async () => {
+    const env = envOf();
+    // Every recording passed, but the record states another commit than the dispatcher handed the run: the store
+    // can never key it, whatever later passes find.
+    const made = await bidsJob({ sourceCommit: SOURCE });
+    const before = await views(env, made.id, made.stampId);
+    expect([before.cell.mark, before.stored.mark]).toEqual(["pending", "pending"]);
+    // Undecided, the run is complete by its last checkpoint: the store may still keep it.
+    expect([before.covered, before.complete]).toEqual([1, 1]);
+
+    expect(await syncAll(env)).toMatchObject({
+      derivative_unkeyable: { digest_mismatch: 1 },
+      created: 0,
+      errored: 0,
+    });
+    // No stamp sync between the store's pass and the reads: every view reads the decision.
+    const after = await views(env, made.id, made.stampId);
+    const skipped = { passed: 0, failed: 0, skipped: 2, total: 2 };
+    expect(after.cell).toMatchObject({ mark: "skipped", counts: skipped, reconciled: true });
+    expect(after.stored).toMatchObject({ mark: "skipped", counts: skipped, reconciled: true });
+    expect([after.covered, after.complete]).toEqual([1, 0]);
+  });
+
+  test("a run whose derivative is stored stays complete, and its stored cell reads passed at once", async () => {
+    const env = envOf();
+    const made = await bidsJob();
+    expect(await syncAll(env)).toMatchObject({ created: 1, stored: 1, errored: 0 });
+    const after = await views(env, made.id, made.stampId);
+    const kept = { passed: 2, failed: 0, skipped: 0, total: 2 };
+    expect(after.cell).toMatchObject({ mark: "passed", counts: kept, reconciled: true });
+    expect(after.stored).toMatchObject({ mark: "passed", counts: kept, reconciled: true });
+    expect([after.covered, after.complete]).toEqual([1, 1]);
+  });
+});
+
 describe("an anonymous dataset has no derivative", () => {
   test("an anonymous dataset is never keyed, so no description can carry a version identifier that does not resolve (MUTATION: drop the eligibility term of the scan)", async () => {
     const env = envOf();
@@ -2202,6 +2409,10 @@ describe("a dataset that is no longer eligible after its job finished", () => {
           second.stampId,
           1,
           1,
+          row.serving_index,
+          row.quality_plugins,
+          row.checkpoint_map,
+          null,
         )
         .run();
     expect((await insert("a".repeat(64))).meta.changes).toBe(0);
@@ -2262,5 +2473,1351 @@ describe("a dataset that is no longer eligible after its job finished", () => {
     expect(skips?.n).toBe(0);
     await publish(made.id);
     expect(await syncAll(env)).toMatchObject({ created: 1 });
+  });
+});
+
+// --- nemar-ica on the archive input: the key names the serving index (ADR 0140) --------------------------------
+
+/**
+ * A run of nemar-ica on the archive input. Its own dispatch stages the serving index, which this file does not
+ * play, so the floor's real BIDS job is made, finished and synced, and its stamp and outputs are then named as
+ * nemar-ica's: the stamp's recipe, version and engine, and the record and table at nemar-ica's paths, in the
+ * results bucket and in the launcher's manifest. `servingIndex` adds `--serving-index` to the recorded specification.
+ */
+async function icaBidsJob(
+  o: {
+    servingIndex?: "flag" | "equals";
+    /** What the dispatcher recorded of the serving index (ADR 0141), and the arguments it added. */
+    recorded?: { serving_index: unknown; args: string[] };
+    /** The dataset, when the case made it; and the commit the record states (see `bidsJob`). */
+    id?: string;
+    sourceCommit?: string | null;
+  } = {},
+): Promise<Made> {
+  const made = await bidsJob({ id: o.id, sourceCommit: o.sourceCommit });
+  const env = envOf();
+  const floor = findRecipe("nemar-floor") as NonNullable<ReturnType<typeof findRecipe>>;
+  const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+  await sql(
+    env,
+    "UPDATE compute_pipeline_stamps SET recipe = 'nemar-ica', recipe_version = ?1, engine = ?2 WHERE id = ?3",
+    ica.version,
+    ica.engine,
+    made.stampId,
+  );
+  const from = recipeRequiredOutputs(floor);
+  const to = recipeRequiredOutputs(ica);
+  for (const [a, b] of [
+    [from.record, to.record],
+    [from.table, to.table],
+  ] as const) {
+    const object = await fx.harness.results.get(resultsOutputKey(made.jobId, a));
+    await fx.harness.results.put(
+      resultsOutputKey(made.jobId, b),
+      new Uint8Array(await (object as R2ObjectBody).arrayBuffer()),
+    );
+    await fx.harness.results.delete(resultsOutputKey(made.jobId, a));
+  }
+  const manifestKey = resultsLauncherKey(made.jobId, "manifest.json");
+  const manifest = JSON.parse(
+    (await (await fx.harness.results.get(manifestKey))?.text()) as string,
+  );
+  for (const f of manifest.files as { path: string }[]) {
+    if (f.path === from.record) f.path = to.record;
+    if (f.path === from.table) f.path = to.table;
+  }
+  await fx.harness.results.put(manifestKey, enc(JSON.stringify(manifest)));
+  if (o.servingIndex !== undefined || o.recorded !== undefined) {
+    await rewriteSpec(env, made.jobId, (spec) => {
+      if (o.recorded !== undefined) {
+        // What the dispatcher would have recorded for nemar-ica: the archive's own arguments, then exactly the
+        // ones the case names (a commit the floor's dispatch handed is replaced, never doubled).
+        spec.serving_index = o.recorded.serving_index;
+        spec.args = [...withoutSourceCommit(spec.args), ...o.recorded.args];
+      } else {
+        spec.args =
+          o.servingIndex === "flag"
+            ? [...spec.args, "--serving-index", "/data/serving/index.json"]
+            : [...spec.args, "--serving-index=/data/serving/index.json"];
+      }
+    });
+  }
+  return made;
+}
+
+describe("nemar-ica on the archive input: the key names the serving index (ADR 0140)", () => {
+  test("a run given no serving index is keyed under version 2 with serving_index none, never the eight-line key, and its quality plugins and checkpoint map recorded (MUTATION: leave serving_index out of the key; record no plugins; record no map)", async () => {
+    const env = envOf();
+    const made = await icaBidsJob();
+    expect(await syncAll(env)).toMatchObject({ created: 1, stored: 1, errored: 0 });
+    const row = (await one(env)) as Der & {
+      serving_index: string | null;
+      quality_plugins: string | null;
+      checkpoint_map: string | null;
+    };
+    expect(row.serving_index).toBe("none");
+    // The recipe version's quality plugins are recorded with the row, for the quality route (review of #2383).
+    expect(JSON.parse(row.quality_plugins as string)).toEqual(["nemar-quality", "nemar-spectrum"]);
+    // Its checkpoint map too, for a recording's outcomes (migration 0160).
+    const ica = findRecipe("nemar-ica");
+    expect(JSON.parse(row.checkpoint_map as string)).toEqual(
+      ica?.checkpoints.map((c) => ({ checkpoint: c.checkpoint, steps: [...c.steps] })),
+    );
+    const eight = await keyOfStamp(env, made.stampId);
+    const stamp = await env.DB.prepare(
+      "SELECT dataset_id, version, recipe_version, engine, input_digest FROM compute_pipeline_stamps WHERE id = ?1",
+    )
+      .bind(made.stampId)
+      .first<Record<string, string>>();
+    const fields = {
+      dataset: stamp?.dataset_id as string,
+      version: stamp?.version as string,
+      recipe: "nemar-ica",
+      recipe_version: stamp?.recipe_version as string,
+      engine: stamp?.engine as string,
+      input: "bids",
+      profile: "archive",
+      input_digest: stamp?.input_digest as string,
+      serving_index: "none",
+    };
+    expect(row.key).toBe(await derivativeKey(fields));
+    expect(row.key).not.toBe(eight);
+    const description = JSON.parse(
+      (await (await derivatives.get(`d/${row.key}/derivative.json`))?.text()) as string,
+    );
+    // The description writes the key's own text again from the row (MUTATION: drop serving_index from describe).
+    expect(description.key_text).toBe(derivativeKeyText(fields));
+    expect(description.key_text.split("\n")[0]).toBe("nemar.derivative-key.v2");
+    expect(description.key_text.endsWith("\nserving_index none\n")).toBe(true);
+  });
+
+  for (const form of ["flag", "equals"] as const) {
+    test(`a run handed a serving index (${form === "flag" ? "--serving-index <path>" : "--serving-index=<path>"}) is not keyed: nothing records the digest of the index it was handed (MUTATION: key it as none)`, async () => {
+      const env = envOf();
+      const made = await icaBidsJob({ servingIndex: form });
+      expect(await syncAll(env)).toMatchObject({ created: 0, errored: 0 });
+      expect(await all(env)).toHaveLength(0);
+      const skip = await env.DB.prepare(
+        "SELECT word FROM compute_derivative_skips WHERE stamp_id = ?1",
+      )
+        .bind(made.stampId)
+        .first<{ word: string }>();
+      expect(skip?.word).toBe("serving_index_unattested");
+      expect(UNKEYABLE_WORDS).toContain("serving_index_unattested");
+    });
+  }
+
+  // ADR 0141: the dispatcher stages the index and records its digest; the key reads the RECORD of that, never
+  // the run's own claim.
+  const STAGED_HEX = "5".repeat(64);
+  const COMMIT40 = "6".repeat(40);
+  const STAGED_ARGS = [
+    "--serving-index",
+    SERVING_INDEX_CONTAINER_PATH,
+    "--source-commit",
+    COMMIT40,
+  ];
+  const skipWord = async (env: Bindings, stampId: number) =>
+    (
+      await env.DB.prepare("SELECT word FROM compute_derivative_skips WHERE stamp_id = ?1")
+        .bind(stampId)
+        .first<{ word: string }>()
+    )?.word;
+
+  test("a run the dispatcher staged an index for is keyed by the recorded digest (MUTATION: key it none; read the digest from anything but the specification)", async () => {
+    const env = envOf();
+    // The record states the commit the arguments hand the run, as nemar-process writes it.
+    const made = await icaBidsJob({
+      recorded: { serving_index: { sha256: STAGED_HEX, size: 812 }, args: STAGED_ARGS },
+      sourceCommit: COMMIT40,
+    });
+    expect(await syncAll(env)).toMatchObject({ created: 1, stored: 1, errored: 0 });
+    const row = (await one(env)) as Der & { serving_index: string | null };
+    expect(row.serving_index).toBe(`sha256:${STAGED_HEX}`);
+    const stamp = await env.DB.prepare(
+      "SELECT dataset_id, version, recipe_version, engine, input_digest FROM compute_pipeline_stamps WHERE id = ?1",
+    )
+      .bind(made.stampId)
+      .first<Record<string, string>>();
+    const fields = {
+      dataset: stamp?.dataset_id as string,
+      version: stamp?.version as string,
+      recipe: "nemar-ica",
+      recipe_version: stamp?.recipe_version as string,
+      engine: stamp?.engine as string,
+      input: "bids",
+      profile: "archive",
+      input_digest: stamp?.input_digest as string,
+    };
+    expect(row.key).toBe(await derivativeKey({ ...fields, serving_index: `sha256:${STAGED_HEX}` }));
+    expect(row.key).not.toBe(await derivativeKey({ ...fields, serving_index: "none" }));
+  });
+
+  test("a run the dispatcher staged no index for is handed the tag's commit, so its stamp keys none and is stored (on007823 in the local run of 2026-11-27; MUTATION: hand --source-commit only with a staged index)", async () => {
+    const env = envOf();
+    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+    const id = await dataset();
+    // The serving index was built from another commit than the tag's: the dispatcher stages none.
+    github.index(id, { source_commit: SOURCE, store_count: 0, stores: [] });
+    // The dispatch's order (ADR 0143): the tag's commit first, then the index built from it.
+    const commit = await sourceCommitForRun(env, ica, "bids", id, "v1.0.0");
+    if (commit.kind !== "commit") throw new Error(`no commit: ${commit.kind}`);
+    const decided = await servingIndexForRun(env, ica, "bids", id, "v1.0.0", commit.commit);
+    if (decided.kind !== "run") throw new Error(`not run: ${decided.kind}`);
+    // GitHub shows no comparison of the two commits here: not on the tag's line, so not admitted (ADR 0144).
+    expect(decided.servingIndex).toMatchObject({ staged: false, reason: "index_diverged" });
+    const image = { ref: RUNTIME_IMAGE, digest: RUNTIME_IMAGE_DIGEST };
+    const spec = recipeJobSpec(ica, {
+      datasetId: id,
+      tag: "v1.0.0",
+      input: "bids",
+      image,
+      env: { ENVIRONMENT: "development" },
+      sourceCommit: commit.commit,
+      servingIndex: decided.servingIndex,
+    });
+    const base = recipeArguments({ datasetId: id, tag: "v1.0.0", imageDigest: image.digest });
+    expect(spec.args.slice(0, base.length)).toEqual(base);
+    const added = spec.args.slice(base.length);
+    // The recipe records the commit it is handed (nemar-process `identity.source_commit`), and none without one.
+    const at = added.indexOf(RECIPE_SOURCE_COMMIT_FLAG);
+    const handed = at < 0 ? null : (added[at + 1] ?? null);
+    expect(handed).toBe(COMMIT);
+    const made = await icaBidsJob({
+      id,
+      sourceCommit: handed,
+      recorded: { serving_index: spec.serving_index, args: added },
+    });
+    expect(await syncAll(env)).toMatchObject({
+      created: 1,
+      stored: 1,
+      derivative_unkeyable: {},
+      errored: 0,
+    });
+    const row = (await one(env)) as Der & { serving_index: string | null };
+    expect([row.serving_index, row.input_digest, row.state]).toEqual([
+      "none",
+      `git:${COMMIT}`,
+      "stored",
+    ]);
+    const stamp = await env.DB.prepare(
+      "SELECT version, recipe_version, engine FROM compute_pipeline_stamps WHERE id = ?1",
+    )
+      .bind(made.stampId)
+      .first<Record<string, string>>();
+    expect(row.key).toBe(
+      await derivativeKey({
+        dataset: id,
+        version: stamp?.version as string,
+        recipe: "nemar-ica",
+        recipe_version: stamp?.recipe_version as string,
+        engine: stamp?.engine as string,
+        input: "bids",
+        profile: "archive",
+        input_digest: `git:${COMMIT}`,
+        serving_index: "none",
+      }),
+    );
+    expect(await skipWord(env, made.stampId)).toBeUndefined();
+  });
+
+  test("a run handed an index admitted ahead of its tag (ADR 0144) is still handed the tag's commit, and is keyed by git: and the TAG's commit and the index's digest; the index's commit is provenance (MUTATION: hand the index's commit)", async () => {
+    const env = envOf();
+    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+    const id = await dataset();
+    // Built from SOURCE, ahead of the tag (COMMIT) by NEMAR's own metadata only.
+    github.index(id, { source_commit: SOURCE, store_count: 0, stores: [] });
+    github.compare(id, COMMIT, SOURCE, {
+      status: "ahead",
+      behind_by: 0,
+      ahead_by: 2,
+      files: [
+        { filename: ".nemar/metadata.json", status: "modified" },
+        {
+          filename: ".gitattributes",
+          status: "modified",
+          patch:
+            "@@ -1 +1 @@\n-*.tsv text eol=lf annex.largefiles=largerthan=1mb\n+*.tsv text eol=lf",
+        },
+      ],
+    });
+    // Every `.gitattributes` at the index's commit is listed and read whole: here the changed one alone.
+    github.tree(id, SOURCE, {
+      paths: [".gitattributes", ".nemar/metadata.json", "participants.tsv"],
+    });
+    github.contents(id, SOURCE, ".gitattributes", "* annex.backend=SHA256E\n*.tsv text eol=lf\n");
+    const commit = await sourceCommitForRun(env, ica, "bids", id, "v1.0.0");
+    if (commit.kind !== "commit") throw new Error(`no commit: ${commit.kind}`);
+    const decided = await servingIndexForRun(env, ica, "bids", id, "v1.0.0", commit.commit);
+    if (decided.kind !== "run" || !decided.servingIndex.staged) throw new Error("not staged");
+    const spec = recipeJobSpec(ica, {
+      datasetId: id,
+      tag: "v1.0.0",
+      input: "bids",
+      image: { ref: RUNTIME_IMAGE, digest: RUNTIME_IMAGE_DIGEST },
+      env: { ENVIRONMENT: "development" },
+      sourceCommit: commit.commit,
+      servingIndex: decided.servingIndex,
+    });
+    const base = recipeArguments({
+      datasetId: id,
+      tag: "v1.0.0",
+      imageDigest: RUNTIME_IMAGE_DIGEST,
+    });
+    const added = spec.args.slice(base.length);
+    expect(added).toEqual([
+      "--serving-index",
+      SERVING_INDEX_CONTAINER_PATH,
+      RECIPE_SOURCE_COMMIT_FLAG,
+      COMMIT,
+      "--serving-index-commit",
+      SOURCE,
+      "--serving-index-delta-path",
+      ".gitattributes",
+      "--serving-index-delta-path",
+      ".nemar/metadata.json",
+    ]);
+    expect(spec.serving_index).toMatchObject({
+      ahead_of_tag: { tag_commit: COMMIT, index_commit: SOURCE, changed_path_count: 2 },
+    });
+    // The recipe states the commit it is handed, the tag's (nemar-process `identity.source_commit`).
+    const made = await icaBidsJob({
+      id,
+      sourceCommit: COMMIT,
+      recorded: { serving_index: spec.serving_index, args: added },
+    });
+    expect(await syncAll(env)).toMatchObject({
+      created: 1,
+      stored: 1,
+      derivative_unkeyable: {},
+      errored: 0,
+    });
+    const row = (await one(env)) as Der & { serving_index: string | null };
+    const index = `sha256:${decided.servingIndex.sha256}`;
+    expect([row.serving_index, row.input_digest]).toEqual([index, `git:${COMMIT}`]);
+    const stamp = await env.DB.prepare(
+      "SELECT version, recipe_version, engine FROM compute_pipeline_stamps WHERE id = ?1",
+    )
+      .bind(made.stampId)
+      .first<Record<string, string>>();
+    expect(row.key).toBe(
+      await derivativeKey({
+        dataset: id,
+        version: stamp?.version as string,
+        recipe: "nemar-ica",
+        recipe_version: stamp?.recipe_version as string,
+        engine: stamp?.engine as string,
+        input: "bids",
+        profile: "archive",
+        input_digest: `git:${COMMIT}`,
+        serving_index: index,
+      }),
+    );
+  });
+
+  test("a run recorded with no index staged is keyed none, and the word does not reach the key", async () => {
+    const env = envOf();
+    await icaBidsJob({
+      recorded: { serving_index: { reason: "source_commit_differs" }, args: [] },
+    });
+    expect(await syncAll(env)).toMatchObject({ created: 1, errored: 0 });
+    expect(((await one(env)) as Der & { serving_index: string | null }).serving_index).toBe("none");
+  });
+
+  for (const [label, recorded] of [
+    [
+      "a staged index the arguments never hand the run",
+      { serving_index: { sha256: STAGED_HEX, size: 812 }, args: [] },
+    ],
+    [
+      "a staged index handed at another path",
+      {
+        serving_index: { sha256: STAGED_HEX, size: 812 },
+        args: ["--serving-index", "/data/other/index.json"],
+      },
+    ],
+    [
+      "a staged index handed twice",
+      {
+        serving_index: { sha256: STAGED_HEX, size: 812 },
+        args: [...STAGED_ARGS, `--serving-index=${SERVING_INDEX_CONTAINER_PATH}`],
+      },
+    ],
+    [
+      "an index named although none was staged",
+      {
+        serving_index: { reason: "no_index" },
+        args: ["--serving-index", SERVING_INDEX_CONTAINER_PATH],
+      },
+    ],
+    [
+      "an index admitted ahead of its tag handed with another commit than the tag commit it was compared with (ADR 0144)",
+      {
+        serving_index: {
+          sha256: STAGED_HEX,
+          size: 812,
+          ahead_of_tag: {
+            tag_commit: "7".repeat(40),
+            index_commit: "8".repeat(40),
+            changed_path_count: 1,
+          },
+        },
+        args: STAGED_ARGS,
+      },
+    ],
+    [
+      "an index admitted ahead of its tag whose index commit the arguments do not attest (ADR 0144)",
+      {
+        serving_index: {
+          sha256: STAGED_HEX,
+          size: 812,
+          ahead_of_tag: {
+            tag_commit: COMMIT40,
+            index_commit: "8".repeat(40),
+            changed_path_count: 1,
+          },
+        },
+        args: [...STAGED_ARGS, "--serving-index-delta-path", ".nemar/x"],
+      },
+    ],
+    [
+      "an index admitted ahead of its tag attested with another index commit",
+      {
+        serving_index: {
+          sha256: STAGED_HEX,
+          size: 812,
+          ahead_of_tag: {
+            tag_commit: COMMIT40,
+            index_commit: "8".repeat(40),
+            changed_path_count: 1,
+          },
+        },
+        args: [
+          ...STAGED_ARGS,
+          "--serving-index-commit",
+          "9".repeat(40),
+          "--serving-index-delta-path",
+          ".nemar/x",
+        ],
+      },
+    ],
+    [
+      "an index admitted ahead of its tag attested with another number of changed paths",
+      {
+        serving_index: {
+          sha256: STAGED_HEX,
+          size: 812,
+          ahead_of_tag: {
+            tag_commit: COMMIT40,
+            index_commit: "8".repeat(40),
+            changed_path_count: 1,
+          },
+        },
+        args: [...STAGED_ARGS, "--serving-index-commit", "8".repeat(40)],
+      },
+    ],
+    [
+      "an index of the tag's own commit attested as if it were ahead",
+      {
+        serving_index: { sha256: STAGED_HEX, size: 812 },
+        args: [...STAGED_ARGS, "--serving-index-commit", "8".repeat(40)],
+      },
+    ],
+    [
+      "no index staged, but an attestation in the arguments",
+      {
+        serving_index: { reason: "no_index" },
+        args: ["--source-commit", COMMIT40, "--serving-index-delta-path", ".nemar/x"],
+      },
+    ],
+  ] as const) {
+    test(`${label} is not keyed (serving_index_unattested)`, async () => {
+      const env = envOf();
+      const made = await icaBidsJob({
+        recorded: recorded as { serving_index: unknown; args: string[] },
+      });
+      expect(await syncAll(env)).toMatchObject({ created: 0, errored: 0 });
+      expect(await all(env)).toHaveLength(0);
+      expect(await skipWord(env, made.stampId)).toBe("serving_index_unattested");
+    });
+  }
+
+  test("the floor's archive run keeps its version 1 key and no serving_index (MUTATION: key every bids run's serving index)", async () => {
+    const env = envOf();
+    const made = await bidsJob();
+    await syncAll(env);
+    const row = (await one(env)) as Der & {
+      serving_index: string | null;
+      quality_plugins: string | null;
+      checkpoint_map: string | null;
+    };
+    expect(row.serving_index).toBeNull();
+    expect(row.quality_plugins).toBe("[]");
+    expect(
+      JSON.parse(row.checkpoint_map as string).map((c: { checkpoint: string }) => c.checkpoint),
+    ).toEqual(["import", "preprocess", "quality"]);
+    expect(row.key).toBe(await keyOfStamp(env, made.stampId));
+  });
+
+  test("the sync gives a row with no checkpoint map its version's map while the registry holds it, and never replaces a recorded one (MUTATION: drop the fill)", async () => {
+    const env = envOf();
+    await bidsJob();
+    await syncAll(env);
+    const mapOf = async () =>
+      ((await one(env)) as Der & { checkpoint_map: string | null }).checkpoint_map;
+    const registry = await mapOf();
+    expect(registry).not.toBeNull();
+    // A row made before migration 0160, of a version the registry no longer holds: nothing to fill it with.
+    await sql(
+      env,
+      "UPDATE compute_derivatives SET checkpoint_map = NULL, recipe_version = '0.0.1'",
+    );
+    await syncAll(env);
+    expect(await mapOf()).toBeNull();
+    // Of the version the registry holds: that version's map.
+    const floor = findRecipe("nemar-floor");
+    await sql(env, "UPDATE compute_derivatives SET recipe_version = ?1", floor?.version);
+    await syncAll(env);
+    expect(await mapOf()).toBe(registry);
+    // A recorded map is the row's own, never replaced.
+    const own = JSON.stringify([{ checkpoint: "import", steps: ["load"] }]);
+    await sql(env, "UPDATE compute_derivatives SET checkpoint_map = ?1", own);
+    await syncAll(env);
+    expect(await mapOf()).toBe(own);
+  });
+
+  test("the column takes none or a sha256: digest, on the archive input only", async () => {
+    const env = envOf();
+    await bidsJob();
+    await syncAll(env);
+    const row = await one(env);
+    const set = (value: string) =>
+      sql(env, "UPDATE compute_derivatives SET serving_index = ?1 WHERE key = ?2", value, row.key);
+    await set("none");
+    await set(`sha256:${"a".repeat(64)}`);
+    for (const bad of [
+      "null",
+      "",
+      `sha256:${"A".repeat(64)}`,
+      `sha256:${"a".repeat(63)}`,
+      "a".repeat(64),
+    ]) {
+      await expect(set(bad)).rejects.toThrow();
+    }
+    await sql(env, "UPDATE compute_derivatives SET serving_index = NULL WHERE key = ?1", row.key);
+    const plugins = (value: string | null) =>
+      sql(
+        env,
+        "UPDATE compute_derivatives SET quality_plugins = ?1 WHERE key = ?2",
+        value,
+        row.key,
+      );
+    await plugins(null);
+    await plugins('["nemar-quality"]');
+    for (const bad of ["{}", "nemar-quality", "", "[1"])
+      await expect(plugins(bad)).rejects.toThrow();
+    await zarrJob();
+    await syncAll(env);
+    const zarr = await one(env, "input = 'zarr'");
+    await expect(
+      sql(env, "UPDATE compute_derivatives SET serving_index = 'none' WHERE key = ?1", zarr.key),
+    ).rejects.toThrow();
+  });
+});
+
+// --- Card C2: the storing tick ----------------------------------------------------------------------------------------
+
+/**
+ * The env of a production tick whose D1 statements and batches, R2 calls and server-side copies are counted: the
+ * subrequests the pass makes, measured on NEMAR's real code.
+ */
+function countedEnv(): { env: Bindings; count(): number; d1(): number } {
+  const base = envOf({ ENVIRONMENT: "production" });
+  let n = 0;
+  let queries = 0;
+  const wrapped = wrapD1(base.DB, () => {
+    n++;
+    queries++;
+  }) as unknown as { prepare: D1Database["prepare"]; batch: D1Database["batch"] };
+  const db = {
+    prepare: (sqlText: string) => wrapped.prepare(sqlText),
+    batch: (stmts: D1PreparedStatement[]) => {
+      n++;
+      queries++;
+      return wrapped.batch(stmts);
+    },
+  } as unknown as D1Database;
+  const bucket = (real: R2Bucket | undefined): R2Bucket => {
+    const r = real as R2Bucket;
+    const tally = <T>(value: T): T => {
+      n++;
+      return value;
+    };
+    return {
+      head: (k: string) => tally(r.head(k)),
+      get: (k: string) => tally(r.get(k)),
+      put: (k: string, v: never, o?: never) => tally(r.put(k, v, o)),
+      list: (o?: never) => tally(r.list(o)),
+      delete: (k: string | string[]) => tally(r.delete(k)),
+    } as unknown as R2Bucket;
+  };
+  const env = {
+    ...base,
+    DB: db,
+    COMPUTE_RESULTS: bucket(base.COMPUTE_RESULTS),
+    COMPUTE_RECORDS: bucket(base.COMPUTE_RECORDS),
+    COMPUTE_DERIVATIVES: bucket(base.COMPUTE_DERIVATIVES),
+  } as Bindings;
+  const copiesBefore = standin.log.length;
+  return { env, count: () => n + standin.log.slice(copiesBefore).length, d1: () => queries };
+}
+
+describe("the storing tick (card C2, ADR 0148 decision 9)", () => {
+  const prod = () => envOf({ ENVIRONMENT: "production" });
+
+  test("the tick refuses anywhere but exact production and writes nothing there, runs there, and says which pass it was", async () => {
+    await zarrJob();
+    expect(await runComputeDerivativesTickCron(envOf({ ENVIRONMENT: "development" }))).toBeNull();
+    expect(await runComputeDerivativesTickCron(envOf({ ENVIRONMENT: "staging" }))).toBeNull();
+    expect(await all(envOf())).toHaveLength(0);
+    expect(copiesMade()).toBe(0);
+    const ran = await runComputeDerivativesTickCron(prod());
+    expect(ran).toMatchObject({ available: true, created: 1, copied: 5, stored: 1 });
+    const line = derivativesLogLine(ran as NonNullable<typeof ran>, "tick")?.line;
+    expect(line).toContain("[compute-derivatives] pass=tick ");
+    expect(line).toContain("stored=1");
+  });
+
+  test(`the tick's bounds cost at most ${DERIVATIVE_TICK_SUBREQUEST_CEILING} subrequests and 100 D1 queries by its own count (MUTATION: raise a bound)`, () => {
+    expect(derivativeTickWorstCase()).toBeLessThanOrEqual(DERIVATIVE_TICK_SUBREQUEST_CEILING);
+    expect(derivativeTickWorstCase()).toBe(280);
+    expect(derivativeTickWorstCaseD1()).toBeLessThanOrEqual(100);
+    expect({
+      stamps: DERIVATIVE_TICK_STAMPS,
+      rows: DERIVATIVE_TICK_ROWS,
+      objects: DERIVATIVE_TICK_MAX_OBJECTS,
+      ceiling: DERIVATIVE_TICK_SUBREQUEST_CEILING,
+    }).toEqual({ stamps: 2, rows: 3, objects: 50, ceiling: 300 });
+  });
+
+  test(`a tick keys at most ${DERIVATIVE_TICK_STAMPS} stamps, works on ${DERIVATIVE_TICK_ROWS} rows and copies at most ${DERIVATIVE_TICK_MAX_OBJECTS} objects, and every tick, measured with a copy that fails among them, stays inside its counts (MUTATION: run the tick at the daily bounds)`, async () => {
+    for (let n = 0; n < 6; n++) await zarrJob({ extra: 30 });
+    const first = await runComputeDerivativesTickCron(prod());
+    expect(first).toMatchObject({
+      examined: DERIVATIVE_TICK_STAMPS,
+      created: DERIVATIVE_TICK_STAMPS,
+      copied: DERIVATIVE_TICK_MAX_OBJECTS,
+    });
+    expect(copiesMade()).toBe(DERIVATIVE_TICK_MAX_OBJECTS);
+    // The next copy of a first quality file is stored short: one row ends failed on a measured tick.
+    let shortened = false;
+    lossy.truncate = (k) => {
+      if (shortened || !k.endsWith("sub-01_qc.json")) return false;
+      shortened = true;
+      return true;
+    };
+    let most = 0;
+    let mostD1 = 0;
+    let failedOnAMeasuredTick = false;
+    for (let tick = 0; tick < 20; tick++) {
+      const counted = countedEnv();
+      const r = await runComputeDerivativesTickCron(counted.env);
+      expect(r).not.toBeNull();
+      if (((r as NonNullable<typeof r>).failed ?? 0) > 0) failedOnAMeasuredTick = true;
+      most = Math.max(most, counted.count());
+      mostD1 = Math.max(mostD1, counted.d1());
+      const rows = await all(envOf());
+      if (rows.length === 6 && rows.every((row) => row.state !== "copying")) break;
+    }
+    const states = (await all(envOf())).map((row) => row.state).sort();
+    expect(states).toEqual(["failed", "stored", "stored", "stored", "stored", "stored"]);
+    expect(failedOnAMeasuredTick).toBe(true);
+    expect(most).toBeGreaterThan(DERIVATIVE_TICK_MAX_OBJECTS * 4);
+    expect(most).toBeLessThanOrEqual(derivativeTickWorstCase());
+    expect(mostD1).toBeLessThanOrEqual(derivativeTickWorstCaseD1());
+  });
+
+  test("a tick leaves expiry and the cleanup of other ended rows to the daily pass (MUTATION: run the retention steps on the tick)", async () => {
+    const env = envOf();
+    await zarrJob();
+    await syncAll(env);
+    const row = await one(env);
+    await sql(
+      env,
+      "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 days') WHERE key = ?1",
+      row.key,
+    );
+    expect(await runComputeDerivativesTickCron(prod())).toMatchObject({ expired: 0, deleted: 0 });
+    expect((await one(env)).state).toBe("stored");
+    expect(await keysUnder(row.key)).toHaveLength(6);
+    expect(await runComputeDerivativesCron(prod())).toMatchObject({ expired: 1, deleted: 6 });
+  });
+
+  test("a row the tick ends failed has its own objects deleted and no other ended row's (MUTATION: clean every ended row from the tick)", async () => {
+    const env = envOf();
+    // An expired row whose objects are still there: the daily pass's to clean.
+    await zarrJob();
+    await syncAll(env);
+    const old = await one(env);
+    await sql(
+      env,
+      "UPDATE compute_derivatives SET state = 'expired', copied = object_count, ended_at = datetime('now') WHERE key = ?1",
+      old.key,
+    );
+    expect(await keysUnder(old.key)).toHaveLength(6);
+    // A new run whose copy goes short on the tick.
+    const made = await zarrJob();
+    lossy.truncate = (k) => k.endsWith("sub-01_qc.json");
+    const r = await runComputeDerivativesTickCron(prod());
+    expect(r).toMatchObject({ failed: 1 });
+    const failed = await one(env, `stamp_id = ${made.stampId}`);
+    expect(failed.state).toBe("failed");
+    expect(await keysUnder(failed.key)).toEqual([]);
+    expect(await keysUnder(old.key)).toHaveLength(6);
+  });
+
+  test(`a 1,500-file product is stored by the tick in ${Math.ceil(1500 / DERIVATIVE_TICK_MAX_OBJECTS)} passes, each within its bound, every object copied once`, async () => {
+    const env = envOf();
+    // The record and the table, and 1,498 more files: 1,500 in all.
+    const made = await zarrJob({ extra: 1498 });
+    expect(made.files.size).toBe(1500);
+    const most = Math.ceil(1500 / DERIVATIVE_TICK_MAX_OBJECTS);
+    let passes = 0;
+    while (passes < most + 5) {
+      passes++;
+      const r = await runComputeDerivativesTickCron(prod());
+      expect(r).not.toBeNull();
+      expect((r as NonNullable<typeof r>).copied).toBeLessThanOrEqual(DERIVATIVE_TICK_MAX_OBJECTS);
+      expect((r as NonNullable<typeof r>).errored).toBe(0);
+      if ((await one(env)).state === "stored") break;
+    }
+    expect(passes).toBe(most);
+    const row = await one(env);
+    expect(row).toMatchObject({ state: "stored", copied: 1500, object_count: 1500 });
+    expect(copiesMade()).toBe(1500);
+    // A listing answers at most 1,000 keys a page.
+    let under = 0;
+    let cursor: string | undefined;
+    do {
+      const page = await derivatives.list({ prefix: `d/${row.key}/`, cursor });
+      under += page.objects.length;
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    expect(under).toBe(1501);
+  }, 240_000);
+});
+
+// --- Card C2b: a later run stores again a key whose row failed or expired ----------------------------------------------
+
+describe("a key whose canary row failed or expired is stored again by a later run (card C2b, ADR 0148 decision 10)", () => {
+  const skipOf = (env: Bindings, stampId: number) =>
+    env.DB.prepare("SELECT word, held_by FROM compute_derivative_skips WHERE stamp_id = ?1")
+      .bind(stampId)
+      .first<{ word: string; held_by: number | null }>();
+  const unpublish = (id: string) =>
+    sql(envOf(), "UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?1", id);
+  const publish = (id: string) =>
+    sql(envOf(), "UPDATE datasets SET visibility = 'public' WHERE dataset_id = ?1", id);
+
+  test("a failed row is started again by a later stamp of its key: copied whole, stored, and its old stamp reads it (MUTATION: drop the restore batch)", async () => {
+    const env = envOf();
+    const first = await zarrJob();
+    lossy.truncate = (k) => k.endsWith("sub-01_qc.json");
+    await syncAll(env);
+    const failed = await one(env);
+    expect(failed).toMatchObject({ state: "failed", failure: "copy_mismatch" });
+    lossy.truncate = () => false;
+    await settle(env, failed.key);
+    await syncAll(env);
+    expect((await one(env)).copied).toBe(0);
+
+    const second = await zarrJob({ id: first.id, rerun: true });
+    expect(await keyOfStamp(env, second.stampId)).toBe(failed.key);
+    const r = await syncAll(env);
+    expect(r).toMatchObject({ restored: 1, created: 0, duplicate: 0, copied: 5, stored: 1 });
+    const row = await one(env);
+    expect(row).toMatchObject({
+      key: failed.key,
+      state: "stored",
+      retention: "canary",
+      failure: null,
+      attempts: 0,
+      ended_at: null,
+      superseded_at: null,
+      copied: 5,
+      object_count: 5,
+      stamp_id: second.stampId,
+      job_id: second.jobId,
+    });
+    expect(row.stored_at).not.toBeNull();
+    expect(row.expires_at).not.toBeNull();
+    expect(await keysUnder(row.key)).toHaveLength(6);
+    const description = JSON.parse(
+      (await (await derivatives.get(`d/${row.key}/derivative.json`))?.text()) as string,
+    );
+    expect(description.GeneratedBy.job_id).toBe(second.jobId);
+    // The stamp that held the key before reads the derivative that holds it now, and is never examined again.
+    expect(await skipOf(env, first.stampId)).toEqual({
+      word: "duplicate_key",
+      held_by: second.stampId,
+    });
+    expect(await syncAll(env)).toMatchObject({ examined: 0, restored: 0, copied: 0 });
+  });
+
+  test("an expired canary row is not read for again until its old objects are gone, then is started again, and earlier duplicates follow it (MUTATION: drop the repoint of the earlier duplicates)", async () => {
+    const env = envOf();
+    const first = await zarrJob();
+    await syncAll(env);
+    const stored = await one(env);
+    // A duplicate while the row is stored: held by the first stamp.
+    const dup = await zarrJob({ id: first.id, rerun: true });
+    expect(await syncAll(env)).toMatchObject({ duplicate: 1 });
+    expect((await skipOf(env, dup.stampId))?.held_by).toBe(first.stampId);
+    await sql(
+      env,
+      "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 days') WHERE key = ?1",
+      stored.key,
+    );
+    expect(await syncAll(env)).toMatchObject({ expired: 1, deleted: 6 });
+
+    // Its objects are deleted but a day has not passed: a later stamp is not examined, and not skipped.
+    const later = await zarrJob({ id: first.id, rerun: true });
+    expect(await syncAll(env)).toMatchObject({ examined: 0, restored: 0, later: 0, duplicate: 0 });
+    expect(await skipOf(env, later.stampId)).toBeNull();
+    expect(await one(env)).toMatchObject({ state: "expired", stamp_id: first.stampId });
+
+    // A day on, the cleanup sets the count to 0 and the same pass starts the row again.
+    await settle(env, stored.key);
+    const r = await syncAll(env);
+    expect(r).toMatchObject({ restored: 1, copied: 5, stored: 1 });
+    expect(await one(env)).toMatchObject({
+      key: stored.key,
+      state: "stored",
+      retention: "canary",
+      stamp_id: later.stampId,
+    });
+    expect(await skipOf(env, first.stampId)).toEqual({
+      word: "duplicate_key",
+      held_by: later.stampId,
+    });
+    expect((await skipOf(env, dup.stampId))?.held_by).toBe(later.stampId);
+  });
+
+  test("a stamp held back by a cleanup that has taken more than three days is said by the daily pass, and the tick says nothing (MUTATION: drop the warning)", async () => {
+    const env = envOf();
+    const first = await zarrJob();
+    await syncAll(env);
+    const row = await one(env);
+    // The row ended four days ago and its objects are still counted: its deletes keep failing.
+    await sql(
+      env,
+      "UPDATE compute_derivatives SET state = 'expired', copied = object_count, ended_at = datetime('now', '-4 days') WHERE key = ?1",
+      row.key,
+    );
+    await zarrJob({ id: first.id, rerun: true });
+    // The deletes fail: the listing of the derivatives bucket throws for this pass.
+    const failing = envOf({
+      COMPUTE_DERIVATIVES: {
+        ...derivatives,
+        list: async () => {
+          throw new Error("refused");
+        },
+        head: (k: string) => derivatives.head(k),
+        get: (k: string) => derivatives.get(k),
+        put: (k: string, v: never, o?: never) => derivatives.put(k, v, o),
+        delete: (k: string | string[]) => derivatives.delete(k),
+      } as unknown as R2Bucket,
+    });
+    const tick = await logged(async () => {
+      await runComputeDerivativesTickCron({ ...failing, ENVIRONMENT: "production" } as Bindings);
+    });
+    expect(tick.some((l) => l.includes("restore_waiting"))).toBe(false);
+    const daily = await logged(async () => {
+      await syncDerivatives(failing);
+    });
+    expect(daily).toContain("[compute-derivatives] restore_waiting stamps=1 oldest_days=4");
+  });
+
+  test("stamps waiting on a cleanup do not fill the tick's window: a stamp behind them is keyed (MUTATION: drop the waiting term of the scan)", async () => {
+    const env = envOf();
+    const first = await zarrJob();
+    await syncAll(env);
+    const row = await one(env);
+    await sql(
+      env,
+      "UPDATE compute_derivatives SET state = 'expired', copied = object_count, ended_at = datetime('now') WHERE key = ?1",
+      row.key,
+    );
+    // Two later stamps of the same key wait for its cleanup; a stamp of another dataset comes after them.
+    await zarrJob({ id: first.id, rerun: true });
+    await sql(env, "UPDATE compute_derivatives SET copied = object_count WHERE key = ?1", row.key);
+    await zarrJob({ id: first.id, rerun: true });
+    const other = await zarrJob();
+    const r = await runComputeDerivativesTickCron(envOf({ ENVIRONMENT: "production" }));
+    expect(r).toMatchObject({ examined: 1, created: 1, later: 0, restored: 0 });
+    expect((await one(env, `stamp_id = ${other.stampId}`)).state).toBe("stored");
+  });
+
+  test("a restore is refused for a dataset that is no longer eligible, and happens once it is public again (MUTATION: drop the eligibility term of the restore)", async () => {
+    const env = envOf();
+    const first = await zarrJob();
+    lossy.truncate = (k) => k.endsWith("sub-01_qc.json");
+    await syncAll(env);
+    lossy.truncate = () => false;
+    const failed = await one(env);
+    await settle(env, failed.key);
+    await syncAll(env);
+    const second = await zarrJob({ id: first.id, rerun: true });
+    await unpublish(first.id);
+    // The statement itself refuses it, whatever reads it.
+    const restore = await env.DB.prepare(RESTORE_KEY_SQL)
+      .bind(
+        failed.key,
+        second.jobId,
+        second.stampId,
+        failed.image_digest,
+        5,
+        1,
+        null,
+        null,
+        null,
+        first.stampId,
+      )
+      .run();
+    expect(restore.meta.changes).toBe(0);
+    expect(await syncAll(env)).toMatchObject({ examined: 0, restored: 0 });
+    expect(await one(env)).toMatchObject({ state: "failed", stamp_id: first.stampId });
+    await publish(first.id);
+    expect(await syncAll(env)).toMatchObject({ restored: 1, stored: 1 });
+  });
+
+  test("an expired catalog row keeps its key held, and a stored row is never started again (MUTATION: drop the canary term of the JavaScript check)", async () => {
+    const env = envOf();
+    const first = await zarrJob();
+    await syncAll(env);
+    const row = await one(env);
+    expect((await retention(row.key, "admin", "catalog")).status).toBe(200);
+    await sql(
+      env,
+      "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 days') WHERE key = ?1",
+      row.key,
+    );
+    await syncAll(env);
+    await settle(env, row.key);
+    await syncAll(env);
+    expect(await one(env)).toMatchObject({ state: "expired", retention: "catalog", copied: 0 });
+    const second = await zarrJob({ id: first.id, rerun: true });
+    expect(await syncAll(env)).toMatchObject({ restored: 0, duplicate: 1, copied: 0 });
+    expect(await one(env)).toMatchObject({
+      state: "expired",
+      retention: "catalog",
+      stamp_id: first.stampId,
+    });
+    expect((await skipOf(env, second.stampId))?.held_by).toBe(first.stampId);
+  });
+
+  test("the restore statement takes only a failed or expired canary row with nothing left and no DOI, held by the stamp read (MUTATION: drop the copied, stamp, canary or state term)", async () => {
+    const env = envOf();
+    const made = await zarrJob();
+    await syncAll(env);
+    const row = await one(env);
+    const restore = (heldBy: number) =>
+      env.DB.prepare(RESTORE_KEY_SQL)
+        .bind(
+          row.key,
+          made.jobId,
+          999_999,
+          row.image_digest,
+          5,
+          row.bytes,
+          null,
+          null,
+          null,
+          heldBy,
+        )
+        .run();
+    const set = (text: string) =>
+      sql(env, `UPDATE compute_derivatives SET ${text} WHERE key = ?1`, row.key);
+    // Stored: never.
+    expect((await restore(made.stampId)).meta.changes).toBe(0);
+    // Expired with objects that may still stand: not yet.
+    await set("state = 'expired', ended_at = datetime('now')");
+    expect((await restore(made.stampId)).meta.changes).toBe(0);
+    await set("copied = 0");
+    // Held by another stamp than the one read: another call took it.
+    expect((await restore(made.stampId + 1)).meta.changes).toBe(0);
+    // Catalog: never.
+    await set("retention = 'catalog'");
+    expect((await restore(made.stampId)).meta.changes).toBe(0);
+    // A row with a DOI (only a published one may hold one): never.
+    await set("retention = 'published', doi = '10.82901/x'");
+    expect((await restore(made.stampId)).meta.changes).toBe(0);
+    expect(await one(env)).toMatchObject({
+      retention: "published",
+      doi: "10.82901/x",
+      state: "expired",
+    });
+  });
+
+  test("an expired canary row with nothing left is taken by the restore statement, and only then", async () => {
+    const env = envOf();
+    const made = await zarrJob();
+    await syncAll(env);
+    const row = await one(env);
+    await sql(
+      env,
+      "UPDATE compute_derivatives SET state = 'copying', expires_at = NULL, stored_at = NULL, copied = 0 WHERE key = ?1",
+      row.key,
+    );
+    const restore = () =>
+      env.DB.prepare(RESTORE_KEY_SQL)
+        .bind(
+          row.key,
+          made.jobId,
+          999_999,
+          row.image_digest,
+          5,
+          row.bytes,
+          null,
+          null,
+          null,
+          made.stampId,
+        )
+        .run();
+    // Copying: never.
+    expect((await restore()).meta.changes).toBe(0);
+    await sql(
+      env,
+      "UPDATE compute_derivatives SET state = 'expired', ended_at = datetime('now') WHERE key = ?1",
+      row.key,
+    );
+    expect((await restore()).meta.changes).toBe(1);
+    expect(await one(env)).toMatchObject({
+      state: "copying",
+      copied: 0,
+      stamp_id: 999_999,
+      ended_at: null,
+    });
+  });
+});
+
+// --- ADR 0148: the parent a derivative names -----------------------------------------------------------------------------
+
+describe("the parent a derivative names (ADR 0148 decisions 5 and 11)", () => {
+  /** Stored rows whose stamps name each one's predecessor as its parent: [grandparent, parent, child]. */
+  async function chain(length: number): Promise<Der[]> {
+    const env = envOf();
+    const rows: Der[] = [];
+    for (let i = 0; i < length; i++) {
+      const made = await zarrJob();
+      if (i > 0) {
+        await sql(
+          env,
+          "UPDATE compute_pipeline_stamps SET parent_key = ?1 WHERE id = ?2",
+          (rows[i - 1] as Der).key,
+          made.stampId,
+        );
+      }
+      await syncAll(env);
+      rows.push(await one(env, `stamp_id = ${made.stampId}`));
+    }
+    return rows;
+  }
+  const rowOf = (key: string) => one(envOf(), `key = '${key}'`);
+
+  test("a row takes its parent's key from its stamp, and a stamp with none gives none", async () => {
+    const [parent, child] = await chain(2);
+    expect((parent as Der).parent_key).toBeNull();
+    expect((child as Der).parent_key).toBe((parent as Der).key);
+  });
+
+  test("promoting a child to catalog raises its canary parent to catalog with no date, audited, in the same act (MUTATION: drop the ancestors' statements)", async () => {
+    const [parent, child] = (await chain(2)) as [Der, Der];
+    const r = await retention(child.key, "admin", "catalog");
+    expect(r.status).toBe(200);
+    expect(r.body.parents).toEqual([parent.key]);
+    expect(await rowOf(child.key)).toMatchObject({ retention: "catalog", expires_at: null });
+    expect(await rowOf(parent.key)).toMatchObject({ retention: "catalog", expires_at: null });
+    const audited = (
+      await envOf()
+        .DB.prepare(
+          "SELECT resource_id, details FROM audit_log WHERE action = 'compute.derivative.promoted' ORDER BY id",
+        )
+        .all<{ resource_id: string; details: string }>()
+    ).results;
+    expect(audited.map((a) => a.resource_id)).toEqual([parent.key, child.key]);
+    expect(JSON.parse((audited[0] as { details: string }).details)).toEqual({
+      from: "canary",
+      to: "catalog",
+      with_child: child.key,
+    });
+  });
+
+  test("a chain of two is raised whole: the grandparent too", async () => {
+    const [grand, parent, child] = (await chain(3)) as [Der, Der, Der];
+    const r = await retention(child.key, "admin", "catalog");
+    expect(r.body.parents).toEqual([parent.key, grand.key]);
+    for (const key of [grand.key, parent.key, child.key]) {
+      expect(await rowOf(key)).toMatchObject({ retention: "catalog", expires_at: null });
+    }
+    // Published by the owner: every ancestor is raised to published too.
+    const p = await retention(child.key, "owner", "published");
+    expect(p.status).toBe(200);
+    for (const key of [grand.key, parent.key, child.key]) {
+      expect((await rowOf(key)).retention).toBe("published");
+    }
+  });
+
+  test("a parent already at a higher class stays there, and is not written", async () => {
+    const [parent, child] = (await chain(2)) as [Der, Der];
+    expect((await retention(parent.key, "admin", "catalog")).status).toBe(200);
+    expect((await retention(parent.key, "owner", "published")).status).toBe(200);
+    const r = await retention(child.key, "admin", "catalog");
+    expect(r.status).toBe(200);
+    expect(r.body.parents).toEqual([]);
+    expect(await rowOf(parent.key)).toMatchObject({ retention: "published", expires_at: null });
+  });
+
+  test("a superseded catalog parent loses its date when its child is raised: it is kept as long as the child", async () => {
+    const [parent, child] = (await chain(2)) as [Der, Der];
+    expect((await retention(parent.key, "admin", "catalog")).status).toBe(200);
+    await sql(
+      envOf(),
+      "UPDATE compute_derivatives SET superseded_at = datetime('now'), expires_at = datetime('now', '+30 days') WHERE key = ?1",
+      parent.key,
+    );
+    const r = await retention(child.key, "admin", "catalog");
+    expect(r.body.parents).toEqual([parent.key]);
+    expect(await rowOf(parent.key)).toMatchObject({ retention: "catalog", expires_at: null });
+  });
+
+  for (const [label, change, reason] of [
+    ["missing", "DELETE FROM compute_derivatives WHERE key = ?1", "parent_missing"],
+    [
+      "expired",
+      "UPDATE compute_derivatives SET state = 'expired', ended_at = datetime('now') WHERE key = ?1",
+      "parent_expired",
+    ],
+    [
+      "past its date",
+      "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 days') WHERE key = ?1",
+      "parent_expired",
+    ],
+    [
+      "failed",
+      "UPDATE compute_derivatives SET state = 'failed', failure = 'copy_failed', stored_at = NULL, expires_at = NULL WHERE key = ?1",
+      "parent_not_stored",
+    ],
+  ] as const) {
+    test(`a parent that is ${label} refuses the child's promotion with ${reason}, and nothing is raised (MUTATION: promote the child alone)`, async () => {
+      const [parent, child] = (await chain(2)) as [Der, Der];
+      await sql(envOf(), change, parent.key);
+      const r = await retention(child.key, "admin", "catalog");
+      expect(r).toMatchObject({
+        status: 409,
+        body: { code: "parent_not_promotable", reason, parent_key: parent.key },
+      });
+      expect(await rowOf(child.key)).toMatchObject({ retention: "canary" });
+    });
+  }
+
+  /** A batch that runs `first` before the statements it was handed: the world moving after the reads. */
+  const racingEnv = (first: () => Promise<unknown>): Bindings => {
+    const env = envOf();
+    const realBatch = env.DB.batch.bind(env.DB);
+    return {
+      ...env,
+      DB: {
+        prepare: env.DB.prepare.bind(env.DB),
+        batch: async (stmts: D1PreparedStatement[]) => {
+          await first();
+          return realBatch(stmts);
+        },
+      } as unknown as D1Database,
+    } as Bindings;
+  };
+  const promotionAudits = async () =>
+    (
+      await envOf()
+        .DB.prepare(
+          "SELECT COUNT(*) AS n FROM audit_log WHERE action = 'compute.derivative.promoted'",
+        )
+        .first<{ n: number }>()
+    )?.n;
+
+  test("a child past its date is refused and nothing is written, its parent included (held by the read and again by the batch's condition)", async () => {
+    const [parent, child] = (await chain(2)) as [Der, Der];
+    await sql(
+      envOf(),
+      "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 days') WHERE key = ?1",
+      child.key,
+    );
+    const r = await retention(child.key, "admin", "catalog");
+    expect(r).toMatchObject({ status: 409, body: { code: "not_promotable" } });
+    expect(await rowOf(parent.key)).toMatchObject({
+      retention: "canary",
+      expires_at: parent.expires_at,
+    });
+    expect(await promotionAudits()).toBe(0);
+  });
+
+  test("a child of a dataset no longer eligible is refused and nothing is written, its parent included (held by the read and again by the batch's condition)", async () => {
+    const [parent, child] = (await chain(2)) as [Der, Der];
+    await sql(
+      envOf(),
+      "UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?1",
+      child.dataset_id,
+    );
+    const r = await retention(child.key, "admin", "catalog");
+    expect(r).toMatchObject({ status: 409, body: { code: "not_promotable" } });
+    expect(await rowOf(parent.key)).toMatchObject({
+      retention: "canary",
+      expires_at: parent.expires_at,
+    });
+    expect(await promotionAudits()).toBe(0);
+  });
+
+  test("in a chain of three, a grandparent that expires between the reads and the batch leaves every row as it was and no audit (MUTATION: drop the promotion's condition from the ancestors' statements)", async () => {
+    const [grand, parent, child] = (await chain(3)) as [Der, Der, Der];
+    const env = racingEnv(() =>
+      sql(
+        envOf(),
+        "UPDATE compute_derivatives SET state = 'expired', ended_at = datetime('now') WHERE key = ?1",
+        grand.key,
+      ),
+    );
+    const r = await promoteDerivative(env, {
+      key: child.key,
+      to: "catalog",
+      userId: 1,
+      role: "admin",
+    });
+    expect(r).toEqual({ ok: false, code: "not_promotable" });
+    expect(await rowOf(parent.key)).toMatchObject({
+      retention: "canary",
+      expires_at: parent.expires_at,
+    });
+    expect(await rowOf(child.key)).toMatchObject({
+      retention: "canary",
+      expires_at: child.expires_at,
+    });
+    expect(await rowOf(grand.key)).toMatchObject({ retention: "canary", state: "expired" });
+    expect(await promotionAudits()).toBe(0);
+  });
+
+  test("a child that moves between the reads and the batch leaves its parents as they were (MUTATION: drop the child's term from the ancestors' statements)", async () => {
+    const [parent, child] = (await chain(2)) as [Der, Der];
+    const env = racingEnv(() =>
+      sql(
+        envOf(),
+        "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 days') WHERE key = ?1",
+        child.key,
+      ),
+    );
+    const r = await promoteDerivative(env, {
+      key: child.key,
+      to: "catalog",
+      userId: 1,
+      role: "admin",
+    });
+    expect(r).toEqual({ ok: false, code: "not_promotable" });
+    expect(await rowOf(parent.key)).toMatchObject({
+      retention: "canary",
+      expires_at: parent.expires_at,
+    });
+    expect(await promotionAudits()).toBe(0);
+  });
+
+  test("a parent that moves between the read and the batch leaves the child unpromoted (MUTATION: drop the child's ancestor guard)", async () => {
+    const [parent, child] = (await chain(2)) as [Der, Der];
+    // The parent's dataset is made private by the batch itself: its first statement, the parent's raise,
+    // then finds the parent ineligible, which is what a change between the read and the batch is.
+    const env = envOf();
+    const realBatch = env.DB.batch.bind(env.DB);
+    const racing = {
+      ...env,
+      DB: {
+        prepare: env.DB.prepare.bind(env.DB),
+        batch: async (stmts: D1PreparedStatement[]) => {
+          await sql(
+            env,
+            "UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?1",
+            parent.dataset_id,
+          );
+          return realBatch(stmts);
+        },
+      } as unknown as D1Database,
+    } as Bindings;
+    const r = await promoteDerivative(racing, {
+      key: child.key,
+      to: "catalog",
+      userId: 1,
+      role: "admin",
+    });
+    expect(r).toEqual({ ok: false, code: "not_promotable" });
+    expect(await rowOf(child.key)).toMatchObject({ retention: "canary" });
+    expect(await rowOf(parent.key)).toMatchObject({ retention: "canary" });
+  });
+
+  test("a catalog parent that a kept child names is never dated by a supersede, and is once that child is superseded (MUTATION: drop the kept-parent term)", async () => {
+    const env = envOf();
+    const [f1, c1] = (await chain(2)) as [Der, Der];
+    expect((await retention(c1.key, "admin", "catalog")).status).toBe(200);
+    expect(await rowOf(f1.key)).toMatchObject({ retention: "catalog", expires_at: null });
+    // A newer floor of F1's dataset, promoted on its own: F1 is named by a kept child and keeps no date.
+    await newerVersion(f1.dataset_id, "1.1.0");
+    const f2Made = await zarrJob({ id: f1.dataset_id });
+    await syncAll(env);
+    const f2 = await one(env, `stamp_id = ${f2Made.stampId}`);
+    // A newer child of C1's dataset, made from F2.
+    await newerVersion(c1.dataset_id, "1.1.0");
+    const c2Made = await zarrJob({ id: c1.dataset_id });
+    await sql(
+      env,
+      "UPDATE compute_pipeline_stamps SET parent_key = ?1 WHERE id = ?2",
+      f2.key,
+      c2Made.stampId,
+    );
+    await syncAll(env);
+    const c2 = await one(env, `stamp_id = ${c2Made.stampId}`);
+    expect(c2.parent_key).toBe(f2.key);
+    // Promoting C2 raises F2, supersedes C1, and only then F1, which no kept row names any more.
+    const r = await retention(c2.key, "admin", "catalog");
+    expect(r.status).toBe(200);
+    expect(r.body.parents).toEqual([f2.key]);
+    expect((await rowOf(c1.key)).superseded_at).not.toBeNull();
+    expect((await rowOf(f1.key)).superseded_at).not.toBeNull();
+    expect(await rowOf(f2.key)).toMatchObject({
+      retention: "catalog",
+      superseded_at: null,
+      expires_at: null,
+    });
+  });
+
+  test("a newer catalog row promoted on its own leaves a parent a kept child names undated", async () => {
+    const env = envOf();
+    const [f1, c1] = (await chain(2)) as [Der, Der];
+    expect((await retention(c1.key, "admin", "catalog")).status).toBe(200);
+    await newerVersion(f1.dataset_id, "1.1.0");
+    const f2Made = await zarrJob({ id: f1.dataset_id });
+    await syncAll(env);
+    const f2 = await one(env, `stamp_id = ${f2Made.stampId}`);
+    expect((await retention(f2.key, "admin", "catalog")).status).toBe(200);
+    expect(await rowOf(f1.key)).toMatchObject({
+      retention: "catalog",
+      superseded_at: null,
+      expires_at: null,
+    });
+  });
+
+  test("a row with no parent is promoted as before, naming none", async () => {
+    const [only] = (await chain(1)) as [Der];
+    const r = await promoteDerivative(envOf(), {
+      key: only.key,
+      to: "catalog",
+      userId: 1,
+      role: "admin",
+    });
+    expect(r).toMatchObject({ ok: true, parents: [], row: { retention: "catalog" } });
   });
 });

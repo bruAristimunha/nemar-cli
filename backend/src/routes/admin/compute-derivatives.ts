@@ -52,13 +52,18 @@ const REFUSALS = {
     error:
       "That derivative cannot be raised to that class: a canary goes to catalog and a catalog to published, and only a stored one is raised.",
   },
+  parent_not_promotable: {
+    status: 409,
+    error:
+      "That derivative was made from a parent derivative that cannot be raised with it (missing, not stored, expired or no longer eligible), so nothing was raised.",
+  },
 } as const;
 
 type DerivativeRefusal = keyof typeof REFUSALS;
 
-function refuseDerivative(c: Ctx, code: DerivativeRefusal) {
+function refuseDerivative(c: Ctx, code: DerivativeRefusal, extra: Record<string, string> = {}) {
   const r = REFUSALS[code];
-  return c.json({ error: r.error, code }, r.status as ContentfulStatusCode);
+  return c.json({ error: r.error, code, ...extra }, r.status as ContentfulStatusCode);
 }
 
 const KEY_RE = /^[0-9a-f]{64}$/;
@@ -153,9 +158,16 @@ export function registerComputeDerivativeAdminRoutes(admin: AdminRouter): void {
       });
       if (!result.ok) {
         if (result.code === "owner_only") return refuse(c, "owner_only");
+        if (result.code === "parent_not_promotable") {
+          // The word says why, and the key says which ancestor: an administrator can read that row.
+          return refuseDerivative(c, result.code, {
+            reason: result.reason,
+            parent_key: result.parent_key,
+          });
+        }
         return refuseDerivative(c, result.code);
       }
-      return c.json({ ok: true, derivative: result.row });
+      return c.json({ ok: true, derivative: result.row, parents: result.parents });
     } catch (err) {
       return fail(c, err);
     }

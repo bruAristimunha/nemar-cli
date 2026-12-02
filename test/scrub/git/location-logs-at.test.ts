@@ -222,10 +222,11 @@ SUITE("readLocationLogsAt", () => {
   });
 
   test("it reads the same logs locationLogs reads through git-annex, in the source", async () => {
-    const keys = [fx.remoteOnly, fx.both, fx.dead];
-    expect(await readLocationLogsAt(fx.source, "git-annex", keys)).toEqual(
-      await locationLogs(fx.source, keys),
-    );
+    // The URL key is in the list: its log is under the escaped name, which both reads must use.
+    const keys = [fx.remoteOnly, fx.both, fx.dead, URL_KEY];
+    const viaAnnex = await locationLogs(fx.source, keys);
+    expect(await readLocationLogsAt(fx.source, "git-annex", keys)).toEqual(viaAnnex);
+    expect([...presentIn(viaAnnex[3] as string)]).toEqual([WEB_UUID]);
   });
 
   test("a ref that does not resolve refuses instead of answering no log for every key", async () => {

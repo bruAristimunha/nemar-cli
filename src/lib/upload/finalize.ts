@@ -24,9 +24,9 @@ import { shouldAnnex } from "../git-annex/policy.js";
 import {
   type UploadProgress,
   clearStepCompleted,
-  clearUploadProgress,
   isStepCompleted,
   markStepCompleted,
+  retainTrackingAfterSuccess,
   writeUploadProgress,
 } from "../upload-progress.js";
 import { describeInactivityDuration, persistSpinnerWarning } from "./inactivity.js";
@@ -344,7 +344,9 @@ export async function deployCiStep(
       } else {
         const msg = error instanceof Error ? error.message : String(error);
         spinner.warn(`Could not configure CI: ${msg}`);
-        console.log(chalk.dim(`  An admin can add it later with: nemar admin ci add ${datasetId}`));
+        console.log(
+          chalk.dim(`  An admin can add it later with: nemar admin dataset ci add ${datasetId}`),
+        );
       }
     }
 
@@ -392,11 +394,13 @@ export function printUploadSuccess(
   ci: CiOutcome = "unknown",
 ): void {
   // Note: Branch protection is NOT applied here for private datasets.
-  // Protection is applied when creating a DOI (admin doi create) or making public.
+  // Protection is applied when creating a DOI (admin dataset doi create) or making public.
 
   // Step 13: Success!
-  // Clear progress file and update last upload timestamp
-  clearUploadProgress(absolutePath);
+  // #2141: keep the per-file records and the tracking stamp (every other
+  // step stamp is dropped), so a re-run with an unchanged file list does not re-track every
+  // data file; then update the last upload timestamp.
+  retainTrackingAfterSuccess(absolutePath);
   updateLastUpload(absolutePath);
 
   console.log();

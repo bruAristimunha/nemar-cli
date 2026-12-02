@@ -75,6 +75,7 @@ import {
 } from "./doi";
 import { resolveEmailConfig, sendPublicationApprovedEmail } from "./email";
 import { resolveDatasetLandingBase } from "./environment";
+import { recommendEthicsAtApproval } from "./ethics-recommendation.js";
 import { isExemplarPublishAllowed } from "./exemplar";
 import { conceptEzidIdentifier, makePublic as ezidMakePublic, isSandboxIdentifier } from "./ezid";
 import {
@@ -96,6 +97,7 @@ import { checkApprovalScreenGate } from "./identifier-screen";
 import { generateManifest } from "./manifest";
 import { scheduleNeurobagelSync } from "./neurobagel-hooks.js";
 import { readReviewIntent } from "./pr-review-eligibility.js";
+import { addPublicationLicense } from "./publication-license";
 import {
   evaluateApprovalReviewGate,
   recordApprovalOverride,
@@ -113,6 +115,7 @@ import {
   waitForPublicPropagation,
 } from "./s3";
 import { INSERT_DATASET_VERSION_SQL, columnsFromDescription } from "./source-snapshot";
+import { alertIfPolicyFull } from "./storage-policy-alert.js";
 import { ZARR_REQUEUE_AT_PATH } from "./sweep-stamps";
 import {
   OWNER_NAME_MISSING_MESSAGE,
@@ -696,6 +699,7 @@ async function stepS3PublicRead(c: ApproveStepContext): Promise<RespondOutcome |
 
       await updateProgress("s3_public_read", undefined, s3PublicAttempts);
     } catch (err) {
+      await alertIfPolicyFull(c.env, err);
       const msg = errorMessage(err);
       console.error(`[publish] S3 public read policy failed for ${datasetId}:`, err);
       await updateProgress("s3_public_read", msg);
@@ -1461,6 +1465,100 @@ async function stepUpdateReadme(c: ApproveStepContext): Promise<RespondOutcome |
   return undefined;
 }
 
+/**
+ * Step: add_license (ADR 0142, owner amendment of 2026-11-28). The License field is the dataset's
+ * license and a LICENSE file is optional; when there is none and NEMAR holds the field's official
+ * text, LICENSE is added to `main` here, before `create_tag`, so the published version holds it.
+ * Never replaces a file (`addPublicationLicense`). A run resumed after its tag was made adds
+ * nothing: the file would land after the version it belongs to.
+ */
+async function stepAddLicense(c: ApproveStepContext): Promise<RespondOutcome | undefined> {
+  const { stepsToRun, datasetId, repoName, pat } = c;
+  const { startStep, updateProgress, completed, stepResults } = c.recorder;
+
+  if (!stepsToRun.includes("add_license")) return undefined;
+  if (completed.includes("create_tag")) {
+    console.log(
+      `[publish] add_license skipped for ${datasetId}: the version tag was made before this step existed`,
+    );
+    await updateProgress("add_license");
+    return undefined;
+  }
+  try {
+    await startStep("add_license");
+    const result = await addPublicationLicense(repoName, pat);
+    console.log(`[publish] add_license for ${datasetId}: ${JSON.stringify(result)}`);
+    // Recorded on its own row, like the skipped CI check: a file NEMAR wrote into a published
+    // version is said where it happened, and so is a description the step could not read. A write
+    // that landed in an earlier attempt whose answer was lost is recorded now, once. Best effort,
+    // as the approval's own row.
+    const recorded =
+      result.outcome === "added" ||
+      (result.outcome === "no_field" &&
+        !(await licenseSkipRecorded(c.db, datasetId, result.reason))) ||
+      (result.outcome === "added_earlier" && !(await licenseAddedRecorded(c.db, datasetId)));
+    if (recorded) {
+      try {
+        await auditLogStatement(c.db, {
+          userId: c.approver.id,
+          action:
+            result.outcome === "no_field"
+              ? "publication_license_skipped"
+              : "publication_license_added",
+          resourceType: "dataset",
+          resourceId: datasetId,
+          details: JSON.stringify({ request_id: c.requestId, ...result }),
+        }).run();
+      } catch (auditError) {
+        console.error(
+          `[publish] audit write for add_license on ${datasetId} failed: ${errorMessage(auditError)}`,
+        );
+      }
+    }
+    await updateProgress("add_license");
+  } catch (err) {
+    const msg = errorMessage(err);
+    console.error(`[publish] add_license failed for dataset ${datasetId}:`, err);
+    await updateProgress("add_license", msg);
+    return c.json(
+      {
+        error: `LICENSE addition failed: ${msg}`,
+        step: "add_license",
+        steps_completed: completed,
+        step_results: stepResults,
+      },
+      500,
+    );
+  }
+  return undefined;
+}
+
+/** Whether a `publication_license_skipped` row already records this dataset's skip for `reason`. */
+async function licenseSkipRecorded(
+  db: D1Database,
+  datasetId: string,
+  reason: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      "SELECT 1 AS hit FROM audit_log WHERE action = 'publication_license_skipped' AND resource_type = 'dataset' AND resource_id = ? AND json_extract(details, '$.outcome') = 'no_field' AND json_extract(details, '$.reason') = ? LIMIT 1",
+    )
+    .bind(datasetId, reason)
+    .first<{ hit: number }>();
+  return row !== null;
+}
+
+/** Whether a `publication_license_added` row already records this dataset's LICENSE. */
+async function licenseAddedRecorded(db: D1Database, datasetId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      "SELECT 1 AS hit FROM audit_log WHERE action = 'publication_license_added' AND resource_type = 'dataset' AND resource_id = ? LIMIT 1",
+    )
+    .bind(datasetId)
+    .first<{ hit: number }>();
+  return row !== null;
+}
+
 async function stepCreateTag(c: ApproveStepContext): Promise<RespondOutcome | undefined> {
   const stepsToRun = c.stepsToRun;
   const datasetId = c.datasetId;
@@ -2105,6 +2203,17 @@ async function stepNotifyUser(c: ApproveStepContext): Promise<RespondOutcome | u
       }
       await updateProgress("notify_user", msg);
     }
+    // The ethics statement as a recommendation (ADR 0139, amendment of 2026-11-28): when the review
+    // in force found it incomplete, the owner is mailed and one issue is opened on the repository,
+    // once per dataset. After the published mail, and never in the way of the step: it never throws.
+    await recommendEthicsAtApproval(c.env, {
+      requestId: c.requestId,
+      datasetId,
+      repoName: c.repoName,
+      pat: c.pat,
+      owner: { email: dataset.owner_email },
+      approverId: c.approver.id,
+    });
   }
 
   return undefined;
@@ -2127,6 +2236,7 @@ const STEP_FUNCTIONS: Record<PublicationStep, StepFn> = {
   doi_create: stepDoiCreate,
   update_metadata: stepUpdateMetadata,
   update_readme: stepUpdateReadme,
+  add_license: stepAddLicense,
   create_tag: stepCreateTag,
   create_release: stepCreateRelease,
   upload_to_zenodo: stepUploadToZenodo,
@@ -2176,17 +2286,32 @@ export interface ApproveRunArgs {
  * over-answering here is the cheap direction. What bounds the work is the
  * `created_at` filter in {@link completeConcealedEraVersionDois}, not this.
  *
- * Reads nothing on failure: a D1 error here is reported by the caller that
- * matters. Swallowing it would be wrong at `repo_public`, where a false negative
- * skips a restoration, which is why that site asks the question directly and
- * lets the step fail.
+ * Reads nothing on failure, and says so: a D1 error here answers `false`, which is
+ * what keeps both tail jobs non-fatal, but it is logged as a lookup failure so it
+ * can be told from "this dataset never asked for the blind". Without the line, a
+ * failed lookup left version identifiers minted during a blind `reserved` forever
+ * with nothing in Worker Logs to correlate against (#1472). Swallowing it would be
+ * wrong at `repo_public`, where a false negative skips a restoration, which is why
+ * that site asks the question directly and lets the step fail.
  */
 async function hadAnonymousRequest(db: D1Database, datasetId: string): Promise<boolean> {
-  const priorAnonymous = await db
-    .prepare(PRIOR_ANONYMOUS_REQUEST_SQL)
-    .bind(datasetId)
-    .first<{ found: number }>()
-    .catch(() => null);
+  let priorAnonymous: { found: number } | null;
+  try {
+    priorAnonymous = await db
+      .prepare(PRIOR_ANONYMOUS_REQUEST_SQL)
+      .bind(datasetId)
+      .first<{ found: number }>();
+  } catch (err) {
+    console.warn(
+      `[publish] ${JSON.stringify({
+        event: "prior_anonymous_request_lookup_failed",
+        dataset_id: datasetId,
+        error: errorMessage(err),
+        consequence: "treated as no prior anonymous request; tail jobs skipped",
+      })}`,
+    );
+    return false;
+  }
   return priorAnonymous?.found === 1;
 }
 
@@ -2238,9 +2363,18 @@ export async function stampZarrRequeue(
         resourceId: datasetId,
         details: JSON.stringify({ error: message }),
       }).run();
-    } catch {
-      // The warning below is then the only record, which is why it is returned
-      // to the caller rather than logged.
+    } catch (auditErr) {
+      // The incident itself is logged above; only the audit row is lost, and the
+      // warning below still reaches the approving admin. Log the lost row too,
+      // so an audit-log outage is not silent (#1472).
+      console.error(
+        `[publish] ${JSON.stringify({
+          event: "zarr_requeue_audit_write_failed",
+          dataset_id: datasetId,
+          error: errorMessage(auditErr),
+          requeue_error: message,
+        })}`,
+      );
     }
     return `${datasetId} was de-anonymized but its Zarr rebuild could not be requested: ${message}. Approve the request again to retry the stamp -- a run whose steps are all complete still re-requests it. Its viewer keeps the blinded citation until then, and nothing else re-checks a de-anonymized row.`;
   }
@@ -2468,9 +2602,18 @@ async function concealedEraVersionWarning(
       resourceId: datasetId,
       details: JSON.stringify({ problems }),
     }).run();
-  } catch {
-    // The returned warning is then the only record, which is why it is returned
-    // to the caller rather than logged.
+  } catch (err) {
+    // The returned warning still reaches the approving admin, but an audit-log
+    // outage would otherwise leave nothing to establish afterwards that this
+    // happened (#1472).
+    console.error(
+      `[publish] ${JSON.stringify({
+        event: "concealed_era_version_doi_audit_write_failed",
+        dataset_id: datasetId,
+        error: errorMessage(err),
+        problems,
+      })}`,
+    );
   }
   return `${datasetId} was de-anonymized but a version identifier minted during the blind may still be RESERVED: ${joined}. A reserved DOI does not resolve, and the dataset page now links it. Approve the request again to retry -- a run whose steps are all complete still retries this.`;
 }

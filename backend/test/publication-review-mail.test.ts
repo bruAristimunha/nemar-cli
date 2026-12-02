@@ -19,6 +19,10 @@ import { beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import {
+  READY_TO_APPROVE_HEADLINE,
+  REVIEW_PASSED_NEEDS_ACK_HEADLINE,
+} from "../../shared/publication-auto-deny";
+import {
   NOT_ASSESSED_LINE,
   PLATFORM_DAILY_CAP,
   PUBLICATION_REVIEW_DEADLINE_MINUTES,
@@ -89,10 +93,13 @@ function env(over: Partial<Bindings> = {}): Bindings {
   } as Bindings;
 }
 
-/** A fresh native dataset id per request, so one test can seed several. */
+/**
+ * A fresh native dataset id per request, so one test can seed several. The platform-allowance
+ * trigger seeds a full day's allowance of other requests, so the range is wider than 100.
+ */
 function nextDataset(): string {
   counter += 1;
-  return `nm0006${String(counter).padStart(2, "0")}`;
+  return `nm06${String(counter).padStart(4, "0")}`;
 }
 
 /** A native request whose screen reported and whose admin mail has not gone out. */
@@ -179,11 +186,11 @@ describe("the mail waits for a review that is in flight", () => {
       const mail = sends(calls);
       expect(mail).toHaveLength(1);
       const text = textOf(mail[0].html);
-      expect(text).toContain("Publication review: pass");
-      expect(text).toContain(`nemar admin repo publish approve ${datasetId}`);
+      expect(text).toContain("Ready to approve");
+      expect(text).toContain(`nemar admin dataset publish approve ${datasetId}`);
       expect(text).toContain(NOT_ASSESSED_LINE);
       // The identifier screen's own section is still there, before the review's.
-      expect(text.indexOf("Identifier screen")).toBeLessThan(text.indexOf("Publication review"));
+      expect(text.indexOf("Identifier screen")).toBeLessThan(text.indexOf("Ready to approve"));
       // The subject is the screen's, unchanged.
       expect(mail[0].subject).toEndWith("IDENTIFIER SCREEN: clean");
     });
@@ -204,15 +211,24 @@ describe("the mail waits for a review that is in flight", () => {
       headline: "Publication review: action required",
       reasons: ["review_could_not_run"],
       words: ["the review job failed before it finished"],
-      next: "nemar admin repo publish start",
+      next: "nemar admin dataset publish start",
     },
     {
       name: "declined",
+      seed: { state: "declined", detail: "repository_limit" },
+      headline: "Publication review: action required",
+      reasons: ["review_limit_reached"],
+      words: ["this dataset's limit of 5 automated reviews in any 7 days"],
+      next: "nemar admin dataset publish start",
+    },
+    {
+      // A row declined before #2574 is worded as the rule it was declined under.
+      name: "declined under the retired per-depositor rule",
       seed: { state: "declined", detail: "depositor_limit" },
       headline: "Publication review: action required",
       reasons: ["review_limit_reached"],
-      words: ["this depositor's daily limit"],
-      next: "nemar admin repo publish start",
+      words: ["this depositor's daily limit, the rule before the per-dataset limit"],
+      next: "nemar admin dataset publish start",
     },
     {
       name: "unreported",
@@ -220,7 +236,7 @@ describe("the mail waits for a review that is in flight", () => {
       headline: "Publication review: action required",
       reasons: ["review_did_not_report"],
       words: [],
-      next: "nemar admin repo publish start",
+      next: "nemar admin dataset publish start",
     },
     {
       // The mail goes once the lease frees it, at the 30-minute deadline, and says what is true
@@ -231,7 +247,7 @@ describe("the mail waits for a review that is in flight", () => {
       headline: "Publication review: action required",
       reasons: ["review_did_not_report"],
       words: [],
-      next: "nemar admin repo publish start",
+      next: "nemar admin dataset publish start",
     },
     {
       name: "dispatched past the views' overdue bound",
@@ -239,7 +255,7 @@ describe("the mail waits for a review that is in flight", () => {
       headline: "Publication review: action required",
       reasons: ["review_did_not_report"],
       words: [],
-      next: "nemar admin repo publish start",
+      next: "nemar admin dataset publish start",
     },
     {
       name: "reported with a failed question",
@@ -352,11 +368,15 @@ describe("the mail waits for a review that is in flight", () => {
       db.run("DELETE FROM publication_reviews WHERE id = ?", [reviewId]);
       seedPublicationReview(db, { requestId, datasetId, state: "reported" });
       expect(await notifyAdminsOfScreen(env(), requestId)).toBe("sent");
-      // A clean review does not clear the screen's own reason: the outcome still needs a person.
+      // A review that passed does not clear the screen's own reason: the headline says the
+      // acknowledgment is still needed, quotes the screen's status line, and the command carries
+      // the acknowledgment flag (ADR 0139, decision 8).
       const text = textOf(sends(calls)[0].html);
-      expect(text).toContain("Publication review: action required");
+      expect(text).toContain(REVIEW_PASSED_NEEDS_ACK_HEADLINE);
+      expect(text).not.toContain(READY_TO_APPROVE_HEADLINE);
+      expect(text).toContain('The identifier screen says: "Identifier screen:');
       expect(text).toContain(
-        REASONS.identifier_screen_needs_acknowledgment.sentence.replace(/\.$/, ""),
+        `nemar admin dataset publish approve ${datasetId} --acknowledge-identifier-screen`,
       );
     });
   });
@@ -382,7 +402,7 @@ describe("with the review off, the mail is what it was before the review existed
         expect(text).toContain("this review is advice and gates nothing");
         expect(text).toContain(NOT_ASSESSED_LINE);
         // Off is never green: nothing in the section reads as a pass.
-        expect(text).not.toContain("Publication review: pass");
+        expect(text).not.toMatch(/Publication review: pass|Ready to approve/);
       });
     }
   });
@@ -392,6 +412,9 @@ describe("with the review off, the mail is what it was before the review existed
   // commit before the section was added. Not a snapshot of wording: it pins that the template
   // changed by not one byte (whitespace included) when there is no review to add. A deliberate
   // edit to the mail updates these hashes in the same commit and says so.
+  // Re-pinned when the admin tree renamed `admin repo` to `admin dataset` (ADR 0135): the mail
+  // with `admin dataset publish` put back to `admin repo publish` hashes to the previous pins
+  // exactly, so the command text is the only change.
   const MAIL_BEFORE_THE_REVIEW: Array<{
     name: string;
     opts: Parameters<typeof sendPublicationRequestEmail>[8];
@@ -408,7 +431,7 @@ describe("with the review off, the mail is what it was before the review existed
           next: "next & step",
         },
       },
-      sha256: "c79aa16abc08bc7197186fb6a0efd578d3fbec2d83980fc95e492022ae731462",
+      sha256: "5fef05662750af814a164a228286c5ed62dd86c893bd0cfbec6ae0ee9cdb202f",
     },
     {
       name: "an anonymous release with a stopping screen",
@@ -416,12 +439,12 @@ describe("with the review off, the mail is what it was before the review existed
         anonymous: true,
         screen: { headline: "Identifier screen: FOUND IDENTIFIERS", tone: "stop", lines: [] },
       },
-      sha256: "2b8bca75c90dadf8e41a789b329cca75d28cdc4bd083b6df5786dbae7b75d1a8",
+      sha256: "0d95f1f5d69c4bfb568ad2159b791287a79f1c65cbcbe1cf92c24ad01c43a086",
     },
     {
       name: "no sections at all",
       opts: {},
-      sha256: "5fee69cd59b891dd97c7fb9fad9210605e05998e8a72e6df8aba320b9aed90fa",
+      sha256: "6d4ebd0664dc9ac6f1bdfc032247b5453d6e79ed6eae82a6143e4678ec2bdd89",
     },
   ];
 
@@ -568,7 +591,7 @@ describe("the watchdog's unmailed pass", () => {
       seedPublicationReview(db, { requestId, datasetId, state: "reported" });
       const released = await sweepIdentifierScreens(env());
       expect(released.emailed).toBe(1);
-      expect(textOf(sends(calls)[0].html)).toContain("Publication review: pass");
+      expect(textOf(sends(calls)[0].html)).toContain("Ready to approve");
 
       // Mailed once: the next tick finds nothing.
       expect((await sweepIdentifierScreens(env())).emailed).toBe(0);
@@ -709,7 +732,7 @@ describe("a review that never reports is mailed once, and the mail says so", () 
     const broken = env({
       DB: interceptingD1(realD1(db), (sql) => {
         // The review watchdog's own query, and nothing else.
-        if (/^\s*SELECT id, request_id FROM publication_reviews/.test(sql)) {
+        if (/^\s*SELECT id, request_id, confirm_of FROM publication_reviews/.test(sql)) {
           throw new Error("D1_ERROR: simulated");
         }
       }),
@@ -786,7 +809,7 @@ describe("the depositor's resend carries the review's section", () => {
       expect(stored).toEqual({ stored: true, state: "reported" });
       const mails = sends(calls);
       expect(mails).toHaveLength(2);
-      expect(textOf(mails[1].html)).toContain("Publication review: pass");
+      expect(textOf(mails[1].html)).toContain("Ready to approve");
       expect(mailState(requestId).emailed).not.toBeNull();
     });
   });
@@ -833,7 +856,7 @@ describe("the depositor's resend carries the review's section", () => {
       ).toEqual({ stored: true, state: "reported" });
       const mails = sends(calls);
       expect(mails).toHaveLength(2);
-      expect(textOf(mails[1].html)).toContain("Publication review: pass");
+      expect(textOf(mails[1].html)).toContain("Ready to approve");
       expect(mailState(requestId).emailed).not.toBeNull();
     });
   });
@@ -845,8 +868,8 @@ describe("the depositor's resend carries the review's section", () => {
       expect((await resend(datasetId)).status).toBe(200);
       const mail = sends(calls);
       expect(mail).toHaveLength(1);
-      expect(textOf(mail[0].html)).toContain("Publication review: pass");
-      expect(textOf(mail[0].html)).toContain(`nemar admin repo publish approve ${datasetId}`);
+      expect(textOf(mail[0].html)).toContain("Ready to approve");
+      expect(textOf(mail[0].html)).toContain(`nemar admin dataset publish approve ${datasetId}`);
       // Nothing waits for a review any more, so the watchdog must not send it again.
       expect(mailState(requestId).emailed).not.toBeNull();
       expect(await notifyAdminsOfScreen(env(), requestId)).toBe("not-claimed");
@@ -948,7 +971,7 @@ describe("what the mail may carry", () => {
       expect(text).toContain(
         "Anonymous release. Approving this publishes the data while withholding the depositor",
       );
-      expect(text).toContain("Publication review: pass");
+      expect(text).toContain("Ready to approve");
     });
   });
 
@@ -994,9 +1017,9 @@ describe("what the mail may carry", () => {
       const text = textOf(sends(calls)[0].html);
       expect(text).toContain("Publication review: could not be read");
       expect(text).toContain("This is not a pass.");
-      expect(text).toContain(`nemar admin repo publish show ${datasetId}`);
+      expect(text).toContain(`nemar admin dataset publish show ${datasetId}`);
       expect(text).toContain(NOT_ASSESSED_LINE);
-      expect(text).not.toContain("Publication review: pass");
+      expect(text).not.toMatch(/Publication review: pass|Ready to approve/);
     });
   });
 });
@@ -1050,7 +1073,7 @@ describe("through the real screen callback", () => {
       expect((await sweepIdentifierScreens(env())).emailed).toBe(1);
       const mail = sends(calls);
       expect(mail).toHaveLength(1);
-      expect(textOf(mail[0].html)).toContain("Publication review: pass");
+      expect(textOf(mail[0].html)).toContain("Ready to approve");
     });
   });
 });

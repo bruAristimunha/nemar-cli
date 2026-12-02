@@ -6,7 +6,6 @@
 
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { dispatchQueueBatch } from "../src/index";
 import {
   OUTBOX_FINAL_ATTEMPT,
   OUTBOX_MAX_RETRIES,
@@ -14,6 +13,7 @@ import {
   handleOutboxBatch,
   limitRetryDelaySeconds,
 } from "../src/services/email-outbox";
+import { dispatchQueueBatch } from "../src/services/queue-dispatch";
 import type { Bindings } from "../src/types/bindings";
 import { type BindingMessage, bindingError, recordingBinding } from "./helpers/cloudflare-email";
 import { freshDb, realD1 } from "./helpers/d1";

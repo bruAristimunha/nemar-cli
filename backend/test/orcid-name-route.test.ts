@@ -12,73 +12,56 @@
  * name".
  *
  * Real engine end to end: the real Hono route and real zod validation. ORCID's
- * public record API is a local `Bun.serve()` reached through the
- * ORCID_PUB_API_BASE binding (the same override an ORCID mirror would use), so
- * the production fetch and parse path in `fetchOrcidName` runs. No mocks.
+ * public record API is orcid-mock, reached through the ORCID_PUB_API_BASE
+ * binding (the same override an ORCID mirror would use), so the production
+ * fetch and parse path in `fetchOrcidName` runs on ORCID's response shapes,
+ * for records each case mints with the name and visibility it needs. No mocks.
+ *
+ * Two kinds of case need what orcid-mock cannot give, an outage (a 5xx) and a
+ * count of the calls that reach ORCID, so they read from the fault-only
+ * stand-in in helpers/orcid-mock.ts, which answers every request 500 with an
+ * empty body and counts it.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { authRoutes } from "../src/routes/auth";
 import type { Bindings, Variables } from "../src/types/bindings";
+import { useOrcidMock, useOrcidOutage } from "./helpers/orcid-mock";
 
-const ORCID = "0000-0002-1825-0097";
-
-/** What the local ORCID server returns for the next personal-details read. */
-let orcidRecord: { status: number; body: unknown };
-/** How many times the local ORCID server was asked, to prove a 400 never calls it. */
-let orcidCalls = 0;
-let server: ReturnType<typeof Bun.serve>;
-let base: string;
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: "https://app.nemar.org/auth/orcid/callback",
+});
+/** ORCID down; its request count proves a 400 never calls ORCID. */
+const outage = useOrcidOutage(500);
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
 
-const NAMED_RECORD = {
-  status: 200,
-  body: { name: { "given-names": { value: "Ada" }, "family-name": { value: "Lovelace" } } },
-};
-/** ORCID's shape for a record whose owner made their name private. */
-const PRIVATE_RECORD = { status: 200, body: { name: null } };
-
-beforeAll(() => {
-  server = Bun.serve({
-    port: 0,
-    fetch(req) {
-      const url = new URL(req.url);
-      if (url.pathname.endsWith("/personal-details")) {
-        orcidCalls += 1;
-        return new Response(JSON.stringify(orcidRecord.body), {
-          status: orcidRecord.status,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response("not found", { status: 404 });
-    },
-  });
-  base = `http://localhost:${server.port}`;
-});
-
-afterAll(() => {
-  server.stop(true);
-});
-
 beforeEach(() => {
-  orcidRecord = NAMED_RECORD;
-  orcidCalls = 0;
+  outage.resetCalls();
   app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
   app.route("/auth", authRoutes);
 });
 
-function env(): Bindings {
-  return { ENVIRONMENT: "test", ORCID_PUB_API_BASE: base } as unknown as Bindings;
+function env(pubBase: string): Bindings {
+  return { ENVIRONMENT: "test", ORCID_PUB_API_BASE: pubBase } as unknown as Bindings;
 }
 
+/** The route, reading ORCID's public API from the mock. */
 function lookup(query: string): Promise<Response> {
-  return app.request(`/auth/orcid-name${query}`, {}, env());
+  return app.request(`/auth/orcid-name${query}`, {}, env(orcid.url));
+}
+
+/** The route, reading ORCID's public API from the fault-only stand-in. */
+async function lookupDuringOutage(query: string): Promise<Response> {
+  return app.request(`/auth/orcid-name${query}`, {}, env(outage.url));
 }
 
 describe("GET /auth/orcid-name", () => {
   test("status 'found' with the record's name", async () => {
-    const res = await lookup(`?orcid=${ORCID}`);
+    const id = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
+    const res = await lookup(`?orcid=${id}`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       status: "found",
@@ -88,8 +71,8 @@ describe("GET /auth/orcid-name", () => {
   });
 
   test("status 'no_public_name' when the record hides its name", async () => {
-    orcidRecord = PRIVATE_RECORD;
-    const res = await lookup(`?orcid=${ORCID}`);
+    const id = await orcid.mintUser({ given: "Ada", family: "Lovelace", visibility: "private" });
+    const res = await lookup(`?orcid=${id}`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       status: "no_public_name",
@@ -101,32 +84,29 @@ describe("GET /auth/orcid-name", () => {
   test("status 'lookup_failed' (not an error, and NOT no_public_name) when ORCID is down", async () => {
     // The distinction the caller's wording depends on: an outage must not be
     // reported to the user as "your record hides your name".
-    orcidRecord = { status: 500, body: {} };
-    const res = await lookup(`?orcid=${ORCID}`);
+    const res = await lookupDuringOutage("?orcid=0000-0002-1825-0097");
+    expect(outage.calls).toBe(1);
     expect(res.status).toBe(200);
     expect(((await res.json()) as { status: string }).status).toBe("lookup_failed");
   });
 
   test("400 on a malformed iD, without calling ORCID", async () => {
-    const res = await lookup("?orcid=not-an-orcid");
+    const res = await lookupDuringOutage("?orcid=not-an-orcid");
     expect(res.status).toBe(400);
-    expect(orcidCalls).toBe(0);
+    expect(outage.calls).toBe(0);
   });
 
   test("400 when the iD is missing", async () => {
-    const res = await lookup("");
+    const res = await lookupDuringOutage("");
     expect(res.status).toBe(400);
-    expect(orcidCalls).toBe(0);
+    expect(outage.calls).toBe(0);
   });
 
   test("status 'no_public_name' when only one name part is published", async () => {
     // Half a name is not citable, so it is not a name the caller can accept,
     // but the half that IS public is still reported.
-    orcidRecord = {
-      status: 200,
-      body: { name: { "given-names": { value: "Ada" }, "family-name": null } },
-    };
-    const res = await lookup(`?orcid=${ORCID}`);
+    const id = await orcid.mintUser({ given: "Ada", family: null });
+    const res = await lookup(`?orcid=${id}`);
     expect(await res.json()).toEqual({
       status: "no_public_name",
       given_name: "Ada",

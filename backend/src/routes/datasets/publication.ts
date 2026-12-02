@@ -16,9 +16,26 @@ import {
 } from "../../../../shared/contract/publication.js";
 import { publicationRequestNotice } from "../../../../shared/identifier-screen-report.js";
 import {
+  LICENSE_EVIDENCE_NEEDED,
+  licenseEvidenceFlowOf,
+  licenseEvidenceRefusalHeadline,
+  licensePermissionRecordedForDepositor,
+} from "../../../../shared/license-permission.js";
+import {
+  type PublicationReviewReproducibility,
+  reproducibilityLines,
+  reproducibilityOf,
+} from "../../../../shared/publication-review.js";
+import {
   PRE_PUBLICATION_STEPS,
   publishingHasStarted,
 } from "../../../../shared/publication-steps.js";
+import {
+  AUTO_DENY_AUDIT_ACTION,
+  type PreviousDenialBy,
+  RESUBMISSION_NOTE_REFUSAL_SENTENCES,
+  readResubmissionNote,
+} from "../../../../shared/resubmission-note.js";
 import { applyEditWithAudit } from "../../db/audit-log";
 import { authMiddleware } from "../../middleware/auth";
 import {
@@ -33,6 +50,7 @@ import {
   approvalInFlightSql,
 } from "../../services/approval-dispatch";
 import { isValidDatasetId } from "../../services/datasetId";
+import { testS3EndpointOverride } from "../../services/environment";
 import { isExemplarPublishAllowed } from "../../services/exemplar";
 import {
   checkWorkflowExists,
@@ -53,8 +71,12 @@ import {
   screenView,
   startScreenAndNotify,
 } from "../../services/identifier-screen";
+import { licenseEvidenceGate } from "../../services/license-evidence";
+import { licenseNoticeLines, permissionFactOf } from "../../services/license-permission";
 import { readReviewIntent } from "../../services/pr-review-eligibility";
 import { ownedHere } from "../../services/pr-review-queue";
+import { errorWords } from "../../services/publication-review-log";
+import { ROW_COLUMNS, rowViewOf, toRow } from "../../services/publication-review-rows";
 import {
   publicationReviewApplies,
   publicationReviewEmailSection,
@@ -62,6 +84,7 @@ import {
 } from "../../services/publication-review-view";
 import { mirrorReconcileRemovals, resolveRepoCollaborators } from "../../services/repo-spec";
 import { markDatasetPrivate, markDatasetPublic } from "../../services/s3";
+import { alertIfPolicyFull } from "../../services/storage-policy-alert";
 import { checkSubmissionGate } from "../../services/submission-gate";
 import { SUBMISSION_POLICY_URL } from "../../services/submission-minimums";
 import {
@@ -199,6 +222,11 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     // that is present and not a JSON boolean is refused instead.
     let anonymousRequested = false;
     let anonymousMalformed = false;
+    // The resubmission note (ADR 0139, decision 5) rides in the same optional body. ABSENT is no
+    // note; PRESENT is read by the one rule (`readResubmissionNote`) and refused, not trimmed down,
+    // when it breaks it: a depositor whose explanation was cut to fit would never know what the
+    // reviewer read.
+    let rawNote: unknown;
     try {
       const raw: unknown = await c.req.json();
       if (typeof raw === "object" && raw !== null && "anonymous" in raw) {
@@ -208,6 +236,9 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         } else {
           anonymousMalformed = true;
         }
+      }
+      if (typeof raw === "object" && raw !== null && "resubmission_note" in raw) {
+        rawNote = (raw as { resubmission_note?: unknown }).resubmission_note;
       }
     } catch {
       // No body, or not JSON. Both mean a normal publication request.
@@ -222,6 +253,19 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         400,
       );
     }
+
+    const note = readResubmissionNote(rawNote);
+    if (!note.ok) {
+      return c.json(
+        {
+          error: RESUBMISSION_NOTE_REFUSAL_SENTENCES[note.refusal],
+          code: "invalid_resubmission_note",
+          reason: note.refusal,
+        },
+        400,
+      );
+    }
+    const resubmissionNote = note.note;
 
     // The owner's name columns ride along on the dataset lookup: publication
     // mints a DOI that cites the uploader by real name (#1255), so "does this
@@ -378,6 +422,30 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       );
     }
 
+    // License evidence comes first (ADR 0139, decision 7, amendment of 2026-11-28): a lineage that
+    // needs the depositor's evidence, which no recorded permission covers, refuses the request
+    // before anything is written, deployed, reviewed or mailed, with the outcome's message. Only
+    // the deterministic lineage fact refuses; `unresolved`, a lineage that could not be computed in
+    // time and any fault let the request through as before (an administrator decides). The datasets
+    // the review does not apply to (OpenNeuro mirrors, exemplars) are not asked.
+    if (repoName && publicationReviewApplies(dataset)) {
+      const gate = await licenseEvidenceGate(c.env, datasetId);
+      if (gate.kind === "refuse") {
+        return c.json(
+          {
+            error: LICENSE_EVIDENCE_NEEDED,
+            code: LICENSE_EVIDENCE_NEEDED,
+            message: `${licenseEvidenceRefusalHeadline(datasetId)} ${gate.message}`,
+            evidence_request: gate.message,
+            lineage_outcome: gate.outcome,
+            dataset_id: datasetId,
+            anonymous: anonymousRequested,
+          },
+          422,
+        );
+      }
+    }
+
     // Resolve auth inside the try so a missing or unconfigured token blocks
     // the request the same way other CI infrastructure failures do, rather
     // than 500-ing the request before we've even recorded a row.
@@ -485,12 +553,16 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         // is unblocked by anything other than a re-request.
         await db
           .prepare(
-            `UPDATE publication_requests SET status = 'blocked', block_reason = ?, min_requirements_reasons = ?, anonymous = ?, ${RESET_SCREEN_COLUMNS_SQL}, updated_at = datetime('now') WHERE id = ?`,
+            // `resubmission_note` is re-stated only when this request carries one: a re-request
+            // that sends none keeps the words the depositor already gave, and a new one replaces
+            // them.
+            `UPDATE publication_requests SET status = 'blocked', block_reason = ?, min_requirements_reasons = ?, anonymous = ?, resubmission_note = COALESCE(?, resubmission_note), ${RESET_SCREEN_COLUMNS_SQL}, updated_at = datetime('now') WHERE id = ?`,
           )
           .bind(
             blockReason,
             minReasons ? JSON.stringify(minReasons) : null,
             anonymousRequested ? 1 : 0,
+            resubmissionNote,
             requestId,
           )
           .run();
@@ -509,16 +581,39 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
             // re-requests WITHOUT the flag is asking for a normal publication,
             // and a stale 1 here would silently give them an anonymous release
             // instead -- the one mistake this flow must not make quietly.
-            `UPDATE publication_requests SET status = 'requested', block_reason = NULL, min_requirements_reasons = NULL, prescreen_status = NULL, prescreen_nonce = NULL, prescreen_issue_url = NULL, prescreen_reasons = NULL, ${RESET_SCREEN_COLUMNS_SQL}, anonymous = ?, updated_at = datetime('now') WHERE id = ?`,
+            `UPDATE publication_requests SET status = 'requested', block_reason = NULL, min_requirements_reasons = NULL, prescreen_status = NULL, prescreen_nonce = NULL, prescreen_issue_url = NULL, prescreen_reasons = NULL, ${RESET_SCREEN_COLUMNS_SQL}, anonymous = ?, resubmission_note = COALESCE(?, resubmission_note), updated_at = datetime('now') WHERE id = ?`,
           )
-          .bind(anonymousRequested ? 1 : 0, requestId)
+          .bind(anonymousRequested ? 1 : 0, resubmissionNote, requestId)
           .run();
       }
     } else {
-      // Create new publication request
+      // Create new publication request. It answers the dataset's most recent earlier request
+      // when that one was DENIED (ADR 0139, decision 5), and `previous_request_id` says which, so
+      // a reader can walk from a resubmission to the denial. A withdrawal is stored as a denial
+      // too (ADR 0104) and is not one: it is never linked, as it never prompts for a note.
+      const last = await db
+        .prepare(
+          "SELECT id, status, withdrawn_at, closed_outcome FROM publication_requests WHERE dataset_id = ? ORDER BY requested_at DESC, id DESC LIMIT 1",
+        )
+        .bind(datasetId)
+        .first<{
+          id: number;
+          status: string;
+          withdrawn_at: string | null;
+          closed_outcome: string | null;
+        }>();
+      // A request closed for license evidence (migration 0165) is not a denial either: nothing to
+      // answer, so it is never linked.
+      const previousRequestId =
+        last &&
+        last.status === "denied" &&
+        last.withdrawn_at === null &&
+        last.closed_outcome === null
+          ? last.id
+          : null;
       const inserted = await db
         .prepare(
-          "INSERT INTO publication_requests (dataset_id, requested_by, status, block_reason, min_requirements_reasons, anonymous) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+          "INSERT INTO publication_requests (dataset_id, requested_by, status, block_reason, min_requirements_reasons, anonymous, resubmission_note, previous_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(
           datasetId,
@@ -527,6 +622,8 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
           blockReason,
           minReasons ? JSON.stringify(minReasons) : null,
           anonymousRequested ? 1 : 0,
+          resubmissionNote,
+          previousRequestId,
         )
         .first<{ id: number }>();
       prId = inserted?.id ?? null;
@@ -562,6 +659,10 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     }
 
     if (blocked) {
+      // The note sent with this request is KEPT on the held row (the UPDATE or INSERT above, with
+      // COALESCE so a retry without one keeps the earlier words) and is deliberately NOT echoed
+      // here: the keys of this body are pinned field for field by the CLI's stand-in bodies, and
+      // the depositor is told the note was recorded when the request is released and accepted.
       return c.json(
         {
           status: "blocked",
@@ -672,6 +773,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       // for an exempt dataset, "NOT RUN" otherwise).
       try {
         await mailPublicationRequest(c.env, {
+          requestId: prId,
           datasetId,
           username: currentUser.username,
           anonymous: anonymousRequested,
@@ -717,6 +819,9 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       dataset_id: datasetId,
       status: "requested",
       anonymous: anonymousRequested,
+      // ECHOED like `anonymous`: a depositor whose note was dropped on the way would otherwise see
+      // a success that reads the same as a request the reviewer will read it with.
+      resubmission_note_recorded: resubmissionNote !== null,
       identifier_screen: screen,
       request_notice: publicationRequestNotice(datasetId),
     });
@@ -778,6 +883,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         github_repo: string | null;
         identifier_screen_status: string | null;
         identifier_screen_report: string | null;
+        closed_outcome: string | null;
       }>();
 
     if (!request) {
@@ -806,6 +912,34 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     }
 
     const repoName = request.github_repo?.split("/")[1];
+
+    // Who ended a denied request, for the question `publish request` asks before a resubmission
+    // (ADR 0139, decision 5): an automated agent when an `auto_deny` audit row names this request,
+    // an administrator otherwise. `json_valid` guards `json_extract`, which throws on a payload
+    // that is not JSON (an audit payload can be truncated), and a read that fails is no answer
+    // rather than a failed status: the question is then asked without the date's author.
+    let deniedByKind: PreviousDenialBy | null = null;
+    if (request.status === "denied" && request.closed_outcome === LICENSE_EVIDENCE_NEEDED) {
+      // Closed by NEMAR for license evidence (migration 0165): not a denial, so no author of one.
+      deniedByKind = null;
+    } else if (request.status === "denied" && request.withdrawn_at === null) {
+      deniedByKind = "administrator";
+      try {
+        const agent = await db
+          .prepare(
+            `SELECT 1 AS hit FROM audit_log
+              WHERE action = ? AND resource_type = 'dataset' AND resource_id = ?
+                AND CASE WHEN json_valid(details) THEN json_extract(details, '$.request_id') END = ?
+              LIMIT 1`,
+          )
+          .bind(AUTO_DENY_AUDIT_ACTION, datasetId, request.id)
+          .first<{ hit: number }>();
+        if (agent) deniedByKind = "agent";
+      } catch (err) {
+        console.error(`[publish-status] could not read who denied request ${request.id}:`, err);
+        deniedByKind = null;
+      }
+    }
 
     // Pre-screen is advisory (#756): when it flagged a concern, surface it as a
     // non-blocking advisory (the request is NOT blocked by it). Real blockers keep
@@ -843,6 +977,67 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       }
     }
 
+    // Not filtered by `superseded_at`: while an administrator's re-review is running the newest
+    // reported review is the one it replaced, and the depositor keeps seeing that record until the
+    // new run reports (ADR 0102, amendment of 2026-11-27).
+    // The reproducibility record of the request's newest reported review (ADR 0139, decision 9):
+    // what a depositor needs to see what the review was given and to recompute the evidence.
+    // Checked values and fixed words only; a read that fails is no record, never a failed status.
+    let reviewRecord: PublicationReviewReproducibility | null = null;
+    // What the depositor is asked to send when that review's license lineage needs action (ADR
+    // 0139, decision 7, amendment of 2026-11-25), the lines of the notice mail; or, once an
+    // administrator recorded the evidence, that it was. Never the evidence text itself.
+    let licenseLines: string[] = [];
+    try {
+      const row = await db
+        .prepare(
+          `SELECT ${ROW_COLUMNS} FROM publication_reviews
+            WHERE request_id = ? AND dataset_id = ? AND state = 'reported'
+              AND confirm_of IS NULL
+            ORDER BY id DESC LIMIT 1`,
+        )
+        .bind(request.id, datasetId)
+        .first<Record<string, unknown>>();
+      const reviewRow = row ? toRow(row) : null;
+      reviewRecord = reviewRow ? reproducibilityOf(reviewRow) : null;
+      if (reviewRow) {
+        const view = rowViewOf(reviewRow, Date.now());
+        const report = view.kind === "reported" ? view.report : null;
+        // Its own catch: a permission that cannot be read shows no lines, and never costs the record.
+        try {
+          const permission = await permissionFactOf(db, request, reviewRow, report);
+          licenseLines =
+            permission !== null
+              ? [licensePermissionRecordedForDepositor(permission)]
+              : licenseNoticeLines(
+                  datasetId,
+                  reviewRow,
+                  report,
+                  licenseEvidenceFlowOf(c.env.LICENSE_EVIDENCE_GATE),
+                );
+        } catch (err) {
+          console.error(
+            `[publish-status] could not read the license permission of request ${request.id}: ${errorWords(err)}`,
+          );
+        }
+      }
+    } catch (err) {
+      console.error(
+        `[publish-status] could not read the review record of request ${request.id}: ${errorWords(err)}`,
+      );
+    }
+
+    // A request closed for license evidence says what to send even when its review's report does
+    // not carry the lineage: the message it was closed with, built from the same closed words.
+    if (
+      licenseLines.length === 0 &&
+      request.status === "denied" &&
+      request.closed_outcome === LICENSE_EVIDENCE_NEEDED &&
+      request.denied_reason
+    ) {
+      licenseLines = [request.denied_reason];
+    }
+
     return c.json({
       dataset_id: datasetId,
       status: request.status,
@@ -851,6 +1046,15 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       approved_at: request.approved_at,
       denied_at: request.denied_at,
       denied_reason: request.denied_reason,
+      // "agent" or "administrator" for a denial that was not a withdrawal, else null.
+      denied_by_kind: deniedByKind,
+      // `license_evidence_needed` for a request NEMAR closed because its license lineage needs
+      // evidence that no recorded permission covers (ADR 0139, decision 7, amendment of
+      // 2026-11-28); null otherwise. `status` stays 'denied' so older clients read it as finished.
+      closed_outcome:
+        request.status === "denied" && request.closed_outcome === LICENSE_EVIDENCE_NEEDED
+          ? LICENSE_EVIDENCE_NEEDED
+          : null,
       // The requester ended this one themselves (migration 0097). `status`
       // stays 'denied' so older clients still read a finished request.
       withdrawn: request.status === "denied" && request.withdrawn_at !== null,
@@ -887,6 +1091,10 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       current_step: request.current_step,
       last_error: request.last_error,
       updated_at: request.updated_at,
+      // The record of the newest reported review, with the lines every surface prints for it.
+      review_record: reviewRecord,
+      review_record_lines: reviewRecord === null ? [] : reproducibilityLines(reviewRecord),
+      license_permission_lines: licenseLines,
     });
   });
 
@@ -939,7 +1147,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       return c.json(
         {
           error:
-            "Only the dataset owner can withdraw a publication request. An administrator ends one with 'nemar admin repo publish deny'.",
+            "Only the dataset owner can withdraw a publication request. An administrator ends one with 'nemar admin dataset publish deny'.",
         },
         403,
       );
@@ -1096,6 +1304,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     const reviewAtMs = Math.floor(Date.now() / 1000) * 1000;
     try {
       const outcome = await mailPublicationRequest(c.env, {
+        requestId: request.id,
         datasetId,
         username: currentUser.username,
         anonymous: request.anonymous === 1,
@@ -1369,10 +1578,12 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
           region: c.env.AWS_REGION,
           accessKeyId: c.env.AWS_ACCESS_KEY_ID,
           secretAccessKey: c.env.AWS_SECRET_ACCESS_KEY,
+          endpointUrl: testS3EndpointOverride(c.env),
         },
         datasetId,
       );
     } catch (s3Error) {
+      await alertIfPolicyFull(c.env, s3Error);
       const s3Msg = s3Error instanceof Error ? s3Error.message : String(s3Error);
       console.error(`S3 policy update failed for ${datasetId}:`, s3Msg);
 
@@ -1430,11 +1641,13 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
             region: c.env.AWS_REGION,
             accessKeyId: c.env.AWS_ACCESS_KEY_ID,
             secretAccessKey: c.env.AWS_SECRET_ACCESS_KEY,
+            endpointUrl: testS3EndpointOverride(c.env),
           },
           datasetId,
         );
         s3Reverted = true;
       } catch (s3RevertError) {
+        await alertIfPolicyFull(c.env, s3RevertError);
         console.error(`S3 policy revert failed for ${datasetId}:`, s3RevertError);
       }
 

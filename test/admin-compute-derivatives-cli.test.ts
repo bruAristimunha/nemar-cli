@@ -274,6 +274,43 @@ describe("promote", () => {
     expect((await runCli("admin", ["promote", "--help"])).stdout).toContain("--yes");
   });
 
+  test("a child is raised with its parents, which are printed, and a parent that cannot be raised refuses it with its reason and key (ADR 0148 decision 11)", async () => {
+    const PARENT = "b2".repeat(32);
+    await seedStored(PARENT, "nm000105");
+    await seedStored();
+    const db = fx.env().DB;
+    await db
+      .prepare("UPDATE compute_derivatives SET parent_key = ?1 WHERE key = ?2")
+      .bind(PARENT, KEY)
+      .run();
+    // The parent has expired: the child is refused, and nothing changes.
+    await db
+      .prepare(
+        "UPDATE compute_derivatives SET state = 'expired', ended_at = datetime('now') WHERE key = ?1",
+      )
+      .bind(PARENT)
+      .run();
+    const refused = await runCli("admin", ["promote", KEY]);
+    expect(refused.exitCode).toBe(1);
+    const said = refused.stdout + refused.stderr;
+    expect(said).toContain("parent_not_promotable");
+    expect(said).toContain("parent_expired");
+    expect(said).toContain(PARENT);
+    await db
+      .prepare("UPDATE compute_derivatives SET state = 'stored', ended_at = NULL WHERE key = ?1")
+      .bind(PARENT)
+      .run();
+    const raised = await runCli("admin", ["promote", KEY]);
+    expect(raised.exitCode).toBe(0);
+    expect(raised.stdout).toContain(`parent raised with it: ${PARENT}`);
+    const help = await runCli("admin", ["promote", "--help-all"]);
+    expect(help.stdout).toContain("parent_not_promotable");
+    // The help says publishing a child publishes its parents, before anyone is asked.
+    expect(help.stdout.replace(/\s+/g, " ")).toContain(
+      "publishing a child publishes its parents too",
+    );
+  });
+
   test("the compute help names the derivative store and the sync help says what it bounds", async () => {
     const compute = await runCli("admin", ["--help"], ["compute"]);
     expect(compute.exitCode).toBe(0);

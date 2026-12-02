@@ -15,6 +15,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Miniflare } from "miniflare";
 import { DATASET_STATUSES, type ScreenState } from "../../shared/identifier-screen-report";
+import { AUTO_DENY_RESUME_WHY } from "../../shared/publication-auto-deny";
 import {
   PUBLICATION_DECLINE_DETAILS,
   PUBLICATION_OUTCOMES,
@@ -50,6 +51,7 @@ import {
 } from "./helpers/publication-review";
 
 const SQL = readFileSync(join(MIGRATIONS_DIR, "0098_publication_reviews.sql"), "utf8");
+const RECORD_SQL = readFileSync(join(MIGRATIONS_DIR, "0152_publication_review_record.sql"), "utf8");
 const OTHER_HEAD = "fedcba9876543210fedcba9876543210fedcba98";
 
 interface ColumnInfo {
@@ -95,6 +97,36 @@ describe("0098 publication_reviews: columns", () => {
     override_reasons: { type: "TEXT", notnull: 0, dflt: null },
     created_at: { type: "TEXT", notnull: 1, dflt: "datetime('now')" },
     decided_at: { type: "TEXT", notnull: 0, dflt: null },
+    // Migration 0152: the reproducibility record (ADR 0139, decision 9).
+    scanner_id: { type: "TEXT", notnull: 0, dflt: null },
+    reader_versions: { type: "TEXT", notnull: 0, dflt: null },
+    resolver_version: { type: "TEXT", notnull: 0, dflt: null },
+    models: { type: "TEXT", notnull: 0, dflt: null },
+    prompt_version: { type: "TEXT", notnull: 0, dflt: null },
+    input_digest: { type: "TEXT", notnull: 0, dflt: null },
+    enrichment_source: { type: "TEXT", notnull: 0, dflt: null },
+    inputs_served_at: { type: "TEXT", notnull: 0, dflt: null },
+    // Migration 0153: the automatic denial (ADR 0139, decisions 1 to 3).
+    confirm_of: { type: "INTEGER", notnull: 0, dflt: null },
+    auto_deny_state: { type: "TEXT", notnull: 1, dflt: "'none'" },
+    auto_deny_at: { type: "TEXT", notnull: 0, dflt: null },
+    denial_mail_state: { type: "TEXT", notnull: 0, dflt: null },
+    denial_mail_attempts: { type: "INTEGER", notnull: 1, dflt: "0" },
+    denial_mail_listed_at: { type: "TEXT", notnull: 0, dflt: null },
+    // Migration 0154: the lineage the review was served, for a license permission (card B6).
+    lineage_basis: { type: "TEXT", notnull: 0, dflt: null },
+    // Migration 0161: an administrator's re-review of a reported review (ADR 0102, amendment 2026-11-27).
+    superseded_at: { type: "TEXT", notnull: 0, dflt: null },
+    superseded_by: { type: "INTEGER", notnull: 0, dflt: null },
+    // Migration 0162: the license matcher of a version-3 report (ADR 0142).
+    license_matcher: { type: "TEXT", notnull: 0, dflt: null },
+    // Migration 0163: what the review was served, for the decision card (ADR 0142, decision 4).
+    served_metadata: { type: "TEXT", notnull: 0, dflt: null },
+    // Migration 0164: the codes an automatic denial's agreement named (ADR 0139, amended 2026-11-27).
+    auto_deny_codes: { type: "TEXT", notnull: 0, dflt: null },
+    // Migration 0167: the resume of a capped request (ADR 0139, amended 2026-11-28).
+    auto_deny_capped_mode: { type: "TEXT", notnull: 0, dflt: null },
+    auto_deny_resume_why: { type: "TEXT", notnull: 0, dflt: null },
   };
 
   test("exactly the declared columns, types, NOT NULLs and defaults", () => {
@@ -111,18 +143,31 @@ describe("0098 publication_reviews: columns", () => {
     expect(db.query("PRAGMA foreign_key_list(publication_reviews)").all()).toEqual([]);
   });
 
-  test("the depositor and state indexes exist beside the UNIQUE key's own", () => {
-    const names = (db.query("PRAGMA index_list(publication_reviews)").all() as { name: string }[])
-      .map((i) => i.name)
-      .sort();
+  test("the depositor and state indexes exist beside the key's own, which 0153 made partial", () => {
+    const list = db.query("PRAGMA index_list(publication_reviews)").all() as {
+      name: string;
+      unique: number;
+      partial: number;
+    }[];
+    const names = list.map((i) => i.name).sort();
     expect(names).toContain("idx_publication_reviews_depositor");
     expect(names).toContain("idx_publication_reviews_state");
-    const unique = names.filter((n) => n.startsWith("sqlite_autoindex_publication_reviews"));
-    expect(unique).toHaveLength(1);
-    const cols = (db.query(`PRAGMA index_info(${unique[0]})`).all() as { name: string }[]).map(
-      (c) => c.name,
-    );
+    // Migration 0153: the table's UNIQUE became a partial unique index over first runs, so a
+    // confirming row (ADR 0139) can share its first run's request, commit and kind. Migration 0161
+    // narrowed it to first runs no re-review has superseded.
+    expect(names.filter((n) => n.startsWith("sqlite_autoindex_publication_reviews"))).toEqual([]);
+    const key = list.find((i) => i.name === "idx_publication_reviews_key");
+    expect(key).toMatchObject({ unique: 1, partial: 1 });
+    const cols = (
+      db.query("PRAGMA index_info(idx_publication_reviews_key)").all() as { name: string }[]
+    ).map((c) => c.name);
     expect(cols).toEqual(["request_id", "head_sha", "anonymous"]);
+    const ddl = db
+      .query<{ sql: string }, []>(
+        "SELECT sql FROM sqlite_master WHERE name = 'idx_publication_reviews_key'",
+      )
+      .get()?.sql;
+    expect(ddl).toContain("WHERE confirm_of IS NULL AND superseded_at IS NULL");
   });
 });
 
@@ -158,6 +203,10 @@ describe("0098 adds one table and two indexes, and no column anywhere else", () 
 });
 
 describe("0098: the vocabularies of the migration and the code are the same lists", () => {
+  // Migration 0170 (#2574) added `repository_limit`; 0098 and 0152 name every other decline word.
+  const DECLINE_DETAILS_BEFORE_0170 = PUBLICATION_DECLINE_DETAILS.filter(
+    (d) => d !== "repository_limit",
+  );
   const listAfter = (re: RegExp): string[] => {
     const m = SQL.match(re);
     if (!m) throw new Error(`no match for ${re}`);
@@ -171,18 +220,24 @@ describe("0098: the vocabularies of the migration and the code are the same list
     expect(listAfter(/verdict TEXT CHECK \(verdict IS NULL OR verdict IN \(([^)]*)\)/)).toEqual([
       ...PUBLICATION_OUTCOMES,
     ]);
+    // 0098's list is every run error but the one migration 0152 added; 0152's is the whole list.
     expect(listAfter(/detail TEXT CHECK \(detail IS NULL OR detail IN \(([^)]*)\)/)).toEqual([
-      ...PUBLICATION_DECLINE_DETAILS,
+      ...DECLINE_DETAILS_BEFORE_0170,
+      ...PUBLICATION_RUN_ERRORS.filter((e) => e !== "inputs_unavailable"),
+    ]);
+    const m = RECORD_SQL.match(/detail TEXT CHECK \(detail IS NULL OR detail IN \(([^)]*)\)/);
+    expect([...(m?.[1] ?? "").matchAll(/'([a-z_]+)'/g)].map((x) => x[1])).toEqual([
+      ...DECLINE_DETAILS_BEFORE_0170,
       ...PUBLICATION_RUN_ERRORS,
     ]);
   });
 
   test("the declined and errored kinds name exactly the decline details", () => {
     expect(listAfter(/state <> 'declined' OR detail IN \(([^)]*)\)/)).toEqual([
-      ...PUBLICATION_DECLINE_DETAILS,
+      ...DECLINE_DETAILS_BEFORE_0170,
     ]);
     expect(listAfter(/state <> 'errored' OR detail NOT IN \(([^)]*)\)/)).toEqual([
-      ...PUBLICATION_DECLINE_DETAILS,
+      ...DECLINE_DETAILS_BEFORE_0170,
     ]);
   });
 });
@@ -237,6 +292,27 @@ describe("0098: a CHECK for every pairing a row must not have", () => {
     expect(() => insert({ head_sha: `${SCREENED_HEAD}0` })).toThrow();
     expect(() => insert({ anonymous: 2 })).toThrow();
     expect(() => insert({ attempts: 0 })).toThrow();
+  });
+
+  test("0167: the capped mode and the resume's why are closed words of a first run", () => {
+    const capped = { auto_deny_state: "capped", auto_deny_at: "2026-11-28 00:00:00" };
+    expect(() => insert({ ...reported, ...capped, auto_deny_capped_mode: "on" })).not.toThrow();
+    expect(() => insert({ ...reported, ...capped, auto_deny_capped_mode: "shadow" })).not.toThrow();
+    expect(() => insert({ ...reported, ...capped, auto_deny_capped_mode: "off" })).toThrow();
+    for (const why of AUTO_DENY_RESUME_WHY) {
+      expect(() =>
+        insert({
+          ...reported,
+          auto_deny_state: "not_eligible",
+          auto_deny_at: "2026-11-28 00:00:00",
+          auto_deny_resume_why: why,
+        }),
+      ).not.toThrow();
+    }
+    expect(() => insert({ ...reported, auto_deny_resume_why: "later" })).toThrow();
+    // A confirming row holds neither.
+    expect(() => insert({ ...reported, confirm_of: 1, auto_deny_capped_mode: "on" })).toThrow();
+    expect(() => insert({ ...reported, confirm_of: 1, auto_deny_resume_why: "decided" })).toThrow();
   });
 
   test("a verdict and a report exist exactly when the review reported", () => {
@@ -313,6 +389,7 @@ describe("the reviewable screen states come from screenGate", () => {
         "review",
         "unchecked",
         "not-screened",
+        "partially-screened",
         "clean-edf-only-others-unscreened",
       ].sort(),
     );
@@ -547,12 +624,30 @@ describe("the row module", () => {
         "detail",
         "report",
         "claimedAt",
+        "inputsServedAt",
         "attempts",
         "overrideBy",
         "overrideAt",
         "overrideReasons",
         "createdAt",
         "decidedAt",
+        "scannerId",
+        "supersededAt",
+        "supersededBy",
+        "readerVersions",
+        "resolverVersion",
+        "models",
+        "promptVersion",
+        "inputDigest",
+        "enrichmentSource",
+        "confirmOf",
+        "autoDenyState",
+        "autoDenyAt",
+        "autoDenyCodes",
+        "autoDenyResumeWhy",
+        "autoDenyCappedMode",
+        "lineageBasis",
+        "licenseMatcher",
       ].sort(),
     );
     expect(row).toMatchObject({

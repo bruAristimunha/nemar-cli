@@ -395,6 +395,16 @@ export interface Bindings {
   // running job's launch spec), Tapis webhook address and observer token. Rotating it kills all of
   // them: drain running compute jobs first (compute-tokens.ts, ADR 0118 A5 amendment item 5).
 
+  // Unsubscribe links in community mail (epic #2260 phase 2, ADR 0132). HMAC keys, Worker secrets, a
+  // DIFFERENT value on dev and production (a production link presented to staging must fail). Unset or
+  // shorter than 32 characters, the public routes (`/mail/unsubscribe/*`) answer 503 and a categorized
+  // send must refuse (`mail_link_secret_unset`): no message goes out without a link that works.
+  // MAIL_LINK_SECRET_PREVIOUS is the rotation slot: while set, links signed under the old value still
+  // verify; the owner removes it once the old links need not work. Rotating without it ends every link
+  // in every mailbox at once. Never a [vars] entry.
+  MAIL_LINK_SECRET?: string;
+  MAIL_LINK_SECRET_PREVIOUS?: string;
+
   // Dataset pull-request review (ADR 0092). When PR_REVIEW_ENABLED is "1", a pull request opened
   // or updated against `main` of a dataset repository is reviewed by a model and the result is
   // published as a check-run and a pull-request comment. Default (unset) keeps the webhook
@@ -438,6 +448,27 @@ export interface Bindings {
   // Set in [env.dev.vars] only; production turns it on by adding it to [vars] in a reviewed
   // change, once ADR 0102's "Before it is switched on" is done.
   PUBLICATION_REVIEW_ENABLED?: string; // "1" enables the review
+
+  // The automatic denial of a publication request (ADR 0139; services/publication-auto-deny.ts).
+  // PUBLICATION_AUTO_DENY_MODE is exactly "off", "shadow" or "on"; anything else, unset included,
+  // is "off". Only "on" denies; "shadow" records "would deny" and denies nothing.
+  // PUBLICATION_AUTO_DENY_DAILY_CAP is how many denials (or would-denies) a day may record, digits
+  // from 0 to 1000; anything else reads 25. Both are the owner's: deliberately absent from every
+  // vars block in wrangler-sccn.toml (backend/test/auto-deny-switch-flag.test.ts fails a change that
+  // adds one), and set only by the owner in a reviewed change.
+  PUBLICATION_AUTO_DENY_MODE?: string;
+  PUBLICATION_AUTO_DENY_DAILY_CAP?: string;
+
+  // How long a publication request waits for the license lineage, in milliseconds (ADR 0139,
+  // decision 7, amendment of 2026-11-28; services/license-evidence.ts): digits from 1 to 60000,
+  // anything else reads 20000. Unset in every wrangler-sccn.toml block; the tests set it to prove a
+  // lineage that cannot be computed in time lets the request through.
+  LICENSE_GATE_DEADLINE_MS?: string;
+  // The owner's switch for license evidence before the request (same amendment): exactly "on"
+  // turns on the request-time refusal and the review's close together; unset or anything else is
+  // off. Set to "on" in production [vars] only; backend/test/license-evidence-switch-flag.test.ts
+  // fails a change that sets it anywhere else or to another value.
+  LICENSE_EVIDENCE_GATE?: string;
 
   // Upstream re-pull merges a day (ADR 0111, decision 6). Every merge a NEMAR tool makes of a
   // re-pull pull request claims one unit first, N.0.0's and N.0.1's alike, in a fixed UTC day, and
@@ -599,7 +630,19 @@ export interface Variables {
    *  authenticated the request, read live. Only the OIDC resource routes carry `oidcBearer`; every
    *  other route refuses such a token (`resolveApiKeyUser`'s `oidc_token`). */
   oidcToken?: OidcTokenContext;
+  /** Set by the `/compute` read routes' credential rule (epic #2021 phase D2): who the request is, whichever
+   *  credential proved it. See `routes/compute/auth.ts`. */
+  computeCredential?: ComputeCredential;
 }
+
+/**
+ * What a `/compute` read route knows of its caller (`routes/compute/auth.ts`): a person, by a CLI key, the
+ * session cookie or an OpenID Connect access token (with that token's scopes), or a machine client by a
+ * client credentials token (which names no account).
+ */
+export type ComputeCredential =
+  | { kind: "user"; userId: number; via: "key" | "cookie" | "oidc"; scopes?: string[] }
+  | { kind: "client"; clientId: string };
 
 /**
  * What `oidcBearer` knows of a live access token: the client it was issued to, the account it names

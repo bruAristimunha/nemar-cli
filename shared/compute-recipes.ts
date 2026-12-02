@@ -144,53 +144,217 @@ export interface ComputeRecipe {
   /**
    * The entry stands for a recipe that does not exist yet, or whose numbers nobody has verified. No
    * path dispatches a placeholder (`recipe_placeholder`): the entry is here so the registry's shape is
-   * held, and the flag is removed in the change that makes the recipe real.
+   * held, and the flag is removed or set false in the change that makes the recipe real.
    */
   placeholder?: boolean;
   eligibility: RecipeEligibility;
+  /**
+   * The checkpoints this recipe version declares, in order, each with the steps that map to it (ADR 0134
+   * decision 2). Every step of the recipe's step order maps to exactly one checkpoint; `stored` is never
+   * here, because the backend sets it when the derivatives are copied. `nemar-recipe version` prints
+   * the same map, and a recipe version that changes it changes this entry.
+   */
+  checkpoints: readonly RecipeCheckpoint[];
+  /**
+   * The result limits of this recipe's pipeline jobs (owner decision of 2026-11-23): a NEMAR pipeline job,
+   * the one a pipeline stamp names, is held to these instead of the owner's policy `resultLimits`; a
+   * person's and a partner's job keep the policy. Absent: the policy applies to the recipe's jobs too.
+   * `maxFiles` is never above `COMPUTE_MAX_OUTPUT_FILES` (100,000, the launcher's own `MAX_OUTPUT_FILES`).
+   */
+  resultLimits?: RecipeResultLimits;
 }
+
+/** A recipe's own result limits (see {@link ComputeRecipe.resultLimits}). */
+export interface RecipeResultLimits {
+  /** The most outputs one job of the recipe lists, launcher files apart. */
+  maxFiles: number;
+}
+
+/** A checkpoint a recipe may declare: a standard checkpoint other than `stored`. */
+export type DeclarableCheckpoint = Exclude<(typeof STANDARD_CHECKPOINTS)[number], "stored">;
+
+/** One checkpoint a recipe version declares and the recipe steps that count against it. */
+export interface RecipeCheckpoint {
+  checkpoint: DeclarableCheckpoint;
+  steps: readonly string[];
+}
+
+/**
+ * The step a recipe's recordings table names when writing the recording's own record failed, after the
+ * last step: it counts against the last declared checkpoint (ADR 0134, owner decision of 2026-11-22).
+ */
+export const RECORD_STEP = "record";
+
+/**
+ * The standard checkpoints, in the order a recipe declares the ones it has (ADR 0134 decision 2), and
+ * `stored`, which only the backend sets. There is no `figures` checkpoint: views are written at `quality`
+ * (ADR 0137 decision 1).
+ */
+export const STANDARD_CHECKPOINTS = [
+  "import",
+  "preprocess",
+  "ica",
+  "iclabel",
+  "quality",
+  "stored",
+] as const;
+
+/** The checkpoint the backend sets when a run's derivatives are copied (ADR 0123). */
+export const STORED_CHECKPOINT = "stored";
+
+/**
+ * Step ids a recipe's recordings table can name that are not steps of its record: a measurement or a
+ * check made early, under its own id so a recording it refuses counts where it stopped and not at a
+ * later checkpoint that never ran (ADR 0134). Each counts at `preprocess`. nemar-process declares the
+ * same ids as `PRE_CHECKS` beside `STEP_ORDER` in each recipe's `steps.py`.
+ */
+export const RECIPE_PRE_CHECKS = ["qc_amplitude", "ica_eligibility", "iclabel_locations"] as const;
+
+/**
+ * The quality plugins a recipe runs (ADR 0134 decisions 6 and 7, ADR 0137 decisions 4 and 5): each is a step of
+ * the recipe's record and of its recordings table, named by the plugin, at the checkpoint its manifest declares,
+ * which is always `quality` (metrics and views alike). Only `nemar-ica` runs plugins today (owner decision of
+ * 2026-11-23): `nemar-quality` (metrics and the ICLabel class view) and `nemar-spectrum` (the spectrum view).
+ * nemar-process declares the same names, with their pinned versions, as `PLUGINS` beside `STEP_ORDER` in the
+ * recipe's `steps.py`; `STEP_ORDER` does not list them. A plugin that fails is recorded as skipped in the record and the
+ * recording still succeeds (owner decision of 2026-11-23), so a table row names a plugin step only if the
+ * recording failed in it in a way the plugin runner does not absorb.
+ */
+export const RECIPE_PLUGIN_STEPS = ["nemar-quality", "nemar-spectrum"] as const;
+
+const FLOOR_PREPROCESS_STEPS = Object.freeze([
+  "flatline",
+  "drift",
+  "line_noise_measure",
+  "line_noise_50",
+  "line_noise_60",
+  "qc_amplitude",
+  "bad_channels",
+  "bad_windows",
+] as const);
+
+const checkpoint = (name: DeclarableCheckpoint, steps: readonly string[]): RecipeCheckpoint =>
+  Object.freeze({ checkpoint: name, steps: Object.freeze([...steps]) });
+
+/**
+ * The engine every recipe reports: `eegprep@<version>+<commit>`, the version and the resolved git commit of
+ * eegprep's block in nemar-process `uv.lock`, which is what the image installs from the pin in its
+ * `pyproject.toml` (the suffix is added by `recipes/nemar_process/common/versions.py`). It moves with that
+ * pin, and the `+<commit>` suffix goes when the images move to an eegprep release installed from an index.
+ */
+const RECIPE_ENGINE = "eegprep@0.5.0+4df5bbe8cd4adcdcc9e1235b59d05854338778f4";
 
 /**
  * The recipes. `nemar-floor` annotates every EEG recording of a dataset and runs on a CPU partition: on
  * Tapis over the dataset's files (`bids`) and on a runner over its Zarr serving copy (`zarr`), one entry for
  * both (plan D12). On a runner the partition is a SIZING LABEL only (ADR 0121, decision 6): `shared`'s
- * ceilings apply, nothing is submitted to it and no service unit is estimated. `nemar-ica` needs a GPU and
- * stays out of the daily dispatcher until the 20-dataset pilot has run.
+ * ceilings apply, nothing is submitted to it and no service unit is estimated. `nemar-ica` reads both inputs
+ * the same way, on a GPU partition, and stays out of the daily dispatcher until the 20-dataset pilot has run.
+ *
+ * THE VERSIONS AND THE ENGINE ARE COPIES. Their authoritative sources are in nemarOrg/nemar-process:
+ * each recipe's `RECIPE_VERSION` in `recipes/nemar_process/{nemar_floor,nemar_ica}/steps.py` (a
+ * pre-release `1.0.0-b<N>` until that layer's first release, `docs/recipes.md`), and for the engine the
+ * eegprep pin described at {@link RECIPE_ENGINE}. These values must match the image `COMPUTE_RUNTIME_IMAGE`
+ * pins: a record that differs holds the tuple (`tuple_mismatch`, then `registry_drift`), and a hold of a
+ * tuple the registry still declares never clears. For a future move, repin the image first, then change
+ * these values. `nemar-ica`'s version moves on its own pins (pamica, torch, `amica15`), independently of
+ * the floor's. `test/compute-recipes-process-drift.unit.test.ts` compares them with a nemar-process
+ * checkout.
  */
 export const COMPUTE_RECIPES: readonly ComputeRecipe[] = Object.freeze([
   Object.freeze({
     name: "nemar-floor",
-    version: "1.0.0",
+    version: "1.0.0-b2",
     appId: "nemar-launch",
     appVersion: "1.0.0",
-    engine: "eegprep@0.5.0",
+    engine: RECIPE_ENGINE,
     partition: "shared",
     nodes: 1,
     cores: 4,
     memoryMb: 16384,
     gpus: 0,
+    // The runner's deadline for one job over a whole dataset, sized by card SZ (2026-11) for the 240 recordings of
+    // the canary (nm000132 v1.1.1) with need = ceil((1.5 * N * T + O) / 60): a staging job measured only a mean of
+    // 9.5 s per recording, so T = 2 * 9.5 = 19 s, N = 240 and O = 600 s (no per-recording times), need =
+    // ceil(7440 / 60) = 124 minutes, under the 360 kept (max(360, 180) = 360).
     minutes: 360,
     inputs: Object.freeze(["bids", "zarr"] as const),
     executors: Object.freeze(["tapis", "runner"] as const),
     autoDispatch: true,
     eligibility: "eeg",
+    checkpoints: Object.freeze([
+      checkpoint("import", ["load", "signal_channels"]),
+      checkpoint("preprocess", FLOOR_PREPROCESS_STEPS),
+      checkpoint("quality", ["qc"]),
+    ]),
+    // Six files per recording (record, channels, bad segments, sample mask, filters, qc) and three for the
+    // dataset: the policy's 5,000 stops at about 830 recordings, and an auto-dispatched dataset can hold more.
+    // 25,000 admits about 4,160.
+    resultLimits: Object.freeze({ maxFiles: 25_000 }),
   }),
   Object.freeze({
     name: "nemar-ica",
-    version: "1.0.0",
+    version: "1.0.0-b2",
     appId: "nemar-launch",
     appVersion: "1.0.0",
-    engine: "eegprep@0.5.0",
+    engine: RECIPE_ENGINE,
     partition: "gpu-shared",
     nodes: 1,
-    cores: 10,
+    // One job fits up to K = 5 recordings at once on its GPU, each in a worker process (ADR 0147). Sized by card R0
+    // (2026-12) from a staging job of six recordings at width 5, at C = 4, 6, 8 and 10 cores: the smallest C with
+    // throughput at least 0.95 of C = 10's and under 5% of periods throttled. C = 6 gave 37.35 recordings an hour
+    // (0.996 of C = 10's 37.50) with 1.96% throttled, and C = 4 was throttled in 74% of periods; the job kept about
+    // 4.1 cores busy at C >= 6 and its GPU about 94% busy. The recordings table was the same bytes, and every
+    // recording had the same iterations, stop reason and log-likelihood, in every valid run (one 8-core run voided
+    // for a transient read failure and rerun). It is recipe-wide, so it is also what a BIDS job on Tapis asks
+    // `gpu-shared` for, unmeasured there; Tapis is parked (card S3c).
+    cores: 6,
+    // The container's memory limit under Apptainer, so a runner job never runs unbounded on a shared workstation,
+    // and what a claim checks against the registration. Sized by card SZ (2026-11) from P, the larger of a staging
+    // job's largest sampled memory.current (7680 MiB, five fits at once) and the summed resident peak of five fits
+    // at once on the same GPU (8240 MiB): max(4096, ceil(1.5 * 8240 / 1024) * 1024) = 13312. It is recipe-wide, so
+    // it is also what a BIDS job on Tapis asks `gpu-shared` for (`submitMemoryForQueue`), in place of the
+    // gpus x 94208 MB default; Tapis is parked (card S3c).
+    memoryMb: 13312,
+    // On a runner one GPU is a ceiling the runner may leave unused (the recipe's device is `auto`). The K fits
+    // share that one GPU inside the job; a registration still counts whole GPUs (ADR 0147).
     gpus: 1,
-    minutes: 720,
-    inputs: Object.freeze(["bids"] as const),
-    executors: Object.freeze(["tapis"] as const),
+    // The runner's deadline for one job over a whole dataset, sized by card SZ (2026-11) for the canary's 240
+    // recordings: T = 646.1 s, the longest recording's wall while five fits shared the GPU (above twice the
+    // staging job's 116 s mean); N = ceil(240 / 5) = 48 at the width W = 5 that the job ran at and the width rule
+    // gives the canary; O = 600 s; need = ceil((1.5 * 48 * 646.1 + 600) / 60) = 786, rounded up to 840.
+    minutes: 840,
+    // Zarr is registered after PX-11 (a store's declared electrode positions reach eegprep) and PZ (owner Q50 A,
+    // P20). On both inputs the decomposition reads fully preprocessed data, and on Zarr its record names the store
+    // it read by content digest. The browser multiplies the serving copy by `_servingunmixing.tsv` and does no
+    // preprocessing (ADR 0137, decisions 5 and 9).
+    inputs: Object.freeze(["bids", "zarr"] as const),
+    executors: Object.freeze(["tapis", "runner"] as const),
+    // An administrator's run only: the daily dispatcher never runs it. No longer a placeholder (2026-11-27).
     autoDispatch: false,
-    placeholder: true,
+    placeholder: false,
     eligibility: "eeg",
+    // The floor steps it re-runs as preparation map as in the floor, except its re-run `qc` (ADR 0134); its
+    // quality plugins follow the decomposition at `quality` (ADR 0137).
+    checkpoints: Object.freeze([
+      checkpoint("import", ["load", "signal_channels"]),
+      checkpoint("preprocess", [
+        ...FLOOR_PREPROCESS_STEPS,
+        "qc",
+        "ica_eligibility",
+        "iclabel_locations",
+        "asr",
+        "reref",
+      ]),
+      checkpoint("ica", ["ica"]),
+      checkpoint("iclabel", ["iclabel"]),
+      checkpoint("quality", ["nemar-quality", "nemar-spectrum"]),
+    ]),
+    // 17 files per recording with its views, the record included (the floor's five, the recipe's nine, the
+    // two plugin views `_icclasses.json` and `_spectrum.tsv`, and the record; ADR 0137, nemar-process P7),
+    // plus the dataset's three: the policy's 5,000 stops at about 294 recordings; 25,000 admits about
+    // 1,470, headroom over a 1,000-recording dataset.
+    resultLimits: Object.freeze({ maxFiles: 25_000 }),
   }),
 ]) as readonly ComputeRecipe[];
 
@@ -198,6 +362,40 @@ export const COMPUTE_RECIPES: readonly ComputeRecipe[] = Object.freeze([
 export function findRecipe(name: unknown): ComputeRecipe | null {
   if (typeof name !== "string") return null;
   return COMPUTE_RECIPES.find((r) => r.name === name) ?? null;
+}
+
+/**
+ * The checkpoints a recipe declares, in order, followed by `stored`: the columns of its progress rows
+ * and the `declared_checkpoints` of its neuroschema `processing` entry.
+ */
+export function declaredCheckpoints(recipe: Pick<ComputeRecipe, "checkpoints">): string[] {
+  return [...recipe.checkpoints.map((c) => c.checkpoint), STORED_CHECKPOINT];
+}
+
+/**
+ * The checkpoint a step of a recipe counts against, or null for a step the recipe does not declare. The
+ * step `record` counts against the last declared checkpoint.
+ */
+export function checkpointOfStep(
+  recipe: Pick<ComputeRecipe, "checkpoints">,
+  step: string,
+): DeclarableCheckpoint | null {
+  if (step === RECORD_STEP)
+    return recipe.checkpoints[recipe.checkpoints.length - 1]?.checkpoint ?? null;
+  return recipe.checkpoints.find((c) => c.steps.includes(step))?.checkpoint ?? null;
+}
+
+/**
+ * The checkpoint map of a recipe at a version, or null when the recipe is unknown or the version is not
+ * the registry entry's (the map belongs to the version the registry names).
+ */
+export function recipeCheckpointMap(
+  name: unknown,
+  version: unknown,
+): readonly RecipeCheckpoint[] | null {
+  const recipe = findRecipe(name);
+  if (!recipe || recipe.version !== version) return null;
+  return recipe.checkpoints;
 }
 
 /** The label a recipe puts in its product file names: its name without hyphens (`nemarfloor`). */
@@ -219,6 +417,66 @@ export function recipeRequiredOutputs(recipe: Pick<ComputeRecipe, "name">): {
     record: `${RECIPE_PRODUCT_OUTPUT_PREFIX}desc-${label}_signalJourney.json`,
     table: `${RECIPE_PRODUCT_OUTPUT_PREFIX}desc-${label}_recordings.tsv`,
   };
+}
+
+/**
+ * Where a finished run of the recipe writes its dataset `dataQuality` summary, relative to the job's
+ * outputs directory: beside its dataset record, at most 65,536 bytes (ADR 0137 decision 8, nemar-process
+ * `common/dataquality.py`). Not a required output: a run of a recipe that predates it has none.
+ */
+export function recipeQualityDocumentPath(recipe: Pick<ComputeRecipe, "name">): string {
+  return `${RECIPE_PRODUCT_OUTPUT_PREFIX}desc-${recipeLabel(recipe)}_dataquality.json`;
+}
+
+/**
+ * The quality plugins a recipe version runs: the steps of its `quality` checkpoint that are plugins
+ * ({@link RECIPE_PLUGIN_STEPS}), in order. A plugin's metrics are named `<plugin>:<name>`, so these are the
+ * only prefixes a run's metrics may carry; a recipe without plugins reports bare names only.
+ */
+export function recipeQualityPlugins(recipe: Pick<ComputeRecipe, "checkpoints">): string[] {
+  const plugins: readonly string[] = RECIPE_PLUGIN_STEPS;
+  const quality = recipe.checkpoints.find((c) => c.checkpoint === "quality");
+  return (quality?.steps ?? []).filter((s) => plugins.includes(s));
+}
+
+/** The one word a placeholder recipe is refused with, on every path (ADR 0118 amendment of 2026-11-05, item 3). */
+export const RECIPE_PLACEHOLDER_REFUSAL = "recipe_placeholder";
+
+/**
+ * Whether a recipe is refused as a placeholder, and with which word: the one decision the admin run route, the
+ * dispatch, the dry run and the queue each ask, after where the recipe may run and before anything is read. A
+ * recipe is a placeholder only when its entry says `placeholder: true`; a missing flag or `false` runs.
+ */
+export function placeholderRefusal(
+  recipe: Pick<ComputeRecipe, "placeholder">,
+): typeof RECIPE_PLACEHOLDER_REFUSAL | null {
+  return recipe.placeholder === true ? RECIPE_PLACEHOLDER_REFUSAL : null;
+}
+
+/**
+ * The recipes whose run of the archive (`bids`) input can be handed the serving copy's index
+ * (`--serving-index`, nemar-process P7) to declare the views of the serving copy: their derivative key on
+ * that input names the index (ADR 0140, owner ruling of 2026-11-25, nemar-cli #2341).
+ */
+export const RECIPES_KEYING_SERVING_INDEX: readonly string[] = Object.freeze(["nemar-ica"]);
+
+/** The flag a run of the archive is handed the serving index with (nemar-process `nemar_ica/options.py`). */
+export const RECIPE_SERVING_INDEX_FLAG = "--serving-index";
+
+/**
+ * The flag a recipe that starts from the stored `nemar-floor` product is handed that product's decisions file
+ * with (ADR 0148; nemar-process `nemar_ica`, card P2 of nemarOrg/nemar-process#137): followed by the file's
+ * container path, `/data/derived/nemar-floor/desc-nemarfloor_decisions.json`. Declared ahead of its use:
+ * nothing hands it yet.
+ */
+export const RECIPE_FLOOR_DECISIONS_FLAG = "--floor-decisions";
+
+/** Whether a recipe's derivative key on this input carries `serving_index` (a version 2 key, ADR 0140). */
+export function recipeKeysServingIndex(
+  recipe: Pick<ComputeRecipe, "name">,
+  input: RecipeInput,
+): boolean {
+  return input === "bids" && RECIPES_KEYING_SERVING_INDEX.includes(recipe.name);
 }
 
 /**
@@ -389,6 +647,96 @@ export function recipeZarrArguments(input: {
     input.imageDigest,
     "--zarr-base",
     input.zarrBase,
+  ];
+}
+
+/**
+ * The arguments a run of the archive adds when the Worker staged the serving index for it (ADR 0141): the
+ * index's path inside the container (the launch contract's `SERVING_INDEX_CONTAINER_PATH`, handed in because
+ * this file imports nothing) and the commit the index was built from, which is the tag's (`--source-commit`).
+ * They follow {@link recipeArguments}, which already names `--dataset-id`. A path that is not absolute or a
+ * commit that is not 40 lowercase hex digits is a programming error, never passed on.
+ */
+export function recipeServingIndexArguments(input: {
+  path: string;
+  sourceCommit: string;
+}): string[] {
+  if (typeof input.path !== "string" || !input.path.startsWith("/")) {
+    throw new RangeError("the serving index path is absolute");
+  }
+  return [
+    RECIPE_SERVING_INDEX_FLAG,
+    input.path,
+    ...recipeSourceCommitArguments(input.sourceCommit),
+  ];
+}
+
+/**
+ * The argument every Worker-dispatched run of the archive is handed when no serving index was staged for it
+ * (ADR 0143): `--source-commit` and the commit of the version's tag, which the recipe records as
+ * `extensions.nemar.dataset.source_commit`, the `git:` input digest a BIDS derivative is keyed by (ADR 0123
+ * decision 3). It follows {@link recipeArguments}, as {@link recipeServingIndexArguments} does, which ends with
+ * the same two values. A commit that is not 40 lowercase hex digits is a programming error, never passed on.
+ */
+export function recipeSourceCommitArguments(sourceCommit: string): string[] {
+  if (!isSourceCommit(sourceCommit)) {
+    throw new RangeError("a source commit is 40 lowercase hex digits");
+  }
+  return [RECIPE_SOURCE_COMMIT_FLAG, sourceCommit];
+}
+
+/**
+ * The flag that attests the commit a staged serving index was built from, when it is ahead of the version's tag
+ * by NEMAR-owned metadata only (ADR 0144; nemar-process `nemar_ica/options.py`, nemarOrg/nemar-process#108).
+ */
+export const RECIPE_SERVING_INDEX_COMMIT_FLAG = "--serving-index-commit";
+/** The repeatable flag that names one path changed between the tag's commit and the index's (nemar-process#108). */
+export const RECIPE_SERVING_INDEX_DELTA_PATH_FLAG = "--serving-index-delta-path";
+
+/**
+ * The most changed paths a run handed an index ahead of its tag can carry. The recipe takes 32; a job's argument
+ * vector is at most 64 strings (`JobSpecSchema`), of which a run of the archive with an attested index uses 16
+ * (the archive's 10, `--serving-index` and its path, `--source-commit` and the tag's commit,
+ * `--serving-index-commit` and the index's), so 24 is what fits. The Worker refuses a larger delta
+ * (`index_delta_unlisted`) rather than pass part of it. The count is the only bound applied at admission: a
+ * non-ASCII path costs six bytes a UTF-16 unit in the launch specification, so 24 long non-ASCII paths can exceed
+ * `LAUNCH_VARIABLE_BYTES_MAX`, and then the specification does not build and the dispatch answers `invalid_spec`
+ * before the claim, with nothing written.
+ */
+export const RECIPE_SERVING_INDEX_MAX_DELTA_PATHS = 24;
+
+/**
+ * The arguments that attest an index built ahead of the version's tag (ADR 0144): `--serving-index-commit` and the
+ * index's commit, then one `--serving-index-delta-path` per changed path, a renamed file's old name included. They
+ * follow {@link recipeServingIndexArguments}, which hands the tag's commit as `--source-commit`. A commit that is not
+ * 40 lowercase hex digits or is the tag's, a path that is empty or given twice, or more paths than
+ * {@link RECIPE_SERVING_INDEX_MAX_DELTA_PATHS} is a programming error, never passed on: the Worker decides the paths
+ * and their rule (`isNemarOwnedMetadataPath`), and the recipe checks them again.
+ */
+export function recipeServingIndexAttestationArguments(input: {
+  tagCommit: string;
+  indexCommit: string;
+  deltaPaths: readonly string[];
+}): string[] {
+  if (!isSourceCommit(input.tagCommit) || !isSourceCommit(input.indexCommit)) {
+    throw new RangeError("a commit is 40 lowercase hex digits");
+  }
+  if (input.indexCommit === input.tagCommit) {
+    throw new RangeError("an index of the tag's own commit needs no attestation");
+  }
+  if (input.deltaPaths.length > RECIPE_SERVING_INDEX_MAX_DELTA_PATHS) {
+    throw new RangeError("more changed paths than a job can carry");
+  }
+  if (
+    input.deltaPaths.some((path) => typeof path !== "string" || path === "") ||
+    new Set(input.deltaPaths).size !== input.deltaPaths.length
+  ) {
+    throw new RangeError("a changed path is a non-empty string, given once");
+  }
+  return [
+    RECIPE_SERVING_INDEX_COMMIT_FLAG,
+    input.indexCommit,
+    ...input.deltaPaths.flatMap((path) => [RECIPE_SERVING_INDEX_DELTA_PATH_FLAG, path]),
   ];
 }
 
@@ -581,8 +929,11 @@ function zarrCoverageRefusal(block: Record<string, unknown> | null): StampRefusa
  *    `sha256:` and 64 hexadecimal digits), the digest only when the record shows it covers every store of the
  *    run ({@link zarrCoverageRefusal});
  *  - `bids`: the input digest `git:` and `extensions.nemar.dataset.source_commit`, when that is a full commit
- *    (40 lowercase hexadecimal digits); no reader and no Zarr engine. A Worker-dispatched BIDS run is not given
- *    a source commit, so its record carries none and its digest is null: an expected null, not logged as absent.
+ *    (40 lowercase hexadecimal digits); no reader and no Zarr engine. The record states the commit the run was
+ *    handed (`--source-commit`), and every Worker-dispatched BIDS run is handed the commit of its version's tag,
+ *    or is not dispatched at all (ADR 0143). A record that states none (a job from before, or a recipe that did
+ *    not write it) has a null digest, not logged as absent, and its derivative is never keyed (`no_input_digest`);
+ *    the derivative store also checks a stated digest against the commit the specification handed.
  * A value that does not fit is left null and named in `refused` with its reason; a Zarr value the record does
  * not state is null and named in `absent`. Nothing the record says is stored as it came: the record is the
  * job's own statement and the columns hold fixed shapes only.
@@ -629,7 +980,7 @@ export function stampInputFields(value: unknown, input: RecipeInput): StampInput
       }
     }
   } else {
-    // The digest of a BIDS input is the commit the files were read at; a record that names none is the usual case.
+    // The digest of a BIDS input is the commit the files were read at; a run handed none states none (see above).
     const commit = object(nemar?.dataset)?.source_commit;
     if (commit !== undefined && commit !== null) {
       if (typeof commit === "string" && SOURCE_COMMIT_RE.test(commit)) {

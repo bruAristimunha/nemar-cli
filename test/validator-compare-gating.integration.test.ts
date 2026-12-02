@@ -135,8 +135,10 @@ describe("compare-gating.sh", () => {
       "0",
       "no",
     ]);
-    // A bare broken link: under 3.0.2 the detector's sidecar error survives the filter.
-    expect(rows(run1.out)["detector-bare-link"]?.slice(1, 5)).toEqual(["compared", "1", "1", "no"]);
+    // A bare broken link: under 3.0.2 the detector's two errors, the orphaned sidecar and the broken
+    // link itself, survive the filter (SYMLINK_BROKEN is judged from the path alone, so the central
+    // classification keeps it even on an annex file).
+    expect(rows(run1.out)["detector-bare-link"]?.slice(1, 5)).toEqual(["compared", "2", "2", "no"]);
     expect(readOut(run1.out, "summary.md")).toContain("Compared 4 of 4 datasets; 0 changed.");
     // The clones and the generated layouts are working copies, not evidence. They are made outside
     // the output directory, which the bump job uploads whole, and removed when the script exits.
@@ -150,7 +152,7 @@ describe("compare-gating.sh", () => {
     expect(rows(run2.out)["detector-bare-link"]?.slice(1, 5)).toEqual([
       "compared",
       "0",
-      "1",
+      "2",
       "yes",
     ]);
     expect(rows(run2.out)["canary-annex-link"]?.slice(1, 5)).toEqual(["compared", "0", "0", "no"]);
@@ -161,6 +163,7 @@ describe("compare-gating.sh", () => {
       "no",
     ]);
     expect(readOut(run2.out, "diff-detector-bare-link.txt")).toContain("SIDECAR_WITHOUT_DATAFILE");
+    expect(readOut(run2.out, "diff-detector-bare-link.txt")).toContain("SYMLINK_BROKEN");
     const summary = readOut(run2.out, "summary.md");
     expect(summary).toContain("### detector-bare-link");
     expect(summary).not.toContain("### canary-annex-link");

@@ -626,7 +626,9 @@ export const JOB_RUNTIMES = ["python", "matlab", "image"] as const;
 export type JobRuntime = (typeof JOB_RUNTIMES)[number];
 
 const JOB_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}$/;
-const RECIPE_NAME_RE = /^[a-z][a-z0-9-]{0,63}$/;
+/** A recipe's name, as the registry and a job's `recipe` write it. */
+export const COMPUTE_RECIPE_NAME_RE = /^[a-z][a-z0-9-]{0,63}$/;
+const RECIPE_NAME_RE = COMPUTE_RECIPE_NAME_RE;
 
 /**
  * An image pinned by digest: `[docker://]registry[:port]/path@sha256:<64 hex>`, lowercase. A tag
@@ -678,6 +680,136 @@ function refuseBadInclude(pattern: string, ctx: z.RefinementCtx): void {
 }
 
 const bundleRefSchema = z.object({ size: safeInt(1), sha256: sha256Schema }).strict();
+
+/**
+ * The most bytes of a serving index the Worker stages for a job (ADR 0141): the recipe's own bound
+ * (nemar-process `zarr_input.MAX_INDEX_BYTES`, 64 MiB). The launch specification states the same bound.
+ */
+export const COMPUTE_SERVING_INDEX_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Why the Worker staged no serving index for a job of a recipe that keys one (ADR 0141), recorded in the
+ * job's specification: a fixed word, never a path or a message. `index_unusable` is an index the recipe would
+ * refuse (not strict JSON, or not the shape it reads). An index built from another commit than the version's
+ * tag is staged when that commit is ahead of the tag by NEMAR-owned metadata only (ADR 0144); otherwise the word
+ * says why not: `index_behind_tag` (the tag is ahead of the index's commit), `index_diverged` (neither contains
+ * the other, or the repository does not have the index's commit), `index_content_changed` (a path between them
+ * is not NEMAR-owned metadata), `index_delta_unlisted` (GitHub lists too many changed files to show them all).
+ * `source_commit_differs` is the word ADR 0141 recorded before the comparison existed. The others say the index or
+ * GitHub could not be read, or the copy could not be kept.
+ */
+export const SERVING_INDEX_ABSENT_REASONS = [
+  "no_index",
+  "index_unreadable",
+  "index_too_large",
+  "index_commit_unusable",
+  "index_unusable",
+  "source_commit_differs",
+  "tag_absent",
+  "github_unreadable",
+  "no_github_credentials",
+  "token_mint_failed",
+  "index_not_stored",
+  "index_behind_tag",
+  "index_diverged",
+  "index_content_changed",
+  "index_delta_unlisted",
+] as const;
+
+export type ServingIndexAbsentReason = (typeof SERVING_INDEX_ABSENT_REASONS)[number];
+
+/** A full commit id: 40 lowercase hexadecimal digits. */
+const commitSchema = z.string().regex(/^[0-9a-f]{40}$/);
+
+/**
+ * What was admitted when a staged index was built from a commit AHEAD of the version's tag by NEMAR-owned
+ * metadata only (ADR 0144), as provenance: the tag's commit (the run's `--source-commit` and identity), the index's
+ * commit, and how many paths changed between them. Absent when the index's commit is the tag's.
+ */
+const servingIndexAheadSchema = z
+  .object({
+    tag_commit: commitSchema,
+    index_commit: commitSchema,
+    changed_path_count: safeInt(0, 600),
+  })
+  .strict()
+  .refine((a) => a.tag_commit !== a.index_commit, {
+    message: "an index ahead of its tag names two commits",
+  });
+
+/**
+ * What a recipe job's specification records of the serving index (ADR 0141): the SHA-256 and size of the
+ * bytes the Worker staged, with what was admitted when the index is ahead of the tag (ADR 0144), or the word
+ * for why it staged none. Only a recipe job carries it (a person's job is refused it); it is the platform's
+ * statement of what the run was handed, which the derivative key reads (ADR 0140). The launch specification
+ * carries only the digest and size.
+ */
+const servingIndexRefSchema = z.union([
+  z
+    .object({
+      sha256: sha256Schema,
+      size: safeInt(1, COMPUTE_SERVING_INDEX_MAX_BYTES),
+      ahead_of_tag: servingIndexAheadSchema.optional(),
+    })
+    .strict(),
+  z.object({ reason: z.enum(SERVING_INDEX_ABSENT_REASONS) }).strict(),
+]);
+
+/**
+ * The most bytes of one stored derivative file the Worker stages for a job and the launcher fetches
+ * (ADR 0148): 256 MiB. The file the first consumer reads, `nemar-floor`'s `desc-nemarfloor_decisions.json`,
+ * is about 8 MB for 240 recordings.
+ */
+export const COMPUTE_DERIVATIVE_INPUT_MAX_BYTES = 256 * 1024 * 1024;
+
+/** The most stored derivative files one job is handed (ADR 0148). */
+export const COMPUTE_DERIVATIVE_INPUTS_MAX = 4;
+
+/**
+ * The name of a staged derivative file: one path segment at the root of the parent's product, ASCII letters,
+ * digits, `.`, `_` and `-`, starting with a letter or digit (so never `.` or `..`), at most 128 characters. It is
+ * also the file's name inside the container (`/data/derived/<recipe>/<path>`), so it is kept to characters no
+ * shell, argument or bind treats as special.
+ */
+export const COMPUTE_DERIVATIVE_INPUT_PATH_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** A derivative key: the SHA-256 of its key text (ADR 0123), 64 lowercase hexadecimal digits. */
+export const COMPUTE_DERIVATIVE_KEY_RE = COMPUTE_SHA256_RE;
+
+/**
+ * One stored derivative file a recipe job starts from (ADR 0148): the recipe that made it, the parent
+ * derivative's key, the file's path at the root of that product, and the SHA-256 and size of the bytes the
+ * Worker staged. The job's specification is the platform's statement of the parent, which the stamp's and the
+ * derivative's `parent_key` read; the launch specification carries the same five members.
+ */
+export const DerivativeInputSchema = z
+  .object({
+    recipe: z.string().regex(RECIPE_NAME_RE),
+    key: z.string().regex(COMPUTE_DERIVATIVE_KEY_RE),
+    path: z.string().regex(COMPUTE_DERIVATIVE_INPUT_PATH_RE),
+    sha256: sha256Schema,
+    size: safeInt(1, COMPUTE_DERIVATIVE_INPUT_MAX_BYTES),
+  })
+  .strict();
+
+export type DerivativeInput = z.infer<typeof DerivativeInputSchema>;
+
+/**
+ * The rule a list of derivative inputs keeps beyond its members' shapes, declared once for the job's and the
+ * launch specification (ADR 0148): no two entries name one container file (the same recipe and path), so every
+ * staged file has one place. Returns the index of the first entry that repeats one, or -1.
+ */
+export function repeatedDerivativeInput(
+  inputs: ReadonlyArray<Pick<DerivativeInput, "recipe" | "path">>,
+): number {
+  const seen = new Set<string>();
+  for (let i = 0; i < inputs.length; i++) {
+    const place = `${inputs[i].recipe}/${inputs[i].path}`;
+    if (seen.has(place)) return i;
+    seen.add(place);
+  }
+  return -1;
+}
 
 const datasetRefSchema = z
   .object({
@@ -809,6 +941,12 @@ export const JobSpecSchema = z
       .describe(COMPUTE_COMMAND_DESCRIPTION),
     args: z.array(argSchema).max(64).default([]).describe(COMPUTE_ARGS_DESCRIPTION),
     bundle: bundleRefSchema.optional(),
+    serving_index: servingIndexRefSchema.optional(),
+    derivative_inputs: z
+      .array(DerivativeInputSchema)
+      .min(1)
+      .max(COMPUTE_DERIVATIVE_INPUTS_MAX)
+      .optional(),
     datasets: z.array(datasetRefSchema).max(20).default([]),
     partition: z.enum(PARTITION_NAMES),
     nodes: safeInt(1, 64).default(1),
@@ -840,6 +978,25 @@ export const JobSpecSchema = z
     if (spec.entry !== undefined && spec.bundle === undefined) {
       refuse("bundle", "an entry needs the bundle that holds it");
     }
+    if (spec.serving_index !== undefined && spec.recipe === undefined) {
+      refuse("serving_index", "only a recipe job is handed a serving index");
+    }
+    if (spec.derivative_inputs !== undefined) {
+      if (spec.recipe === undefined) {
+        refuse("derivative_inputs", "only a recipe job starts from a stored derivative");
+      } else if (spec.derivative_inputs.some((d) => d.recipe === spec.recipe)) {
+        refuse("derivative_inputs", "a recipe does not start from its own derivative");
+      }
+      if (repeatedDerivativeInput(spec.derivative_inputs) >= 0) {
+        refuse("derivative_inputs", "two derivative inputs name one file");
+      }
+      // One parent per job (ADR 0148 decision 5): the stamp's and the derivative's `parent_key` is its key.
+      // The launch specification stays general.
+      const [first] = spec.derivative_inputs;
+      if (spec.derivative_inputs.some((d) => d.recipe !== first.recipe || d.key !== first.key)) {
+        refuse("derivative_inputs", "every derivative input names one parent recipe and key");
+      }
+    }
     if (launchVariableBytes(spec) > LAUNCH_VARIABLE_BYTES_MAX) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -853,6 +1010,18 @@ export const JobSpecSchema = z
   });
 
 export type JobSpec = z.infer<typeof JobSpecSchema>;
+
+/**
+ * The specification in one canonical spelling, so that its digest (the job row's `spec_digest`, which is
+ * also the request hash of an idempotency key) does not depend on the order a caller wrote `env` in:
+ * `env` is the one record in a specification (every other object has the schema's fixed key order, which
+ * zod writes), so its names are put in sorted order. Everything else is unchanged, so the digest of a job
+ * with no environment, or one name, is what it always was. Pure.
+ */
+export function canonicalJobSpec(spec: JobSpec): JobSpec {
+  const entries = Object.entries(spec.env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return { ...spec, env: Object.fromEntries(entries) as JobSpec["env"] };
+}
 
 // --- The owner policy --------------------------------------------------------------------------
 
@@ -870,6 +1039,25 @@ const ceilingsShape = Object.fromEntries(
 export const ComputeClientCapsSchema = z
   .object({ maxOpenReservations: safeInt(0, 100_000), maxReservedMilliPerDay: safeInt(0) })
   .strict();
+
+/**
+ * Whether a scheduler option string NAMES an option that could allocate GPUs or generic resources. Only the
+ * option NAME counts (the part before `=` or whitespace, after the leading dashes), never its value, so
+ * `--account=progress` and `--chdir=/home/gpuser` are not GPU options. Refused, fail-closed: a name that
+ * contains `gpu`, `gres` or `tres` in any case (`--gpus-per-node`, `--mem-per-gpu`, `--gres-flags`,
+ * `--tres-per-task`), the short option `-G` with or without an attached value, and an abbreviation of
+ * `--gpus`, `--gres` or `--tres` the scheduler would accept (`--g`, `--gp`, `--gpu`, `--gre`, `--tre`).
+ * The hold bounds GPUs; the owner's list never admits one. Options that move a job off the checked queue or
+ * size (`--partition`, `-N`, `--ntasks`, `--mem`, `--time`, `--exclusive`) are NOT refused here and must
+ * not be listed: see ADR 0118 item 41.
+ */
+export function schedulerOptionNamesGpus(arg: string): boolean {
+  const rawName = arg.split(/[=\s]/)[0] ?? "";
+  if (rawName.startsWith("-G")) return true;
+  const name = rawName.replace(/^-+/, "").toLowerCase();
+  if (/gpu|gres|tres/.test(name)) return true;
+  return name.length >= 1 && ["gpus", "gres", "tres"].some((long) => long.startsWith(name));
+}
 
 /**
  * NEMAR's tenant-wide ceiling on live jobs and the floors it keeps for each class of occupant (issue
@@ -976,6 +1164,47 @@ export const ComputePolicySchema = z
         maxFileBytes: safeInt(1),
       })
       .strict(),
+    /**
+     * The partner contract's two owner confirmations (phase D4, #2025). OPTIONAL, so a stored version that
+     * predates it still parses, and CLOSED by default: absent means off.
+     *  - `tapisVisibilityConfirmed`: the owner has confirmed that NEMAR's service identity can search the
+     *    tenant's jobs by tag AND read a job another owner submitted. Until it is true no reservation is made
+     *    (`POST /compute/holds` is 503 `partner_not_enabled`) and the hold reaper never releases a
+     *    reservation on an EMPTY search (an empty answer is only evidence of nothing when the identity can
+     *    see the jobs).
+     *  - `execSystemId`: the execution system a partner's job must run on; a record on another system is a
+     *    `resources_mismatch`. Required while the confirmation is true.
+     *  - `allowedSchedulerArgs`: exact scheduler option strings (for example an account or a profile the app
+     *    or the system adds, which Tapis merges into the record) that are accepted IN ADDITION to at most one
+     *    `--gpus=N` within the hold. Default none; any other option is a `resources_mismatch`. The owner
+     *    reads ONE real job record of the tenant and copies the options it shows BEFORE turning
+     *    `tapisVisibilityConfirmed` on. A `--gpus` option can never be listed (the hold bounds GPUs).
+     */
+    partner: z
+      .object({
+        tapisVisibilityConfirmed: z.boolean(),
+        execSystemId: z
+          .string()
+          .regex(/^[A-Za-z0-9._-]{1,80}$/)
+          .optional(),
+        allowedSchedulerArgs: z
+          .array(
+            z
+              .string()
+              .regex(/^[-A-Za-z0-9=_.:,@/]{1,100}$/)
+              .refine((a) => !schedulerOptionNamesGpus(a), {
+                message: "GPUs are bounded by the hold, never allowed by name",
+              }),
+          )
+          .max(20)
+          .optional(),
+      })
+      .strict()
+      .refine((p) => !p.tapisVisibilityConfirmed || p.execSystemId !== undefined, {
+        message: "a confirmed partner names the execution system",
+        path: ["execSystemId"],
+      })
+      .optional(),
   })
   .strict();
 
@@ -1093,9 +1322,58 @@ const stagingRecordSchema = z
   })
   .strict();
 
+/** The one reason a runner's `cuda` decision has (nemar-process `DEVICE_REASON_CUDA`). */
+export const LAUNCHER_DEVICE_CUDA_REASON = "gpu_idle";
+
+/**
+ * The reasons a runner's `cpu` decision may give, for a job that asked for a GPU and got the CPU
+ * (nemar-process `DEVICE_REASONS_CPU`, in its order).
+ */
+export const LAUNCHER_DEVICE_CPU_REASONS = [
+  "gpu_disabled",
+  "gpu_unsupported_runtime",
+  "gpu_reserved",
+  "gpu_check_failed",
+  "gpu_busy",
+  "gpu_memory_short",
+  "gpu_in_use",
+] as const;
+
+/** The largest GPU index the launcher accepts in `NEMAR_GPU_INDEX` (`0|[1-9][0-9]{0,2}`). */
+export const LAUNCHER_GPU_INDEX_MAX = 999;
+/** The largest allocator limit the launcher accepts in `NEMAR_GPU_MEMORY_MB` (`[1-9][0-9]{0,8}`). */
+export const LAUNCHER_GPU_MEMORY_MB_MAX = 999_999_999;
+
+/**
+ * Provenance `device`: what a runner decided for a job that asked for a GPU, recorded by the launcher
+ * only when a decision was made and the container was about to start (nemar-process
+ * `settings.Device.record`). A `cuda` decision names the GPU's index and the limit of the job's
+ * allocator in MB; a `cpu` decision names neither (both null). The GPU's identifier is never in it.
+ */
+export const LauncherDeviceSchema = z.discriminatedUnion("device", [
+  z
+    .object({
+      device: z.literal("cuda"),
+      reason: z.literal(LAUNCHER_DEVICE_CUDA_REASON),
+      gpu_index: z.number().int().min(0).max(LAUNCHER_GPU_INDEX_MAX),
+      memory_mb: z.number().int().min(1).max(LAUNCHER_GPU_MEMORY_MB_MAX),
+    })
+    .strict(),
+  z
+    .object({
+      device: z.literal("cpu"),
+      reason: z.enum(LAUNCHER_DEVICE_CPU_REASONS),
+      gpu_index: z.null(),
+      memory_mb: z.null(),
+    })
+    .strict(),
+]);
+
 /**
  * `launcher/provenance.json`, written from outside the container: what ran and how. Nothing the
- * container wrote is in it.
+ * container wrote is in it. `device` is there only when a runner decided the device
+ * ({@link LauncherDeviceSchema}); a Tapis or SLURM launch, and a runner job that asked for no GPU,
+ * has none.
  *
  * `launch_spec_digest` is the SHA-256, in lowercase hex, of the exact bytes of the launch
  * specification's JSON TEXT: what the `NEMAR_LAUNCH_SPEC` environment value (base64url, see
@@ -1126,5 +1404,6 @@ export const LauncherProvenanceSchema = z
       .regex(/^[0-9A-Za-z_+.-]{1,64}$/)
       .nullable(),
     entry_exit_code: entryExitCodeSchema,
+    device: LauncherDeviceSchema.optional(),
   })
   .strict();

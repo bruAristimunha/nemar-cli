@@ -1,0 +1,153 @@
+name: Mirror fork pull request
+
+# ADR 0149. A pull request from a fork gets no repository secrets, so its live tiers
+# (`api-test`, `integration-dev` and the other secret-dependent jobs of test.yml) print a notice
+# and skip. After reviewing the fork's head commit, a maintainer runs this workflow with the pull
+# request number and that commit's full SHA. It copies exactly that commit to a new branch of this
+# repository, `contrib/pr-N-SHA12`, and opens a same-repository pull request from it, where
+# test.yml runs every tier with secrets in the pull request's own cache scope.
+#
+# THIS WORKFLOW NEVER RUNS CODE FROM THE PULL REQUEST. It has no checkout and no working tree: it
+# fetches the commit into an empty bare repository and pushes it on, using only git, gh and jq
+# with the commands written below. test/fork-pr-mirror.unit.test.ts pins that, and
+# test/fork-pr-mirror-script.test.ts runs the script against a local repository and a stand-in gh.
+#
+# It authenticates with a token limited to this repository with contents, pull requests and
+# workflows write, supplied by the `fork-mirror` environment (limited to main). One step acquires
+# it, "Acquire the mirror token", and its output is the token: today it reads MIRROR_PR_TOKEN, and
+# the Infisical-minted GitHub App token replaces that step's body under epic #885. A push or a
+# pull request made with the default GITHUB_TOKEN starts no workflow, and a commit that touches
+# .github/workflows/ needs the workflows permission.
+# The job's own GITHUB_TOKEN gets no permissions at all, and the job runs only from the default
+# branch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Number of the fork pull request you reviewed
+        required: true
+        type: string
+      head_sha:
+        description: Full 40-character SHA of the head commit you reviewed
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: mirror-fork-pr-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    environment: fork-mirror
+    permissions: {}
+    steps:
+      # THE ONE PLACE THE TOKEN COMES FROM. Its output is the token and nothing else reads a
+      # secret. The step masks its output itself (::add-mask:: before writing it). Any replacement
+      # body, such as the Infisical-minted App token, which is not a repository secret, must
+      # add-mask the token before it writes it to GITHUB_OUTPUT.
+      - name: Acquire the mirror token
+        id: token
+        shell: bash
+        env:
+          MIRROR_PR_TOKEN: ${{ secrets.MIRROR_PR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MIRROR_PR_TOKEN:-}" ]; then
+            echo "::error::MIRROR_PR_TOKEN is empty: the owner creates a token for nemarOrg/nemar-cli only (contents, pull requests and workflows write) and stores it as MIRROR_PR_TOKEN in the fork-mirror environment (ADR 0149)"
+            exit 1
+          fi
+          echo "::add-mask::$MIRROR_PR_TOKEN"
+          echo "token=$MIRROR_PR_TOKEN" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the reviewed commit and open the mirror
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          REPO: ${{ github.repository }}
+          REMOTE_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$*"; exit 1; }
+
+          [ -n "${GH_TOKEN:-}" ] || die "the mirror token is empty: see the Acquire the mirror token step and ADR 0149 for the owner step"
+
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,6}$ ]] || die "pr_number must be a pull request number, not '$PR_NUMBER'"
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || die "head_sha must be the full 40-character SHA of the commit you reviewed"
+
+          # The pull request as it is now. Refuse unless it is open, comes from a fork, and its
+          # head is still the commit the maintainer reviewed.
+          pr_json="$(gh api "repos/$REPO/pulls/$PR_NUMBER")"
+          state="$(jq -r '.state' <<<"$pr_json")"
+          head_repo="$(jq -r '.head.repo.full_name // ""' <<<"$pr_json")"
+          current_sha="$(jq -r '.head.sha' <<<"$pr_json")"
+          base_ref="$(jq -r '.base.ref' <<<"$pr_json")"
+          title="$(jq -r '.title' <<<"$pr_json")"
+          author="$(jq -r '.user.login' <<<"$pr_json")"
+          original_url="$(jq -r '.html_url' <<<"$pr_json")"
+          [ "$state" = "open" ] || die "#$PR_NUMBER is $state, not open; there is nothing to mirror"
+          [ "$head_repo" != "$REPO" ] || die "#$PR_NUMBER comes from a branch of $REPO, so its own CI already runs with secrets; there is nothing to mirror"
+          [ "$current_sha" = "$HEAD_SHA" ] || die "the head of #$PR_NUMBER is now $current_sha, not the reviewed $HEAD_SHA; review the new commit and run again with its SHA"
+
+          # An empty bare repository: no working tree, no checkout, no hooks, so nothing from the
+          # fetched tree is ever written out or run.
+          branch="contrib/pr-$PR_NUMBER-${HEAD_SHA:0:12}"
+          work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/mirror.XXXXXX")"
+          git init --quiet --bare "$work/mirror.git"
+          g() {
+            git --git-dir="$work/mirror.git" -c core.hooksPath=/dev/null \
+              -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"
+          }
+          g fetch --quiet --no-tags --no-recurse-submodules "$REMOTE_URL" "refs/pull/$PR_NUMBER/head"
+          fetched="$(g rev-parse --verify 'FETCH_HEAD^{commit}')"
+          [ "$fetched" = "$HEAD_SHA" ] || die "refs/pull/$PR_NUMBER/head is $fetched, not the reviewed $HEAD_SHA; run again once the pull request has settled"
+
+          # The open mirrors of this pull request. One for this commit already: nothing to do.
+          open_json="$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" | jq -s 'add // []')"
+          existing="$(jq -r --arg repo "$REPO" --arg branch "$branch" \
+            '[.[] | select(.head.repo.full_name == $repo and .head.ref == $branch) | .html_url] | first // ""' <<<"$open_json")"
+          if [ -n "$existing" ]; then
+            echo "::notice::$existing already mirrors $HEAD_SHA"
+            exit 0
+          fi
+          older="$(jq -r --arg repo "$REPO" --arg prefix "contrib/pr-$PR_NUMBER-" --arg branch "$branch" \
+            '.[] | select(.head.repo.full_name == $repo and (.head.ref | startswith($prefix)) and .head.ref != $branch) | .number' <<<"$open_json")"
+
+          # A new branch per reviewed commit, so a push never has to overwrite anything.
+          g push --quiet "$REMOTE_URL" "$HEAD_SHA:refs/heads/$branch"
+
+          body="$work/mirror-body.md"
+          {
+            printf 'Mirror of %s by @%s, opened so the live test tiers run with repository secrets (ADR 0149).\n\n' "$original_url" "$author"
+            printf -- '- Reviewed commit: %s\n' "$HEAD_SHA"
+            printf -- '- Mirrored by: @%s\n' "$ACTOR"
+            printf -- '- The commits keep @%s as their author; a squash merge records them as co-author.\n\n' "$author"
+            printf 'When this mirror merges, the original pull request #%s is closed with a link here.\n' "$PR_NUMBER"
+          } > "$body"
+          mirror_json="$(gh api -X POST "repos/$REPO/pulls" \
+            -f "title=Mirror of #$PR_NUMBER: $title" -f "head=$branch" -f "base=$base_ref" -F "body=@$body")"
+          mirror_url="$(jq -r '.html_url' <<<"$mirror_json")"
+          mirror_number="$(jq -r '.number' <<<"$mirror_json")"
+          echo "::notice::opened $mirror_url for $HEAD_SHA"
+
+          comment="$work/original-comment.md"
+          printf '@%s reviewed %s and mirrored it as %s, where the live test tiers run with repository secrets (ADR 0149). A newer commit here needs a new review and a new mirror.\n' \
+            "$ACTOR" "$HEAD_SHA" "$mirror_url" > "$comment"
+          gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -F "body=@$comment" > /dev/null
+
+          for number in $older; do
+            superseded="$work/superseded-$number.md"
+            printf 'Superseded by #%s, the mirror of the newer reviewed commit %s.\n' "$mirror_number" "$HEAD_SHA" > "$superseded"
+            gh api -X POST "repos/$REPO/issues/$number/comments" -F "body=@$superseded" > /dev/null
+            gh api -X PATCH "repos/$REPO/pulls/$number" -f state=closed > /dev/null
+            echo "::notice::closed #$number, superseded by #$mirror_number"
+          done

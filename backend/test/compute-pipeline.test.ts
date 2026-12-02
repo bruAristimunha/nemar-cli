@@ -19,7 +19,7 @@
  *    found again by its key, and a deleted dataset loses its stamps and keeps its jobs.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { findRecipe, recipeImageDigestArg } from "../../shared/compute-recipes";
 import { LAUNCHER_FILES } from "../../shared/contract/compute";
 import { MAX_MANIFEST_JSON_ENTRIES } from "../src/routes/data";
@@ -66,7 +66,7 @@ import { logged } from "./helpers/logs";
 let fx: LifecycleFixture;
 
 beforeAll(async () => {
-  fx = await startLifecycleFixture({ withD1: true });
+  fx = await startLifecycleFixture({ withD1: true, githubTags: true });
 }, 120_000);
 
 afterAll(async () => {
@@ -547,20 +547,39 @@ describe("what a run refuses, before it writes anything", () => {
     await nothingWritten(env);
   });
 
-  test("a placeholder recipe is refused on every path with recipe_placeholder, and nothing is written", async () => {
+  test("nemar-ica is no longer a placeholder: no path refuses it as one, and a run whose serving index cannot be read is deferred, holding nothing (MUTATION: set placeholder back to true)", async () => {
     const { env } = await world();
-    await fundPipelines(env, 10_000_000, true);
+    await fundPipelines(env, 100_000_000, true);
+    expect(await pipelineDryRun(env, { recipe: "nemar-ica", datasetId: "nm000104" })).toMatchObject(
+      {
+        ok: true,
+        would_dispatch: [{ dataset_id: "nm000104", version: "v1.0.0" }],
+      },
+    );
+    // A live run reads its tag's commit (ADR 0143, the stand-in answers it), then stages the serving index, which
+    // this production-shaped Worker cannot read: a fault, so the run is deferred (ADR 0141).
     expect(await run(env, { recipe: "nemar-ica" })).toMatchObject({
       ok: false,
-      code: "recipe_placeholder",
+      code: "serving_index_deferred",
+      reason: "index_unreadable",
     });
+    // The queue's one candidate is deferred the same way; a deferral is not a word that stops the queue.
     const queue = await dispatchEligible(env, { recipe: "nemar-ica", limit: 3, actor: ADMIN });
-    expect(queue).toMatchObject({ dispatched: 0, stoppedBy: "recipe_placeholder" });
-    expect(await pipelineDryRun(env, { recipe: "nemar-ica", datasetId: "nm000104" })).toEqual({
-      ok: false,
-      code: "recipe_placeholder",
-    });
-    await nothingWritten(env);
+    expect([queue.dispatched, queue.stoppedBy]).toEqual([0, null]);
+    expect(queue.results).toHaveLength(1);
+    for (const result of queue.results) {
+      expect(result).toMatchObject({
+        ok: false,
+        code: "serving_index_deferred",
+        datasetId: "nm000104",
+        version: "v1.0.0",
+        reason: "index_unreadable",
+      });
+    }
+    // A deferral is a refused stamp and nothing else: no job, no hold, no submit.
+    expect((await stampsOf(env)).every((s) => s.state === "refused")).toBe(true);
+    expect(await jobCount(env)).toBe(0);
+    expect(submits()).toBe(0);
   });
 
   test("a specification that cannot be built leaves no claimed stamp, and is a word, not a throw", async () => {
@@ -1087,6 +1106,42 @@ describe("a result whose tuple is not the one claimed", () => {
     expect(await run(env, { datasetId: "nm000105" })).toMatchObject({ code: "registry_drift" });
   });
 
+  // One world per test (the fixture seeds its accounts once), so one case per test.
+  const mismatchLines = async (record: Record<string, unknown>) => {
+    const spy = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await finishedWith(record);
+      return spy.mock.calls
+        .map((c) => String(c[0]))
+        .filter((l) => l.startsWith("[compute-pipeline] tuple_mismatch "));
+    } finally {
+      spy.mockRestore();
+    }
+  };
+
+  test("the mismatch log names a differing version by field name, never its value (MUTATION: drop version_differs)", async () => {
+    const lines = await mismatchLines({ recipe: { id: "nemar-floor", version: "9.9.9-zz" } });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/ job=\S+ version_differs$/);
+    expect(lines[0]).not.toContain("9.9.9-zz");
+  });
+
+  test("the mismatch log names a differing engine by field name, never its value (MUTATION: drop engine_differs)", async () => {
+    const lines = await mismatchLines({ engine: { package: "eegprep", version: "7.7.7" } });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/ job=\S+ engine_differs$/);
+    expect(lines[0]).not.toContain("7.7.7");
+  });
+
+  test("the mismatch log names both fields when both differ", async () => {
+    const lines = await mismatchLines({
+      recipe: { id: "nemar-floor", version: "9.9.9-zz" },
+      engine: { package: "eegprep", version: "7.7.7" },
+    });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/ job=\S+ version_differs engine_differs$/);
+  });
+
   test("a result with the tuple that was claimed holds nothing", async () => {
     const { env } = await finishedWith({});
     expect(await held(env)).toEqual([]);
@@ -1149,6 +1204,57 @@ describe("a deleted dataset", () => {
     expect(await ledgerKinds(env, a.jobId)).toEqual(["hold"]);
     expect(await jobCount(env)).toBe(2);
   });
+
+  test("loses its live progress, run rows (with their links) and quality summaries, and another dataset keeps its own (MUTATION: drop any of the three deletes)", async () => {
+    const { env } = await world();
+    const owner = await seedUser(env.DB, {});
+    await env.DB.prepare("UPDATE datasets SET owner_user_id = ?1 WHERE dataset_id = 'nm000104'")
+      .bind(owner)
+      .run();
+    await seedEegDataset(env, "nm000105", { owner });
+    const a = await run(env);
+    const b = await run(env, { datasetId: "nm000105" });
+    if (!a.ok || !b.ok) throw new Error("not dispatched");
+    for (const [stampId, jobId, datasetId] of [
+      [a.stampId, a.jobId, "nm000104"],
+      [b.stampId, b.jobId, "nm000105"],
+    ] as const) {
+      await env.DB.prepare(
+        "INSERT INTO compute_pipeline_progress_runs (stamp_id, job_id, reports) VALUES (?1, ?2, 1)",
+      )
+        .bind(stampId, jobId)
+        .run();
+      await env.DB.prepare(
+        "INSERT INTO compute_pipeline_progress (stamp_id, checkpoint, passed, failed, skipped, total, reported_at) VALUES (?1, 'import', 1, 0, 0, 2, datetime('now'))",
+      )
+        .bind(stampId)
+        .run();
+      await env.DB.prepare(
+        "INSERT INTO compute_quality_documents (stamp_id, dataset_id, recipe, entry, record_sha256) VALUES (?1, ?2, 'nemar-floor', '{}', ?3)",
+      )
+        .bind(stampId, datasetId, "a".repeat(64))
+        .run();
+    }
+    const count = async (table: string, where: string, bind: string | number) =>
+      (
+        await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`)
+          .bind(bind)
+          .first<{ n: number }>()
+      )?.n ?? 0;
+    const result = await deleteDatasetCascade(
+      env.DB,
+      { ...env, ENVIRONMENT: "production" },
+      "nm000104",
+      { skipS3: true },
+    );
+    expect(result.steps.d1.success).toBe(true);
+    expect(await count("compute_pipeline_progress", "stamp_id = ?1", a.stampId)).toBe(0);
+    expect(await count("compute_pipeline_progress_runs", "stamp_id = ?1", a.stampId)).toBe(0);
+    expect(await count("compute_quality_documents", "dataset_id = ?1", "nm000104")).toBe(0);
+    expect(await count("compute_pipeline_progress", "stamp_id = ?1", b.stampId)).toBe(1);
+    expect(await count("compute_pipeline_progress_runs", "stamp_id = ?1", b.stampId)).toBe(1);
+    expect(await count("compute_quality_documents", "dataset_id = ?1", "nm000105")).toBe(1);
+  });
 });
 
 describe("the launcher's files", () => {
@@ -1163,5 +1269,264 @@ describe("the launcher's files", () => {
     await finishAtTapis(fx, env, r.jobId, { outputs: floorOutputs() });
     await advanceComputeJob(env, r.jobId);
     expect(await ledgerKinds(env, r.jobId)).toEqual(["hold", "charge"]);
+  });
+});
+
+describe("an administrator's rerun (ADR 0118, amendment of 2026-11-30)", () => {
+  /** A run of nm000104 that finished and whose stamp the sync ended `succeeded`. */
+  async function succeeded(env: Bindings, over: Partial<Parameters<typeof run>[1]> = {}) {
+    const result = await run(env, over);
+    if (!result.ok) throw new Error(`not dispatched: ${result.code}`);
+    await finishAtTapis(fx, env, result.jobId, { outputs: floorOutputs() });
+    await syncPipelineStamps(env);
+    expect((await getStamp(env.DB, result.stampId))?.state).toBe("succeeded");
+    return result;
+  }
+
+  test("passes a succeeded tuple with the next attempt, names the success it follows, and the default still refuses (MUTATION: claim with CLAIM_STAMP_SQL for a rerun; drop rerun_of from the live index)", async () => {
+    const { env } = await world();
+    const first = await succeeded(env);
+    expect(first.rerunOf).toBeNull();
+    expect(await run(env)).toMatchObject({ ok: false, code: "live_attempt_exists" });
+
+    const second = await run(env, { rerun: true });
+    expect(second).toMatchObject({ ok: true, attempt: 2, rerunOf: first.stampId });
+    if (!second.ok) throw new Error("unreachable");
+    // Its own attempt, so its own idempotency key and its own job.
+    const stamps = await stampsOf(env);
+    expect(stamps.map((s) => [s.attempt, s.state, s.rerun_of])).toEqual([
+      [1, "succeeded", 0],
+      [2, "dispatched", first.stampId],
+    ]);
+    expect(await pipelineKey(stamps[0] as StampRow)).not.toBe(
+      await pipelineKey(stamps[1] as StampRow),
+    );
+    expect(await jobCount(env)).toBe(2);
+
+    // The rerun succeeds beside the first success, and the default STILL refuses the tuple after it.
+    await finishAtTapis(fx, env, second.jobId, { outputs: floorOutputs() });
+    expect(await syncPipelineStamps(env)).toMatchObject({ succeeded: 1, failed: 0 });
+    expect(await getStamp(env.DB, second.stampId)).toMatchObject({
+      state: "succeeded",
+      rerun_of: first.stampId,
+    });
+    expect(await run(env)).toMatchObject({ ok: false, code: "live_attempt_exists" });
+    // A third run follows the newest success.
+    expect(await run(env, { rerun: true })).toMatchObject({
+      ok: true,
+      attempt: 3,
+      rerunOf: second.stampId,
+    });
+  });
+
+  test("is refused while the first run of the tuple is live (MUTATION: read rerun_of over stamps of any state, not only succeeded ones)", async () => {
+    const { env } = await world();
+    // A live ordinary run: no success yet, so a rerun is an ordinary claim and meets it.
+    const live = await run(env);
+    expect(live.ok).toBe(true);
+    expect(await run(env, { rerun: true })).toMatchObject({
+      ok: false,
+      code: "live_attempt_exists",
+    });
+    expect(await stampsOf(env)).toHaveLength(1);
+  });
+
+  test("is refused while another rerun is live; a rerun that failed frees the tuple for the next rerun only (MUTATION: read rerun_of over stamps of any state, not only succeeded ones)", async () => {
+    const { env } = await world();
+    const first = await succeeded(env);
+    const second = await run(env, { rerun: true });
+    if (!second.ok) throw new Error("not dispatched");
+    // The second rerun meets the live one, and so does an ordinary claim.
+    expect(await run(env, { rerun: true })).toMatchObject({
+      ok: false,
+      code: "live_attempt_exists",
+    });
+    expect(await run(env)).toMatchObject({ ok: false, code: "live_attempt_exists" });
+
+    const job = await reread(env, second.jobId);
+    await drive(fx, env, job.id, job.tapis_uuid as string, "FAILED", "JOB_LAUNCH_FAILURE");
+    await syncPipelineStamps(env);
+    expect((await getStamp(env.DB, second.stampId))?.state).toBe("failed");
+    // The failed rerun does not free the tuple for an ordinary claim: the first success still holds it.
+    expect(await run(env)).toMatchObject({ ok: false, code: "live_attempt_exists" });
+    const third = await run(env, { rerun: true });
+    expect(third).toMatchObject({ ok: true, attempt: 3, rerunOf: first.stampId });
+    // And while the third is live, a fourth and an ordinary claim are refused again.
+    expect(await run(env, { rerun: true })).toMatchObject({
+      ok: false,
+      code: "live_attempt_exists",
+    });
+    expect(await run(env)).toMatchObject({ ok: false, code: "live_attempt_exists" });
+    expect((await stampsOf(env)).map((s) => [s.attempt, s.state, s.rerun_of])).toEqual([
+      [1, "succeeded", 0],
+      [2, "failed", first.stampId],
+      [3, "dispatched", first.stampId],
+    ]);
+  });
+
+  test("a rerun whose commit read faults is deferred, not refused as live (MUTATION: drop rerun from the sourceCommitForRun call or from deferTuple's claim)", async () => {
+    const { env } = await world();
+    await succeeded(env);
+    // A Worker without the GitHub App: the commit of the tag cannot be read.
+    const bare = fx.env({ GITHUB_APP_ID: undefined, GITHUB_APP_PRIVATE_KEY: undefined });
+    const deferred = await run(bare, { rerun: true });
+    expect(deferred).toMatchObject({
+      ok: false,
+      code: "source_commit_deferred",
+      reason: "no_github_credentials",
+    });
+    expect((await stampsOf(env)).map((s) => [s.state, s.refusal_code])).toEqual([
+      ["succeeded", null],
+      ["refused", "source_commit_deferred"],
+    ]);
+    // An ordinary run in the same fault is still refused by the success.
+    expect(await run(bare)).toMatchObject({ ok: false, code: "live_attempt_exists" });
+  });
+
+  test("a rerun whose serving index faults is deferred, not refused as live (MUTATION: drop rerun from the servingIndexForRun call)", async () => {
+    const { env } = await world();
+    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+    // A finished nemar-ica run of the tuple, as the stamp sync leaves one.
+    await env.DB.prepare(
+      `INSERT INTO compute_pipeline_stamps (dataset_id, version, recipe, recipe_version, engine, input, attempt, state, job_id)
+       VALUES ('nm000104', 'v1.0.0', 'nemar-ica', ?1, ?2, 'bids', 1, 'succeeded', ?3)`,
+    )
+      .bind(ica.version, ica.engine, `job_${"a".repeat(24)}`)
+      .run();
+    // This production-shaped Worker cannot read the serving index: a fault, so the run is deferred.
+    expect(await run(env, { recipe: "nemar-ica" })).toMatchObject({
+      ok: false,
+      code: "live_attempt_exists",
+    });
+    expect(await run(env, { recipe: "nemar-ica", rerun: true })).toMatchObject({
+      ok: false,
+      code: "serving_index_deferred",
+      reason: "index_unreadable",
+    });
+  });
+
+  test("three concurrent reruns of a succeeded tuple make one stamp and one job", async () => {
+    const { env } = await world();
+    await succeeded(env);
+    const before = await jobCount(env);
+    const results = await Promise.all([
+      run(env, { rerun: true }),
+      run(env, { rerun: true }),
+      run(env, { rerun: true }),
+    ]);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results.filter((r) => !r.ok).map((r) => (r as { code: string }).code)).toEqual([
+      "live_attempt_exists",
+      "live_attempt_exists",
+    ]);
+    expect(await stampsOf(env)).toHaveLength(2);
+    expect(await jobCount(env)).toBe(before + 1);
+  });
+
+  test("a rerun of a tuple that never succeeded is an ordinary claim (rerun_of 0)", async () => {
+    const { env } = await world();
+    const first = await run(env);
+    if (!first.ok) throw new Error("not dispatched");
+    const job = await reread(env, first.jobId);
+    await drive(fx, env, job.id, job.tapis_uuid as string, "FAILED", "JOB_LAUNCH_FAILURE");
+    await syncPipelineStamps(env);
+    const again = await run(env, { rerun: true });
+    expect(again).toMatchObject({ ok: true, attempt: 2, rerunOf: null });
+    expect((await stampsOf(env)).map((s) => s.rerun_of)).toEqual([0, 0]);
+    // And it holds the tuple as an ordinary run does.
+    expect(await run(env)).toMatchObject({ ok: false, code: "live_attempt_exists" });
+  });
+
+  test("the cron may not rerun: invalid_spec naming rerun, nothing written (MUTATION: drop the actor guard)", async () => {
+    const { env } = await world();
+    await succeeded(env);
+    const before = [(await stampsOf(env)).length, await jobCount(env), submits()];
+    expect(
+      await dispatchPipelineJob(env, {
+        recipe: "nemar-floor",
+        datasetId: "nm000104",
+        actor: { kind: "cron" },
+        rerun: true,
+      }),
+    ).toMatchObject({ ok: false, code: "invalid_spec", field: "rerun" });
+    expect([(await stampsOf(env)).length, await jobCount(env), submits()]).toEqual(before);
+    // The queue passes no rerun: a succeeded tuple is not a candidate, whoever runs it.
+    expect(
+      await dispatchEligible(env, { recipe: "nemar-floor", limit: 3, actor: ADMIN }),
+    ).toMatchObject({ dispatched: 0 });
+  });
+
+  test("a rerun whose record names a tuple with no success becomes that tuple's ordinary success (MUTATION: keep rerun_of when the tuple changes)", async () => {
+    const { env } = await world();
+    await succeeded(env);
+    const second = await run(env, { rerun: true });
+    if (!second.ok) throw new Error("not dispatched");
+    await finishAtTapis(fx, env, second.jobId, {
+      outputs: floorOutputs(
+        recipeRecord({
+          recipe: { id: "nemar-floor", version: "1.0.1" },
+          engine: { package: "eegprep", version: "0.5.1" },
+        }),
+      ),
+    });
+    await syncPipelineStamps(env);
+    expect(await getStamp(env.DB, second.stampId)).toMatchObject({
+      state: "succeeded",
+      recipe_version: "1.0.1",
+      engine: "eegprep@0.5.1",
+      rerun_of: 0,
+    });
+    // So an ordinary claim of that tuple is refused, as for any succeeded tuple.
+    let refused = "";
+    try {
+      await env.DB.prepare(CLAIM_STAMP_SQL)
+        .bind("nm000104", "v1.0.0", "nemar-floor", "1.0.1", "eegprep@0.5.1", "bids")
+        .run();
+    } catch (err) {
+      refused = String(err);
+    }
+    expect(refused).toMatch(/UNIQUE constraint failed/);
+  });
+});
+
+describe("a rerun rewritten into another tuple (ADR 0118, amendment of 2026-11-30)", () => {
+  test("meets that tuple's success as an ordinary stamp does, tuple_already_stamped, and takes no rerun key of it (MUTATION: recompute rerun_of against the tuple it lands in)", async () => {
+    const { env } = await world();
+    const first = await run(env);
+    if (!first.ok) throw new Error("not dispatched");
+    await finishAtTapis(fx, env, first.jobId, { outputs: floorOutputs() });
+    await syncPipelineStamps(env);
+    // The tuple a later record will name already has a success, with a HIGHER id than the claimed tuple's.
+    const other = await env.DB.prepare(
+      `INSERT INTO compute_pipeline_stamps (dataset_id, version, recipe, recipe_version, engine, input, attempt, state, job_id)
+       VALUES ('nm000104', 'v1.0.0', 'nemar-floor', '1.0.1', 'eegprep@0.5.1', 'bids', 1, 'succeeded', ?1)`,
+    )
+      .bind(`job_${"b".repeat(24)}`)
+      .run();
+    const otherId = other.meta.last_row_id as number;
+    expect(otherId).toBeGreaterThan(first.stampId);
+
+    const rerun = await run(env, { rerun: true });
+    if (!rerun.ok) throw new Error(`not dispatched: ${rerun.code}`);
+    await finishAtTapis(fx, env, rerun.jobId, {
+      outputs: floorOutputs(
+        recipeRecord({
+          recipe: { id: "nemar-floor", version: "1.0.1" },
+          engine: { package: "eegprep", version: "0.5.1" },
+        }),
+      ),
+    });
+    await syncPipelineStamps(env);
+    expect(await getStamp(env.DB, rerun.stampId)).toMatchObject({
+      state: "failed",
+      refusal_code: "tuple_already_stamped",
+    });
+    // The other tuple holds its one success, and nothing holds a rerun key of it.
+    const rows = (
+      await env.DB.prepare(
+        "SELECT id, rerun_of FROM compute_pipeline_stamps WHERE recipe_version = '1.0.1' AND state = 'succeeded'",
+      ).all<{ id: number; rerun_of: number }>()
+    ).results;
+    expect(rows).toEqual([{ id: otherId, rerun_of: 0 }]);
   });
 });

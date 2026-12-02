@@ -22,6 +22,7 @@ import { COMPUTE_DATASET_ID_RE } from "../../shared/contract/compute.js";
 import { failMessage, failWith, requireSignedIn } from "../lib/admin-command.js";
 import { request } from "../lib/api/client.js";
 import { computeRefusalCode } from "../lib/api/compute.js";
+import { ApiError } from "../lib/api/errors.js";
 import { YES_DESCRIPTION, YES_OPTION, confirm } from "../lib/confirm.js";
 import { plain } from "../lib/terminal-text.js";
 
@@ -63,7 +64,9 @@ type Row = z.infer<typeof RowSchema>;
 
 const ListSchema = z.object({ derivatives: z.array(RowSchema) }).passthrough();
 const ShowSchema = z.object({ derivative: RowSchema, description: z.unknown() }).passthrough();
-const PromoteSchema = z.object({ ok: z.literal(true), derivative: RowSchema }).passthrough();
+const PromoteSchema = z
+  .object({ ok: z.literal(true), derivative: RowSchema, parents: z.array(z.string()).optional() })
+  .passthrough();
 const SyncSchema = z
   .object({
     ok: z.literal(true),
@@ -158,12 +161,18 @@ Raises a derivative's retention class one step, and never lowers one:
                   this (owner_only otherwise), and the command asks first (-y, --yes skips the question).
                   It makes no DOI: a DOI is a separate, owner-only action that does not exist yet
 
+A derivative made from another (an ICA derivative from its floor) is raised WITH its parents: every
+ancestor it names is raised to at least the same class, so publishing a child publishes its parents too,
+which cannot be undone either. The raised parents are printed. A parent that cannot be raised (missing,
+expired, failed or no longer eligible) refuses the whole promotion with parent_not_promotable, its reason
+and the parent's key, and nothing is changed.
+
 Admin or owner for catalog; owner for published. --json prints the Worker's answer as it is.
 
 Exit codes:
   0  the derivative was raised.
-  1  the key is wrong or unknown, the class is refused (not_promotable, owner_only), the question was not
-     answered yes, or the Worker could not be reached.`;
+  1  the key is wrong or unknown, the class is refused (not_promotable, owner_only, parent_not_promotable),
+     the question was not answered yes, or the Worker could not be reached.`;
 
 const SYNC_HELP = `
 Runs one bounded pass of the store: marks what is due expired and deletes its objects (a published derivative is
@@ -274,7 +283,7 @@ derivativesCommand
     // Nothing can lower a published derivative, and no code ever deletes it: ask before raising to it.
     if (klass === "published") {
       const answer = await confirm(
-        `Raise ${key} to published? It will never expire, and nothing can lower it or delete it.`,
+        `Raise ${key} to published? It will never expire, and nothing can lower it or delete it. Every parent derivative it was made from is published with it, which cannot be undone either.`,
         { yes: o.yes },
       );
       if (answer !== "confirmed") {
@@ -292,8 +301,23 @@ derivativesCommand
         PromoteSchema,
       );
       if (json) console.log(JSON.stringify(res, null, 2));
-      else say(`raised to ${word(res.derivative.retention)}: ${rowLine(res.derivative)}`);
+      else {
+        say(`raised to ${word(res.derivative.retention)}: ${rowLine(res.derivative)}`);
+        for (const parent of res.parents ?? []) {
+          say(`  parent raised with it: ${word(parent)}`);
+        }
+      }
     } catch (err) {
+      const refusal = computeRefusalCode(err);
+      if (refusal?.code === "parent_not_promotable" && err instanceof ApiError) {
+        const body = err.rawBody as Record<string, unknown>;
+        const parent = typeof body.parent_key === "string" ? body.parent_key : "unknown";
+        failMessage(
+          `${err.message} (parent_not_promotable: ${word(refusal.reason ?? "unknown")}, parent ${word(parent)})`,
+          { json, answered: true },
+        );
+        return;
+      }
       failRequest(err, json, "Could not raise the derivative.");
     }
   });

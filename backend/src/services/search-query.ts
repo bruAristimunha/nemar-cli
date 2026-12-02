@@ -172,8 +172,19 @@ function applyFixes(text: string, fixes: Map<string, string>): string {
   return out;
 }
 
-/** Analyze `query`. Never throws. */
-export async function analyzeQuery(db: D1Database, query: string): Promise<QueryAnalysis> {
+/**
+ * Analyze `query`. Never throws.
+ *
+ * `correct: false` searches the words as typed: no word is replaced and
+ * `correctedQuery` is absent. Everything else (stopwords, document-frequency
+ * filtering, the modality boost) is unchanged.
+ */
+export async function analyzeQuery(
+  db: D1Database,
+  query: string,
+  options: { correct?: boolean } = {},
+): Promise<QueryAnalysis> {
+  const correct = options.correct !== false;
   const trimmed = query.trim();
   let content = contentTokens(queryTokens(trimmed));
   let semanticQuery = trimmed;
@@ -184,7 +195,7 @@ export async function analyzeQuery(db: D1Database, query: string): Promise<Query
   // fixture datasets nearly every word is "unseen".
   if (frequencies && frequencies.corpusSize >= MIN_CORPUS_FOR_DF) {
     // A word that matches no public dataset at all is a typo or a word the catalog lacks.
-    const unseen = content.filter((t) => frequencies?.ratios.get(t) === 0);
+    const unseen = correct ? content.filter((t) => frequencies?.ratios.get(t) === 0) : [];
     const fixes =
       unseen.length > 0 ? await correctMisspellings(db, unseen) : new Map<string, string>();
     if (fixes.size > 0) {

@@ -15,6 +15,7 @@ import {
   listAllNotices,
   normalizeLevel,
 } from "../../services/notices";
+import { NEWS_PUBLISHED_YEAR_MAX, NEWS_PUBLISHED_YEAR_MIN } from "./news";
 import type { AdminRouter } from "./shared";
 
 /**
@@ -43,6 +44,24 @@ export function hasRealUtcOffset(value: string): boolean {
   const total = Number(hours) * 60 + Number(minutes);
   if (Number(minutes) > 59) return false;
   return sign === "-" ? total <= 12 * 60 : total <= 14 * 60;
+}
+
+/**
+ * True when the year as written (before the offset is applied) is one SQLite
+ * can still read after the offset moves the time to UTC. SQLite's
+ * `datetime()` reads only years 0000 through 9999, so
+ * `9999-12-31T23:59:59-12:00` becomes NULL and `createNotice`'s round-trip
+ * guard turned that into a 500 (#1561). The window is the one news posts use
+ * (`NEWS_PUBLISHED_YEAR_MIN`/`MAX` in routes/admin/news.ts), which an offset
+ * of under a day can never push out of range.
+ *
+ * The constants are read when a request is validated, not at import time:
+ * news.ts imports `hasRealUtcOffset` from this module, so the two modules
+ * import each other.
+ */
+function hasReadableYear(value: string): boolean {
+  const year = Number(value.slice(0, 4));
+  return year >= NEWS_PUBLISHED_YEAR_MIN && year <= NEWS_PUBLISHED_YEAR_MAX;
 }
 
 export function registerNoticeRoutes(admin: AdminRouter): void {
@@ -78,6 +97,9 @@ export function registerNoticeRoutes(admin: AdminRouter): void {
       .datetime({ offset: true })
       .refine(hasRealUtcOffset, {
         message: "expires_at has an out-of-range UTC offset (valid offsets are -12:00 to +14:00)",
+      })
+      .refine(hasReadableYear, {
+        message: `expires_at must be in the years ${NEWS_PUBLISHED_YEAR_MIN} through ${NEWS_PUBLISHED_YEAR_MAX}`,
       })
       .optional(),
   });

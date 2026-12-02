@@ -9,10 +9,13 @@
 
 import type { Database } from "bun:sqlite";
 import { type ScreenState, parseScreenReport } from "../../../shared/identifier-screen-report";
+import { LICENSE_MATCHER_VERSION } from "../../../shared/license-file";
 import {
+  PUBLICATION_PROMPT_VERSION,
   type PublicationOutcome,
   type PublicationReviewEvidence,
   type PublicationReviewState,
+  REVIEW_INPUTS,
   parsePublicationReviewReport,
   reportReasons,
   verdictOf,
@@ -158,7 +161,7 @@ export function evidenceFor(
 export function goodPublicationReport(over: Record<string, unknown> = {}): Record<string, unknown> {
   const body: Record<string, unknown> = {
     v: 1,
-    model: "claude-haiku-5-5",
+    model: "claude-opus-5-5",
     questions: {
       complete_and_honest: "pass",
       meets_standards: "pass",
@@ -173,6 +176,39 @@ export function goodPublicationReport(over: Record<string, unknown> = {}): Recor
   };
   parsePublicationReviewReport(body);
   return body;
+}
+
+/**
+ * A version-3 report body (ADR 0142) as the job will post it from the second deploy: the widened
+ * inputs, a `matches` LICENSE identification with nothing added, the closed key names, the
+ * lineage's `resolved_at`, and a record naming the pinned matcher. `evidence` and `over` go on
+ * top. Parsed by the production parser before it is returned.
+ */
+export function v3PublicationReport(
+  evidence: Record<string, unknown> = {},
+  over: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return goodPublicationReport({
+    v: 3,
+    evidence: {
+      ...evidenceFor(),
+      inputs: Object.fromEntries(REVIEW_INPUTS.map((i) => [i, "absent"])),
+      lineage: { outcome: "compatible", credited: false, resolved_at: "2026-11-27 12:00:00" },
+      license_file: { state: "matches", spdx: "CC-BY-4.0", additions: false, expression: null },
+      description_keys_not_shown_names: ["Version"],
+      ...evidence,
+    },
+    note_answer: "not_asked",
+    record: {
+      prompt_version: PUBLICATION_PROMPT_VERSION,
+      models: [{ model: "claude-opus-5-5", effort: "medium" }],
+      input_digest: "ab".repeat(32),
+      resolver_version: null,
+      enrichment_source: null,
+      license_matcher: LICENSE_MATCHER_VERSION,
+    },
+    ...over,
+  });
 }
 
 export interface SeedReview {
@@ -196,6 +232,12 @@ export interface SeedReview {
   /** Defaults to a fresh random nonce for a row that may still be answered, and NULL otherwise. */
   nonce?: string | null;
   claimed?: boolean;
+  /**
+   * A claimed row's inputs were served (`inputs_served_at`), as every run that reached a model's
+   * were: no model is called before. Defaults to `claimed`; `false` seeds a run that stopped after
+   * its claim and before its inputs (a moved `main`, #2554).
+   */
+  served?: boolean;
   attempts?: number;
   /**
    * An override recorded on the row, as the approval gate writes it: the administrator and the
@@ -274,6 +316,9 @@ export function seedPublicationReview(db: Database, r: SeedReview): number {
       r.override ? JSON.stringify(r.override.reasons) : null,
     );
   if (!row) throw new Error("seedPublicationReview inserted nothing");
+  if (r.claimed && r.served !== false) {
+    db.run("UPDATE publication_reviews SET inputs_served_at = claimed_at WHERE id = ?", [row.id]);
+  }
   return row.id;
 }
 

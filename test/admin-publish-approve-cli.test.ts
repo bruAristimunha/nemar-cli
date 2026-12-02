@@ -1,5 +1,5 @@
 /**
- * `nemar admin repo publish approve` against the publication review (ADR 0102, sections 8 and 9).
+ * `nemar admin dataset publish approve` against the publication review (ADR 0102, sections 8 and 9).
  *
  * The real command (`bun run src/index.ts ...`) against the real backend app, over a real D1
  * (`helpers/admin-publish-cli.ts`). What the command printed, what it posted and what the backend
@@ -121,7 +121,7 @@ const WHY_ACK = "Read the recording formats by hand, nothing to remove";
 const SHORT_RETRY = { NEMAR_APPROVE_RETRY_DELAY_MS: "0" };
 
 const approve = (flags: string[], opts: Parameters<typeof h.cli>[1] = {}) =>
-  h.cli(["admin", "repo", "publish", "approve", DATASET, ...flags], opts);
+  h.cli(["admin", "dataset", "publish", "approve", DATASET, ...flags], opts);
 
 describe("the command decides: a pass", () => {
   test("approves, posts no override, and shows the screen and the review first", async () => {
@@ -139,7 +139,7 @@ describe("the command decides: a pass", () => {
     expect(r.stdout).toContain("Gate: enforced");
     expect(r.stdout).toContain(NOT_ASSESSED_LINE);
     // The banner is still the step list the request will run.
-    expect(r.stdout).toContain("This will run the following 16-step orchestrator:");
+    expect(r.stdout).toContain("This will run the following 17-step orchestrator:");
   });
 
   test("--force over a pass sends nothing: there is nothing to override", async () => {
@@ -168,7 +168,7 @@ describe("the command decides: a review that is not a pass", () => {
     expect(r.stdout).toContain("Not approved:");
     // The refusal says it in the gate's own words, then names the exact command.
     expect(r.stdout).toContain(reviewGateRefusalText("needs_override", DATASET));
-    expect(r.stdout).toContain(`nemar admin repo publish approve ${DATASET} --resume --force`);
+    expect(r.stdout).toContain(`nemar admin dataset publish approve ${DATASET} --resume --force`);
     // The model's own words never reach the approval screen.
     expect(output(r)).not.toContain(SUMMARY_SENTINEL);
     expect(output(r)).not.toContain(NOTE_SENTINEL);
@@ -434,7 +434,7 @@ describe("the command decides: the screen's acknowledgment is its own flag", () 
 
     expect(r.exitCode).toBe(1);
     expect(r.stdout).toContain(
-      `nemar admin repo publish approve ${DATASET} --resume --acknowledge-identifier-screen "<reason>" --force`,
+      `nemar admin dataset publish approve ${DATASET} --resume --acknowledge-identifier-screen "<reason>" --force`,
     );
     expect(h.posted).toEqual([]);
   });
@@ -489,7 +489,7 @@ describe("the command decides: a run that has started publishing", () => {
 
     expect(r.exitCode).toBe(1);
     expect(r.stdout).toContain("This approval has already started publishing.");
-    expect(r.stdout).toContain(`nemar admin repo publish approve ${DATASET} --resume`);
+    expect(r.stdout).toContain(`nemar admin dataset publish approve ${DATASET} --resume`);
     expect(h.posted).toEqual([]);
   });
 
@@ -521,7 +521,7 @@ describe("the command decides: an approval that stopped behind a reason nothing 
       const r = await approve(flags);
 
       expect(r.exitCode).toBe(1);
-      const line = `${STOPPED} Deny it with a reason (nemar admin repo publish deny ${DATASET}); the depositor can request again.`;
+      const line = `${STOPPED} Deny it with a reason (nemar admin dataset publish deny ${DATASET}); the depositor can request again.`;
       expect(r.stdout).toContain(line);
       // Under the review it belongs to, ahead of the standing line and the refusal.
       const at = (text: string) => r.stdout.indexOf(text);
@@ -559,7 +559,7 @@ describe("the command decides: the evidence behind a reason is read before the q
   const SHOWN =
     "Shown to the model: README withheld (finding), dataset_description.json sent (9 keys shown, 1 not), CHANGES absent, LICENSE sent (cut), participants.json withheld (finding)";
   const WITHHELD = "Withheld for findings: edf-patient-name 2, local-user-path 1";
-  const POINTER = `The whole review, with the model's questions and findings: nemar admin repo publish show ${DATASET}`;
+  const POINTER = `The whole review, with the model's questions and findings: nemar admin dataset publish show ${DATASET}`;
   const text_withheld = REASONS.text_withheld.sentence.replace(/\.$/, "");
 
   /** Where `text` is in the output, which it must be: a missing marker is a failure of its own. */
@@ -610,7 +610,7 @@ describe("the command decides: the evidence behind a reason is read before the q
     seedReport(requestId, withheldReport());
 
     // They are in the review, and `show` prints them under their labels; `approve` does not.
-    const shown = await h.cli(["admin", "repo", "publish", "show", DATASET]);
+    const shown = await h.cli(["admin", "dataset", "publish", "show", DATASET]);
     expect(shown.stdout).toContain(
       "Summary (written by the model; the depositor's text can steer it):",
     );
@@ -714,7 +714,7 @@ describe("the command decides: the banner names the kind of request from the rev
 
     const r = await approve(["--resume"]);
 
-    expect(r.stdout).toContain("This will run the following 16-step orchestrator:");
+    expect(r.stdout).toContain("This will run the following 17-step orchestrator:");
     expect(h.requests.some((c) => c.path === STATUS_PATH)).toBe(false);
   });
 
@@ -745,7 +745,7 @@ describe("the command decides: the banner names the kind of request from the rev
     });
     const neither = await approve(["--resume"]);
     expect(neither.stdout).toContain(UNKNOWN_BANNER);
-    expect(neither.stdout).toContain("lists all 16 steps; an anonymous release runs fewer");
+    expect(neither.stdout).toContain("lists all 17 steps; an anonymous release runs fewer");
   });
 });
 
@@ -814,7 +814,7 @@ describe("approve --help-all names every reason nothing clears", () => {
   test("the table of words is the table of hard reasons, and the help says each", async () => {
     expect(Object.keys(WORDS).sort()).toEqual([...HARD_REASONS].sort());
 
-    const r = await h.cli(["admin", "repo", "publish", "approve", "--help-all"]);
+    const r = await h.cli(["admin", "dataset", "publish", "approve", "--help-all"]);
 
     expect(r.exitCode).toBe(0);
     const help = r.stdout.replace(/\s+/g, " ");
@@ -857,7 +857,7 @@ describe("the command decides: a definitive answer to the read ends it before th
     seedReport(seedGolden());
 
     for (const flags of [["--yes"], ["--yes", "--force"], []]) {
-      const r = await h.cli(["admin", "repo", "publish", "approve", "nm0004", ...flags]);
+      const r = await h.cli(["admin", "dataset", "publish", "approve", "nm0004", ...flags]);
 
       expect(r.exitCode).toBe(1);
       expect(r.stdout).toContain('"nm0004" is not a dataset id (like nm000108).');
@@ -998,7 +998,7 @@ describe("with the Worker's gate: what the Worker refuses is printed, and exits 
     const otherId = await h.admin("otheradmin", OTHER_ADMIN_KEY);
     setOverride(h.db, reviewId, otherId, ["question_failed", "text_withheld", "question_unknown"]);
     const shown = JSON.parse(
-      (await h.cli(["admin", "repo", "publish", "show", DATASET, "--json"])).stdout,
+      (await h.cli(["admin", "dataset", "publish", "show", DATASET, "--json"])).stdout,
     );
 
     const r = await approve(["--resume", "--yes"], { as: "approveradmin" });
@@ -1066,7 +1066,7 @@ describe("with the Worker's gate: what the Worker refuses is printed, and exits 
     expect(r.exitCode).toBe(1);
     expect(output(r)).toContain(REVIEW_GATE_REFUSAL_TEXT.override_not_covering.split(" (nemar")[0]);
     expect(output(r)).toContain(REASONS.version_already_released.sentence);
-    expect(output(r)).toContain(`Next: nemar admin repo publish show ${DATASET}`);
+    expect(output(r)).toContain(`Next: nemar admin dataset publish show ${DATASET}`);
     expect(h.requests.filter((c) => c.path === APPROVE_PATH).map((c) => c.status)).toEqual([409]);
     const row = h.db
       .query<{ override_by: number | null }, [number]>(

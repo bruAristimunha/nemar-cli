@@ -160,3 +160,7 @@ It takes the visitor's own credential and resolves it with `resolvePrincipal`, s
   A caller may keep a user id as a key, of a membership or a grant for example.
 - **Rule 7**'s sentence that names the one use of a key now reads: `resolvePrincipal` and `describeAccounts` are the only things the private site does with one.
   That widens the bound from one use to two, a change to the rule and not only a clarification, made by ADR 0115.
+
+## Amendment 2026-12-02: the constants moved
+
+The non-handler constants named in the Consequences (`NON_PROD_SANDBOX_CLEANUP_QUERY`, `PROD_SANDBOX_CLEANUP_QUERY`, `DEV_CRON_ALLOWLIST`) now live in `backend/src/services/cron-safety.ts`, moved by PR #2613 (issue #1324); `backend/src/index.ts` exports only its default handler.

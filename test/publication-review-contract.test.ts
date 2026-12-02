@@ -44,6 +44,7 @@ import {
   START_STARTED_REASONS,
 } from "../shared/contract/publication-review-admin";
 import { KNOWN_FORMATS, type ScreenGate } from "../shared/identifier-screen-report";
+import { LICENSE_FILE_STATES, LICENSE_MATCHER_VERSION } from "../shared/license-file";
 import * as prReview from "../shared/pr-review";
 import {
   ANSWERS,
@@ -51,7 +52,7 @@ import {
   BIDS_STATES,
   CALIBRATION_MODELS,
   DEFAULT_PUBLICATION_VERSION,
-  DEPOSITOR_DAILY_CAP,
+  DESCRIPTION_KEYS_NOT_SHOWN_WORDS,
   DESCRIPTION_KEYS_SHOWN,
   DOCUMENT_CHAR_CAPS,
   DOCUMENT_STATES,
@@ -64,9 +65,13 @@ import {
   OVERRIDE_REASONS,
   PLATFORM_DAILY_CAP,
   PUBLICATION_DECLINE_DETAILS,
+  PUBLICATION_DECLINE_TEXT,
   PUBLICATION_FINDING_CODES,
   PUBLICATION_OUTCOMES,
+  PUBLICATION_PROMPT_VERSION,
   PUBLICATION_REPORT_ERRORS,
+  PUBLICATION_REPORT_VERSION,
+  PUBLICATION_REPORT_VERSIONS,
   PUBLICATION_REVIEW_DEADLINE_MINUTES,
   PUBLICATION_REVIEW_MODELS,
   PUBLICATION_REVIEW_STATES,
@@ -82,24 +87,30 @@ import {
   type Question,
   REASONS,
   REASON_CODES,
+  REPOSITORY_REVIEW_CAP,
+  REPOSITORY_WINDOW_DAYS,
   REVIEW_DATATYPES,
   REVIEW_DOCUMENTS,
   REVIEW_FORMATS,
   REVIEW_GATE_REFUSALS,
   REVIEW_GATE_REFUSAL_TEXT,
+  REVIEW_INPUTS,
   REVIEW_OVERDUE_VIEW_MINUTES,
   REVIEW_UNREADABLE_HEADLINE,
   type Reason,
   type ReasonCode,
   type ReviewRowView,
   START_CURE_REASONS,
+  STORED_REVIEW_MODELS,
   TAG_STATES,
   VERSION_SHAPES,
   WORKER_ONLY_RUN_ERRORS,
+  WRITTEN_DECLINE_DETAILS,
   answersOf,
   cureOf,
   describePublicationReview,
   describeUnreadableReview,
+  descriptionKeysNotShownNamesOf,
   effectiveVersionOf,
   hardReasonsOf,
   isWithheld,
@@ -110,6 +121,8 @@ import {
   reasonLine,
   reasonsOf,
   reportReasons,
+  reproducibilityLines,
+  reproducibilityOf,
   reviewGateRefusalText,
   shownBlockReason,
   startOffered,
@@ -414,6 +427,42 @@ const withEvidence = (over: Record<string, unknown>) =>
   reportBody({ evidence: evidenceBody(over) });
 const withSummary = (over: Record<string, unknown>) => withEvidence({ summary: summaryBody(over) });
 
+/** A version-3 evidence block (ADR 0142): version 2's, the LICENSE identification and the key names. */
+function v3EvidenceBody(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return evidenceBody({
+    inputs: Object.fromEntries(REVIEW_INPUTS.map((i) => [i, "absent"])),
+    lineage: { outcome: "compatible", credited: false, resolved_at: "2026-11-27T12:00:00Z" },
+    license_file: { state: "matches", spdx: "CC-BY-4.0", additions: false, expression: null },
+    // `evidenceBody` counts two keys not shown: `Version` and one NEMAR does not know.
+    description_keys_not_shown_names: ["Version", "other"],
+    ...over,
+  });
+}
+
+/** A version-3 record: version 2's and the matcher. */
+function v3Record(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    prompt_version: PUBLICATION_PROMPT_VERSION,
+    models: [{ model: "claude-haiku-5-5", effort: "max" }],
+    input_digest: "ab".repeat(32),
+    resolver_version: null,
+    enrichment_source: null,
+    license_matcher: LICENSE_MATCHER_VERSION,
+    ...over,
+  };
+}
+
+/** The report-level keys a version-3 report adds to {@link reportBody}. */
+const V3_REPORT = { v: 3, note_answer: "not_asked", record: v3Record() };
+
+/** A version-3 report body, with `evidence` on its evidence and `over` on top. */
+function v3ReportBody(
+  evidence: Record<string, unknown> = {},
+  over: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return reportBody({ ...V3_REPORT, evidence: v3EvidenceBody(evidence), ...over });
+}
+
 /** The fail-class reasons, written out from ADR 0102's table rather than read from the module. */
 const FAIL_CLASS: ReadonlySet<ReasonCode> = new Set<ReasonCode>([
   "request_blocked",
@@ -422,6 +471,7 @@ const FAIL_CLASS: ReadonlySet<ReasonCode> = new Set<ReasonCode>([
   "version_kept_after_anonymous_release",
   "question_failed",
   "steering_attempt",
+  "name_differs_from_upstream",
   "bids_failed_at_review",
   "version_already_released",
   "version_malformed",
@@ -461,6 +511,8 @@ describe("the closed lists are the ones ADR 0102 and the design note name", () =
       "evidence_incomplete",
       "steering_attempt",
       "other",
+      // The platform's own, from the license lineage (ADR 0139, decision 7).
+      "source_credit_missing",
     ]);
     // Nothing about privacy, identifiers or the depositors: the model is not asked (section 2).
     for (const code of PUBLICATION_FINDING_CODES) {
@@ -489,6 +541,8 @@ describe("the closed lists are the ones ADR 0102 and the design note name", () =
       "dispatch_unconfigured",
       "review_disabled",
       "workflow_failed",
+      // The job could not read its widened inputs from the Worker (ADR 0139, decision 6).
+      "inputs_unavailable",
     ]);
     expect([...WORKER_ONLY_RUN_ERRORS]).toEqual([
       "dispatch_failed",
@@ -497,14 +551,27 @@ describe("the closed lists are the ones ADR 0102 and the design note name", () =
     ]);
     expect([...NEVER_REACHED_MODEL]).toEqual([
       "stale_head",
+      // Posted before any model call: the inputs are read first (ADR 0139, decision 6).
+      "inputs_unavailable",
       "dispatch_failed",
       "dispatch_unconfigured",
       "review_disabled",
     ]);
-    expect([...PUBLICATION_DECLINE_DETAILS]).toEqual(["depositor_limit", "platform_limit"]);
+    // `depositor_limit` stays readable on rows declined before #2574; nothing writes it now.
+    expect([...PUBLICATION_DECLINE_DETAILS]).toEqual([
+      "depositor_limit",
+      "platform_limit",
+      "repository_limit",
+    ]);
+    expect([...WRITTEN_DECLINE_DETAILS]).toEqual(["platform_limit", "repository_limit"]);
     expect([...PUBLICATION_OUTCOMES]).toEqual(["pass", "fail", "action_required"]);
-    expect([...PUBLICATION_REVIEW_MODELS]).toEqual(["claude-haiku-5-5"]);
-    expect([...CALIBRATION_MODELS]).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5"]);
+    expect([...PUBLICATION_REVIEW_MODELS]).toEqual(["claude-opus-5-5"]);
+    expect([...STORED_REVIEW_MODELS]).toEqual([
+      "claude-opus-5-5",
+      "claude-haiku-5-5",
+      "claude-sonnet-5-5",
+    ]);
+    expect([...CALIBRATION_MODELS]).toEqual([...STORED_REVIEW_MODELS]);
     expect([...PUBLICATION_REPORT_ERRORS]).toEqual([
       "not_an_object",
       "unknown_key",
@@ -515,6 +582,8 @@ describe("the closed lists are the ones ADR 0102 and the design note name", () =
       "bad_summary",
       "bad_steering",
       "bad_evidence",
+      "bad_note_answer",
+      "bad_record",
     ]);
   });
 
@@ -567,8 +636,15 @@ describe("the closed lists are the ones ADR 0102 and the design note name", () =
   });
 
   test("caps, timings and the standing line", () => {
-    expect(DEPOSITOR_DAILY_CAP).toBe(5);
-    expect(PLATFORM_DAILY_CAP).toBe(50);
+    expect(REPOSITORY_REVIEW_CAP).toBe(5);
+    expect(REPOSITORY_WINDOW_DAYS).toBe(7);
+    expect(PLATFORM_DAILY_CAP).toBe(1000);
+    // The words each decline is shown with: the legacy one says it was the earlier rule.
+    expect(PUBLICATION_DECLINE_TEXT).toEqual({
+      depositor_limit: "this depositor's daily limit, the rule before the per-dataset limit",
+      platform_limit: "the platform's daily limit",
+      repository_limit: "this dataset's limit of 5 automated reviews in any 7 days",
+    });
     expect(PUBLICATION_REVIEW_DEADLINE_MINUTES).toBe(30);
     expect(REVIEW_OVERDUE_VIEW_MINUTES).toBe(PUBLICATION_REVIEW_DEADLINE_MINUTES + 30);
     expect(NOT_ASSESSED_LINE).toBe("Not assessed: whether the text names the depositors.");
@@ -592,21 +668,25 @@ describe("the closed lists are the ones ADR 0102 and the design note name", () =
       "screen_not_ready",
       "running",
       "has_result",
+      "auto_deny_active",
       "platform_limit",
     ]);
     expect([...START_NOT_HANDED_OVER_REASONS]).toEqual([
       "dispatch_failed",
       "dispatch_unconfigured",
     ]);
-    // `depositor_limit` is a screen result's answer, never an administrator's: not in the contract.
+    // `repository_limit` is a screen result's answer, never an administrator's: not in the
+    // contract, and neither is the retired `depositor_limit`.
     expect([...START_REASONS]).toEqual([
       ...START_STARTED_REASONS,
       ...START_REFUSED_REASONS,
       ...START_NOT_HANDED_OVER_REASONS,
     ]);
+    expect(START_REASONS as readonly string[]).not.toContain("repository_limit");
     expect(START_REASONS as readonly string[]).not.toContain("depositor_limit");
     expect([...PUBLICATION_REVIEW_ERROR_CODES]).toEqual([
       "bad_dataset",
+      "invalid_body",
       "not_found",
       "origin_not_allowed",
       "review_disabled",
@@ -616,6 +696,7 @@ describe("the closed lists are the ones ADR 0102 and the design note name", () =
       "screen_not_ready",
       "running",
       "has_result",
+      "auto_deny_active",
       "platform_limit",
       "dispatch_failed",
       "dispatch_unconfigured",
@@ -684,12 +765,18 @@ describe("the parser refuses what the job must never send", () => {
     expect(refusal(null)).toBe("not_an_object");
     expect(refusal([reportBody()])).toBe("not_an_object");
     expect(refusal("report")).toBe("not_an_object");
-    expect(refusal(reportBody({ v: 2 }))).toBe("bad_version");
+    expect(refusal(reportBody({ v: 4 }))).toBe("bad_version");
+    expect(refusal(reportBody({ v: 0 }))).toBe("bad_version");
+    // Versions 2 and 3 carry the fifth answer and the record; a version-1 body that says 2 or 3
+    // is refused.
+    expect(refusal(reportBody({ v: 2 }))).toBe("unknown_key");
+    expect(refusal(reportBody({ v: 3 }))).toBe("unknown_key");
     expect(refusal(reportBody({ v: "1" }))).toBe("bad_version");
-    expect(refusal(reportBody({ model: "claude-sonnet-5-5" }))).toBe("bad_model");
-    expect(
-      refusal(reportBody({ model: "claude-sonnet-5-5" }), { models: CALIBRATION_MODELS }),
-    ).toBe("accepted");
+    expect(refusal(reportBody({ model: "claude-haiku-4-5" }))).toBe("bad_model");
+    expect(refusal(reportBody({ model: "claude-haiku-4-5" }), { models: CALIBRATION_MODELS })).toBe(
+      "bad_model",
+    );
+    expect(refusal(reportBody({ model: "claude-sonnet-5-5" }))).toBe("accepted");
     // Even the calibration cannot name a model outside its own list, by cast or otherwise.
     expect(refusal(reportBody({ model: "gpt-x" }), { models: ["gpt-x"] })).toBe("bad_model");
     expect(refusal(reportBody({ steering: "false" }))).toBe("bad_steering");
@@ -1071,6 +1158,8 @@ describe("facts only lower an answer (answersOf)", () => {
   const FACTS: Array<{
     name: string;
     evidence: Record<string, unknown>;
+    /** A version-3 fact: the evidence is a version-3 block, and the report is version 3. */
+    v3?: true;
     lowers: Partial<Record<Question, { to: "fail" | "unknown"; code: string; fact: string }>>;
   }> = [
     {
@@ -1200,6 +1289,128 @@ describe("facts only lower an answer (answersOf)", () => {
       evidence: { anonymous: true, placeholder_authors: 2 },
       lowers: {},
     },
+    // Version 3 (ADR 0142): the LICENSE identification.
+    {
+      name: "a LICENSE that names another license than the field (never a fail)",
+      v3: true,
+      evidence: {
+        license_file: {
+          state: "matches_other",
+          spdx: "CC0-1.0",
+          additions: false,
+          expression: null,
+        },
+      },
+      lowers: {
+        authors_and_license: {
+          to: "unknown",
+          code: "license_inconsistent",
+          fact: "license_file_differs",
+        },
+      },
+    },
+    {
+      name: "a LICENSE that names another license, with additions sent cut (still only unknown)",
+      v3: true,
+      evidence: {
+        documents: { ...ALL_SENT, license: "sent_cut" },
+        license_file: {
+          state: "matches_other",
+          spdx: "CC0-1.0",
+          additions: true,
+          expression: null,
+        },
+      },
+      lowers: {
+        // The cut comes first in the rule's order; the differing file lowers no further.
+        authors_and_license: {
+          to: "unknown",
+          code: "evidence_incomplete",
+          fact: "text_not_seen_in_full",
+        },
+      },
+    },
+    {
+      name: "a LICENSE that matches the field, nothing added and nothing sent",
+      v3: true,
+      evidence: {
+        documents: { ...ALL_SENT, license: "absent" },
+        license_file: { state: "matches", spdx: "CC-BY-4.0", additions: false, expression: null },
+      },
+      lowers: {},
+    },
+    {
+      name: "a LICENSE that matches the field, its additions sent whole",
+      v3: true,
+      evidence: {
+        license_file: { state: "matches", spdx: "CC-BY-4.0", additions: true, expression: null },
+      },
+      lowers: {},
+    },
+    {
+      name: "a LICENSE that matches the field, its additions cut",
+      v3: true,
+      evidence: {
+        documents: { ...ALL_SENT, license: "sent_cut" },
+        license_file: { state: "matches", spdx: "CC-BY-4.0", additions: true, expression: null },
+      },
+      lowers: {
+        authors_and_license: {
+          to: "unknown",
+          code: "evidence_incomplete",
+          fact: "text_not_seen_in_full",
+        },
+      },
+    },
+    ...(["unrecognized", "unreadable"] as const).flatMap((state) => [
+      {
+        name: `an ${state} LICENSE sent whole keeps ADR 0102's rule: not lowered`,
+        v3: true as const,
+        evidence: {
+          license_file: { state, spdx: null, additions: false, expression: null },
+        },
+        lowers: {},
+      },
+      {
+        name: `an ${state} LICENSE sent cut keeps ADR 0102's rule: unknown`,
+        v3: true as const,
+        evidence: {
+          documents: { ...ALL_SENT, license: "sent_cut" },
+          license_file: { state, spdx: null, additions: false, expression: null },
+        },
+        lowers: {
+          authors_and_license: {
+            to: "unknown" as const,
+            code: "evidence_incomplete",
+            fact: "text_not_seen_in_full",
+          },
+        },
+      },
+    ]),
+    {
+      name: "an annexed LICENSE is withheld: unknown, as ADR 0102 says",
+      v3: true,
+      evidence: {
+        documents: { ...ALL_SENT, license: "withheld_annexed" },
+        license_file: { state: "annexed", spdx: null, additions: false, expression: null },
+      },
+      lowers: {
+        authors_and_license: {
+          to: "unknown",
+          code: "evidence_incomplete",
+          fact: "text_not_seen_in_full",
+        },
+      },
+    },
+    {
+      name: "an absent LICENSE does not lower the question",
+      v3: true,
+      evidence: {
+        documents: { ...ALL_SENT, license: "absent" },
+        license_file: { state: "absent", spdx: null, additions: false, expression: null },
+      },
+      lowers: {},
+    },
   ];
 
   test("with no fact, the answers are the model's and nothing is noted", () => {
@@ -1218,6 +1429,7 @@ describe("facts only lower an answer (answersOf)", () => {
       "license_field_missing",
       "name_too_short",
       "placeholder_author",
+      "license_file_differs",
     ]);
     expect(QUESTION_FACT_TEXT).toEqual({
       readme_absent: "no README was found at the dataset root",
@@ -1226,6 +1438,8 @@ describe("facts only lower an answer (answersOf)", () => {
       license_field_missing: "dataset_description.json sets no License",
       name_too_short: "the Name in dataset_description.json is shorter than 25 characters",
       placeholder_author: "Authors names a placeholder instead of a person",
+      license_file_differs:
+        "the LICENSE file identifies a different license from the License in dataset_description.json",
     });
     const produced = new Set(FACTS.flatMap((f) => Object.values(f.lowers).map((l) => l.fact)));
     expect([...produced].sort()).toEqual([...QUESTION_FACTS].sort());
@@ -1276,7 +1490,9 @@ describe("facts only lower an answer (answersOf)", () => {
       let lowered = 0;
       for (const questions of combos) {
         const report = parsePublicationReviewReport(
-          reportBody({ questions, evidence: evidenceBody(fact.evidence) }),
+          fact.v3
+            ? v3ReportBody(fact.evidence, { questions })
+            : reportBody({ questions, evidence: evidenceBody(fact.evidence) }),
         );
         const { answers, notes } = answersOf(report);
         for (const q of QUESTIONS) {
@@ -1368,6 +1584,7 @@ describe("the reasons table", () => {
       // Overrides, fail class first.
       "question_failed",
       "steering_attempt",
+      "name_differs_from_upstream",
       "bids_failed_at_review",
       "version_already_released",
       "version_malformed",
@@ -1379,6 +1596,9 @@ describe("the reasons table", () => {
       "review_could_not_run",
       "text_withheld",
       "question_unknown",
+      "license_lineage_unconfirmed",
+      "name_upstream_unconfirmed",
+      "resubmission_note_unaddressed",
       "bids_unconcluded_at_review",
       "version_missing",
       "doi_state_unexpected",
@@ -1445,7 +1665,7 @@ const REPORTS: Array<{ name: string; body: Record<string, unknown>; own: Reason[
     name: "a failed question",
     body: reportBody({
       questions: { ...ALL_PASS, meets_standards: "fail" },
-      findings: [finding("meets_standards", "blocker", "ethics_statement_inadequate", "readme")],
+      findings: [finding("meets_standards", "blocker", "provenance_unclear", "readme")],
     }),
     own: [R("question_failed", "meets_standards")],
   },
@@ -1548,6 +1768,7 @@ function* liveFacts(): Generator<LiveFacts> {
                         screen: { gate, head, acknowledged_by: null, head_current },
                         versions: { version_row_exists, prior_anonymous_request, first_published },
                         doi: { concept_doi_present, concept_ezid_status },
+                        license_permission: null,
                       };
                     }
 }
@@ -1674,6 +1895,7 @@ describe("reasonsOf, over every row, screen, request, version and DOI fact", () 
         first_published: false,
       },
       doi: { concept_doi_present: false, concept_ezid_status: null },
+      license_permission: null,
     };
     const report = PARSED_REPORTS[0].report;
     expect(reasonsOf({ live: clean, row: { kind: "reported", report, stored: "pass" } })).toEqual(
@@ -1844,9 +2066,7 @@ describe("describePublicationReview", () => {
     reportBody({
       summary: hostile,
       questions: { ...ALL_PASS, meets_standards: "fail" },
-      findings: [
-        finding("meets_standards", "blocker", "ethics_statement_inadequate", null, hostile),
-      ],
+      findings: [finding("meets_standards", "blocker", "provenance_unclear", null, hostile)],
     }),
   );
   const rows: ReviewRowView[] = ROWS.map((r) => r.row).concat([
@@ -1997,7 +2217,7 @@ describe("describePublicationReview", () => {
     expect(text).not.toContain("evil.example");
     expect(text).not.toContain("script");
     // The question's line names its finding by its closed label, not by the model's note.
-    expect(text).toContain("Ethics statement inadequate");
+    expect(text).toContain("Provenance unclear");
   });
 
   test("a review that could not be read has its own fixed words, from this module, and is never a pass", () => {
@@ -2009,7 +2229,7 @@ describe("describePublicationReview", () => {
         NOT_ASSESSED_LINE,
       ],
       summary: null,
-      next: "nemar admin repo publish show nm000123",
+      next: "nemar admin dataset publish show nm000123",
     });
     expect(REVIEW_UNREADABLE_HEADLINE).toBe("Publication review: could not be read");
     // No dataset id to show, or one that is not one: no command, and nothing is quoted.
@@ -2035,7 +2255,9 @@ describe("describePublicationReview", () => {
       if (!startCure) expect(cureOf(code, "nm000123", false)).toBe(cureOf(code, "nm000123", true));
     }
     for (const code of START_CURE_REASONS) {
-      expect(cureOf(code, "nm000123", true)).toContain("nemar admin repo publish start nm000123");
+      expect(cureOf(code, "nm000123", true)).toContain(
+        "nemar admin dataset publish start nm000123",
+      );
       const plain = cureOf(code, "nm000123", false);
       expect(plain).toBe(
         "A review starts only for a request that is waiting for its decision. An administrator may approve over it; the approval records the override (--force).",
@@ -2061,11 +2283,13 @@ describe("describePublicationReview", () => {
       }).next;
     const errored: ReviewRowView = { kind: "errored", detail: "model_refused" };
     const reasons = [R("review_could_not_run", "model_refused")];
-    expect(next(reasons, errored, true)).toBe("nemar admin repo publish start nm000123");
+    expect(next(reasons, errored, true)).toBe("nemar admin dataset publish start nm000123");
     // Being approved: the approval is the next thing, with the override its reason needs.
-    expect(next(reasons, errored, false)).toBe("nemar admin repo publish approve nm000123 --force");
+    expect(next(reasons, errored, false)).toBe(
+      "nemar admin dataset publish approve nm000123 --force",
+    );
     expect(next([R("review_not_started")], { kind: "none" }, false)).toBe(
-      "nemar admin repo publish approve nm000123 --force",
+      "nemar admin dataset publish approve nm000123 --force",
     );
     // Blocked: a hard reason, so there is no command at all, startable or not.
     expect(next([R("request_blocked"), ...reasons], errored, false)).toBeNull();
@@ -2091,10 +2315,10 @@ describe("describePublicationReview", () => {
       report: PARSED_REPORTS[0].report,
       stored: "pass",
     };
-    expect(next([], reported)).toBe("nemar admin repo publish approve nm000123");
-    expect(next([R("review_not_started")])).toBe("nemar admin repo publish start nm000123");
+    expect(next([], reported)).toBe("nemar admin dataset publish approve nm000123");
+    expect(next([R("review_not_started")])).toBe("nemar admin dataset publish start nm000123");
     expect(next([R("review_running")], { kind: "dispatched", overdue: false })).toBe(
-      "nemar admin repo publish show nm000123",
+      "nemar admin dataset publish show nm000123",
     );
     expect(
       next([R("review_could_not_run", "report_invalid")], {
@@ -2102,21 +2326,21 @@ describe("describePublicationReview", () => {
         report: null,
         stored: "pass",
       }),
-    ).toBe("nemar admin repo publish approve nm000123 --force");
+    ).toBe("nemar admin dataset publish approve nm000123 --force");
     expect(next([R("identifier_screen_needs_acknowledgment")], reported)).toBe(
-      'nemar admin repo publish approve nm000123 --acknowledge-identifier-screen "<reason>"',
+      'nemar admin dataset publish approve nm000123 --acknowledge-identifier-screen "<reason>"',
     );
     expect(
       next([R("identifier_screen_needs_acknowledgment"), R("version_missing")], reported),
     ).toBe(
-      'nemar admin repo publish approve nm000123 --acknowledge-identifier-screen "<reason>" --force',
+      'nemar admin dataset publish approve nm000123 --acknowledge-identifier-screen "<reason>" --force',
     );
     expect(next([R("identifier_screen_stale"), R("review_not_started")])).toBe(
-      "nemar admin repo publish screen nm000123",
+      "nemar admin dataset publish screen nm000123",
     );
     expect(next([R("request_blocked"), R("review_not_started")])).toBeNull();
     expect(next([R("review_not_started")], { kind: "none" }, `nm000123; ${SENTINEL}`)).toBe(
-      "nemar admin repo publish start <dataset>",
+      "nemar admin dataset publish start <dataset>",
     );
     const lines = describePublicationReview({
       ...base,
@@ -2148,7 +2372,7 @@ describe("describePublicationReview", () => {
     expect(lines.join("\n")).toContain("ran out of room");
     expect(lines.join("\n")).toContain("the platform's daily limit");
     expect(lines.join("\n")).toContain("the name describes the dataset");
-    expect(lines.join("\n")).toContain("nemar admin repo publish start nm000123");
+    expect(lines.join("\n")).toContain("nemar admin dataset publish start nm000123");
     expect(lines.join("\n")).not.toContain("<dataset>");
   });
 });
@@ -2409,6 +2633,7 @@ const ACK: ReasonCode = "identifier_screen_needs_acknowledgment";
 const OVERRIDABLE: readonly ReasonCode[] = [
   "question_failed",
   "steering_attempt",
+  "name_differs_from_upstream",
   "bids_failed_at_review",
   "version_already_released",
   "version_malformed",
@@ -2420,6 +2645,9 @@ const OVERRIDABLE: readonly ReasonCode[] = [
   "review_could_not_run",
   "text_withheld",
   "question_unknown",
+  "license_lineage_unconfirmed",
+  "name_upstream_unconfirmed",
+  "resubmission_note_unaddressed",
   "bids_unconcluded_at_review",
   "version_missing",
   "doi_state_unexpected",
@@ -2616,6 +2844,7 @@ describe("the block reason a surface shows", () => {
         first_published: false,
       },
       doi: { concept_doi_present: false, concept_ezid_status: null },
+      license_permission: null,
     };
     for (const block_reason of ["min_requirements_failed", "Not A Word!", null, "x".repeat(70)]) {
       const live = { ...clean, request: { ...clean.request, block_reason } };
@@ -2675,7 +2904,7 @@ describe("startOffered is the rule next uses, not a second one", () => {
     for (const { reasons, row } of seen.values()) {
       for (const startable of [true, false]) {
         const next = nextOf(reasons, row, startable);
-        const wants = next?.startsWith("nemar admin repo publish start ") ?? false;
+        const wants = next?.startsWith("nemar admin dataset publish start ") ?? false;
         const got = startOffered({ reasons, row, startable });
         const rule = oracle(reasons, row, startable);
         if (got) offered++;
@@ -2752,9 +2981,11 @@ describe("startOffered is the rule next uses, not a second one", () => {
     const reasons = [R("review_could_not_run", "model_refused")];
     const row: ReviewRowView = { kind: "errored", detail: "model_refused" };
     expect(startOffered({ reasons, row, startable: true })).toBe(true);
-    expect(nextOf(reasons, row, true)).toBe("nemar admin repo publish start nm000123");
+    expect(nextOf(reasons, row, true)).toBe("nemar admin dataset publish start nm000123");
     expect(startOffered({ reasons, row, startable: false })).toBe(false);
-    expect(nextOf(reasons, row, false)).toBe("nemar admin repo publish approve nm000123 --force");
+    expect(nextOf(reasons, row, false)).toBe(
+      "nemar admin dataset publish approve nm000123 --force",
+    );
   });
 });
 
@@ -2785,16 +3016,16 @@ describe("where an approval stands (describePublicationReview's approval input)"
 
   test("none, or no word at all, is what Phase 1 said: three cases byte for byte", () => {
     for (const approval of [undefined, "none"] as const) {
-      expect(describe_([], approval).next).toBe("nemar admin repo publish approve nm000123");
+      expect(describe_([], approval).next).toBe("nemar admin dataset publish approve nm000123");
       expect(describe_([R("question_failed", "meets_standards")], approval).next).toBe(
-        "nemar admin repo publish approve nm000123 --force",
+        "nemar admin dataset publish approve nm000123 --force",
       );
       expect(describe_([R(ACK), R("text_withheld", "readme,license")], approval).next).toBe(
-        'nemar admin repo publish approve nm000123 --acknowledge-identifier-screen "<reason>" --force',
+        'nemar admin dataset publish approve nm000123 --acknowledge-identifier-screen "<reason>" --force',
       );
       expect(
         describe_([R("review_running")], approval, { kind: "dispatched", overdue: false }).next,
-      ).toBe("nemar admin repo publish show nm000123");
+      ).toBe("nemar admin dataset publish show nm000123");
     }
     // Phase 1 gave `describe_(reasons)` and `describe_(reasons, "none")` the same lines too.
     const reasons = [R("question_failed", "meets_standards")];
@@ -2804,25 +3035,25 @@ describe("where an approval stands (describePublicationReview's approval input)"
 
   test("stopped: a resume of a run that has not started publishing is gated like a fresh one, so the command is today's with --resume after the id", () => {
     expect(describe_([], "stopped").next).toBe(
-      "nemar admin repo publish approve nm000123 --resume",
+      "nemar admin dataset publish approve nm000123 --resume",
     );
     expect(describe_([R("question_failed", "meets_standards")], "stopped").next).toBe(
-      "nemar admin repo publish approve nm000123 --resume --force",
+      "nemar admin dataset publish approve nm000123 --resume --force",
     );
     expect(describe_([R(ACK), R("text_withheld", "readme,license")], "stopped").next).toBe(
-      'nemar admin repo publish approve nm000123 --resume --acknowledge-identifier-screen "<reason>" --force',
+      'nemar admin dataset publish approve nm000123 --resume --acknowledge-identifier-screen "<reason>" --force',
     );
     expect(describe_([R(ACK)], "stopped").next).toBe(
-      'nemar admin repo publish approve nm000123 --resume --acknowledge-identifier-screen "<reason>"',
+      'nemar admin dataset publish approve nm000123 --resume --acknowledge-identifier-screen "<reason>"',
     );
     // What is not an approval command stays what it was: the screen's cure, none, and the wait.
     expect(describe_([R("identifier_screen_stale")], "stopped").next).toBe(
-      "nemar admin repo publish screen nm000123",
+      "nemar admin dataset publish screen nm000123",
     );
     expect(describe_([R("request_blocked")], "stopped").next).toBeNull();
     expect(
       describe_([R("review_running")], "stopped", { kind: "dispatched", overdue: false }).next,
-    ).toBe("nemar admin repo publish show nm000123");
+    ).toBe("nemar admin dataset publish show nm000123");
     // The line about having started publishing is only for a run that has.
     expect(describe_([R("question_failed", "meets_standards")], "stopped").lines).not.toContain(
       STARTED,
@@ -2830,7 +3061,7 @@ describe("where an approval stands (describePublicationReview's approval input)"
   });
 
   test("publishing: the command is the resume whatever the reasons, a hard one included, and never --force", () => {
-    const resume = "nemar admin repo publish approve nm000123 --resume";
+    const resume = "nemar admin dataset publish approve nm000123 --resume";
     expect(describe_([], "publishing").next).toBe(resume);
     for (const code of REASON_CODES) {
       for (const startable of [true, false]) {
@@ -2879,10 +3110,10 @@ describe("where an approval stands (describePublicationReview's approval input)"
       { kind: "none" },
       { startable: true },
     );
-    expect(fresh.next).toBe("nemar admin repo publish start nm000123");
+    expect(fresh.next).toBe("nemar admin dataset publish start nm000123");
     expect(
       describe_([R("review_not_started")], "stopped", { kind: "none" }, { startable: true }).next,
-    ).toBe("nemar admin repo publish approve nm000123 --resume --force");
+    ).toBe("nemar admin dataset publish approve nm000123 --resume --force");
   });
 
   test("publishing says why no gate applies, once, ahead of the standing line", () => {
@@ -2911,7 +3142,7 @@ describe("where an approval stands (describePublicationReview's approval input)"
     "identifier_screen_stale",
   ];
   const STOPPED_HARD =
-    "This approval stopped before it started publishing, and a reason that nothing clears now stands, so it cannot be resumed. Deny it with a reason (nemar admin repo publish deny nm000123); the depositor can request again.";
+    "This approval stopped before it started publishing, and a reason that nothing clears now stands, so it cannot be resumed. Deny it with a reason (nemar admin dataset publish deny nm000123); the depositor can request again.";
 
   test("stopped behind a reason nothing clears says it cannot be resumed and how to end it, once, ahead of the standing line", () => {
     for (const code of DEPOSITOR_HARD) {
@@ -2961,7 +3192,7 @@ describe("where an approval stands (describePublicationReview's approval input)"
     }
     // The screen's gaps keep the command they had: the line never contradicts it.
     expect(describe_([R("identifier_screen_stale")], "stopped").next).toBe(
-      "nemar admin repo publish screen nm000123",
+      "nemar admin dataset publish screen nm000123",
     );
     // Where nothing is gated the line is not said either: not applicable, the flag off, closed.
     const hard = [R("submission_minimum_failed")];
@@ -2988,7 +3219,7 @@ describe("where an approval stands (describePublicationReview's approval input)"
   test("a malformed dataset id is never quoted in the resume command", () => {
     for (const approval of ["stopped", "publishing"] as const) {
       const d = describe_([], approval, reported, { datasetId: `x ${SENTINEL}` });
-      expect(d.next).toBe("nemar admin repo publish approve <dataset> --resume");
+      expect(d.next).toBe("nemar admin dataset publish approve <dataset> --resume");
       expect(JSON.stringify(d)).not.toContain("Zqxjvw");
     }
   });
@@ -3029,11 +3260,11 @@ describe("the approval gate's words", () => {
       if (quotes) expect(bad).toContain("<dataset>");
     }
     expect(reviewGateRefusalText("needs_override", "nm000123")).toContain(
-      "nemar admin repo publish show nm000123",
+      "nemar admin dataset publish show nm000123",
     );
     expect(reviewGateRefusalText("needs_override", "nm000123")).toContain("--force");
     expect(reviewGateRefusalText("no_review_row", "nm000123")).toContain(
-      "nemar admin repo publish start nm000123",
+      "nemar admin dataset publish start nm000123",
     );
   });
 
@@ -3245,7 +3476,7 @@ describe("the sentences the Worker's tests import are pinned here, once", () => 
 
   test("the sentence of a run that finds its request closed, under a word of its own", () => {
     expect(APPROVAL_CLOSED_DURING_RUN_MESSAGE).toBe(
-      "The request was closed while this approval was running (it was denied, blocked again or filed again), so the run did not mark it published. Its steps had already run, so the dataset may already be public. An approval cannot finish a closed request: check the dataset and the request (nemar admin repo publish list shows its status), then finish or repair it by hand.",
+      "The request was closed while this approval was running (it was denied, blocked again or filed again), so the run did not mark it published. Its steps had already run, so the dataset may already be public. An approval cannot finish a closed request: check the dataset and the request (nemar admin dataset publish list shows its status), then finish or repair it by hand.",
     );
     // `request_changed` means that nothing ran, and this one says the steps did: not that word.
     expect([...APPROVAL_REFUSAL_ERROR_CODES]).toContain("approval_closed_during_run");
@@ -3256,12 +3487,12 @@ describe("the sentences the Worker's tests import are pinned here, once", () => 
     // real command tree, so renaming or removing the subcommand turns this red.
     expect(APPROVAL_CLOSED_DURING_RUN_MESSAGE).toContain("by hand");
     const named = [
-      ...APPROVAL_CLOSED_DURING_RUN_MESSAGE.matchAll(/nemar admin repo publish ([a-z][a-z-]*)/g),
+      ...APPROVAL_CLOSED_DURING_RUN_MESSAGE.matchAll(/nemar admin dataset publish ([a-z][a-z-]*)/g),
     ].map((match) => match[1]);
     expect(named.length).toBeGreaterThan(0);
     const registered =
       adminCommand.commands
-        .find((c) => c.name() === "repo")
+        .find((c) => c.name() === "dataset")
         ?.commands.find((c) => c.name() === "publish")
         ?.commands.map((c) => c.name()) ?? [];
     expect(registered.length).toBeGreaterThan(0);
@@ -3329,5 +3560,361 @@ describe("the sentences the Worker's tests import are pinned here, once", () => 
     expect(reviewGateRefusalText("unverified", "nm000123")).toBe(
       REVIEW_GATE_REFUSAL_TEXT.unverified,
     );
+  });
+});
+
+describe("version 3 of the report (ADR 0142, decision 2)", () => {
+  /** `o` without `key`. */
+  const omit = (o: Record<string, unknown>, key: string) =>
+    Object.fromEntries(Object.entries(o).filter(([k]) => k !== key));
+  const lf = (over: Record<string, unknown>) => ({
+    license_file: {
+      state: "matches",
+      spdx: "CC-BY-4.0",
+      additions: false,
+      expression: null,
+      ...over,
+    },
+  });
+
+  test("the job writes version 3, and the parser reads versions 1, 2 and 3", () => {
+    expect(PUBLICATION_REPORT_VERSION).toBe(3);
+    expect([...PUBLICATION_REPORT_VERSIONS]).toEqual([1, 2, 3]);
+  });
+
+  test("a version-3 report parses, carries its new facts, and reads back as itself after a store", () => {
+    const parsed = parsePublicationReviewReport(v3ReportBody());
+    expect(parsed.v).toBe(3);
+    expect(parsed.evidence.license_file).toEqual({
+      state: "matches",
+      spdx: "CC-BY-4.0",
+      additions: false,
+      expression: null,
+    });
+    expect(parsed.evidence.description_keys_not_shown_names).toEqual(["Version", "other"]);
+    expect(parsed.evidence.lineage).toEqual({
+      outcome: "compatible",
+      credited: false,
+      resolved_at: "2026-11-27T12:00:00Z",
+    });
+    expect(parsed.record?.license_matcher).toBe(LICENSE_MATCHER_VERSION);
+    const stored = JSON.stringify(parsed);
+    expect(JSON.stringify(parsePublicationReviewReport(JSON.parse(stored)))).toBe(stored);
+    // A lineage the offline calibration did not resolve is null, as in version 2.
+    expect(refusal(v3ReportBody({ lineage: null }))).toBe("accepted");
+    expect(
+      refusal(
+        v3ReportBody({ lineage: { outcome: "compatible", credited: false, resolved_at: null } }),
+      ),
+    ).toBe("accepted");
+  });
+
+  test("every LICENSE state the job reports is accepted where it agrees with itself", () => {
+    const ok: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [{ state: "matches" }, {}],
+      [{ state: "matches", additions: true }, {}],
+      [{ state: "matches_other", spdx: "CC0-1.0" }, {}],
+      [{ state: "matches_other", spdx: "CC0-1.0", additions: true }, {}],
+      [{ state: "unrecognized", spdx: null }, {}],
+      // The field did not normalize: `spdx` still names the longest match.
+      [{ state: "unrecognized", spdx: "MIT" }, {}],
+      [{ state: "unrecognized", spdx: "MIT", expression: "MIT OR Apache-2.0" }, {}],
+      [
+        {
+          state: "unrecognized",
+          spdx: null,
+          expression: "(MIT OR Apache-2.0) AND LicenseRef-scancode-unknown",
+        },
+        {},
+      ],
+      [{ state: "absent", spdx: null }, { documents: { ...ALL_SENT, license: "absent" } }],
+      [
+        { state: "annexed", spdx: null },
+        { documents: { ...ALL_SENT, license: "withheld_annexed" } },
+      ],
+      [{ state: "unreadable", spdx: null }, {}],
+      [
+        { state: "unreadable", spdx: null },
+        { documents: { ...ALL_SENT, license: "withheld_not_utf8" } },
+      ],
+      // A conclusive file with nothing added has nothing to send.
+      [
+        { state: "matches_other", spdx: "CC0-1.0" },
+        { documents: { ...ALL_SENT, license: "absent" } },
+      ],
+    ];
+    for (const [file, evidence] of ok) {
+      expect({ file, r: refusal(v3ReportBody({ ...evidence, ...lf(file) })) }).toEqual({
+        file,
+        r: "accepted",
+      });
+    }
+    // Every state is reachable.
+    expect(new Set(ok.map(([f]) => f.state))).toEqual(new Set(LICENSE_FILE_STATES));
+  });
+
+  test("a LICENSE identification outside the closed words, or that disagrees with itself, is refused", () => {
+    const bad: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      // `partial` is the job's own word for a short match; the report never carries it.
+      [{ state: "partial" }, {}],
+      [{ state: "MATCHES" }, {}],
+      [{ state: null }, {}],
+      [{ spdx: null }, {}],
+      [{ state: "matches_other", spdx: null }, {}],
+      [{ spdx: "LicenseRef-scancode-proprietary-license" }, {}],
+      [{ spdx: "CC-BY-4.0 AND MIT" }, {}],
+      [{ spdx: 4 }, {}],
+      [{ additions: "no" }, {}],
+      [{ state: "unrecognized", spdx: null, additions: true }, {}],
+      [{ state: "unreadable", spdx: null, additions: true }, {}],
+      [{ state: "unreadable", spdx: "MIT" }, {}],
+      [{ state: "absent", spdx: "MIT" }, { documents: { ...ALL_SENT, license: "absent" } }],
+      [{ expression: "MIT OR Apache-2.0" }, {}],
+      [{ state: "unrecognized", spdx: null, expression: "see /Users/jdoe/LICENSE" }, {}],
+      [{ state: "unrecognized", spdx: null, expression: "" }, {}],
+      [{ state: "unrecognized", spdx: null, expression: "MIT ".repeat(200) }, {}],
+      // An absent file is an absent document; an annexed one is withheld as annexed.
+      [{ state: "absent", spdx: null }, {}],
+      [{ state: "annexed", spdx: null }, {}],
+      // Leftover, or an unrecognized file, reached the model in some state, never `absent`.
+      [{ additions: true }, { documents: { ...ALL_SENT, license: "absent" } }],
+      [{ state: "unrecognized", spdx: null }, { documents: { ...ALL_SENT, license: "absent" } }],
+      // The rule is exact: an unreadable file is not an absent document, and an annexed document
+      // is an annexed file and nothing else, because an annexed file is never scanned.
+      [{ state: "unreadable", spdx: null }, { documents: { ...ALL_SENT, license: "absent" } }],
+      [
+        { state: "unreadable", spdx: null },
+        { documents: { ...ALL_SENT, license: "withheld_annexed" } },
+      ],
+      [{}, { documents: { ...ALL_SENT, license: "withheld_annexed" } }],
+      [
+        { state: "matches_other", spdx: "CC0-1.0" },
+        { documents: { ...ALL_SENT, license: "withheld_annexed" } },
+      ],
+      [
+        { state: "unrecognized", spdx: null },
+        { documents: { ...ALL_SENT, license: "withheld_annexed" } },
+      ],
+      [
+        { state: "matches_other", spdx: "CC0-1.0", additions: true },
+        { documents: { ...ALL_SENT, license: "absent" } },
+      ],
+    ];
+    for (const [file, evidence] of bad) {
+      expect({ file, r: refusal(v3ReportBody({ ...evidence, ...lf(file) })) }).toEqual({
+        file,
+        r: "bad_evidence",
+      });
+    }
+    expect(refusal(v3ReportBody({ license_file: null }))).toBe("bad_evidence");
+    expect(refusal(v3ReportBody({ license_file: { ...lf({}).license_file, extra: 1 } }))).toBe(
+      "bad_evidence",
+    );
+    expect(refusal(v3ReportBody({ license_file: omit(lf({}).license_file, "expression") }))).toBe(
+      "bad_evidence",
+    );
+  });
+
+  test("the key names are closed words, unique, in order, and agree with the count", () => {
+    expect([...DESCRIPTION_KEYS_NOT_SHOWN_WORDS]).toEqual([
+      "Version",
+      "Keywords",
+      "PipelineDescription",
+      "other",
+    ]);
+    // None of them is a key the model is shown.
+    for (const w of DESCRIPTION_KEYS_NOT_SHOWN_WORDS) {
+      expect((DESCRIPTION_KEYS_SHOWN as readonly string[]).includes(w)).toBe(false);
+    }
+    const names = (n: unknown, notShown: number) =>
+      refusal(
+        v3ReportBody({ description_keys_not_shown: notShown, description_keys_not_shown_names: n }),
+      );
+    expect(names([], 0)).toBe("accepted");
+    expect(names(["Version"], 1)).toBe("accepted");
+    expect(names(["Version", "Keywords"], 2)).toBe("accepted");
+    expect(names(["other"], 5)).toBe("accepted");
+    expect(names(["Version", "other"], 9)).toBe("accepted");
+    // A depositor's key name is never a word; an unknown key is `other`.
+    expect(names(["DepositorKey"], 1)).toBe("bad_evidence");
+    expect(names(["version"], 1)).toBe("bad_evidence");
+    expect(names(["Name"], 1)).toBe("bad_evidence");
+    // Twice, out of order, or disagreeing with the count.
+    expect(names(["Version", "Version"], 2)).toBe("bad_evidence");
+    expect(names(["other", "Version"], 2)).toBe("bad_evidence");
+    expect(names(["Version"], 2)).toBe("bad_evidence");
+    expect(names(["Version", "other"], 1)).toBe("bad_evidence");
+    expect(names([], 1)).toBe("bad_evidence");
+    expect(names("Version", 1)).toBe("bad_evidence");
+    expect(names(null, 0)).toBe("bad_evidence");
+  });
+
+  test("the job's names come from one function: known keys once, the rest as other, shown keys never", () => {
+    expect(descriptionKeysNotShownNamesOf([])).toEqual([]);
+    expect(descriptionKeysNotShownNamesOf(["Name", "License", "Authors"])).toEqual([]);
+    expect(descriptionKeysNotShownNamesOf(["Version"])).toEqual(["Version"]);
+    expect(
+      descriptionKeysNotShownNamesOf(["Sponsor", "Version", "Name", "Keywords", "x", "other"]),
+    ).toEqual(["Version", "Keywords", "other"]);
+    // What it gives, with the count of keys not shown, is what the parser accepts.
+    for (const keys of [["Version", "Mystery", "Other"], ["Keywords"], ["a", "b"], ["Name"]]) {
+      const notShown = keys.filter(
+        (k) => !(DESCRIPTION_KEYS_SHOWN as readonly string[]).includes(k),
+      ).length;
+      expect(
+        refusal(
+          v3ReportBody({
+            description_keys_not_shown: notShown,
+            description_keys_not_shown_names: descriptionKeysNotShownNamesOf(keys),
+          }),
+        ),
+      ).toBe("accepted");
+    }
+  });
+
+  test("an unknown or missing key, at every new level, and the lineage's time", () => {
+    expect(refusal(v3ReportBody({ extra: 1 }))).toBe("bad_evidence");
+    expect(
+      refusal(reportBody({ ...V3_REPORT, evidence: omit(v3EvidenceBody(), "license_file") })),
+    ).toBe("bad_evidence");
+    expect(
+      refusal(
+        reportBody({
+          ...V3_REPORT,
+          evidence: omit(v3EvidenceBody(), "description_keys_not_shown_names"),
+        }),
+      ),
+    ).toBe("bad_evidence");
+    // A version-3 lineage says when it was resolved; a version-2 one does not.
+    expect(refusal(v3ReportBody({ lineage: { outcome: "compatible", credited: false } }))).toBe(
+      "bad_evidence",
+    );
+    for (const at of ["2026-11-27", "yesterday", "2026-11-27T12:00:00+01:00", 1764244800, ""]) {
+      expect(
+        refusal(
+          v3ReportBody({ lineage: { outcome: "compatible", credited: false, resolved_at: at } }),
+        ),
+      ).toBe("bad_evidence");
+    }
+    expect(
+      refusal(
+        v3ReportBody({
+          lineage: { outcome: "compatible", credited: false, resolved_at: "2026-11-27 12:00:00" },
+        }),
+      ),
+    ).toBe("accepted");
+    // A version-3 block is about the widened inputs: refused by the evidence parser itself, which
+    // the job also calls alone, not only by the report's version check.
+    expect(refusal(v3ReportBody({ inputs: null, lineage: null }))).toBe("bad_evidence");
+    expect(() =>
+      parsePublicationReviewEvidence(v3EvidenceBody({ inputs: null, lineage: null })),
+    ).toThrow(PublicationReviewReportError);
+    expect(parsePublicationReviewEvidence(v3EvidenceBody()).license_file?.state).toBe("matches");
+  });
+
+  test("the record names the matcher: any pinned version or unavailable, and nothing else", () => {
+    const withRecord = (over: Record<string, unknown>) =>
+      v3ReportBody({}, { record: v3Record(over) });
+    expect(refusal(withRecord({ license_matcher: "unavailable" }))).toBe("bad_record");
+    // `unavailable` beside a state no scan reached.
+    expect(
+      refusal(
+        v3ReportBody(
+          { ...lf({ state: "unreadable", spdx: null }) },
+          { record: v3Record({ license_matcher: "unavailable" }) },
+        ),
+      ),
+    ).toBe("accepted");
+    // A report stored under an earlier pin still parses after the pin moves.
+    expect(refusal(withRecord({ license_matcher: "scancode-32.4.1+spdx-3.26" }))).toBe("accepted");
+    for (const bad of ["scancode", "askalono-0.5.0", "scancode-32.5.0", "", null, 3]) {
+      expect(refusal(withRecord({ license_matcher: bad }))).toBe("bad_record");
+    }
+    expect(refusal(v3ReportBody({}, { record: omit(v3Record(), "license_matcher") }))).toBe(
+      "bad_record",
+    );
+  });
+
+  test("the versions do not mix: each report version has exactly its own blocks", () => {
+    const v2Evidence = evidenceBody({
+      inputs: Object.fromEntries(REVIEW_INPUTS.map((i) => [i, "absent"])),
+      lineage: null,
+    });
+    const { license_matcher: _m, ...v2Record } = v3Record();
+    // A version-3 report with a version-2 block, and a version-2 report with a version-3 block.
+    expect(refusal(reportBody({ ...V3_REPORT, evidence: v2Evidence }))).toBe("bad_evidence");
+    expect(
+      refusal(
+        reportBody({
+          v: 2,
+          note_answer: "not_asked",
+          record: v2Record,
+          evidence: v3EvidenceBody(),
+        }),
+      ),
+    ).toBe("bad_evidence");
+    // A version-3 report with a version-2 record, and a version-2 report with a version-3 record.
+    expect(refusal(v3ReportBody({}, { record: v2Record }))).toBe("bad_record");
+    expect(
+      refusal(
+        reportBody({ v: 2, note_answer: "not_asked", record: v3Record(), evidence: v2Evidence }),
+      ),
+    ).toBe("bad_record");
+    // A version-1 report with a version-3 block.
+    expect(refusal(reportBody({ evidence: v3EvidenceBody() }))).toBe("bad_evidence");
+  });
+
+  test("a stored version-1 or version-2 report still reads back byte for byte, with no new key", () => {
+    const v2 = reportBody({
+      v: 2,
+      note_answer: "not_asked",
+      record: omit(v3Record(), "license_matcher"),
+      evidence: evidenceBody({
+        inputs: Object.fromEntries(REVIEW_INPUTS.map((i) => [i, "absent"])),
+        lineage: { outcome: "compatible", credited: true },
+      }),
+    });
+    for (const body of [reportBody(), v2]) {
+      const stored = JSON.stringify(parsePublicationReviewReport(body));
+      expect(JSON.stringify(parsePublicationReviewReport(JSON.parse(stored)))).toBe(stored);
+      for (const key of [
+        "license_file",
+        "description_keys_not_shown_names",
+        "resolved_at",
+        "license_matcher",
+      ]) {
+        expect(stored).not.toContain(`"${key}"`);
+      }
+    }
+    // The version-2 body itself, its keys in the job's order, is what the parse gives back.
+    const parsed = JSON.parse(JSON.stringify(parsePublicationReviewReport(v2)));
+    expect(Object.keys(parsed.evidence)).toEqual(Object.keys(v2.evidence as object));
+    expect(parsed.record).toEqual(v2.record);
+    expect(parsed.evidence.lineage).toEqual({ outcome: "compatible", credited: true });
+  });
+
+  test("the matcher joins the record every surface prints, and an edited column is not shown", () => {
+    const row = (licenseMatcher: string | null | undefined) => ({
+      headSha: HEAD,
+      scannerId: null,
+      readerVersions: null,
+      resolverVersion: null,
+      models: null,
+      promptVersion: PUBLICATION_PROMPT_VERSION,
+      inputDigest: "a".repeat(64),
+      enrichmentSource: null,
+      licenseMatcher,
+    });
+    const shown = reproducibilityOf(row(LICENSE_MATCHER_VERSION));
+    expect(shown?.license_matcher).toBe(LICENSE_MATCHER_VERSION);
+    expect(reproducibilityLines(shown as never)).toContain(
+      `License matcher: ${LICENSE_MATCHER_VERSION}`,
+    );
+    expect(reproducibilityOf(row("unavailable"))?.license_matcher).toBe("unavailable");
+    for (const odd of ["<b>x</b>", "scancode-x", null, undefined]) {
+      const r = reproducibilityOf(row(odd));
+      expect(r?.license_matcher).toBeNull();
+      expect(reproducibilityLines(r as never)).toContain("License matcher: not recorded");
+    }
   });
 });

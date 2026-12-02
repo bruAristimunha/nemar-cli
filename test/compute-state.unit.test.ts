@@ -362,6 +362,8 @@ describe("fixed words", () => {
       "unreserved",
       "unattributed",
       "scheduler",
+      "partner_release",
+      "hold_expired",
     ]);
     expect([...RESULT_REFUSAL_DETAILS]).toEqual([
       "results_too_large",
@@ -407,13 +409,27 @@ describe("refusal codes", () => {
     ["results_incomplete", 409],
     // Review fixes of 2026-11-06: a transient fault reading the owner's policy; not `compute_disabled`.
     ["policy_unavailable", 503],
+    // Phase D3 (#2024): the dataset gate the pipeline already applies, and the submit routes' own words.
+    ["version_not_found", 404],
+    ["version_untagged", 422],
+    ["too_many_files", 422],
+    ["entry_not_in_bundle", 422],
+    ["bundle_incomplete", 409],
+    ["idempotency_conflict", 422],
+    ["logs_not_available", 404],
+    ["upload_expired", 409],
+    ["storage_unavailable", 503],
     // Issue #2121, phase P2: NEMAR's tenant-wide ceiling on live jobs is full for the job's class.
     ["platform_busy", 409],
+    // ADR 0134 (epic #2324 phase 2): a progress report sooner than the floor.
+    ["report_too_soon", 429],
+    // ADR 0118 (amendment of 2026-11-14 item 2): a Tapis job while the Worker cannot submit to Tapis.
+    ["tapis_unconfigured", 503],
   ];
 
-  test("the list is the seven of section 6 plus the seventeen the phase names, the ledger's one and the outputs route's, and the tenant ceiling's", () => {
+  test("the list is the seven of section 6 plus the seventeen the phase names, the ledger's one, the outputs route's, phase D3's nine, the tenant ceiling's, the progress route's and the Tapis gate's", () => {
     expect([...COMPUTE_REFUSAL_CODES] as string[]).toEqual(EXPECTED.map(([c]) => c));
-    expect(COMPUTE_REFUSAL_CODES).toHaveLength(28);
+    expect(COMPUTE_REFUSAL_CODES).toHaveLength(39);
     // The per-job limit refusal is `over_job_limit`; there is no second word for it.
     expect(COMPUTE_REFUSAL_CODES).not.toContain("over_ceiling");
   });
@@ -451,6 +467,7 @@ describe("ledger reasons", () => {
       "expired",
       "final_settlement",
       "unreserved_usage",
+      "charge_moved",
     ]);
     expect(new Set(COMPUTE_LEDGER_REASONS).size).toBe(COMPUTE_LEDGER_REASONS.length);
     for (const w of COMPUTE_LEDGER_REASONS) expect(COMPUTE_WORD_RE.test(w), w).toBe(true);
@@ -477,7 +494,7 @@ describe("the ACCESS report words (phase A8, #2013)", () => {
 });
 
 describe("failure codes", () => {
-  test("COMPUTE_FAILURE_CODES is the launcher's seven then the platform's other ten, in order", () => {
+  test("COMPUTE_FAILURE_CODES is the launcher's seven, the platform's other ten, then the submitter's, in order", () => {
     // Phase A5 checks a failure code read from launcher/result.json against this list.
     expect([...COMPUTE_FAILURE_CODES]).toEqual([
       "code_fetch_failed",
@@ -497,7 +514,10 @@ describe("failure codes", () => {
       "records_unavailable",
       "tapis_record_lost",
       "runner_lost",
+      // The submitter's own (phase D3, #2024): an upload window that closed. Never a platform failure.
+      "upload_expired",
     ]);
+    expect(isPlatformFailure("upload_expired")).toBe(false);
   });
 
   test("an exit number is only ever asked for a launcher code", () => {
@@ -623,6 +643,8 @@ describe("launcher details and who pays", () => {
         "content_missing",
         "file_not_found",
         "disk_error",
+        "serving_index_mismatch",
+        "derivative_input_mismatch",
       ],
       submitter: ["bad_include", "too_many_files", "too_many_bytes"],
     },
@@ -996,10 +1018,13 @@ describe("the words the job routes and the lifecycle share", () => {
       "invalid_spec",
       "job_not_found",
       "policy_unavailable",
+      "report_too_soon",
       "results_expired",
       "results_incomplete",
       "results_quota_exceeded",
       "results_too_large",
+      "storage_unavailable",
+      "tapis_unconfigured",
       "too_many_outputs",
     ]);
     for (const [code, sentence] of Object.entries(COMPUTE_ROUTE_SENTENCES)) {

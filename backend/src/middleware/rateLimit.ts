@@ -51,6 +51,7 @@ import { ACTIVE_ACCOUNT_STATUS_SQL_LIST } from "../services/account-tier";
 import { logPseudonym } from "../services/log-pseudonym";
 import { hashApiKey } from "../services/token";
 import type { Bindings, Variables } from "../types/bindings";
+import { redactSecretPaths } from "./access-log";
 
 // Rate limit configuration
 const WINDOW_SIZE = 60; // seconds
@@ -139,7 +140,7 @@ const SITE_IP_MAX_REQUESTS = 2000;
 // of removing the floor.
 const SITE_UNATTRIBUTED_MAX_REQUESTS = 20_000;
 // Authenticated bucket. Originally sized for the heaviest single admin
-// orchestration: `nemar admin repo publish approve` on a 6500-object dataset
+// orchestration: `nemar admin dataset publish approve` on a 6500-object dataset
 // makes ~65 sequential CLI→Worker HTTP calls (one batch per ~100-object
 // page) plus the surrounding orchestrator steps — call it ~165 total
 // requests counting orchestrator overhead. (Each Worker invocation
@@ -446,10 +447,11 @@ export function __cacheBreakerForTests(): { open: boolean; stallsRemembered: num
 }
 
 /** Where in a counter's work a fault happened: `match` the lookup, `read` the
- *  record's body, `decide` the limiter's own logic, `put` the write. A `TypeError`
- *  in `decide` is a limiter bug; the same in `match` or `put` is the runtime
- *  refusing a call, and the two want different people. */
-type FaultPhase = "match" | "read" | "decide" | "put";
+ *  record's body, `decide` the limiter's own logic, `put` the write, `verify` the
+ *  persistence canary's read-back (#1716). A `TypeError` in `decide` is a limiter
+ *  bug; the same in `match` or `put` is the runtime refusing a call, and the two
+ *  want different people. */
+type FaultPhase = "match" | "read" | "decide" | "put" | "verify";
 
 /**
  * Log a fault in the enforcement path (which fails open) once per window per
@@ -486,10 +488,71 @@ function logCacheFault(
   });
 }
 
+/**
+ * The persistence canary's read-back (#1716): read the record a counted `put` has
+ * just written and log `[rate-limit] counter did not persist` if nothing is there.
+ * The caller decides when it runs (`persistenceCheckDue`), so this costs one
+ * `match` per isolate per window. The line goes through `logOncePerWindow` like
+ * every other, without milestones: the read-back already runs once per window.
+ * A read-back that fails is a fault in the `verify` phase and nothing more: the
+ * request was counted and keeps its answer. A record that is present is not
+ * compared with the count just written, since a concurrent request in another
+ * isolate may have written over it.
+ */
+async function verifyPersisted(
+  cache: Cache,
+  cacheKey: Request,
+  keyKind: string,
+  route: string,
+): Promise<void> {
+  try {
+    const readBack = await cacheCall("match", () => cache.match(cacheKey));
+    if (readBack) {
+      await readBack.body?.cancel();
+      return;
+    }
+    logOncePerWindow(
+      `persist:${keyKind}`,
+      (suppressed, sinceMs) => {
+        console.error("[rate-limit] counter did not persist", {
+          keyKind,
+          caller: "site",
+          route,
+          suppressed,
+          sinceMs,
+        });
+      },
+      { milestones: false },
+    );
+  } catch (err) {
+    logCacheFault(keyKind, route, err, "verify");
+  }
+}
+
 /** Test-only: let a test see the very next log lines again rather than waiting
  *  out a real window. Clears every once-per-window slot. */
 export function __resetRateLimitLogsForTests(): void {
   logSlots.clear();
+  persistenceCheckedAt = null;
+}
+
+/**
+ * When this isolate last read a site caller's counter back (#1716), or null.
+ * Module-level so it persists across requests in a warm isolate.
+ */
+let persistenceCheckedAt: number | null = null;
+
+/**
+ * Whether this counted request is the one that reads its record back: the first
+ * site-sourced counted request in each window, per isolate, whatever its bucket or
+ * visitor. Claims the slot when it answers yes. A clock that went backwards opens
+ * a new window, as in `logOncePerWindow`.
+ */
+function persistenceCheckDue(now: number): boolean {
+  const last = persistenceCheckedAt;
+  if (last !== null && now >= last && now - last < WINDOW_MS) return false;
+  persistenceCheckedAt = now;
+  return true;
 }
 
 /**
@@ -873,6 +936,25 @@ const OAUTH_MAX_REQUESTS = 2000;
 // its bearer is the runner's long secret, which falls through to the ordinary bearer branch.
 const RUNNER_PATH_RE = /^\/compute\/runners(?!\/token(\/|$))(\/|$)/;
 const RUNNER_MAX_REQUESTS = 2000;
+// The public unsubscribe routes (epic #2260 phase 2): `/mail/unsubscribe/<token>` (GET page, GET info, POST
+// one-click). IP-keyed whatever they carry: no bearer is read, and a made-up one must not mint a bucket.
+// The cap is not tight on purpose. A one-click POST is made by the recipient's MAILBOX PROVIDER, from its
+// own egress pool, so a handful of addresses stand for every Gmail user who presses Unsubscribe within a
+// minute of a send, and link scanners fetch every link of a delivered message from shared addresses too.
+// Refusing a provider's POST is a person who cannot stop the mail and a spam report instead, so 300 a
+// minute per address is far above one provider's burst for a community of this size while still bounding
+// a loop: each request costs two D1 reads and one HMAC. A refusal here is the limiter's own 429 body, never
+// `link_invalid`.
+//
+// TWO BUCKETS, by method. The cap above is for POST (the opt-out itself) and anything else that is
+// not a read. A GET or HEAD (the redirect to the website page and its /info twin) is counted in
+// `mail-read-ip` at a higher cap, because security scanners and link previews fetch every link of
+// every delivered message from a few shared addresses, right after a send, at the very moment real
+// opt-outs arrive. Sharing one bucket would let that volume refuse a person's POST. A scanner that
+// exhausts the read bucket costs nobody an opt-out.
+const MAIL_LINK_PATH_RE = /^\/mail\/unsubscribe(\/|$)/;
+const MAIL_LINK_MAX_REQUESTS = 300;
+const MAIL_LINK_READ_MAX_REQUESTS = 3000;
 // The zarr serving gateway (#901), the highest-request-volume data-plane path,
 // which bypassed the middleware stack and went unthrottled. Two reachable path
 // shapes, because Hono's `app.route("/zarrproxy", zarrDataRoutes)` PREPENDS the
@@ -1097,7 +1179,9 @@ export interface __BucketSelection {
     | "data-ip"
     | "neurobagel-ip"
     | "oauth-ip"
-    | "runner-ip";
+    | "runner-ip"
+    | "mail-ip"
+    | "mail-read-ip";
   /** Pre-hash key material: the caller key (see {@link __CallerIdentity}), or the raw bearer token. */
   rawKey: string;
   maxRequests: number;
@@ -1348,6 +1432,7 @@ export function __selectBucket(
   authHeader: string | undefined,
   ip: string,
   source: __CallerSource = "edge",
+  method?: string,
 ): __BucketSelection {
   const path = __normalizeMountPath(rawPath);
   if (AUTH_PATHS.some((p) => path === p || path.startsWith(`${p}/`) || path.startsWith(`${p}?`))) {
@@ -1367,6 +1452,15 @@ export function __selectBucket(
   // The OpenID Connect client endpoints: IP-keyed whatever they carry (see OAUTH_PATHS).
   if (OAUTH_PATHS.has(path)) {
     return { keyKind: "oauth-ip", rawKey: ip, maxRequests: OAUTH_MAX_REQUESTS };
+  }
+  // The unsubscribe routes: IP-keyed whatever they carry (see MAIL_LINK_PATH_RE).
+  if (MAIL_LINK_PATH_RE.test(path)) {
+    // Reads (the page and /info) and the one-click POST are counted apart: link scanners fetch every link of
+    // every delivered message, and their volume must never be able to refuse a person's real opt-out.
+    if (method === "GET" || method === "HEAD") {
+      return { keyKind: "mail-read-ip", rawKey: ip, maxRequests: MAIL_LINK_READ_MAX_REQUESTS };
+    }
+    return { keyKind: "mail-ip", rawKey: ip, maxRequests: MAIL_LINK_MAX_REQUESTS };
   }
   // The runner routes: IP-keyed whatever they carry (see RUNNER_PATH_RE).
   if (RUNNER_PATH_RE.test(path)) {
@@ -1404,7 +1498,7 @@ export function __selectBucket(
 /**
  * Cached lookup: does this token belong to an admin or owner user?
  *
- * Bulk admin orchestration (`nemar admin reindex --missing-metadata`,
+ * Bulk admin orchestration (`nemar admin dataset reindex --missing-metadata`,
  * release sweeps, mass-publish) routinely fans out beyond the 1000/60s
  * token bucket. Capping admins at the same per-token bucket as any other
  * authenticated user makes those operations brittle and forces operators
@@ -1612,6 +1706,9 @@ export async function rateLimiter(
   }
 
   const path = c.req.path;
+  // What this middleware PRINTS about the request: the path with any token in it taken out
+  // (`/mail/unsubscribe/<token>`). Bucket selection above and below still reads the real `path`.
+  const loggedPath = redactSecretPaths(path);
   // Who this request's address names. `CF-Connecting-IP` decides whenever it is
   // present and `X-Forwarded-For` is then never read, so a client cannot choose
   // its bucket; see `__CallerSource`. A request with neither shares ONE bucket per
@@ -1640,6 +1737,7 @@ export async function rateLimiter(
     options.anonymousSurface ? undefined : c.req.header("Authorization"),
     caller.key,
     caller.source,
+    c.req.method,
   );
   // A request this Worker built for itself is not a caller of the data plane: see
   // `__CallerSource`. It used to be bucketed by a random UUID, which is to say not at
@@ -1656,7 +1754,7 @@ export async function rateLimiter(
   // Only where the address chose the bucket. A token bucket is keyed by the token,
   // so a line about "counted by its forwarded visitor" or "in a shared bucket"
   // would be false of it.
-  if (keyKind !== "token") logIdentityOnce(caller, keyKind, maxRequests, path);
+  if (keyKind !== "token") logIdentityOnce(caller, keyKind, maxRequests, loggedPath);
 
   // Token buckets hash the raw bearer; the auth middleware later
   // re-hashes the same value to look the user up in D1. IP buckets use
@@ -1710,7 +1808,9 @@ export async function rateLimiter(
       // Bounded and logged like every other wait: a put that never settles would
       // otherwise leave no line and no count.
       defer(
-        cacheCall("put", write).catch((err: unknown) => logCacheFault(keyKind, path, err, "put")),
+        cacheCall("put", write).catch((err: unknown) =>
+          logCacheFault(keyKind, loggedPath, err, "put"),
+        ),
       );
       return;
     }
@@ -1723,7 +1823,7 @@ export async function rateLimiter(
     try {
       await cacheCall("put", write);
     } catch (err) {
-      logCacheFault(keyKind, path, err, "put");
+      logCacheFault(keyKind, loggedPath, err, "put");
     }
   }
 
@@ -1767,7 +1867,7 @@ export async function rateLimiter(
         logOncePerWindow(`observe:${keyKind}`, (suppressed, sinceMs) => {
           console.warn("[rate-limit] observe-only bucket would have tripped", {
             ...(ipHash === null ? {} : { ipHash }),
-            path,
+            path: loggedPath,
             count: count + 1,
             suppressed,
             sinceMs,
@@ -1797,6 +1897,15 @@ export async function rateLimiter(
         "X-RateLimit-Bucket": keyKind,
         "X-RateLimit-Caller": caller.source,
       };
+      // The persistence canary (#1716). The Cache API's `put` resolves whether or
+      // not it stored anything, and nothing documents it for a call that arrived
+      // over a service binding: if a site caller's record never persists, every
+      // answer reads one request spent, for ever, and nothing else says so. Once
+      // per isolate per window, the first counted site request reads its record
+      // back. Not the data plane, whose write is deferred and may not have landed.
+      if (caller.source === "site" && keyKind !== "data-ip" && persistenceCheckDue(Date.now())) {
+        await verifyPersisted(cache, cacheKey, keyKind, loggedPath);
+      }
     }
   } catch (error) {
     // Fail open so a cache outage doesn't block all traffic, but emit a
@@ -1804,7 +1913,7 @@ export async function rateLimiter(
     // isolate, and again at the milestones, see `logCacheFault`) so Workers tail /
     // log tooling surfaces the issue.
     // TODO(#478): replace with Sentry captureException once DSN is wired.
-    logCacheFault(keyKind, path, error, phase);
+    logCacheFault(keyKind, loggedPath, error, phase);
   }
 
   await next();
@@ -2075,6 +2184,8 @@ export const __limits = {
   OIDC_AUTHORIZE_MAX_REQUESTS,
   OAUTH_MAX_REQUESTS,
   RUNNER_MAX_REQUESTS,
+  MAIL_LINK_MAX_REQUESTS,
+  MAIL_LINK_READ_MAX_REQUESTS,
   WINDOW_SIZE,
 };
 

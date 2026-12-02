@@ -1,7 +1,8 @@
 # ADR 0123: Derivatives live in a keyed store, named by what they read
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-11-14
+**Accepted:** 2026-11-22
 **Owner:** Seyed Yahya Shirazi
 
 Epic #2145.
@@ -11,6 +12,8 @@ It supersedes nothing.
 
 The key and both digests are defined byte for byte in [`shared/contract/derivatives.ts`](../../shared/contract/derivatives.ts) and held to [`shared/contract/derivatives-vectors.json`](../../shared/contract/derivatives-vectors.json), which Python and TypeScript must both reproduce.
 Where this text, that module and a vector disagree, one of them is wrong and the maintainer decides which; no one edits a vector to make code pass, and no one edits this ADR to excuse code that disagrees with it.
+
+Refined by [ADR 0148](0148-a-recipe-may-start-from-a-stored-derivative-of-the-same-dataset-version.md) (2026-12-01), a pointer only, with no text below changed: the dispatcher becomes a second reader of this store, through the Worker's binding, when it copies the one file a recipe declares from a `stored` parent derivative into the records bucket; still no address into the derivatives bucket is ever signed; the stamp and the derivative row gain a nullable `parent_key`, and `derivative.json` gains `DerivedFrom`; no key changes.
 
 ## Context
 

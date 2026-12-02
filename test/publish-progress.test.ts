@@ -35,7 +35,7 @@ import { setConfig } from "../src/lib/config";
 describe("stepIndexFor", () => {
   test("returns 1-based index for a known step", () => {
     expect(stepIndexFor("ci_check")).toBe(1);
-    expect(stepIndexFor("s3_lock")).toBe(14);
+    expect(stepIndexFor("s3_lock")).toBe(15);
     expect(stepIndexFor("notify_user")).toBe(PUBLICATION_STEPS.length);
   });
 
@@ -57,7 +57,7 @@ describe("stepIndexFor", () => {
     expect(stepIndexFor(undefined, overlong)).toBe(PUBLICATION_STEPS.length);
   });
 
-  test("PUBLICATION_STEPS list is the expected 16 backend steps", () => {
+  test("PUBLICATION_STEPS list is the expected 17 backend steps", () => {
     // Locks in the contract. Since #904 the CLI and the backend orchestrator
     // both import shared/publication-steps.ts, so this pins the single source
     // itself — in the TRUE execution order (s3_public_read runs before
@@ -72,6 +72,7 @@ describe("stepIndexFor", () => {
       "doi_create",
       "update_metadata",
       "update_readme",
+      "add_license",
       "create_tag",
       "create_release",
       "upload_to_zenodo",
@@ -282,11 +283,11 @@ describe("approvePublication onProgress", () => {
     expect(s3Events[0].s3LockTotal).toBe(100);
     expect(s3Events[1].s3LockLocked).toBe(80);
     expect(s3Events[2].s3LockLocked).toBe(100);
-    // stepIndex stays anchored on the s3_lock position (14/16) the whole
+    // stepIndex stays anchored on the s3_lock position (15/17) the whole
     // time so the spinner doesn't jump backwards as completed steps fall
     // off the steps_completed window.
     for (const e of s3Events) {
-      expect(e.stepIndex).toBe(14);
+      expect(e.stepIndex).toBe(15);
       expect(e.stepTotal).toBe(PUBLICATION_STEPS.length);
     }
   });

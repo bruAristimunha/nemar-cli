@@ -5,13 +5,12 @@
  * When the check route asks for a fresh sign-in (`reauth`) or finds no session it accepts (`login`),
  * the page sends the person to sign in and back with the request the API returned. The loop closes
  * only if the sign-in mints a new `__Host-` session, so both cases are driven through the REAL Worker:
- * the check route, the ORCID callback with a real local server standing in for ORCID's token endpoint
- * (the only external boundary), and the check route again with the cookie the callback set. The
+ * the check route, the ORCID callback with orcid-mock standing in for ORCID (the only external
+ * boundary), and the check route again with the cookie the callback set. The
  * callback's own rules are `orcid-callback-sign-in.test.ts`.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { Server } from "bun";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
   OIDC_AUTHORIZE_CALLER_HEADER,
   OIDC_AUTHORIZE_CALLER_VALUE,
@@ -20,31 +19,23 @@ import {
 import { encodeState } from "../src/services/orcid-auth";
 import { issueSession } from "../src/services/web-session";
 import { OWNER_KEY, type OidcHarness, clientBody, startOidcHarness } from "./helpers/oidc-harness";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
 const APP = "https://app.nemar.org";
 const CSRF = "csrf-callback-sign-in-test";
 const REDIRECT = "https://client.example.org/callback";
 const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-const PERSON_ID = "0000-0002-1825-0097";
 
-/** The iD the stand-in's token endpoint returns for the next exchange. */
-let returnedOrcid = PERSON_ID;
-let orcid: Server;
-
-beforeAll(() => {
-  orcid = Bun.serve({
-    port: 0,
-    fetch(req) {
-      if (new URL(req.url).pathname === "/oauth/token") {
-        return Response.json({ orcid: returnedOrcid, name: "Ada Lovelace", access_token: "x" });
-      }
-      return new Response("not found", { status: 404 });
-    },
-  });
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
 });
+/** The ORCID record every callback signs in as. */
+let personId: string;
 
-afterAll(() => {
-  orcid.stop(true);
+beforeAll(async () => {
+  personId = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
 });
 
 let h: OidcHarness;
@@ -55,14 +46,13 @@ async function harness(flag: "1" | undefined): Promise<OidcHarness> {
     WEB_SESSION_COOKIE_DOMAIN: "",
     ORCID_CLIENT_ID: "APP-TEST",
     ORCID_CLIENT_SECRET: "test-secret",
-    ORCID_API_BASE: `http://localhost:${orcid.port}`,
-    ORCID_PUB_API_BASE: `http://localhost:${orcid.port}`,
+    ORCID_API_BASE: orcid.url,
+    ORCID_PUB_API_BASE: orcid.url,
     ENCRYPTION_KEY: "callback-test-encryption-key-0123456789",
   });
 }
 
 beforeEach(async () => {
-  returnedOrcid = PERSON_ID;
   h = await harness("1");
 });
 
@@ -98,9 +88,9 @@ async function session(userId: number, name = "__Host-nemar_session"): Promise<s
 }
 
 /** The ORCID callback, as the browser reaches it after ORCID, with the state cookie start set. */
-function callback(mode: "login" | "link" | "relink", next: string, cookies: string[] = []) {
+async function callback(mode: "login" | "link" | "relink", next: string, cookies: string[] = []) {
   const state = `__Host-nemar_oauth_state=${encodeState({ csrf: CSRF, mode, next })}`;
-  return h.call("GET", `/auth/orcid/callback?state=${CSRF}&code=authcode`, {
+  return h.call("GET", `/auth/orcid/callback?state=${CSRF}&code=${await orcid.code(personId)}`, {
     headers: { Cookie: [state, ...cookies].join("; ") },
   });
 }
@@ -157,7 +147,7 @@ async function check(request: string, cookie?: string): Promise<Record<string, u
 describe("a completed ORCID sign-in always mints a fresh session", () => {
   test("a person asked to sign in again (reauth) comes back with a session the check accepts", async () => {
     const clientId = await registerClient();
-    const person = seedPerson(PERSON_ID);
+    const person = seedPerson(personId);
     const old = await session(person);
     h.db.run(
       "UPDATE web_sessions SET created_at = datetime('now', '-10 minutes') WHERE user_id = ?",
@@ -179,7 +169,7 @@ describe("a completed ORCID sign-in always mints a fresh session", () => {
 
   test("a browser holding only a legacy-name session, sent to sign in, comes back with one the check accepts", async () => {
     const clientId = await registerClient();
-    const person = seedPerson(PERSON_ID);
+    const person = seedPerson(personId);
     const legacy = await session(person, "nemar_session");
     const asked = await check(authorizationRequest(clientId), legacy);
     expect(asked.kind).toBe("login");

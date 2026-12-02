@@ -18,7 +18,7 @@ A store holds the data, the events, channel names, types and units, and
 technical recording metadata, and never the subject (#1626). Every store is
 written through ``write_store``, which has biosigIO leave subject and operator
 information out (``exclude_subject_info``, added in biosigio 1.2.11), and ``main``
-refuses to convert on a biosigIO below ``SUBJECT_INFO_FLOOR`` (1.2.13) or one that
+refuses to convert on a biosigIO below ``SUBJECT_INFO_FLOOR`` (1.2.14) or one that
 cannot. Subject information stays at
 dataset scope, in ``participants.tsv``.
 
@@ -1780,6 +1780,11 @@ _FALLBACK_REASONS = {
         "This recording's data file appears truncated or corrupt, so the viewer "
         "could not be generated."
     ),
+    # biosigIO's own code (1.2.14, biosigio#180); the authoritative text is its REASONS.
+    "discontinuous_recording": (
+        "This recording has gaps between its data records (EDF+D/BDF+D), which "
+        "the viewer cannot represent yet."
+    ),
     "unsupported_format": "This file format is not yet supported by the viewer.",
     "empty_recording": "This recording contains no signal channels to display.",
     "file_read_error": "This recording could not be prepared for viewing.",
@@ -2031,6 +2036,56 @@ def _exception_chain(exc: BaseException) -> list[BaseException]:
     return chain
 
 
+# biosigIO's refusal of an EDF+D/BDF+D file whose data records are not contiguous
+# in time (1.2.14, biosigio#180): `DiscontinuousRecordingError`, a `FileReadError`
+# carrying `.gaps`, every discontinuity as `(start, length)` seconds. A property of
+# the file's bytes, so it is a terminal data failure like `corrupt_or_truncated`:
+# in neither `RETRYABLE_CODES` nor `STORAGE_STATE_CODES`, so a run that converts
+# nothing and fails only with this is `deterministic`.
+DISCONTINUOUS_RECORDING = "discontinuous_recording"
+# Room kept at the end of a gap list for ", and 99999 more".
+_DISCONTINUITY_TAIL_CHARS = 20
+
+
+def discontinuity_detail(exc: BaseException) -> str | None:
+    """The published `detail` for a `discontinuous_recording` refusal, built from
+    the exception's `.gaps` rather than its message: the message opens with the
+    scratch path and a paragraph of prose, and `failure_detail` keeps only the
+    first 300 characters of its first line, which cuts a long gap list off. Gaps
+    are named in file order for as long as they fit in `_DETAIL_MAX_CHARS`, and
+    the rest are counted. None when `.gaps` is not a non-empty list of `(start,
+    length)` pairs of numbers, so the exception's own text is published instead;
+    a malformed attribute must not turn a typed refusal into a crash inside
+    `convert_one`'s `except` branch.
+
+    A negative length is an overlap or a record that starts before the previous
+    one ended. The seconds are the file's own time axis."""
+    gaps = getattr(exc, "gaps", None)
+    if not isinstance(gaps, (list, tuple)) or not gaps:
+        return None
+    parts: list[str] = []
+    for gap in gaps:
+        try:
+            start, length = gap
+            parts.append(f"{float(length):g} s at {float(start):g} s")
+        except (TypeError, ValueError):
+            return None
+    noun = "gap or overlap" if len(parts) == 1 else "gaps or overlaps"
+    head = f"{len(parts)} {noun} between EDF+D/BDF+D data records (length at start, in seconds): "
+    budget = _DETAIL_MAX_CHARS - len(head) - _DISCONTINUITY_TAIL_CHARS
+    shown = [parts[0]]
+    used = len(parts[0])
+    for part in parts[1:]:
+        if used + 2 + len(part) > budget:
+            break
+        shown.append(part)
+        used += 2 + len(part)
+    text = head + ", ".join(shown)
+    if len(parts) > len(shown):
+        text += f", and {len(parts) - len(shown)} more"
+    return text
+
+
 def failure_verdict(
     exc: BaseException, primary: str, head_files: set[str] | frozenset[str]
 ) -> tuple[str | None, str | None]:
@@ -2058,6 +2113,10 @@ def failure_verdict(
        types the mismatch itself.
     4. Otherwise the exception's own code, which may be None.
 
+    `discontinuous_recording` (biosigIO 1.2.14) is already a statement of cause and
+    is never refined; only its `detail` is rebuilt, from the gap list
+    (`discontinuity_detail`).
+
     No rule types a bare `OSError` by its text. biosigIO types a streamed
     EDF/BDF refusal itself (`CorruptFileError`, since 1.2.12), and an `OSError`
     that carries an errno (EIO, ENOSPC, EACCES) or is a subclass
@@ -2072,6 +2131,8 @@ def failure_verdict(
     code = getattr(exc, "code", None)
     if not isinstance(code, str) or not code:
         code = None
+    if code == DISCONTINUOUS_RECORDING:
+        return code, discontinuity_detail(exc)
     if code not in _REFINABLE_CODES:
         return code, None
     chain = _exception_chain(exc)
@@ -4203,10 +4264,13 @@ def _h5_eeglab_header(path: str) -> dict[str, Any]:
         else:
             raise ValueError("no 'EEG' group and no flat nbchan/srate/pnts/data")
         out: dict[str, Any] = {"nbchan": None, "data": None}
-        if "nbchan" in eeg:
-            value = np.asarray(eeg["nbchan"][()]).ravel()
-            if value.size == 1:
-                out["nbchan"] = float(value[0])
+        # Size first: `Dataset.size` comes from the header, and `[()]` on a
+        # compressed N-element dataset allocates N elements (a 5.8 KB file made
+        # it 408 MB, #1566). The classic path's `math.prod(dims) != 1` twin.
+        # A group has no `size`, so it is not a count either.
+        node = eeg["nbchan"] if "nbchan" in eeg else None
+        if getattr(node, "size", None) == 1:
+            out["nbchan"] = float(np.asarray(node[()]).ravel()[0])
         if "data" in eeg and eeg["data"].size:
             ds = eeg["data"]
             if ds.dtype.kind != "f":
@@ -6161,8 +6225,17 @@ def _s3_child_prefixes(url: str) -> list[str]:
     return [f"s3://{bucket}/{p}" for p in res.stdout.split() if p and p != "None"]
 
 
-def _rm_recursive(url: str) -> None:
+# Prefixes under `<id>/zarr/` that the Zarr rebuild does not own: `geometry/` holds the
+# subject surfaces that `ieeg_geometry upload-surfaces` writes (ADR 0129). A `--wipe` of
+# the serving prefix must leave them in place.
+WIPE_KEEP = ("geometry/",)
+
+
+def _rm_recursive(url: str, keep: tuple[str, ...] = ()) -> None:
     """Recursively delete an S3 prefix, sharded across child prefixes.
+
+    `keep` lists child prefixes (each ending in `/`, relative to `url`) that stay: no shard
+    is made for one, and the final sweep excludes it.
 
     `aws s3 rm --recursive` is single-process and paces at its profile's request
     concurrency, so a large prefix serializes into a long, near-idle wall-clock
@@ -6185,6 +6258,9 @@ def _rm_recursive(url: str) -> None:
             flush=True,
         )
         children = []
+    children = [
+        c for c in children if not any(c.startswith(url + k) for k in keep)
+    ]
     if children:
         print(f"[zarr] deleting {url} across {len(children)} shard(s)", flush=True)
         errors: list[BaseException] = []
@@ -6210,7 +6286,10 @@ def _rm_recursive(url: str) -> None:
     # Sweep: catches loose keys at the top level, and is a cheap no-op once the
     # shards have done the bulk.
     _aws(
-        ["aws", "s3", "rm", url, "--recursive", "--only-show-errors"],
+        [
+            "aws", "s3", "rm", url, "--recursive", "--only-show-errors",
+            *[arg for k in keep for arg in ("--exclude", f"{k}*")],
+        ],
         timeout=_AWS_RM_TIMEOUT,
         retries=_AWS_RM_RETRIES,
     )
@@ -8488,7 +8567,7 @@ def _recording_size_bytes(primary_local: str) -> int:
 #     writer is referenced anywhere else.
 #   * `sync_store`, the one upload, runs the same read-back on the bytes it is
 #     about to upload, after every later rewrite of the root.
-#   * hallu-zarr.sh's setup() refuses an installed biosigIO below 1.2.13.
+#   * hallu-zarr.sh's setup() refuses an installed biosigIO below 1.2.14.
 #
 # `fix_source_file_attr` still rewrites `source_file` afterwards: biosigIO now
 # leaves the scratch file's name there instead of its whole path, and the
@@ -8498,17 +8577,20 @@ def _recording_size_bytes(primary_local: str) -> int:
 # is where the name comes from. 1.2.12 types a streamed EDF/BDF refusal itself
 # (`CorruptFileError`), and `failure_verdict` no longer reads a bare `OSError`'s
 # text, so a 1.2.11 run would take every streamed refusal for the node's fault and
-# retry it until `retry_exhausted`. 1.2.13 is the pin's floor: it refuses a
+# retry it until `retry_exhausted`. 1.2.13 refuses a
 # BrainVision data file whose header shows it was cut short, where 1.2.12 read it
 # with the tail dropped, and it adds `allow_partial_frame`, which
 # `convert_recording` passes to read the whole frames of a multiplexed file with a
 # trailing partial frame and no positive `DataPoints` count, and to record the
-# dropped bytes. So the converter takes no older release
-# (TestCutShortBrainVisionThroughConvertOne). A cut exactly at a frame boundary of
+# dropped bytes. 1.2.14 is the pin's floor: it refuses an EDF+D or BDF+D file
+# whose data records have gaps (`discontinuous_recording`), where 1.2.13 read it
+# with every sample after a gap placed too early on the time axis. So the
+# converter takes no older release (TestCutShortBrainVisionThroughConvertOne,
+# TestGappedEdfPlusDThroughConvertOne). A cut exactly at a frame boundary of
 # a file with no positive `DataPoints` count is not detected: multiplexed data
 # reads as a shorter recording, and vectorized data is corrupted from the second
 # channel on, because each channel is stored whole.
-SUBJECT_INFO_FLOOR = "1.2.13"
+SUBJECT_INFO_FLOOR = "1.2.14"
 SUBJECT_INFO_OPTION = "exclude_subject_info"
 SUBJECT_INFO_EXCLUDED_ATTR = "subject_info_excluded"
 # The writers that put a store on disk, by the names `biosigio_subject_info_problems`
@@ -8727,7 +8809,8 @@ def write_store(
     if not names_keyword(writer, SUBJECT_INFO_OPTION):
         raise SubjectInfoExclusionUnavailable(
             f"{name} does not take {SUBJECT_INFO_OPTION}: this process has a biosigIO "
-            f"older than {SUBJECT_INFO_FLOOR}, so no store was written"
+            f"without subject-information exclusion (added in 1.2.11; the converter "
+            f"requires {SUBJECT_INFO_FLOOR}), so no store was written"
         )
     written = writer(*args, **kwargs, **{SUBJECT_INFO_OPTION: True})
     if isinstance(written, os.PathLike):
@@ -10265,7 +10348,8 @@ def main() -> int:
     ap.add_argument(
         "--wipe",
         action="store_true",
-        help="erase s3://<bucket>/<id>/zarr/ before rebuilding. Recovery only (a "
+        help="erase s3://<bucket>/<id>/zarr/ before rebuilding, except its geometry/ "
+        "prefix (subject surfaces, not a Zarr store). Recovery only (a "
         "corrupt prefix, or an index that no longer describes what is on S3): it "
         "destroys the serving copy before the replacement exists, so the dataset "
         "has no viewer for the length of the run. Use with --clean.",
@@ -10513,7 +10597,7 @@ def main() -> int:
             print(f"[zarr] --wipe: s3://{bucket}/{prefix} already empty; skipping wipe", flush=True)
         else:
             print(f"[zarr] --wipe: erasing s3://{bucket}/{prefix} before full rebuild", flush=True)
-            _rm_recursive(f"s3://{bucket}/{prefix}")
+            _rm_recursive(f"s3://{bucket}/{prefix}", keep=WIPE_KEEP)
     print(
         f"[zarr] {dataset_id} head={head[:8]} prior={(prior_commit or 'none')[:8]} "
         f"full={full} convert={len(convert)} remove={len(remove)}",

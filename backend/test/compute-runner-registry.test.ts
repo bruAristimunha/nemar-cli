@@ -36,7 +36,7 @@ import {
   RunnerRegisterResponseSchema,
   RunnerTokenResponseSchema,
 } from "../../shared/contract/compute-runner";
-import worker, { __workerRouteTable } from "../src/index";
+import worker from "../src/index";
 import { resolveApiKeyUser } from "../src/middleware/auth";
 import { __limits, __selectBucket } from "../src/middleware/rateLimit";
 import { adminRoutes } from "../src/routes/admin";
@@ -51,6 +51,7 @@ import {
   resolveRunnerAccess,
 } from "../src/services/compute-runners";
 import { hashApiKey } from "../src/services/token";
+import { __workerRouteTable } from "../src/services/worker-route-table";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { COMPUTE_KEYS, type ComputeWho, seedComputeUsers } from "./helpers/compute-app";
 import { freshDb, realD1 } from "./helpers/d1";

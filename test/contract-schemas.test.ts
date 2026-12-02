@@ -647,7 +647,27 @@ describe("old-CLI compatibility: no schema in the contract is strict", () => {
     "compute.ts",
     "compute-launch.ts",
     "compute-observation.ts",
+    // The person's job submission REQUESTS (phase D3, #2024): validated by the Worker as they come in, and
+    // a mistyped key must be refused, not stripped. Their responses are in `compute-submit.ts`, open.
+    "compute-submit-request.ts",
+    // The partner contract REQUESTS (phase D4, #2025): a hold body is kept byte for byte as the job's
+    // specification and a report is validated as it comes in; a mistyped key must be refused, not stripped.
+    // Their responses are in `compute-partner.ts`, open.
+    "compute-partner-request.ts",
     "compute-runner.ts",
+    // The live progress object (ADR 0134, epic #2324 phase 2): validated by the Worker as it arrives
+    // in a heartbeat or on the job-token route; a mistyped key must be refused, not stripped. Its one
+    // response, ProgressReportResponseSchema, is open.
+    "compute-progress.ts",
+    // The quality plugin manifest (ADR 0134, epic #2324 phase 2): it describes software NEMAR reviews,
+    // and an unknown key is a bug to refuse. It has no response.
+    "plugin-manifest.ts",
+    // The standalone launcher's documents (ADR 0134 decision 8, epic #2324 phase 6): the local launch
+    // specification, the recipe's progress file and the results report are read by the launcher as they
+    // come in; a mistyped key must be refused, not stripped. They have no response.
+    "compute-local-launch.ts",
+    "compute-recipe-progress.ts",
+    "compute-results-report.ts",
   ]);
 
   const HEX = "a".repeat(64);
@@ -705,6 +725,12 @@ describe("old-CLI compatibility: no schema in the contract is strict", () => {
         entry_exit_code: 0,
       }),
     },
+    // A union of two closed objects (cuda, cpu): the unknown key goes on the decision itself.
+    LauncherDeviceSchema: {
+      side: "strict",
+      valid: () => ({ device: "cuda", reason: "gpu_idle", gpu_index: 0, memory_mb: 11258 }),
+      withUnknown: (doc) => ({ ...(doc as object), zz_unknown_key: 1 }),
+    },
     LauncherProvenanceSchema: {
       side: "strict",
       valid: () => ({
@@ -755,6 +781,21 @@ describe("old-CLI compatibility: no schema in the contract is strict", () => {
     BundleResponseSchema: {
       side: "lenient",
       valid: () => ({ url: "https://r2.example.test/b", expires_at: "2026-11-03T12:00:00Z" }),
+    },
+    ServingIndexResponseSchema: {
+      side: "lenient",
+      valid: () => ({ url: "https://r2.example.test/s", expires_at: "2026-11-03T12:00:00Z" }),
+    },
+    // Launch specification version 3 (ADR 0148): one staged derivative file, the route's request (closed)
+    // and its answer (open).
+    DerivativeInputSchema: {
+      side: "strict",
+      valid: () => ({ recipe: "nemar-floor", key: HEX, path: "a.json", sha256: HEX, size: 1 }),
+    },
+    DerivativeInputRequestSchema: { side: "strict", valid: () => ({ sha256: HEX }) },
+    DerivativeInputResponseSchema: {
+      side: "lenient",
+      valid: () => ({ url: "https://r2.example.test/d", expires_at: "2026-11-03T12:00:00Z" }),
     },
     OutputsResponseSchema: {
       side: "lenient",
@@ -1093,12 +1134,44 @@ describe("old-CLI compatibility: no schema in the contract is strict", () => {
     "RunnerCompleteRequestSchema",
   ];
 
+  /** The strict schemas of `compute-progress.ts` and `plugin-manifest.ts` (ADR 0134), not in CLASSIFIED. */
+  const PROGRESS_REQUEST_NAMES = [
+    "ProgressSchema",
+    "ProgressCheckpointCountsSchema",
+    "ProgressFailureSchema",
+    "PluginManifestSchema",
+    "PluginMetricSchema",
+    "PluginViewSchema",
+    "PluginViewRoleSchema",
+    "PluginViewProducedRoleSchema",
+    "PluginViewRecipeRoleSchema",
+    "PluginViewColumnSchema",
+    "LocalLaunchSpecSchema",
+    "LocalLaunchDatasetSchema",
+    "RecipeProgressSchema",
+    "RecipeCheckpointMapItemSchema",
+    "RecipeCheckpointMapSchema",
+    "RecipeProgressRunningSchema",
+    "ResultsReportSchema",
+    "ResultsReportVerificationSchema",
+    "ResultsReportTableSchema",
+    "ResultsReportCheckpointsSchema",
+  ];
+
+  test("every listed strict request name is a schema exported by shared/contract/index", async () => {
+    const index = (await import("../shared/contract/index")) as Record<string, unknown>;
+    for (const name of [...RUNNER_REQUEST_NAMES, ...PROGRESS_REQUEST_NAMES]) {
+      expect(index[name], name).toBeInstanceOf(z.ZodType);
+    }
+  });
+
   /** The names a response schema must never be built from. */
   const STRICT_NAMES = [
     ...Object.entries(CLASSIFIED)
       .filter(([, c]) => c.side === "strict")
       .map(([name]) => name),
     ...RUNNER_REQUEST_NAMES,
+    ...PROGRESS_REQUEST_NAMES,
   ];
 
   /**
@@ -1440,7 +1513,7 @@ describe("old-CLI compatibility: no schema in the contract is strict", () => {
   ];
 
   test("the import guard flags every shape of taking a strict compute schema, and only those", () => {
-    expect(STRICT_NAMES).toHaveLength(15);
+    expect(STRICT_NAMES).toHaveLength(38);
     expect(IMPORT_PROBES.length).toBeGreaterThan(55);
     for (const [label, file, text, offends] of IMPORT_PROBES) {
       const found = strictComputeTakes(CONTRACT_DIR, file, text, STRICT_NAMES);
@@ -1528,10 +1601,10 @@ describe("old-CLI compatibility: no schema in the contract is strict", () => {
 });
 
 describe("neuroschema dataset schema", () => {
-  test("pins the v0.4.1 envelope + required identity fields", () => {
-    expect(NEUROSCHEMA_VERSION).toBe("0.4.1");
+  test("pins the v0.6.2 envelope + required identity fields", () => {
+    expect(NEUROSCHEMA_VERSION).toBe("0.6.2");
     const ds = {
-      schema_version: "0.4.1",
+      schema_version: "0.6.2",
       doc_type: "dataset",
       dataset_id: "nm000108",
       name: "Test",
@@ -1543,7 +1616,7 @@ describe("neuroschema dataset schema", () => {
 
   test("rejects a wrong schema_version or empty modality", () => {
     const base = {
-      schema_version: "0.4.1",
+      schema_version: "0.6.2",
       doc_type: "dataset",
       dataset_id: "nm000108",
       name: "T",
@@ -1551,8 +1624,10 @@ describe("neuroschema dataset schema", () => {
       recording_modality: ["EEG"],
     };
     expect(() => neuroschemaDatasetSchema.parse({ ...base, schema_version: "0.2.0" })).toThrow();
-    // The previous release: the literal moved with the vendored bundle.
+    // The previous releases: the literal moved with the vendored bundle.
     expect(() => neuroschemaDatasetSchema.parse({ ...base, schema_version: "0.4.0" })).toThrow();
+    expect(() => neuroschemaDatasetSchema.parse({ ...base, schema_version: "0.5.0" })).toThrow();
+    expect(() => neuroschemaDatasetSchema.parse({ ...base, schema_version: "0.6.0" })).toThrow();
     expect(() => neuroschemaDatasetSchema.parse({ ...base, recording_modality: [] })).toThrow();
   });
 });

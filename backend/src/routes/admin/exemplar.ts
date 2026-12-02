@@ -58,7 +58,7 @@ export function registerExemplarRoutes(admin: AdminRouter): void {
     source_id: z
       .string()
       .regex(SOURCE_ID_RE, "source_id must be an nm/on dataset id (e.g. nm000132)"),
-    name: z.string().min(1).max(200).optional(),
+    name: z.string().trim().min(1).max(200).optional(),
     description: z.string().optional(),
     /**
      * RETIRED (#1434, ADR 0068). Still declared, and REFUSED when present.

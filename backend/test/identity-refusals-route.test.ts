@@ -12,9 +12,10 @@
  * applied, real Hono dispatch via `app.request()`, real zod validation,
  * real session issuance via `issueSession()`, real HMAC code
  * hashing via the production `hashAuthCode`, and real pending-cookie signing
- * via `signPending`. The two external boundaries -- ORCID's public record API
- * and GitHub's /users/:login -- are a local `Bun.serve()` reached through the
- * bindings production already uses to point at a mirror. No mocks.
+ * via `signPending`. The two external boundaries are reached through the
+ * bindings production already uses to point at a mirror: ORCID (its token
+ * endpoint and public record API) is orcid-mock, and GitHub's /users/:login
+ * is a local `Bun.serve()`. No mocks.
  *
  * ENTRY POINTS, NOT HELPERS. Every case below goes through the HTTP route, so
  * it can catch the thing that actually went wrong in production: a check that
@@ -33,52 +34,51 @@ import { PENDING_COOKIE_NAME, encodeState, signPending } from "../src/services/o
 import { issueSession } from "../src/services/web-session";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
 const ORIGIN = "https://nemar.org";
 const APP = "https://app.nemar.org";
 const ENCRYPTION_KEY = "identity-refusal-test-encryption-key-0123";
 const CSRF = "csrf-identity-refusal-test";
 
-const HELD_ORCID = "0000-0002-1974-1293";
-const OTHER_ORCID = "0000-0002-1825-0097";
-/** Valid iD whose check digit is X, used to prove the uppercase rule. */
-const X_ORCID = "0000-0001-5109-353X";
-
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
-/** Serves ORCID personal-details, ORCID /oauth/token, and GitHub /users/:login. */
-let external: Server;
-let externalBase: string;
-/** Which iD the local ORCID token endpoint hands back for the next callback. */
-let tokenOrcid = OTHER_ORCID;
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
+});
+/** ORCID records, minted once and only read: an iD an account here holds, the iD
+ *  every callback signs in as, and a valid iD whose check digit is X, used to
+ *  prove the uppercase rule (the example in ORCID's "Structure of the ORCID
+ *  Identifier"; orcid-mock refuses an iD whose check character is wrong). */
+let heldOrcid: string;
+let otherOrcid: string;
+let xOrcid: string;
+/** Serves GitHub /users/:login. */
+let github: Server;
 
-beforeAll(() => {
-  external = Bun.serve({
+beforeAll(async () => {
+  heldOrcid = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
+  otherOrcid = await orcid.mintUser({ given: "Ada", family: "Lovelace" });
+  xOrcid = await orcid.mintUser({ orcid: "0000-0002-1694-233X", given: "Ada", family: "Lovelace" });
+  github = Bun.serve({
     port: 0,
     fetch(req) {
-      const url = new URL(req.url);
-      if (url.pathname === "/oauth/token") {
-        return Response.json({ orcid: tokenOrcid, name: "Ada Lovelace", access_token: "unused" });
-      }
-      if (url.pathname.endsWith("/personal-details")) {
-        return Response.json({
-          name: { "given-names": { value: "Ada" }, "family-name": { value: "Lovelace" } },
-        });
-      }
-      const gh = url.pathname.match(/^\/users\/(.+)$/);
+      const gh = new URL(req.url).pathname.match(/^\/users\/(.+)$/);
       if (gh) {
         return Response.json({ login: gh[1], id: 4242 });
       }
       return new Response("not found", { status: 404 });
     },
   });
-  externalBase = `http://localhost:${external.port}`;
-  (globalThis as { NEMAR_GITHUB_API_URL?: string }).NEMAR_GITHUB_API_URL = externalBase;
+  (globalThis as { NEMAR_GITHUB_API_URL?: string }).NEMAR_GITHUB_API_URL =
+    `http://localhost:${github.port}`;
 });
 
 afterAll(() => {
   (globalThis as { NEMAR_GITHUB_API_URL?: string }).NEMAR_GITHUB_API_URL = undefined;
-  external.stop(true);
+  github.stop(true);
 });
 
 function env(): Bindings {
@@ -88,8 +88,8 @@ function env(): Bindings {
     ENCRYPTION_KEY,
     ORCID_CLIENT_ID: "APP-TEST",
     ORCID_CLIENT_SECRET: "test-secret",
-    ORCID_API_BASE: externalBase,
-    ORCID_PUB_API_BASE: externalBase,
+    ORCID_API_BASE: orcid.url,
+    ORCID_PUB_API_BASE: orcid.url,
     APP_BASE_URL: APP,
     WEB_SESSION_COOKIE_DOMAIN: "",
     GITHUB_ADMIN_PAT: "test-pat-not-used-against-a-real-host",
@@ -99,7 +99,6 @@ function env(): Bindings {
 
 beforeEach(() => {
   db = freshDb();
-  tokenOrcid = OTHER_ORCID;
   app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
   app.route("/auth", authRoutes);
   app.route("/auth", authOrcidRoutes);
@@ -202,7 +201,7 @@ describe("an address is found whatever case it was stored or typed in", () => {
                           signup_source, email_verified, orcid, orcid_verified,
                           verification_token)
        VALUES ('legacy', ?, 'legacy-gh', 'verified', 'cli', 1, ?, 0, 'seed-token')`,
-      [MIXED, OTHER_ORCID],
+      [MIXED, otherOrcid],
     );
   }
 
@@ -295,8 +294,8 @@ describe("ORCID finalize refuses a duplicate identity", () => {
     // THE production bug: row 42 holds the iD with no identity row, so the
     // identity-table check finalize used to do said "unclaimed" and made a
     // second account for the same person.
-    seedUser("holder@example.org", { orcid: HELD_ORCID });
-    const res = await finalize(HELD_ORCID);
+    seedUser("holder@example.org", { orcid: heldOrcid });
+    const res = await finalize(heldOrcid);
     expect(res.status).toBe(409);
     const body = (await res.json()) as { error: string; code: string; message: string };
     expect(body.error).toBe("orcid_in_use");
@@ -308,8 +307,8 @@ describe("ORCID finalize refuses a duplicate identity", () => {
   test("an iD held through oauth_identities keeps the pre-existing code", async () => {
     // `orcid_already_linked` is what the website already handles; #1254 must
     // not rename it out from under it.
-    seedUser("linked@example.org", { orcid: HELD_ORCID, identityBacked: true });
-    const res = await finalize(HELD_ORCID);
+    seedUser("linked@example.org", { orcid: heldOrcid, identityBacked: true });
+    const res = await finalize(heldOrcid);
     expect(res.status).toBe(409);
     const body = (await res.json()) as { error: string; code: string; message: string };
     expect(body.error).toBe("orcid_already_linked");
@@ -318,7 +317,7 @@ describe("ORCID finalize refuses a duplicate identity", () => {
 
   test("a case-variant of a live address is refused", async () => {
     seedUser("Ada@Lab.org");
-    const res = await finalize(OTHER_ORCID, { email: "ADA@LAB.ORG" });
+    const res = await finalize(otherOrcid, { email: "ADA@LAB.ORG" });
     expect(res.status).toBe(409);
     const body = (await res.json()) as { error: string; code: string; message: string };
     expect(body.error).toBe("email_in_use");
@@ -329,8 +328,8 @@ describe("ORCID finalize refuses a duplicate identity", () => {
     // The tombstone is not a holder: a person who deleted their account can
     // come back. The live-only predicate is what allows it, and without this
     // case nothing at the route level would notice it going.
-    seedUser("deleted+8@deleted.invalid", { orcid: HELD_ORCID, deleted: true });
-    const res = await finalize(HELD_ORCID);
+    seedUser("deleted+8@deleted.invalid", { orcid: heldOrcid, deleted: true });
+    const res = await finalize(heldOrcid);
     expect(res.status).toBe(200);
   });
 
@@ -339,7 +338,7 @@ describe("ORCID finalize refuses a duplicate identity", () => {
     // index is partial (live rows only), so the write is legal and the
     // pre-check must agree with it.
     seedUser("BrandNew@Example.ORG", { deleted: true });
-    const res = await finalize(X_ORCID, { email: "brandnew@example.org" });
+    const res = await finalize(xOrcid, { email: "brandnew@example.org" });
     expect(res.status).toBe(200);
   });
 
@@ -352,11 +351,11 @@ describe("ORCID finalize refuses a duplicate identity", () => {
     //
     // The address is the interesting half: `"  Brand.New@Example.ORG "` used to
     // 400, because the schema ran `.email()` before its own trim.
-    const res = await finalize(X_ORCID, { email: "  Brand.New@Example.ORG " });
+    const res = await finalize(xOrcid, { email: "  Brand.New@Example.ORG " });
     expect(res.status).toBe(200);
     const row = userByEmail("brand.new@example.org");
     expect(row).toBeTruthy();
-    expect(row?.orcid).toBe(X_ORCID);
+    expect(row?.orcid).toBe(xOrcid);
     // The identity row must carry the SAME canonical spelling, or the two
     // halves of "who holds this iD" disagree.
     const ident = db
@@ -364,7 +363,7 @@ describe("ORCID finalize refuses a duplicate identity", () => {
         "SELECT provider_subject FROM oauth_identities WHERE user_id = ?",
       )
       .get(row?.id as number);
-    expect(ident?.provider_subject).toBe(X_ORCID);
+    expect(ident?.provider_subject).toBe(xOrcid);
   });
 });
 
@@ -398,7 +397,7 @@ function raiseUniqueOnUserInsert(column: string): void {
 describe("finalize maps a lost race to its typed refusal", () => {
   test("a concurrent email claim is 409 email_in_use, not a generic 500", async () => {
     raiseUniqueOnUserInsert("email");
-    const res = await finalize(OTHER_ORCID);
+    const res = await finalize(otherOrcid);
     expect(res.status).toBe(409);
     const body = (await res.json()) as { error: string; code: string; message: string };
     expect(body.code).toBe("email_in_use");
@@ -407,7 +406,7 @@ describe("finalize maps a lost race to its typed refusal", () => {
 
   test("a concurrent iD claim is 409 orcid_in_use", async () => {
     raiseUniqueOnUserInsert("orcid");
-    const res = await finalize(OTHER_ORCID);
+    const res = await finalize(otherOrcid);
     expect(res.status).toBe(409);
     expect(((await res.json()) as { code: string }).code).toBe("orcid_in_use");
   });
@@ -417,7 +416,7 @@ describe("finalize maps a lost race to its typed refusal", () => {
     // match would report an unrelated constraint failure as "that address is
     // taken" and send the user to go change an address that is fine.
     raiseUniqueOnUserInsert("email_verified");
-    const res = await finalize(OTHER_ORCID);
+    const res = await finalize(otherOrcid);
     expect(res.status).toBe(500);
   });
 
@@ -430,7 +429,7 @@ describe("finalize maps a lost race to its typed refusal", () => {
       `CREATE TRIGGER race_on_identity_insert BEFORE INSERT ON oauth_identities
        BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`,
     );
-    const res = await finalize(OTHER_ORCID);
+    const res = await finalize(otherOrcid);
     expect(res.status).toBe(500);
     expect(((await res.json()) as { error: string }).error).toBe("Sign-up failed");
     expect(userByEmail("brandnew@example.org")).toBeNull();
@@ -441,7 +440,7 @@ describe("finalize maps a lost race to its typed refusal", () => {
       `CREATE TRIGGER race_on_identity_insert BEFORE INSERT ON oauth_identities
        BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: oauth_identities.provider, oauth_identities.provider_subject'); END`,
     );
-    const res = await finalize(OTHER_ORCID);
+    const res = await finalize(otherOrcid);
     expect(res.status).toBe(409);
     expect(((await res.json()) as { code: string }).code).toBe("orcid_already_linked");
     expect(userByEmail("brandnew@example.org")).toBeNull();
@@ -452,9 +451,9 @@ describe("finalize maps a lost race to its typed refusal", () => {
 // ORCID link / relink, through the callback
 // --------------------------------------------------------------------------
 
-function callback(cookie: string, mode: "login" | "link" | "relink"): Promise<Response> {
+async function callback(cookie: string, mode: "login" | "link" | "relink"): Promise<Response> {
   return app.request(
-    `https://app.nemar.org/auth/orcid/callback?code=authcode&state=${CSRF}`,
+    `https://app.nemar.org/auth/orcid/callback?code=${await orcid.code(otherOrcid)}&state=${CSRF}`,
     {
       headers: {
         Cookie: `__Host-nemar_oauth_state=${encodeState({ csrf: CSRF, mode, next: "/settings" })}; ${cookie}`,
@@ -474,7 +473,7 @@ describe("ORCID link refuses an iD another account holds", () => {
     // decideLinkOutcome sees no identity row and says `link_new`; the new
     // users.orcid check is the only thing standing between that and two rows
     // claiming one iD.
-    seedUser("holder@example.org", { orcid: OTHER_ORCID });
+    seedUser("holder@example.org", { orcid: otherOrcid });
     const mine = seedUser("me@example.org");
     const res = await callback(await sessionCookie(mine), "link");
     expect(res.status).toBe(302);
@@ -483,7 +482,7 @@ describe("ORCID link refuses an iD another account holds", () => {
   });
 
   test("link is refused with the pre-existing code when another row is identity-backed", async () => {
-    seedUser("holder@example.org", { orcid: OTHER_ORCID, identityBacked: true });
+    seedUser("holder@example.org", { orcid: otherOrcid, identityBacked: true });
     const mine = seedUser("me@example.org");
     const res = await callback(await sessionCookie(mine), "link");
     expect(redirectError(res)).toBe("orcid_linked_other");
@@ -492,11 +491,11 @@ describe("ORCID link refuses an iD another account holds", () => {
   test("relink is refused by the same check, not waved through by the mode", async () => {
     // #913 lets an explicit relink swap an account's own iD. It must not
     // become a way to take an iD off another account.
-    seedUser("holder@example.org", { orcid: OTHER_ORCID });
-    const mine = seedUser("me@example.org", { orcid: HELD_ORCID, identityBacked: true });
+    seedUser("holder@example.org", { orcid: otherOrcid });
+    const mine = seedUser("me@example.org", { orcid: heldOrcid, identityBacked: true });
     const res = await callback(await sessionCookie(mine), "relink");
     expect(redirectError(res)).toBe("orcid_in_use");
-    expect(userByEmail("me@example.org")?.orcid).toBe(HELD_ORCID);
+    expect(userByEmail("me@example.org")?.orcid).toBe(heldOrcid);
   });
 
   test("a link that loses a race redirects to orcid_in_use, not orcid_error", async () => {
@@ -537,14 +536,14 @@ describe("ORCID link refuses an iD another account holds", () => {
     const mine = seedUser("me@example.org");
     const res = await callback(await sessionCookie(mine), "link");
     expect(redirectError(res)).toBeNull();
-    expect(userByEmail("me@example.org")?.orcid).toBe(OTHER_ORCID);
+    expect(userByEmail("me@example.org")?.orcid).toBe(otherOrcid);
   });
 
   test("re-linking the iD this account already holds is not a conflict", async () => {
-    const mine = seedUser("me@example.org", { orcid: OTHER_ORCID, identityBacked: true });
+    const mine = seedUser("me@example.org", { orcid: otherOrcid, identityBacked: true });
     const res = await callback(await sessionCookie(mine), "login");
     expect(redirectError(res)).toBeNull();
-    expect(userByEmail("me@example.org")?.orcid).toBe(OTHER_ORCID);
+    expect(userByEmail("me@example.org")?.orcid).toBe(otherOrcid);
   });
 });
 
@@ -556,7 +555,7 @@ describe("ORCID unlink releases the iD", () => {
   test("unlink clears users.orcid as well as orcid_verified", async () => {
     // Keeping users.orcid is what produced row 42: an account claiming an iD
     // it can no longer sign in with, invisible to the identity-table check.
-    const id = seedUser("me@example.org", { orcid: HELD_ORCID, identityBacked: true });
+    const id = seedUser("me@example.org", { orcid: heldOrcid, identityBacked: true });
     const res = await app.request(
       "/auth/orcid/unlink",
       { method: "POST", headers: { Origin: ORIGIN, Cookie: await sessionCookie(id) } },
@@ -579,13 +578,13 @@ describe("ORCID unlink releases the iD", () => {
     // The point of clearing it, stated as behaviour rather than as a column
     // value: before #1254 a new account claiming this iD would have been
     // refused forever by an account that no longer had the link.
-    const id = seedUser("me@example.org", { orcid: HELD_ORCID, identityBacked: true });
+    const id = seedUser("me@example.org", { orcid: heldOrcid, identityBacked: true });
     await app.request(
       "/auth/orcid/unlink",
       { method: "POST", headers: { Origin: ORIGIN, Cookie: await sessionCookie(id) } },
       env(),
     );
-    const res = await finalize(HELD_ORCID);
+    const res = await finalize(heldOrcid);
     expect(res.status).toBe(200);
   });
 });
@@ -608,7 +607,7 @@ describe("the email-code sign-in finds a legacy mixed-case row", () => {
   const LOWERCASE = "legacy.user@nemar.test";
 
   function seedLegacyWebRow(): number {
-    return seedUser(LEGACY, { orcid: OTHER_ORCID });
+    return seedUser(LEGACY, { orcid: otherOrcid });
   }
 
   async function codeRequest(email: string): Promise<Response> {

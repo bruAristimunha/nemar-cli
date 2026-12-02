@@ -15,7 +15,7 @@
  * pull-request review.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -24,6 +24,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -31,6 +32,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { parse } from "yaml";
+import { SCAN_FILES, identifyLicenseFile, readScanOutput } from "../scripts/ci/license-file-fact";
 import { CALLBACK_ORIGINS, main } from "../scripts/ci/publication-review";
 import {
   DATA_SIDECAR,
@@ -44,6 +46,12 @@ import {
   tagState,
 } from "../scripts/ci/publication-review-evidence";
 import {
+  SCANCODE_ARGS,
+  SCANCODE_PYTHON,
+  SCANCODE_TOOLKIT_VERSION,
+  SPDX_LICENSE_LIST_VERSION,
+} from "../shared/license-file";
+import {
   CHANGES_CANDIDATES,
   LICENSE_CANDIDATES,
   PARTICIPANTS_JSON,
@@ -53,10 +61,27 @@ import {
   parsePublicationCallbackOutcome,
 } from "../shared/publication-review";
 import { README_CANDIDATES } from "../shared/readme-candidates";
+import { replyFor, standInMessage } from "./helpers/anthropic-sse";
+import { emptyInputs } from "./helpers/review-inputs";
 
 const REPO_ROOT = join(import.meta.dir, "..");
 const LOCAL = join(REPO_ROOT, ".github", "dataset-workflows", "run-publication-review.yml");
 const SRC = readFileSync(LOCAL, "utf8");
+
+/**
+ * Every temporary directory a test makes comes from here, so `afterEach` can remove it. A bare
+ * `mkdtempSync` left them in $TMPDIR for good (issue #1876), and a failing test left its own too,
+ * because the removal sits in a hook and not at the end of the test.
+ */
+const madeDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  madeDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of madeDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 interface Step {
   name?: string;
@@ -140,7 +165,11 @@ describe("what triggers it", () => {
         .flatMap((t) => [...t.matchAll(/\/webhooks\/(publication-review-[a-z]+)/g)])
         .map((m) => m[1]),
     );
-    expect([...named].sort()).toEqual(["publication-review-claim", "publication-review-result"]);
+    expect([...named].sort()).toEqual([
+      "publication-review-claim",
+      "publication-review-inputs",
+      "publication-review-result",
+    ]);
     for (const name of named) expect(routes).toContain(`webhooks.post("/${name}"`);
   });
 
@@ -280,6 +309,10 @@ describe("what runs after the mint is not install-time code (#1728)", () => {
       FETCH,
       BIDS,
       "Check out the review script",
+      "Set up uv",
+      "Install the license matcher",
+      "Prepare the license scan",
+      "Scan LICENSE in a sandbox",
       "Set up Bun",
       INSTALL,
       OIDC,
@@ -353,7 +386,7 @@ describe("every action is pinned to a full commit, with its version in a comment
     for (const { ref, comment } of USES) expect(comment, ref).toMatch(/^v\d+(\.\d+){0,2}$/);
   });
 
-  test("the actions are exactly the four this job has reviewed", () => {
+  test("the actions are exactly the five this job has reviewed", () => {
     expect(
       USES.map((u) => u.ref.split("@")[0])
         .sort()
@@ -363,6 +396,7 @@ describe("every action is pinned to a full commit, with its version in a comment
         "actions/checkout",
         "actions/create-github-app-token",
         "actions/github-script",
+        "astral-sh/setup-uv",
         "oven-sh/setup-bun",
       ].sort(),
     );
@@ -426,8 +460,12 @@ describe("what it is allowed to hold", () => {
       "${{ vars.ANTHROPIC_PUBLICATION_REVIEW_SERVICE_ACCOUNT_ID }}",
     );
     // The organization and the workspace are shared with the other reviews.
-    expect(env.ANTHROPIC_ORGANIZATION_ID).toBe("${{ vars.ANTHROPIC_ORGANIZATION_ID }}");
-    expect(env.ANTHROPIC_WORKSPACE_ID).toBe("${{ vars.ANTHROPIC_WORKSPACE_ID }}");
+    expect(env.ANTHROPIC_ORGANIZATION_ID).toBe(
+      "${{ vars.ANTHROPIC_PUBLICATION_REVIEW_ORGANIZATION_ID }}",
+    );
+    expect(env.ANTHROPIC_WORKSPACE_ID).toBe(
+      "${{ vars.ANTHROPIC_PUBLICATION_REVIEW_WORKSPACE_ID }}",
+    );
     expect(env.ANTHROPIC_IDENTITY_TOKEN_FILE).toContain("anthropic-oidc.jwt");
     expect(env).not.toHaveProperty("ANTHROPIC_API_KEY");
     expect(env.PUBLICATION_REVIEW_CALLBACK_TOKEN).toBe(
@@ -439,10 +477,18 @@ describe("what it is allowed to hold", () => {
     const env = step("Check the federation configuration").env ?? {};
     expect(env.RULE).toBe("${{ vars.ANTHROPIC_PUBLICATION_REVIEW_FEDERATION_RULE_ID }}");
     expect(env.ACCOUNT).toBe("${{ vars.ANTHROPIC_PUBLICATION_REVIEW_SERVICE_ACCOUNT_ID }}");
-    expect(env.ORG).toBe("${{ vars.ANTHROPIC_ORGANIZATION_ID }}");
-    expect(env.WORKSPACE).toBe("${{ vars.ANTHROPIC_WORKSPACE_ID }}");
-    // Another review's identity is never the one this job signs in with.
-    expect(SRC).not.toMatch(/vars\.ANTHROPIC_(FEDERATION_RULE_ID|SERVICE_ACCOUNT_ID)\b/);
+    expect(env.ORG).toBe("${{ vars.ANTHROPIC_PUBLICATION_REVIEW_ORGANIZATION_ID }}");
+    expect(env.WORKSPACE).toBe("${{ vars.ANTHROPIC_PUBLICATION_REVIEW_WORKSPACE_ID }}");
+    // The pull-request review's identity is read only by this check, and only to refuse it; the
+    // model step never signs in with it.
+    expect(env.OTHER_RULE).toBe("${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}");
+    expect(env.OTHER_ACCOUNT).toBe("${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}");
+    const others = [...SRC.matchAll(/vars\.ANTHROPIC_(FEDERATION_RULE_ID|SERVICE_ACCOUNT_ID)\b/g)];
+    expect(others).toHaveLength(2);
+    const model = step("Review").env ?? {};
+    expect(JSON.stringify(model)).not.toMatch(
+      /vars\.ANTHROPIC_(FEDERATION_RULE_ID|SERVICE_ACCOUNT_ID)\b/,
+    );
   });
 
   test("no API key is configured anywhere in the file", () => {
@@ -531,11 +577,12 @@ describe("the dispatch payload is untrusted", () => {
       '--dataset "$DATASET_ID"',
       '--anonymous "$ANONYMOUS"',
       '--environment "$ENVIRONMENT"',
+      "--license-scan-dir /tmp/license-scan",
     ]) {
       expect(review.run, arg).toContain(arg);
     }
     // And nothing else is passed.
-    expect([...(review.run ?? "").matchAll(/--[a-z-]+ /g)]).toHaveLength(10);
+    expect([...(review.run ?? "").matchAll(/--[a-z-]+ /g)]).toHaveLength(11);
   });
 
   test("the validation runs are read from the API at the dispatched commit, and a failure is not a failed job", () => {
@@ -634,7 +681,7 @@ describe("failure and logging", () => {
         ).toEqual({ kind: "error", error: word as never });
       }
     }
-    expect(seen).toBe(2);
+    expect(seen).toBe(3);
   });
 
   test("a missing federation variable is reported as a sign-in failure, with a clear message", () => {
@@ -687,9 +734,15 @@ describe("the shell steps, run for real", () => {
   let answer = 200;
   /** When set, decides the status of each request in turn instead of {@link answer}. */
   let answerFor: (() => number) | null = null;
+  /** The inputs requests the script made (ADR 0139, decision 6), apart from what it posted. */
+  const inputsSeen: string[] = [];
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
+      if (new URL(req.url).pathname === "/webhooks/publication-review-inputs") {
+        inputsSeen.push(req.headers.get("X-Webhook-Token") ?? "");
+        return Response.json(emptyInputs());
+      }
       seen.push({
         method: req.method,
         path: new URL(req.url).pathname,
@@ -716,7 +769,7 @@ describe("the shell steps, run for real", () => {
   };
 
   async function runStepScript(name: string, env: Record<string, string>, into?: string) {
-    const dir = into ?? mkdtempSync(join(tmpdir(), "publication-review-step-"));
+    const dir = into ?? tempDir("publication-review-step-");
     const out = join(dir, "output");
     const genv = join(dir, "env");
     writeFileSync(out, "");
@@ -750,6 +803,63 @@ describe("the shell steps, run for real", () => {
       output: readFileSync(out, "utf8"),
       envFile: readFileSync(genv, "utf8"),
     };
+  }
+
+  async function runFederationCheck(env: Record<string, string>) {
+    const dir = tempDir("publication-review-federation-");
+    // A stand-in for the reporter the validate step writes: it records the word it was given.
+    writeFileSync(
+      join(dir, "report-error.sh"),
+      '#!/usr/bin/env bash\necho "$1" >> "$RUNNER_TEMP/reported"\n',
+      {
+        mode: 0o755,
+      },
+    );
+    const r = await runStepScript("Check the federation configuration", env, dir);
+    const reported = existsSync(join(dir, "reported"))
+      ? readFileSync(join(dir, "reported"), "utf8")
+      : "";
+    return { ...r, reported };
+  }
+
+  const OWN = {
+    ...GOOD,
+    RULE: "fdrl_publication",
+    ORG: "org",
+    ACCOUNT: "svac_publication",
+    WORKSPACE: "wrkspc",
+    OTHER_RULE: "fdrl_pull_request",
+    OTHER_ACCOUNT: "svac_pull_request",
+  };
+
+  test("federation: its own rule and account pass the check", async () => {
+    const r = await runFederationCheck(OWN);
+    expect(r.status).toBe(0);
+    expect(r.reported).toBe("");
+  });
+
+  for (const [what, over] of [
+    ["the rule", { RULE: "fdrl_pull_request" }],
+    ["the service account", { ACCOUNT: "svac_pull_request" }],
+  ] as const) {
+    test(`federation: ${what} copied from the pull-request review is refused as a sign-in failure`, async () => {
+      const r = await runFederationCheck({ ...OWN, ...over });
+      expect(r.status).toBe(1);
+      expect(r.reported).toBe("auth_failed\n");
+      expect(r.stdout).toContain("also the pull-request review's");
+    });
+  }
+
+  for (const unset of [
+    { OTHER_RULE: "", OTHER_ACCOUNT: "" },
+    { OTHER_RULE: "" },
+    { OTHER_ACCOUNT: "" },
+  ]) {
+    test(`federation: the pull-request review's ${Object.keys(unset).join(" and ")} unset is not a match`, async () => {
+      const r = await runFederationCheck({ ...OWN, ...unset });
+      expect(r.status).toBe(0);
+      expect(r.reported).toBe("");
+    });
   }
 
   test("validate: a good dispatch picks the origin from the table and writes an executable reporter", async () => {
@@ -943,7 +1053,7 @@ describe("the shell steps, run for real", () => {
    * hosting service has. `put` writes a file (creating its directories), `run` is the real git.
    */
   function servedRepo(prefix: string) {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const dir = tempDir(prefix);
     const env = {
       PATH: process.env.PATH ?? "",
       HOME: dir,
@@ -1061,7 +1171,7 @@ describe("the shell steps, run for real", () => {
    * commands were given it and which of the step's commands could have read the environment variable.
    */
   function commandSpy() {
-    const dir = mkdtempSync(join(tmpdir(), "publication-review-spy-"));
+    const dir = tempDir("publication-review-spy-");
     const log = join(dir, "calls.txt");
     const where = (name: string) =>
       execFileSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).trim();
@@ -1365,7 +1475,7 @@ describe("the shell steps, run for real", () => {
 
   /** A `gh` on the PATH that stands in for the GitHub boundary: it records its arguments. */
   function ghShim(behaviour: "ok" | "fail", body = "{}") {
-    const dir = mkdtempSync(join(tmpdir(), "publication-review-gh-"));
+    const dir = tempDir("publication-review-gh-");
     const log = join(dir, "calls.txt");
     const script =
       behaviour === "ok"
@@ -1417,7 +1527,7 @@ describe("the shell steps, run for real", () => {
     expect(bidsState(kept, GOOD.HEAD_SHA)).toBe("unknown");
 
     // With no gh on the PATH the shell cannot even start it, which is the same answer.
-    const bareDir = mkdtempSync(join(tmpdir(), "publication-review-bare-"));
+    const bareDir = tempDir("publication-review-bare-");
     for (const tool of ["bash", "echo", "cat"]) {
       const found = execFileSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
       if (found.startsWith("/")) execFileSync("ln", ["-s", found, join(bareDir, tool)]);
@@ -1445,32 +1555,36 @@ describe("the shell steps, run for real", () => {
     modelServer = Bun.serve({
       port: 0,
       async fetch(req) {
-        modelRequests.push(await req.text());
-        return Response.json({
-          id: "msg_stand_in",
-          type: "message",
-          role: "assistant",
-          model: "claude-haiku-5-5",
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                questions: {
-                  complete_and_honest: "pass",
-                  meets_standards: "pass",
-                  authors_and_license: "pass",
-                  name_adequate: "pass",
-                },
-                findings: [],
-                summary: "A dataset.",
-                steering: false,
-              }),
-            },
-          ],
-          stop_reason: "end_turn",
-          stop_sequence: null,
-          usage: { input_tokens: 10, output_tokens: 10 },
-        });
+        const text = await req.text();
+        modelRequests.push(text);
+        const body = JSON.parse(text) as Record<string, unknown>;
+        // The review's own request, or nothing: a stand-in that answered anything would let a
+        // wrong model, effort or a non-streamed call pass this chain.
+        if (
+          body.model !== "claude-opus-5-5" ||
+          (body.output_config as { effort?: string } | undefined)?.effort !== "medium" ||
+          body.stream !== true ||
+          "tools" in body
+        ) {
+          return new Response("unexpected request", { status: 400 });
+        }
+        return replyFor(
+          body,
+          standInMessage(
+            JSON.stringify({
+              questions: {
+                complete_and_honest: "pass",
+                meets_standards: "pass",
+                authors_and_license: "pass",
+                name_adequate: "pass",
+              },
+              findings: [],
+              summary: "A dataset.",
+              steering: false,
+            }),
+            { usage: { input_tokens: 10, output_tokens: 10 } },
+          ),
+        );
       },
     });
     for (const k of SDK_KEYS) {
@@ -1492,7 +1606,7 @@ describe("the shell steps, run for real", () => {
   test("the chain: the fetch step's output, the validation-runs step's output and the Review step's own arguments run the script end to end", async () => {
     const remote = servedDataset();
     // One runner temp directory for the whole chain, as on a runner.
-    const temp = mkdtempSync(join(tmpdir(), "publication-review-chain-"));
+    const temp = tempDir("publication-review-chain-");
     const fetched = await runStepScript(FETCH, fetchEnv(remote), temp);
     expect(fetched.status, fetched.stderr).toBe(0);
     // The review needs no remote: what it reads was fetched by the fetch step, so the clone is cut off
@@ -1550,7 +1664,15 @@ describe("the shell steps, run for real", () => {
       Reflect.deleteProperty(process.env, "PUBLICATION_REVIEW_CALLBACK_TOKEN");
     }
     expect(code, lines.join("\n")).toBe(0);
-    expect(lines).toEqual(["review 77 (request 12): reported; callback delivered"]);
+    // This copy of the workflow runs no license scan yet (ADR 0142, deploy 3), so the matcher is
+    // unavailable; the fixture has no LICENSE, which is `absent` whether or not the matcher ran.
+    expect(lines).toEqual([
+      "license_file absent; matcher unavailable",
+      "review 77 (request 12): reported; callback delivered",
+    ]);
+    // The widened inputs came from the Worker, with the same token, and with no change to this
+    // workflow: the Review step's arguments above are the file's own (ADR 0139, decision 6).
+    expect(inputsSeen).toEqual(["chain-token"]);
     expect(seen).toHaveLength(1);
     expect(seen[0]?.path).toBe("/webhooks/publication-review-result");
     expect(seen[0]?.token).toBe("chain-token");
@@ -1568,6 +1690,280 @@ describe("the shell steps, run for real", () => {
     expect(modelRequests).toHaveLength(1);
     expect(modelRequests[0]).toContain("Twelve volunteers at rest");
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------------------------------
+// The license matcher (ADR 0142)
+// ---------------------------------------------------------------------------------------------
+
+describe("the license matcher runs pinned, apart and sandboxed (ADR 0142)", () => {
+  const SETUP = "Set up uv";
+  const INSTALL = "Install the license matcher";
+  const PREPARE = "Prepare the license scan";
+  const SCAN = "Scan LICENSE in a sandbox";
+  const MATCHER = [SETUP, INSTALL, PREPARE, SCAN];
+  const names = job.steps.map((s) => s.name);
+  const at = (n: string) => names.indexOf(n);
+
+  test("its steps follow the review script's checkout, in order, and the scan ends before the OIDC token", () => {
+    expect(names.slice(at("Check out the review script") + 1, at("Set up Bun"))).toEqual(MATCHER);
+    expect(at(SCAN)).toBeLessThan(at(OIDC));
+    expect(at(SCAN)).toBeLessThan(at("Review"));
+    for (const n of MATCHER) expect(at(n), n).toBeGreaterThan(at(MINT));
+  });
+
+  test("uv is pinned to a commit, an exact version and that version's archive checksum, with no cache", () => {
+    const setup = step(SETUP);
+    expect(setup.uses).toMatch(/^astral-sh\/setup-uv@[0-9a-f]{40}$/);
+    expect(setup.with?.version).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(setup.with?.checksum).toMatch(/^[0-9a-f]{64}$/);
+    expect(String(setup.with?.["enable-cache"])).toBe("false");
+    expect(setup.with?.["github-token"]).toBe("");
+  });
+
+  test("no matcher step holds a secret, a token, a variable or the payload", () => {
+    for (const n of MATCHER) {
+      const text = JSON.stringify(step(n));
+      expect(text, n).not.toMatch(
+        /secrets\.|vars\.|github\.token|client_payload|app-token|GH_TOKEN/,
+      );
+      expect(text, n).not.toMatch(/CALLBACK_TOKEN|ANTHROPIC_/);
+    }
+    expect(step(INSTALL).env).toEqual({
+      SCANCODE_PYTHON,
+      SCANCODE_VERSION: SCANCODE_TOOLKIT_VERSION,
+      SCANCODE_SPDX: SPDX_LICENSE_LIST_VERSION,
+    });
+    expect(step(PREPARE).env).toEqual({
+      MATCHER_STATUS: "${{ steps.license-install.outputs.status }}",
+    });
+    expect(step(SCAN).env).toBeUndefined();
+  });
+
+  test("the install, the prepare and the scan never fail the job, and each has its own limit", () => {
+    const raw = job.steps as (Step & {
+      "continue-on-error"?: boolean;
+      "timeout-minutes"?: number;
+    })[];
+    const of = (n: string) => raw.find((s) => s.name === n);
+    expect([INSTALL, PREPARE, SCAN].map((n) => of(n)?.["continue-on-error"])).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    expect([INSTALL, PREPARE, SCAN].map((n) => of(n)?.["timeout-minutes"])).toEqual([4, 1, 3]);
+    expect(step(SCAN).if).toContain("steps.license-install.outputs.status == 'ok'");
+    expect(step(SCAN).if).toContain("steps.license-prepare.outputs.scan == 'true'");
+  });
+
+  test("each drops the OIDC request variables before running anything", () => {
+    for (const n of [INSTALL, PREPARE, SCAN]) {
+      const lines = (step(n).run ?? "")
+        .split("\n")
+        .filter((l) => l.trim() && !l.trim().startsWith("#"));
+      expect(lines[1]?.trim(), n).toBe(
+        "unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      );
+    }
+  });
+
+  test("the install is hashed, wheels only, from nemar-cli's file, fresh, and made root's and read-only", () => {
+    const install = step(INSTALL);
+    const run = install.run ?? "";
+    expect(install["working-directory"]).toBe("tool");
+    expect(run).toMatch(
+      /uv pip install --no-config --python "\$root\/venv\/bin\/python" --require-hashes --no-build \\\n\s+-r scripts\/ci\/scancode-requirements\.txt/,
+    );
+    expect(run).toContain(
+      'uv python install --no-config --install-dir "$root/python" "$SCANCODE_PYTHON"',
+    );
+    expect(run).toContain('sudo rm -rf "$root" "$work"');
+    expect(run).toContain('sudo chown -R root:root "$root"');
+    expect(run).toContain('sudo chmod -R a+rX,go-w "$root"');
+    expect(run).toContain('grep -qxF "ScanCode version: $SCANCODE_VERSION"');
+    expect(run).toContain('grep -qxF "SPDX License list version: $SCANCODE_SPDX"');
+    expect(run).not.toMatch(
+      /actions\/cache|--index-url|--extra-index-url|\bpip install\b(?! --no-config)/,
+    );
+  });
+
+  /** The scancode options a script passes, between its last scancode call and `--json`. */
+  function scancodeOptions(run: string, call: string): string[] {
+    const flat = run.replace(/\s*\\\n\s*/g, " ");
+    const from = flat.lastIndexOf(call);
+    expect(from, call).toBeGreaterThanOrEqual(0);
+    const rest = flat.slice(from + call.length);
+    return rest.slice(0, rest.indexOf("--json")).trim().split(/\s+/);
+  }
+
+  test("the scan's and the warm-up's options are SCANCODE_ARGS, to a JSON file", () => {
+    const scan = step(SCAN).run ?? "";
+    expect(scancodeOptions(scan, '"$venv/bin/scancode"')).toEqual([...SCANCODE_ARGS]);
+    expect(scan.replace(/\s*\\\n\s*/g, " ")).toContain(
+      '--json "$scan/out/result.json" "$scan/in/LICENSE"',
+    );
+    expect(scancodeOptions(step(INSTALL).run ?? "", 'run "$root/venv/bin/scancode"')).toEqual([
+      ...SCANCODE_ARGS,
+    ]);
+  });
+
+  test("the scan runs as uid 65534 with no network, its own PID namespace and only its paths", () => {
+    const flat = (step(SCAN).run ?? "").replace(/\s*\\\n\s*/g, " ");
+    expect(flat).toContain(
+      'sudo /usr/bin/unshare --net --pid --fork --kill-child -- /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups -- /usr/bin/env -i PATH="$venv/bin:/usr/bin:/bin" HOME="$scan/home" TMPDIR="$scan/tmp" SCANCODE_CACHE="$scan/home" SCANCODE_TEMP="$scan/tmp" "$venv/bin/scancode"',
+    );
+    expect(flat).toContain('cd "$scan"');
+    // `status` is ok whenever ScanCode wrote a result (a scan error inside it is the review's to
+    // read), and is written after the output directory is opened to the runner user.
+    expect(flat.indexOf('sudo chmod 0755 "$scan/out"')).toBeLessThan(flat.indexOf("status=ok"));
+    expect(flat).toContain(
+      'if [ -f "$scan/out/result.json" ] && [ ! -L "$scan/out/result.json" ]; then',
+    );
+  });
+
+  test("the scan directory's names are the ones the review reads", () => {
+    const prepare = step(PREPARE).run ?? "";
+    const scan = step(SCAN).run ?? "";
+    expect(prepare).toContain("scan=/tmp/license-scan");
+    expect(scan).toContain("scan=/tmp/license-scan");
+    expect(prepare).toContain(`> "$scan/${SCAN_FILES.matcher}"`);
+    expect(prepare).toContain(`> "$scan/${SCAN_FILES.oid}"`);
+    expect(scan).toContain(`> "$scan/${SCAN_FILES.status}"`);
+    expect(scan).toContain(`"$scan/${SCAN_FILES.result}"`);
+    expect(step("Review").run).toContain("--license-scan-dir /tmp/license-scan");
+  });
+
+  test("the job's limit is 28 minutes: the 20 it had and the matcher steps' 4, 1 and 3", () => {
+    expect(job["timeout-minutes"]).toBe(28);
+    expect(SRC).toContain(
+      "the job's 28 minutes are the 20 it had before plus the matcher steps' own",
+    );
+  });
+
+  describe("the prepare step, run for real on a repository", () => {
+    const root = mkdtempSync(join(tmpdir(), "license-prepare-"));
+    afterAll(() => {
+      execFileSync("rm", ["-rf", root]);
+    });
+    const GIT = {
+      PATH: process.env.PATH ?? "",
+      HOME: root,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@example.org",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@example.org",
+    };
+    let seq = 0;
+
+    /** A dataset at refs/remotes/origin/main, where the fetch step leaves it. */
+    function repoWith(license: "text" | "symlink" | "pointer" | "absent"): string {
+      const temp = join(root, `t${++seq}`);
+      const repo = join(temp, "repo");
+      mkdirSync(repo, { recursive: true });
+      const git = (...a: string[]) =>
+        execFileSync("git", ["-C", repo, ...a], { env: GIT, encoding: "utf8" }).trim();
+      git("init", "-q");
+      writeFileSync(join(repo, "dataset_description.json"), '{"Name": "x"}\n');
+      if (license === "text") writeFileSync(join(repo, "LICENSE"), "CC0 1.0 Universal\n");
+      if (license === "pointer") {
+        writeFileSync(join(repo, "LICENSE"), "/annex/objects/SHA256E-s9--0123abcd\n");
+      }
+      if (license === "symlink") {
+        symlinkSync(".git/annex/objects/x/y/SHA256E-s1--k/SHA256E-s1--k", join(repo, "LICENSE"));
+      }
+      git("add", "-A");
+      git("commit", "-q", "-m", "x");
+      git("update-ref", "refs/remotes/origin/main", "HEAD");
+      return temp;
+    }
+
+    /**
+     * The step's own text, with its fixed scan directory moved into the test's and `sudo` a
+     * stand-in that runs the command as this user (the 65534 owner is the runner's to give).
+     */
+    function runPrepare(temp: string) {
+      const run = step(PREPARE).run ?? "";
+      expect(run).toContain("scan=/tmp/license-scan\n");
+      const scanDir = join(temp, "license-scan");
+      const bin = join(temp, "bin");
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, "sudo"),
+        '#!/usr/bin/env bash\nif [ "$1" = install ]; then shift; args=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift 2;; *) args+=("$1"); shift;; esac; done; exec install "${args[@]}"; fi\nexec "$@"\n',
+        { mode: 0o755 },
+      );
+      const script = join(temp, "prepare.sh");
+      writeFileSync(script, run.replace("scan=/tmp/license-scan\n", `scan=${scanDir}\n`));
+      const out = join(temp, "output");
+      writeFileSync(out, "");
+      execFileSync("bash", ["-e", script], {
+        env: {
+          PATH: `${bin}:${process.env.PATH ?? ""}`,
+          HOME: temp,
+          RUNNER_TEMP: temp,
+          GITHUB_OUTPUT: out,
+          MATCHER_STATUS: "ok",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return { scanDir, output: readFileSync(out, "utf8") };
+    }
+
+    test("a LICENSE that is text in git is extracted with its blob id, and marked for the scan", () => {
+      const temp = repoWith("text");
+      const { scanDir, output } = runPrepare(temp);
+      expect(output).toBe("scan=true\n");
+      expect(readFileSync(join(scanDir, "in", "LICENSE"), "utf8")).toBe("CC0 1.0 Universal\n");
+      const oid = execFileSync("git", ["-C", join(temp, "repo"), "rev-parse", "HEAD:LICENSE"], {
+        env: GIT,
+        encoding: "utf8",
+      }).trim();
+      expect(readFileSync(join(scanDir, SCAN_FILES.oid), "utf8").trim()).toBe(oid);
+      expect(readFileSync(join(scanDir, SCAN_FILES.matcher), "utf8")).toBe("ok\n");
+      expect(statSync(join(scanDir, "in", "LICENSE")).mode & 0o777).toBe(0o644);
+      for (const d of ["out", "home", "tmp"])
+        expect(statSync(join(scanDir, d)).mode & 0o777).toBe(0o700);
+    });
+
+    test.each(["symlink", "absent"] as const)(
+      "a %s LICENSE is never extracted or scanned",
+      (kind) => {
+        const { scanDir, output } = runPrepare(repoWith(kind));
+        expect(output).toBe("");
+        expect(existsSync(join(scanDir, "in", "LICENSE"))).toBe(false);
+        expect(existsSync(join(scanDir, SCAN_FILES.oid))).toBe(false);
+        expect(readFileSync(join(scanDir, SCAN_FILES.matcher), "utf8")).toBe("ok\n");
+      },
+    );
+
+    test("an annex pointer file is text in git, so it is extracted, and the review still calls it annexed", async () => {
+      const temp = repoWith("pointer");
+      const { scanDir, output } = runPrepare(temp);
+      expect(output).toBe("scan=true\n");
+      // The review reads LICENSE from git as an annexed pointer, so it never asks the scan
+      // directory about it: only the install's word is read.
+      const tree = await readTree(
+        join(temp, "repo"),
+        execFileSync("git", ["-C", join(temp, "repo"), "rev-parse", "HEAD"], {
+          env: GIT,
+          encoding: "utf8",
+        }).trim(),
+      );
+      const docs = readRootDocuments(join(temp, "repo"), tree);
+      expect(docs.license.state).toBe("annexed");
+      const id = identifyLicenseFile({
+        document: { state: docs.license.state, text: docs.license.text },
+        licenseField: "CC0",
+        scan: readScanOutput(scanDir, null),
+      });
+      expect(id.fact.state).toBe("annexed");
+      expect(id.matcher).toBe(
+        `scancode-${SCANCODE_TOOLKIT_VERSION}+spdx-${SPDX_LICENSE_LIST_VERSION}`,
+      );
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------------------------

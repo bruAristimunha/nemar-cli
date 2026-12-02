@@ -1,10 +1,11 @@
 /**
- * `nemar admin repo publish show | start`: the automated review of a publication request, from the
+ * `nemar admin dataset publish show | start`: the automated review of a publication request, from the
  * administrator's side (ADR 0102, section 8).
  *
- *   nemar admin repo publish show <ds>            the review of the active request, in the Worker's words
- *   nemar admin repo publish start <ds>           start the review of the current screened commit
- *   nemar admin repo publish start --all          start every review that can be started
+ *   nemar admin dataset publish show <ds>            the review of the active request, in the Worker's words
+ *   nemar admin dataset publish start <ds>           start the review of the current screened commit
+ *   nemar admin dataset publish start <ds> --again   review a commit again, replacing a review that reported
+ *   nemar admin dataset publish start --all          start every review that can be started
  *
  * Registered on the `publish` group by `admin-publish.ts`. Every sentence about a review comes
  * from the Worker (`describePublicationReview`), and `publication-review-display.ts` prints it;
@@ -34,9 +35,11 @@ import {
 } from "../lib/api/publish.js";
 import { type ConfirmResult, YES_OPTION, confirm } from "../lib/confirm.js";
 import { markReportedExit } from "../lib/debug-log.js";
+import { decisionCardLines } from "../lib/decision-card-display.js";
 import {
   NON_PRODUCTION_NOTE,
   reviewDetailLines,
+  reviewHeaderLines,
   startedSentence,
 } from "../lib/publication-review-display.js";
 import { startAllCandidates } from "../lib/publication-review-queue.js";
@@ -54,19 +57,29 @@ export function registerReviewCommands(group: Command): void {
       "after",
       `
 Description:
-  Read the review of the dataset's active publication request: its identifier
-  screen, then the review's outcome with every reason it is not a pass and what
-  clears it, the four questions it asked, the facts the platform used to lower an
-  answer, what the model found and said, the evidence it was given, what it was
-  shown, any override on record, and the command to run next.
+  Read the review of the dataset's active publication request. It opens with
+  the decision card: the suggested next action, the license panel with its
+  cue, the dataset's own fields as the review read them, the authors, each
+  question's answer with its strongest finding, the identifier screen and any
+  automatic denial; when a confirming run exists, one line each for the first
+  and the confirming run (verdict, eligible codes, other findings). Then the identifier screen, then the review's outcome with
+  every reason it is not a pass and what clears it, the four questions it
+  asked, the facts the platform used to lower an answer, what the model found
+  and said, the evidence it was given, what it was shown, any override on
+  record, and the command to run next.
 
   The findings and the summary are written by the model, from text the depositor
   wrote, and are printed under labels that say so: they inform your decision and
   never make it. Whether a README names the depositors is not assessed.
 
 Examples:
-  $ nemar admin repo publish show nm000480
-  $ nemar admin repo publish show nm000480 --json`,
+  $ nemar admin dataset publish show nm000480
+  $ nemar admin dataset publish show nm000480 --json
+
+  --json adds, under decision_card.auto_deny of a first run with a confirming
+  run: confirm (review_id, state, verdict, questions, eligible_codes,
+  finding_codes), first_verdict, first_eligible_codes and first_finding_codes.
+  A finding code is {code, question, document}, with no note.`,
     )
     .action(async (datasetArg: string, options: { json?: boolean }) => {
       const json = options.json === true;
@@ -76,14 +89,20 @@ Examples:
 
       const spinner = json ? null : ora("Reading the review...").start();
       try {
-        const detail = await getPublicationReview(datasetId);
+        const detail = await getPublicationReview(datasetId, { closed: true });
         spinner?.stop();
         if (json) {
           console.log(JSON.stringify(detail, null, 2));
           return;
         }
         console.log();
-        for (const line of reviewDetailLines(detail)) console.log(line);
+        // Which request, then the decision card (ADR 0142, decision 4), then the review in full.
+        for (const line of reviewHeaderLines(detail)) console.log(line);
+        console.log();
+        const card = decisionCardLines(detail.decision_card);
+        for (const line of card) console.log(line);
+        if (card.length > 0) console.log();
+        for (const line of reviewDetailLines(detail, { header: false })) console.log(line);
         console.log();
       } catch (error) {
         failWith(error, spinner, "Could not read the review", undefined, { json });
@@ -94,6 +113,10 @@ Examples:
     .command("start")
     .description("Start the automated review of a publication request, or of every one waiting")
     .argument("[dataset-id]", "Dataset ID")
+    .option(
+      "--again",
+      "Review a commit whose review has reported again; the earlier review stays in the history",
+    )
     .option("--all", "Every request whose review can be started, oldest first")
     .option("--dry-run", "With --all: list what would be started and start nothing")
     .option(YES_OPTION, "With --all: do not ask before starting")
@@ -104,8 +127,17 @@ Examples:
 Description:
   Start the review of the request's current screened commit, or start again one
   that was declined, ended in an error, never reported or is past its deadline.
-  A review that is running or has reported is not started again. The review runs
-  in the background; read it with 'nemar admin repo publish show <dataset-id>'.
+  A review that is running or has reported is not started again, unless you pass
+  --again. The review runs in the background; read it with
+  'nemar admin dataset publish show <dataset-id>'.
+
+  --again reviews a commit whose review has reported once more, to compare models
+  or efforts. The earlier review is kept in the history, marked superseded, and the
+  new one is the review in force; approval reads the new one. It is one more model
+  call against the platform's allowance. It is refused while the automatic denial
+  is confirming the review, has denied the request or holds it under the daily cap
+  (a shadow-mode would-deny may be reviewed again), and it takes one dataset id,
+  never --all. On any other review it starts as usual.
 
   The review needs a screen result to read, so a request whose identifier screen
   has not reported is not startable until it has. The Worker also refuses a
@@ -121,22 +153,38 @@ Description:
 
 Exit status:
   0 when the review is going or already exists (a start, a review that is running
-  or has reported); 1 for everything else: any other refusal, a Worker that could
+  or has reported, and with --again, one that replaced the earlier review); 1 for
+  everything else: any other refusal, a Worker that could
   not hand the review over, and for --all, a cancelled run or any request that was
   not started, failed or was not tried.
 
 Examples:
-  $ nemar admin repo publish start nm000480
-  $ nemar admin repo publish start --all --dry-run
-  $ nemar admin repo publish start --all --yes`,
+  $ nemar admin dataset publish start nm000480
+  $ nemar admin dataset publish start nm000480 --again
+  $ nemar admin dataset publish start --all --dry-run
+  $ nemar admin dataset publish start --all --yes`,
     )
     .action(
       async (
         datasetArg: string | undefined,
-        options: { all?: boolean; dryRun?: boolean; yes?: boolean; json?: boolean },
+        options: {
+          all?: boolean;
+          again?: boolean;
+          dryRun?: boolean;
+          yes?: boolean;
+          json?: boolean;
+        },
       ) => {
         const json = options.json === true;
         if (!requireSignedIn(json)) return;
+        if (options.again && options.all) {
+          failMessage("--again takes one dataset id and cannot be combined with --all.", {
+            json,
+            answered: true,
+            hint: "nemar admin dataset publish start nm000480 --again",
+          });
+          return;
+        }
         if (options.all) {
           if (datasetArg !== undefined) {
             failMessage("Give either a dataset id or --all, not both.", { json, answered: true });
@@ -149,7 +197,7 @@ Examples:
           failMessage("Give a dataset id, or --all.", {
             json,
             answered: true,
-            hint: "nemar admin repo publish start nm000480",
+            hint: "nemar admin dataset publish start nm000480",
           });
           return;
         }
@@ -159,7 +207,7 @@ Examples:
         }
         const datasetId = checkedDatasetId(datasetArg, json);
         if (datasetId === null) return;
-        await startOne(datasetId, json);
+        await startOne(datasetId, json, options.again === true);
       },
     );
 }
@@ -197,9 +245,9 @@ function sentenceOf(error: unknown, fallback: string): string {
  * code's: a review that is going or exists is an answer of success, every other word is a start
  * that did not happen, and a script has to be able to tell.
  */
-async function attemptStart(datasetId: string): Promise<StartAnswer> {
+async function attemptStart(datasetId: string, again = false): Promise<StartAnswer> {
   try {
-    return { kind: "started", body: await startPublicationReview(datasetId) };
+    return { kind: "started", body: await startPublicationReview(datasetId, { again }) };
   } catch (error) {
     const word = reviewErrorCode(error);
     const sentence = sentenceOf(error, "The review could not be started.");
@@ -217,9 +265,9 @@ async function attemptStart(datasetId: string): Promise<StartAnswer> {
 const withWord = (sentence: string, word: string | undefined): string =>
   word === undefined ? sentence : `${sentence} (${plain(word)})`;
 
-async function startOne(datasetId: string, json: boolean): Promise<void> {
+async function startOne(datasetId: string, json: boolean, again: boolean): Promise<void> {
   const spinner = json ? null : ora("Starting the review...").start();
-  const answer = await attemptStart(datasetId);
+  const answer = await attemptStart(datasetId, again);
   spinner?.stop();
   switch (answer.kind) {
     case "started": {
@@ -228,8 +276,13 @@ async function startOne(datasetId: string, json: boolean): Promise<void> {
         return;
       }
       console.log(chalk.green(startedSentence(answer.body.reason, datasetId)));
+      if (answer.body.superseded_review_id !== undefined) {
+        console.log(
+          `  The earlier review (#${plain(String(answer.body.superseded_review_id))}) is kept in the history, marked superseded; the new one (#${plain(String(answer.body.review_id))}) is the review in force.`,
+        );
+      }
       console.log(
-        chalk.dim(`  nemar admin repo publish show ${datasetId}   read it when it reports`),
+        chalk.dim(`  nemar admin dataset publish show ${datasetId}   read it when it reports`),
       );
       if (answer.body.environment !== "production") {
         console.log(chalk.yellow(`  ${NON_PRODUCTION_NOTE}`));
@@ -239,7 +292,16 @@ async function startOne(datasetId: string, json: boolean): Promise<void> {
     case "has_review":
       // The review exists, which is what was asked for: said, and not a failure.
       if (json) console.log(JSON.stringify(answer.body, null, 2));
-      else console.log(chalk.yellow(withWord(`${datasetId}: ${answer.sentence}`, answer.word)));
+      else {
+        console.log(chalk.yellow(withWord(`${datasetId}: ${answer.sentence}`, answer.word)));
+        if (answer.word === "has_result" && !again) {
+          console.log(
+            chalk.dim(
+              `  nemar admin dataset publish start ${datasetId} --again   review it once more`,
+            ),
+          );
+        }
+      }
       return;
     case "not_started":
       failMessage(withWord(`${datasetId}: ${answer.sentence}`, answer.word), {

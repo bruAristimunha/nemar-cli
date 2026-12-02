@@ -49,7 +49,7 @@ import { computeRunnerRoutes } from "../src/routes/compute-runners";
 import { getJob } from "../src/services/compute-jobs";
 import { UNCOPIED_TERMINAL_SQL } from "../src/services/compute-lifecycle";
 import { RUNNER_TERMINAL_TRANSITION_SQL } from "../src/services/compute-lifecycle";
-import { dispatchPipelineJob } from "../src/services/compute-pipeline";
+import { dispatchPipelineJob, poolOfRecipe } from "../src/services/compute-pipeline";
 import { recordKey, sha256Hex } from "../src/services/compute-records";
 import {
   CLAIM_RUNNER_JOB_SQL,
@@ -77,6 +77,7 @@ import {
   type GithubCompareStandin,
   startGithubCompareStandin,
 } from "./helpers/github-compare-standin";
+import { CUDA_DIGEST, CUDA_REF } from "./helpers/recipe-version-fixture";
 
 // --- The world ---------------------------------------------------------------------------------------
 
@@ -336,6 +337,10 @@ async function uploadAs(
     files?: Array<{ path: string; content: string }>;
     /** Declare and upload, but never call outputs-complete (a runner that went silent first). */
     skipComplete?: boolean;
+    /** The image digest the launcher records (the job's own for a recipe that pins another image). */
+    imageDigest?: string;
+    /** The runner's device decision, which the launcher records only when one was made. */
+    device?: Record<string, unknown>;
   } = {},
 ): Promise<Uploaded> {
   const decoded = decodeLaunchSpecEnv(entry.launch_spec_env);
@@ -356,12 +361,13 @@ async function uploadAs(
       // What the launcher hashed: the text it decoded, never a number the Worker stored.
       launch_spec_digest: await sha(decoded.text),
       bundle_digest: null,
-      image: { uri: spec.image.uri, digest: RUNTIME_IMAGE_DIGEST },
+      image: { uri: spec.image.uri, digest: o.imageDigest ?? RUNTIME_IMAGE_DIGEST },
       runtime_version: "queue-test 1.0",
       staging: [],
       timings: { run: 1 },
       slurm_job_id: null,
       entry_exit_code: 0,
+      ...(o.device === undefined ? {} : { device: o.device }),
     }),
     [LAUNCHER_FILES.manifest]: JSON.stringify({
       job_id: entry.id,
@@ -1486,6 +1492,111 @@ describe("the recipe of a runner job is the recipe's", () => {
   });
 });
 
+/**
+ * `nemar-ica` over the Zarr serving copy on a runner (portable compute card Q1z): its job is the GPU pool's, so a
+ * runner of that pool with a GPU claims it and one registered there with none does not. The image is the CUDA one,
+ * the one `COMPUTE_RUNTIME_IMAGE` pins for every recipe (`test/fixtures/nemar-recipe-version.json`).
+ */
+describe("nemar-ica's Zarr job is claimed by a runner with a GPU in its pool", () => {
+  /** An administrator's runner dispatch of nemar-ica over a fresh dataset's serving copy, and its job id. */
+  async function dispatchIca(e: Bindings): Promise<string> {
+    const r = await dispatchPipelineJob(e, {
+      recipe: "nemar-ica",
+      datasetId: await dataset(e),
+      actor: { kind: "admin", userId: ids.admin },
+      executor: "runner",
+      input: "zarr",
+    });
+    if (!r.ok) throw new Error(`could not dispatch: ${r.code}`);
+    return r.jobId;
+  }
+
+  test("a GPU runner of poolOfRecipe(nemar-ica) claims it, with the CUDA image, one GPU, 13312 MB and no ICA option (MUTATION: gpus 0; an --ica-max-iter argument)", async () => {
+    const e = { ...env, COMPUTE_RUNTIME_IMAGE: CUDA_REF };
+    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+    expect(poolOfRecipe(ica)).toBe("gpu");
+    const r = await runner(e, { pool: poolOfRecipe(ica), gpus: 1 });
+    const jobId = await dispatchIca(e);
+    const res = await claim(r, 1);
+    expect(res.status).toBe(200);
+    const jobs = RunnerClaimResponseSchema.parse(res.body).jobs as unknown as (Claimed & {
+      image: { digest: string };
+      memory_mb: number;
+    })[];
+    expect(jobs.map((j) => [j.id, j.memory_mb, j.image.digest])).toEqual([
+      [jobId, 13312, CUDA_DIGEST],
+    ]);
+    const decoded = decodeLaunchSpecEnv((jobs[0] as Claimed).launch_spec_env);
+    if (!decoded.ok) throw new Error(`no specification: ${decoded.reason}`);
+    const spec = LaunchSpecSchema.parse(JSON.parse(decoded.text));
+    expect([spec.image.uri.replace(/^docker:\/\//, ""), spec.resources.gpus, spec.command]).toEqual(
+      [CUDA_REF, 1, ["nemar-recipe", "run", "nemar-ica", "--input", "zarr"]],
+    );
+    expect(spec.datasets).toEqual([]);
+    expect(spec.args.filter((a) => a.startsWith("--ica-"))).toEqual([]);
+  });
+
+  test("a GPU runner's provenance with its device decision verifies: finished, and the record shows the device (MUTATION: drop device from LauncherProvenanceSchema or PROVENANCE_FIELDS)", async () => {
+    const e = { ...env, COMPUTE_RUNTIME_IMAGE: CUDA_REF };
+    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+    const r = await runner(e, { pool: poolOfRecipe(ica), gpus: 1 });
+    const jobId = await dispatchIca(e);
+    const entry = await claimOne(r);
+    expect(entry.id).toBe(jobId);
+    expect((await heartbeat(r, jobId, entry.lease_id, "started")).status).toBe(200);
+    // The device block a staging GPU runner's launcher wrote for a nemar-ica job (nemar-process 240980d).
+    const device = { device: "cuda", reason: "gpu_idle", gpu_index: 0, memory_mb: 11258 };
+    const up = await uploadAs(entry, { imageDigest: CUDA_DIGEST, device });
+    expect([up.outputs, up.complete]).toEqual([200, 200]);
+    expect(up.puts.every((s) => s === 200)).toBe(true);
+    expect((await heartbeat(r, jobId, entry.lease_id, "uploading")).status).toBe(200);
+    const done = await complete(r, jobId, entry.lease_id);
+    expect(done.status).toBe(200);
+    await flush();
+    expect(await row(jobId)).toMatchObject({
+      state: "finished",
+      failure_code: null,
+      failure_detail: null,
+    });
+    expect((await row(jobId)).results_verified_at).not.toBeNull();
+    const record = await admin("GET", `/compute/records/${jobId}`);
+    expect(record.status).toBe(200);
+    expect(record.body.provenance.device).toEqual(device);
+  });
+
+  test("a runner of that pool registered with no GPU claims nothing, and the job stays waiting (MUTATION: drop the gpus term)", async () => {
+    const e = { ...env, COMPUTE_RUNTIME_IMAGE: CUDA_REF };
+    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+    const none = await runner(e, { pool: poolOfRecipe(ica), gpus: 0 });
+    const jobId = await dispatchIca(e);
+    expect(RunnerClaimResponseSchema.parse((await claim(none, 1)).body).jobs).toHaveLength(0);
+    expect(await row(jobId)).toMatchObject({ state: "created", runner_id: null });
+    // A CPU runner, however large, does not claim it either.
+    const cpu = await runner(e, { cores: 64, memory_mb: 256_000 });
+    expect(RunnerClaimResponseSchema.parse((await claim(cpu, 1)).body).jobs).toHaveLength(0);
+    // The GPU runner does.
+    const gpu = await runner(e, { pool: poolOfRecipe(ica), gpus: 1 });
+    expect((await claimOne(gpu)).id).toBe(jobId);
+  });
+
+  test("a runner of exactly nemar-ica's shape claims it, and one a megabyte short does not (MUTATION: drop the memory term)", async () => {
+    const e = { ...env, COMPUTE_RUNTIME_IMAGE: CUDA_REF };
+    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+    const shape = {
+      pool: poolOfRecipe(ica),
+      cores: ica.cores,
+      memory_mb: ica.memoryMb as number,
+      gpus: ica.gpus,
+    };
+    const short = await runner(e, { ...shape, memory_mb: shape.memory_mb - 1 });
+    const jobId = await dispatchIca(e);
+    expect(RunnerClaimResponseSchema.parse((await claim(short, 1)).body).jobs).toHaveLength(0);
+    expect((await row(jobId)).runner_id).toBeNull();
+    const exact = await runner(e, shape);
+    expect((await claimOne(exact)).id).toBe(jobId);
+  });
+});
+
 // --- Review round 1 ---------------------------------------------------------------------------------------------
 
 type D1Statement = {
@@ -1568,7 +1679,7 @@ describe("at most once acceptance, under a race", () => {
 
   test("a completion that lost its lease between the check and the write (the claim released and taken again) ends nothing, records no usage and is lease_lost (MUTATION: drop the lease from RUNNER_TERMINAL_TRANSITION_SQL, or from RECORD_USAGE_SQL)", async () => {
     const { r, jobId, entry } = await claimed();
-    expect(RUNNER_TERMINAL_TRANSITION_SQL).toContain("AND lease_id IS ?17");
+    expect(RUNNER_TERMINAL_TRANSITION_SQL).toContain("AND lease_id IS ?18");
     const hooked = { ...env, DB: hookD1(env.DB, MARK, () => stealLease(jobId, r)) };
     const res = await completeRunnerJob(
       hooked,

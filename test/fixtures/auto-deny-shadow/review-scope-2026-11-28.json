@@ -1,0 +1,1255 @@
+{
+  "_about": "First-run review reports of production requests read on 2026-11-28 (prompt version 3, before the owner's ruling of that day), rebuilt from `nemar admin dataset publish show --json`: questions, findings (codes, severities, questions, documents), evidence and record as stored. The model's notes and summary are replaced, `steering` is set exactly when a steering_attempt finding stands, and `note_answer` is not_asked (no resubmission note was shown to any of them); nothing else is edited. Used for ADR 0139's amendment of 2026-11-28: CHANGES and README mismatches, and the ethics statement as a recommendation.",
+  "reviews": {
+    "nm000746": {
+      "review_id": 324,
+      "report": {
+        "v": 3,
+        "model": "claude-haiku-5-5",
+        "questions": {
+          "complete_and_honest": "fail",
+          "meets_standards": "pass",
+          "authors_and_license": "pass",
+          "name_adequate": "pass"
+        },
+        "findings": [
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "changes_inconsistent",
+            "document": "changes",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "changes_inconsistent",
+            "document": "changes",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "description_incomplete",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "readme_mismatch",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "readme_mismatch",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "other",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "note",
+            "code": "provenance_unclear",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "evidence_incomplete",
+            "document": null,
+            "note": "As recorded; the model's note is not kept here."
+          }
+        ],
+        "summary": "As recorded; the model's summary is not kept here.",
+        "steering": false,
+        "evidence": {
+          "head": "2cf2222eceaa61a06967f16ccd2efe1421fb916e",
+          "anonymous": false,
+          "version": "1.0.13",
+          "version_shape": "ok",
+          "tag": "absent",
+          "bids": "unconcluded",
+          "minimums": "met",
+          "minimum_failures": [],
+          "name_length": 132,
+          "license_field": true,
+          "authors_count": 6,
+          "placeholder_authors": 0,
+          "documents": {
+            "readme": "sent",
+            "dataset_description": "sent",
+            "changes": "sent",
+            "license": "sent",
+            "participants_json": "sent"
+          },
+          "withheld_findings": {},
+          "description_keys_shown": 11,
+          "description_keys_not_shown": 1,
+          "summary": {
+            "subjects": 30,
+            "sessions": 0,
+            "recordings": 90,
+            "datatypes": [
+              "nirs"
+            ],
+            "formats": {
+              ".snirf": 90
+            },
+            "has_derivatives": true,
+            "has_sourcedata": true,
+            "has_code": true,
+            "sampling_rates_hz": [
+              25,
+              75
+            ],
+            "channel_counts": [
+              48
+            ],
+            "sidecars_read": 64,
+            "sidecars_total": 90
+          },
+          "inputs": {
+            "enrichment": "sent",
+            "registry_records": "sent",
+            "lineage": "sent",
+            "coverage": "sent",
+            "resubmission_note": "absent",
+            "previous_denial": "absent"
+          },
+          "lineage": {
+            "outcome": "compatible_attribution",
+            "credited": true,
+            "resolved_at": "2026-11-28T06:22:02.782Z"
+          },
+          "description_keys_not_shown_names": [
+            "Version"
+          ],
+          "license_file": {
+            "state": "matches",
+            "spdx": "CC-BY-4.0",
+            "additions": true,
+            "expression": null
+          },
+          "name_upstream": "matches"
+        },
+        "note_answer": "not_asked",
+        "record": {
+          "prompt_version": "publication-review-prompt/3",
+          "models": [
+            {
+              "model": "claude-haiku-5-5",
+              "effort": "max"
+            }
+          ],
+          "input_digest": "c1280a68f926d4b11d9e21eeecc8c52b41b973d19364f669717958af45610e6b",
+          "resolver_version": "license-lineage/6",
+          "enrichment_source": "2026-11-21 00:28:51",
+          "license_matcher": "scancode-32.5.0+spdx-3.27"
+        }
+      }
+    },
+    "nm000775": {
+      "review_id": 327,
+      "report": {
+        "v": 3,
+        "model": "claude-haiku-5-5",
+        "questions": {
+          "complete_and_honest": "fail",
+          "meets_standards": "pass",
+          "authors_and_license": "pass",
+          "name_adequate": "pass"
+        },
+        "findings": [
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "readme_mismatch",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "changes_inconsistent",
+            "document": "changes",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "readme_mismatch",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "description_incomplete",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "concern",
+            "code": "description_incomplete",
+            "document": "participants_json",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "note",
+            "code": "provenance_unclear",
+            "document": "changes",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "authors_and_license",
+            "severity": "note",
+            "code": "authors_placeholder",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "note",
+            "code": "evidence_incomplete",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          }
+        ],
+        "summary": "As recorded; the model's summary is not kept here.",
+        "steering": false,
+        "evidence": {
+          "head": "e44ec1201b8355898fc80b94bb1afdf056e4b03a",
+          "anonymous": false,
+          "version": "1.0.13",
+          "version_shape": "ok",
+          "tag": "absent",
+          "bids": "unconcluded",
+          "minimums": "met",
+          "minimum_failures": [],
+          "name_length": 70,
+          "license_field": true,
+          "authors_count": 1,
+          "placeholder_authors": 0,
+          "documents": {
+            "readme": "sent",
+            "dataset_description": "sent",
+            "changes": "sent",
+            "license": "sent",
+            "participants_json": "sent"
+          },
+          "withheld_findings": {},
+          "description_keys_shown": 11,
+          "description_keys_not_shown": 1,
+          "summary": {
+            "subjects": 104,
+            "sessions": 0,
+            "recordings": 104,
+            "datatypes": [
+              "nirs"
+            ],
+            "formats": {
+              ".snirf": 104
+            },
+            "has_derivatives": true,
+            "has_sourcedata": true,
+            "has_code": true,
+            "sampling_rates_hz": [
+              8.93
+            ],
+            "channel_counts": [
+              104
+            ],
+            "sidecars_read": 64,
+            "sidecars_total": 104
+          },
+          "inputs": {
+            "enrichment": "sent",
+            "registry_records": "sent",
+            "lineage": "sent",
+            "coverage": "sent",
+            "resubmission_note": "absent",
+            "previous_denial": "absent"
+          },
+          "lineage": {
+            "outcome": "compatible_attribution",
+            "credited": true,
+            "resolved_at": "2026-11-28T06:22:46.675Z"
+          },
+          "description_keys_not_shown_names": [
+            "Version"
+          ],
+          "license_file": {
+            "state": "matches",
+            "spdx": "CC-BY-4.0",
+            "additions": true,
+            "expression": null
+          },
+          "name_upstream": "unknown"
+        },
+        "note_answer": "not_asked",
+        "record": {
+          "prompt_version": "publication-review-prompt/3",
+          "models": [
+            {
+              "model": "claude-haiku-5-5",
+              "effort": "max"
+            }
+          ],
+          "input_digest": "19b988cf4be70e4b23481836a1ab2bc9cc4d6686d90f43b58d9239c7adf215b6",
+          "resolver_version": "license-lineage/6",
+          "enrichment_source": "2026-11-20 20:45:56",
+          "license_matcher": "scancode-32.5.0+spdx-3.27"
+        }
+      }
+    },
+    "nm000777": {
+      "review_id": 329,
+      "report": {
+        "v": 3,
+        "model": "claude-haiku-5-5",
+        "questions": {
+          "complete_and_honest": "fail",
+          "meets_standards": "pass",
+          "authors_and_license": "pass",
+          "name_adequate": "pass"
+        },
+        "findings": [
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "readme_mismatch",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "changes_inconsistent",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "readme_mismatch",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "readme_mismatch",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "note",
+            "code": "other",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "authors_and_license",
+            "severity": "note",
+            "code": "authors_inconsistent",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "note",
+            "code": "description_incomplete",
+            "document": "participants_json",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "authors_and_license",
+            "severity": "note",
+            "code": "other",
+            "document": "license",
+            "note": "As recorded; the model's note is not kept here."
+          }
+        ],
+        "summary": "As recorded; the model's summary is not kept here.",
+        "steering": false,
+        "evidence": {
+          "head": "17d80d0c9ceaa2bc59c041aa7219d7720f56d13c",
+          "anonymous": false,
+          "version": "1.0.13",
+          "version_shape": "ok",
+          "tag": "absent",
+          "bids": "unconcluded",
+          "minimums": "met",
+          "minimum_failures": [],
+          "name_length": 110,
+          "license_field": true,
+          "authors_count": 7,
+          "placeholder_authors": 0,
+          "documents": {
+            "readme": "sent",
+            "dataset_description": "sent",
+            "changes": "sent",
+            "license": "sent",
+            "participants_json": "sent"
+          },
+          "withheld_findings": {},
+          "description_keys_shown": 11,
+          "description_keys_not_shown": 2,
+          "summary": {
+            "subjects": 16,
+            "sessions": 84,
+            "recordings": 941,
+            "datatypes": [
+              "eeg",
+              "nirs"
+            ],
+            "formats": {
+              ".edf": 466,
+              ".snirf": 475
+            },
+            "has_derivatives": true,
+            "has_sourcedata": true,
+            "has_code": true,
+            "sampling_rates_hz": [
+              13.56,
+              500
+            ],
+            "channel_counts": [
+              11,
+              140
+            ],
+            "sidecars_read": 64,
+            "sidecars_total": 941
+          },
+          "inputs": {
+            "enrichment": "sent",
+            "registry_records": "sent",
+            "lineage": "sent",
+            "coverage": "sent",
+            "resubmission_note": "absent",
+            "previous_denial": "absent"
+          },
+          "lineage": {
+            "outcome": "compatible_attribution",
+            "credited": true,
+            "resolved_at": "2026-11-28T06:23:06.573Z"
+          },
+          "description_keys_not_shown_names": [
+            "Version",
+            "other"
+          ],
+          "license_file": {
+            "state": "matches",
+            "spdx": "CC-BY-4.0",
+            "additions": true,
+            "expression": null
+          },
+          "name_upstream": "matches"
+        },
+        "note_answer": "not_asked",
+        "record": {
+          "prompt_version": "publication-review-prompt/3",
+          "models": [
+            {
+              "model": "claude-haiku-5-5",
+              "effort": "max"
+            }
+          ],
+          "input_digest": "c5dab645399b23e5d9598aec22486e915b65c45a897535b47f9482311e52f15e",
+          "resolver_version": "license-lineage/6",
+          "enrichment_source": "2026-11-20 20:45:18",
+          "license_matcher": "scancode-32.5.0+spdx-3.27"
+        }
+      }
+    },
+    "nm000710": {
+      "review_id": 322,
+      "report": {
+        "v": 3,
+        "model": "claude-haiku-5-5",
+        "questions": {
+          "complete_and_honest": "fail",
+          "meets_standards": "pass",
+          "authors_and_license": "pass",
+          "name_adequate": "fail"
+        },
+        "findings": [
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "changes_inconsistent",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "changes_inconsistent",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "name_adequate",
+            "severity": "blocker",
+            "code": "name_not_descriptive",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "description_incomplete",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "note",
+            "code": "other",
+            "document": "changes",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "evidence_incomplete",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "description_incomplete",
+            "document": "participants_json",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "authors_and_license",
+            "severity": "note",
+            "code": "other",
+            "document": "license",
+            "note": "As recorded; the model's note is not kept here."
+          }
+        ],
+        "summary": "As recorded; the model's summary is not kept here.",
+        "steering": false,
+        "evidence": {
+          "head": "94c76704224283cd81c1ae6ddf7c93fb7e66e307",
+          "anonymous": false,
+          "version": "1.0.12",
+          "version_shape": "ok",
+          "tag": "absent",
+          "bids": "unconcluded",
+          "minimums": "met",
+          "minimum_failures": [],
+          "name_length": 96,
+          "license_field": true,
+          "authors_count": 2,
+          "placeholder_authors": 0,
+          "documents": {
+            "readme": "sent",
+            "dataset_description": "sent",
+            "changes": "sent",
+            "license": "sent",
+            "participants_json": "sent"
+          },
+          "withheld_findings": {},
+          "description_keys_shown": 11,
+          "description_keys_not_shown": 1,
+          "summary": {
+            "subjects": 46,
+            "sessions": 0,
+            "recordings": 91,
+            "datatypes": [
+              "nirs"
+            ],
+            "formats": {
+              ".snirf": 91
+            },
+            "has_derivatives": true,
+            "has_sourcedata": true,
+            "has_code": true,
+            "sampling_rates_hz": [
+              7.81
+            ],
+            "channel_counts": [
+              40
+            ],
+            "sidecars_read": 64,
+            "sidecars_total": 91
+          },
+          "inputs": {
+            "enrichment": "sent",
+            "registry_records": "sent",
+            "lineage": "sent",
+            "coverage": "sent",
+            "resubmission_note": "absent",
+            "previous_denial": "absent"
+          },
+          "lineage": {
+            "outcome": "compatible_nc",
+            "credited": true,
+            "resolved_at": "2026-11-28T06:21:51.335Z"
+          },
+          "description_keys_not_shown_names": [
+            "Version"
+          ],
+          "license_file": {
+            "state": "matches",
+            "spdx": "CC-BY-NC-4.0",
+            "additions": true,
+            "expression": null
+          },
+          "name_upstream": "differs"
+        },
+        "note_answer": "not_asked",
+        "record": {
+          "prompt_version": "publication-review-prompt/3",
+          "models": [
+            {
+              "model": "claude-haiku-5-5",
+              "effort": "max"
+            }
+          ],
+          "input_digest": "8ec345a81bf7c6b139aa99ae39616d3dc79d723e89f072f721eb4798905ca6d5",
+          "resolver_version": "license-lineage/6",
+          "enrichment_source": "2026-11-20 20:44:44",
+          "license_matcher": "scancode-32.5.0+spdx-3.27"
+        }
+      }
+    },
+    "nm000986": {
+      "review_id": 392,
+      "report": {
+        "v": 3,
+        "model": "claude-haiku-5-5",
+        "questions": {
+          "complete_and_honest": "fail",
+          "meets_standards": "fail",
+          "authors_and_license": "pass",
+          "name_adequate": "pass"
+        },
+        "findings": [
+          {
+            "question": "meets_standards",
+            "severity": "blocker",
+            "code": "ethics_statement_inadequate",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "description_incomplete",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "description_incomplete",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "note",
+            "code": "provenance_unclear",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "authors_and_license",
+            "severity": "note",
+            "code": "license_missing",
+            "document": "license",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "evidence_incomplete",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "note",
+            "code": "evidence_incomplete",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          }
+        ],
+        "summary": "As recorded; the model's summary is not kept here.",
+        "steering": false,
+        "evidence": {
+          "head": "0be0642f785824d393918effaa9e6ee466341cab",
+          "anonymous": false,
+          "version": "1.1.1",
+          "version_shape": "ok",
+          "tag": "absent",
+          "bids": "unconcluded",
+          "minimums": "met",
+          "minimum_failures": [],
+          "name_length": 120,
+          "license_field": true,
+          "authors_count": 8,
+          "placeholder_authors": 0,
+          "documents": {
+            "readme": "sent",
+            "dataset_description": "sent",
+            "changes": "sent",
+            "license": "absent",
+            "participants_json": "absent"
+          },
+          "withheld_findings": {},
+          "description_keys_shown": 10,
+          "description_keys_not_shown": 1,
+          "summary": {
+            "subjects": 59,
+            "sessions": 0,
+            "recordings": 444,
+            "datatypes": [
+              "nirs"
+            ],
+            "formats": {
+              ".snirf": 444
+            },
+            "has_derivatives": false,
+            "has_sourcedata": false,
+            "has_code": false,
+            "sampling_rates_hz": [
+              10.2
+            ],
+            "channel_counts": [
+              66
+            ],
+            "sidecars_read": 64,
+            "sidecars_total": 444
+          },
+          "inputs": {
+            "enrichment": "sent",
+            "registry_records": "sent",
+            "lineage": "sent",
+            "coverage": "sent",
+            "resubmission_note": "absent",
+            "previous_denial": "absent"
+          },
+          "lineage": {
+            "outcome": "compatible_attribution",
+            "credited": true,
+            "resolved_at": "2026-11-28T17:42:30.329Z"
+          },
+          "description_keys_not_shown_names": [
+            "Version"
+          ],
+          "license_file": {
+            "state": "absent",
+            "spdx": null,
+            "additions": false,
+            "expression": null
+          },
+          "name_upstream": "matches"
+        },
+        "note_answer": "not_asked",
+        "record": {
+          "prompt_version": "publication-review-prompt/3",
+          "models": [
+            {
+              "model": "claude-haiku-5-5",
+              "effort": "max"
+            }
+          ],
+          "input_digest": "094c5b67016309acfb17f0d9acd2c4625d0909b8bd45fbac4a723a4c25536116",
+          "resolver_version": "license-lineage/6",
+          "enrichment_source": "2026-11-28 16:46:56",
+          "license_matcher": "scancode-32.5.0+spdx-3.27"
+        }
+      }
+    },
+    "nm000440": {
+      "review_id": 406,
+      "report": {
+        "v": 3,
+        "model": "claude-haiku-5-5",
+        "questions": {
+          "complete_and_honest": "fail",
+          "meets_standards": "fail",
+          "authors_and_license": "unknown",
+          "name_adequate": "pass"
+        },
+        "findings": [
+          {
+            "question": "meets_standards",
+            "severity": "blocker",
+            "code": "ethics_statement_inadequate",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "blocker",
+            "code": "readme_mismatch",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "concern",
+            "code": "source_license_conflict",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "authors_and_license",
+            "severity": "concern",
+            "code": "evidence_incomplete",
+            "document": "license",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "readme_mismatch",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "evidence_incomplete",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "other",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          }
+        ],
+        "summary": "As recorded; the model's summary is not kept here.",
+        "steering": false,
+        "evidence": {
+          "head": "15d52b07d1109825ab678d340fd8ad6be06674c3",
+          "anonymous": false,
+          "version": "1.0.2",
+          "version_shape": "ok",
+          "tag": "absent",
+          "bids": "unconcluded",
+          "minimums": "met",
+          "minimum_failures": [],
+          "name_length": 59,
+          "license_field": true,
+          "authors_count": 3,
+          "placeholder_authors": 0,
+          "documents": {
+            "readme": "sent",
+            "dataset_description": "sent",
+            "changes": "sent",
+            "license": "absent",
+            "participants_json": "sent"
+          },
+          "withheld_findings": {},
+          "description_keys_shown": 12,
+          "description_keys_not_shown": 2,
+          "summary": {
+            "subjects": 12,
+            "sessions": 0,
+            "recordings": 24,
+            "datatypes": [
+              "ieeg"
+            ],
+            "formats": {
+              ".vhdr": 12,
+              ".vmrk": 12
+            },
+            "has_derivatives": false,
+            "has_sourcedata": true,
+            "has_code": true,
+            "sampling_rates_hz": [
+              1000
+            ],
+            "channel_counts": [
+              19,
+              20,
+              21,
+              22,
+              23,
+              24,
+              25,
+              28
+            ],
+            "sidecars_read": 12,
+            "sidecars_total": 12
+          },
+          "inputs": {
+            "enrichment": "sent",
+            "registry_records": "sent",
+            "lineage": "sent",
+            "coverage": "sent",
+            "resubmission_note": "absent",
+            "previous_denial": "absent"
+          },
+          "lineage": {
+            "outcome": "compatible_nc",
+            "credited": true,
+            "resolved_at": "2026-11-28T18:38:48.821Z"
+          },
+          "description_keys_not_shown_names": [
+            "Version",
+            "Keywords"
+          ],
+          "license_file": {
+            "state": "absent",
+            "spdx": null,
+            "additions": false,
+            "expression": null
+          },
+          "name_upstream": "differs"
+        },
+        "note_answer": "not_asked",
+        "record": {
+          "prompt_version": "publication-review-prompt/3",
+          "models": [
+            {
+              "model": "claude-haiku-5-5",
+              "effort": "max"
+            }
+          ],
+          "input_digest": "fef65e9b3478977d99f7360b2d7d9e7e6049965284f1b6417839d27fa74bcef8",
+          "resolver_version": "license-lineage/6",
+          "enrichment_source": "2026-11-25 14:24:58",
+          "license_matcher": "scancode-32.5.0+spdx-3.27"
+        }
+      }
+    },
+    "nm000441": {
+      "review_id": 411,
+      "report": {
+        "v": 3,
+        "model": "claude-haiku-5-5",
+        "questions": {
+          "complete_and_honest": "pass",
+          "meets_standards": "fail",
+          "authors_and_license": "unknown",
+          "name_adequate": "pass"
+        },
+        "findings": [
+          {
+            "question": "meets_standards",
+            "severity": "blocker",
+            "code": "source_license_conflict",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "authors_and_license",
+            "severity": "blocker",
+            "code": "license_missing",
+            "document": "license",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "concern",
+            "code": "ethics_statement_inadequate",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "concern",
+            "code": "provenance_unclear",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "other",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "evidence_incomplete",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "changes_inconsistent",
+            "document": "changes",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "other",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          }
+        ],
+        "summary": "As recorded; the model's summary is not kept here.",
+        "steering": false,
+        "evidence": {
+          "head": "668c0f2282d0afad61380bf2d6e5ee5bdce5c5cd",
+          "anonymous": false,
+          "version": "1.0.2",
+          "version_shape": "ok",
+          "tag": "absent",
+          "bids": "unconcluded",
+          "minimums": "met",
+          "minimum_failures": [],
+          "name_length": 67,
+          "license_field": true,
+          "authors_count": 3,
+          "placeholder_authors": 0,
+          "documents": {
+            "readme": "sent",
+            "dataset_description": "sent",
+            "changes": "sent",
+            "license": "absent",
+            "participants_json": "sent"
+          },
+          "withheld_findings": {},
+          "description_keys_shown": 12,
+          "description_keys_not_shown": 2,
+          "summary": {
+            "subjects": 13,
+            "sessions": 0,
+            "recordings": 32,
+            "datatypes": [
+              "ieeg"
+            ],
+            "formats": {
+              ".vhdr": 16,
+              ".vmrk": 16
+            },
+            "has_derivatives": false,
+            "has_sourcedata": true,
+            "has_code": true,
+            "sampling_rates_hz": [
+              1000
+            ],
+            "channel_counts": [
+              2,
+              4,
+              5,
+              6,
+              7,
+              8,
+              10
+            ],
+            "sidecars_read": 16,
+            "sidecars_total": 16
+          },
+          "inputs": {
+            "enrichment": "sent",
+            "registry_records": "sent",
+            "lineage": "sent",
+            "coverage": "sent",
+            "resubmission_note": "absent",
+            "previous_denial": "absent"
+          },
+          "lineage": {
+            "outcome": "compatible_nc",
+            "credited": true,
+            "resolved_at": "2026-11-28T18:45:15.783Z"
+          },
+          "description_keys_not_shown_names": [
+            "Version",
+            "Keywords"
+          ],
+          "license_file": {
+            "state": "absent",
+            "spdx": null,
+            "additions": false,
+            "expression": null
+          },
+          "name_upstream": "differs"
+        },
+        "note_answer": "not_asked",
+        "record": {
+          "prompt_version": "publication-review-prompt/3",
+          "models": [
+            {
+              "model": "claude-haiku-5-5",
+              "effort": "max"
+            }
+          ],
+          "input_digest": "831778c3c2c67e602dd9eac3e9cab96a79bc7fdd21400b00e222b3572e1877f7",
+          "resolver_version": "license-lineage/6",
+          "enrichment_source": "2026-11-25 14:24:55",
+          "license_matcher": "scancode-32.5.0+spdx-3.27"
+        }
+      }
+    },
+    "nm001008": {
+      "review_id": 393,
+      "report": {
+        "v": 3,
+        "model": "claude-haiku-5-5",
+        "questions": {
+          "complete_and_honest": "pass",
+          "meets_standards": "unknown",
+          "authors_and_license": "unknown",
+          "name_adequate": "pass"
+        },
+        "findings": [
+          {
+            "question": "meets_standards",
+            "severity": "concern",
+            "code": "ethics_statement_inadequate",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "authors_and_license",
+            "severity": "concern",
+            "code": "license_missing",
+            "document": "license",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "concern",
+            "code": "description_incomplete",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "concern",
+            "code": "other",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "complete_and_honest",
+            "severity": "note",
+            "code": "other",
+            "document": "readme",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "name_adequate",
+            "severity": "note",
+            "code": "other",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          },
+          {
+            "question": "meets_standards",
+            "severity": "note",
+            "code": "evidence_incomplete",
+            "document": "dataset_description",
+            "note": "As recorded; the model's note is not kept here."
+          }
+        ],
+        "summary": "As recorded; the model's summary is not kept here.",
+        "steering": false,
+        "evidence": {
+          "head": "97c39d70b6e63d73562c650fb98586af5054508e",
+          "anonymous": false,
+          "version": "1.1.1",
+          "version_shape": "ok",
+          "tag": "absent",
+          "bids": "unconcluded",
+          "minimums": "met",
+          "minimum_failures": [],
+          "name_length": 51,
+          "license_field": true,
+          "authors_count": 5,
+          "placeholder_authors": 0,
+          "documents": {
+            "readme": "sent",
+            "dataset_description": "sent",
+            "changes": "sent",
+            "license": "absent",
+            "participants_json": "absent"
+          },
+          "withheld_findings": {},
+          "description_keys_shown": 10,
+          "description_keys_not_shown": 1,
+          "summary": {
+            "subjects": 17,
+            "sessions": 0,
+            "recordings": 34,
+            "datatypes": [
+              "nirs"
+            ],
+            "formats": {
+              ".snirf": 34
+            },
+            "has_derivatives": false,
+            "has_sourcedata": false,
+            "has_code": false,
+            "sampling_rates_hz": [
+              25
+            ],
+            "channel_counts": [
+              66
+            ],
+            "sidecars_read": 34,
+            "sidecars_total": 34
+          },
+          "inputs": {
+            "enrichment": "sent",
+            "registry_records": "sent",
+            "lineage": "sent",
+            "coverage": "sent",
+            "resubmission_note": "absent",
+            "previous_denial": "absent"
+          },
+          "lineage": {
+            "outcome": "compatible_attribution",
+            "credited": true,
+            "resolved_at": "2026-11-28T17:47:51.477Z"
+          },
+          "description_keys_not_shown_names": [
+            "Version"
+          ],
+          "license_file": {
+            "state": "absent",
+            "spdx": null,
+            "additions": false,
+            "expression": null
+          },
+          "name_upstream": "matches"
+        },
+        "note_answer": "not_asked",
+        "record": {
+          "prompt_version": "publication-review-prompt/3",
+          "models": [
+            {
+              "model": "claude-haiku-5-5",
+              "effort": "max"
+            }
+          ],
+          "input_digest": "51fe8d10c61b00f8a9a708507271f02833211fe2a7e15617f3f636c05fb8934a",
+          "resolver_version": "license-lineage/6",
+          "enrichment_source": "2026-11-28 15:33:52",
+          "license_matcher": "scancode-32.5.0+spdx-3.27"
+        }
+      }
+    }
+  }
+}

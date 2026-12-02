@@ -15,8 +15,7 @@
  * caller can extend, which is what `tombstoneUserCascade`'s guarded call does.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { Server } from "bun";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { OIDC_COMPUTE_SCOPE_PREFIX } from "../../shared/oidc";
 import { oidcEndStatements } from "../src/services/oidc-cascade";
 import { encodeState } from "../src/services/orcid-auth";
@@ -41,9 +40,9 @@ import {
   sessionCookie,
 } from "./helpers/oidc-flow";
 import { OWNER_KEY, type OidcHarness, startOidcHarness } from "./helpers/oidc-harness";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
 const APP = "https://app.nemar.org";
-const NEW_ID = "0000-0001-5109-353X";
 const CSRF = "csrf-oidc-cascade-test-value";
 const COMPUTE_SCOPES = [
   "openid",
@@ -54,24 +53,17 @@ const COMPUTE_SCOPES = [
 ] as const;
 
 let h: OidcHarness;
-let orcidServer: Server;
-
-beforeAll(() => {
-  // The one external boundary of the relink: ORCID's token endpoint, as `orcid-relink-route.test.ts`
-  // stands it in. It exchanges any code for NEW_ID.
-  orcidServer = Bun.serve({
-    port: 0,
-    fetch(req) {
-      if (new URL(req.url).pathname === "/oauth/token") {
-        return Response.json({ orcid: NEW_ID, name: "New Name", access_token: "unused" });
-      }
-      return new Response("not found", { status: 404 });
-    },
-  });
+// The one external boundary of the relink: ORCID, as `orcid-relink-route.test.ts` stands it in.
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
 });
+/** The ORCID record the relink signs in as. */
+let newId: string;
 
-afterAll(() => {
-  orcidServer.stop(true);
+beforeAll(async () => {
+  newId = await orcid.mintUser({ given: "New", family: "Name" });
 });
 
 beforeEach(async () => {
@@ -141,16 +133,21 @@ describe("the clients that sign in by a proven ORCID iD lose the grant when the 
           `__Host-nemar_oauth_state=${encodeState({ csrf: CSRF, mode: "relink", next: "/settings" })}`,
           await sessionCookie(h, a.userId),
         ];
-        const res = await h.call("GET", `/auth/orcid/callback?state=${CSRF}&code=fake-code`, {
-          base: APP,
-          headers: { Cookie: cookies.join("; ") },
-          env: {
-            ORCID_CLIENT_ID: "APP-TEST",
-            ORCID_CLIENT_SECRET: "test-secret",
-            ORCID_API_BASE: `http://localhost:${orcidServer.port}`,
-            ENCRYPTION_KEY: "route-test-encryption-key-0123456789",
+        const res = await h.call(
+          "GET",
+          `/auth/orcid/callback?state=${CSRF}&code=${await orcid.code(newId)}`,
+          {
+            base: APP,
+            headers: { Cookie: cookies.join("; ") },
+            env: {
+              ORCID_CLIENT_ID: "APP-TEST",
+              ORCID_CLIENT_SECRET: "test-secret",
+              ORCID_API_BASE: orcid.url,
+              ORCID_PUB_API_BASE: orcid.url,
+              ENCRYPTION_KEY: "route-test-encryption-key-0123456789",
+            },
           },
-        });
+        );
         expect(res.status).toBe(302);
         expect(res.headers.get("Location")).toBe(`${APP}/settings`);
         // The swap itself happened: the proof now names another iD.
@@ -159,7 +156,7 @@ describe("the clients that sign in by a proven ORCID iD lose the grant when the 
             "SELECT provider_subject FROM oauth_identities WHERE user_id = ? AND provider = 'orcid'",
           )
           .get(a.userId);
-        expect(identity?.provider_subject).toBe(NEW_ID);
+        expect(identity?.provider_subject).toBe(newId);
       },
     },
     {

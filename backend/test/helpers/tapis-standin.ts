@@ -47,6 +47,10 @@
  * FAILURE MODES, each for the next `times` matching requests (default 1), consumed in order:
  *  - `fail(route, status)`: that HTTP status with a JSON error body;
  *  - `hang(route)`: never answers until the client gives up;
+ *  - `delay(route, ms)`: waits `ms` milliseconds, then answers as it would have (a slow tenant; what
+ *    the request does, such as recording a subscription, happens only after the wait). A request takes
+ *    ONE mode from the queue, so a `delay` uses up that request's slot: it cannot be combined with
+ *    `fail`, `hang`, `nonJson` or `respond` on the same request (those apply to the requests after);
  *  - `nonJson(route)`: a 200 whose body is HTML, as a proxy's error page is;
  *  - `respond(route, status, body, times, headers)`: that status, body and headers, as JSON text unless
  *    the body is a string, a `Uint8Array` (sent as bytes), a `ReadableStream` (sent chunked, with no
@@ -149,6 +153,10 @@ export interface TapisStandin {
   setOutput(uuid: string, path: string, content: string | Uint8Array): void;
   fail(route: StandinRoute, status: number, times?: number): void;
   hang(route: StandinRoute, times?: number): void;
+  /** Answer the route normally, but only after `ms` milliseconds. */
+  delay(route: StandinRoute, ms: number, times?: number): void;
+  /** How many uses of injected modes (`fail`, `hang`, `delay`, ...) are still queued for a route. */
+  queued(route: StandinRoute): number;
   nonJson(route: StandinRoute, times?: number): void;
   respond(
     route: StandinRoute,
@@ -161,6 +169,8 @@ export interface TapisStandin {
   rejectAllTokens(on: boolean): void;
   /** Search ignores `select` and list serves whole records (see the header). */
   fullRecords(on: boolean): void;
+  /** The wire form of a served record's `parameterSet`: a JSON string (the specification, the default) or an object (the documentation's examples). */
+  parameterSetAs(form: "string" | "object"): void;
   /** The uuids of the jobs `fullRecords` served whole, in order. */
   fullRecordsServed: string[];
   /** Share a job with a user, so `SHARED_JOBS` and `ALL_JOBS` list it for them. */
@@ -170,6 +180,8 @@ export interface TapisStandin {
   /** How many tokens it has minted, by route. */
   mints(): { password: number; service: number };
   /** Forget jobs, subscriptions, outputs, the log, tokens and every failure mode. */
+  /** Clear every injected failure mode, keeping the jobs. */
+  clearFailures(): void;
   reset(): void;
   stop(): void;
 }
@@ -177,6 +189,7 @@ export interface TapisStandin {
 type Behaviour =
   | { route: StandinRoute; kind: "fail"; status: number; left: number }
   | { route: StandinRoute; kind: "hang"; left: number }
+  | { route: StandinRoute; kind: "delay"; ms: number; left: number }
   | { route: StandinRoute; kind: "nonJson"; left: number }
   | {
       route: StandinRoute;
@@ -300,6 +313,7 @@ export function startTapisStandin(options: TapisStandinOptions = {}): TapisStand
   let behaviours: Behaviour[] = [];
   let rejectAll = false;
   let fullRecordsOn = false;
+  let parameterSetForm: "string" | "object" = "string";
   const fullRecordsServed: string[] = [];
   const shares = new Map<string, Set<string>>();
   let mintCounts = { password: 0, service: 0 };
@@ -345,8 +359,20 @@ export function startTapisStandin(options: TapisStandinOptions = {}): TapisStand
     return b;
   }
 
+  /**
+   * A record as the wire carries it: `parameterSet` is a JSON STRING in Tapis's Jobs specification and an
+   * object in its documentation's examples; the stand-in serves the specification's form by default
+   * (`parameterSetAs`), so the happy path of a reader covers it.
+   */
+  function onTheWire(record: Record<string, unknown>): Record<string, unknown> {
+    if (parameterSetForm === "string" && typeof record.parameterSet === "object") {
+      return { ...record, parameterSet: JSON.stringify(record.parameterSet) };
+    }
+    return record;
+  }
+
   function jobSummary(job: StandinJob, select: string[] | null): Record<string, unknown> {
-    const full = job.record;
+    const full = onTheWire(job.record);
     if (select === null) return full;
     const out: Record<string, unknown> = {};
     for (const key of select) if (key in full) out[key] = full[key];
@@ -611,7 +637,11 @@ export function startTapisStandin(options: TapisStandinOptions = {}): TapisStand
     log.push(entry);
     const answer = async (): Promise<Response> => {
       if (route === "unknown") return json(errorBody("No such route."), 404);
-      const forced = nextBehaviour(route);
+      let forced = nextBehaviour(route);
+      if (forced?.kind === "delay") {
+        await Bun.sleep(forced.ms);
+        forced = undefined;
+      }
       if (forced) {
         if (forced.kind === "fail") {
           return json(errorBody(`Forced ${forced.status}.`), forced.status);
@@ -740,7 +770,7 @@ export function startTapisStandin(options: TapisStandinOptions = {}): TapisStand
       }
 
       if (route === "GET /v3/jobs/:uuid")
-        return json(envelope("JOBS_RETRIEVED Job retrieved.", job.record));
+        return json(envelope("JOBS_RETRIEVED Job retrieved.", onTheWire(job.record)));
       if (route === "GET /v3/jobs/:uuid/status") {
         return json(
           envelope("JOBS_STATUS_RETRIEVED", { status: job.status, condition: job.condition }),
@@ -937,6 +967,9 @@ export function startTapisStandin(options: TapisStandinOptions = {}): TapisStand
     },
     fail: (route, status, times = 1) => addBehaviour({ route, kind: "fail", status, left: times }),
     hang: (route, times = 1) => addBehaviour({ route, kind: "hang", left: times }),
+    delay: (route, ms, times = 1) => addBehaviour({ route, kind: "delay", ms, left: times }),
+    queued: (route) =>
+      behaviours.filter((b) => b.route === route).reduce((sum, b) => sum + b.left, 0),
     nonJson: (route, times = 1) => addBehaviour({ route, kind: "nonJson", left: times }),
     respond: (route, status, body, times = 1, headers = {}) =>
       addBehaviour({ route, kind: "respond", status, body, left: times, headers }),
@@ -945,6 +978,9 @@ export function startTapisStandin(options: TapisStandinOptions = {}): TapisStand
     },
     rejectAllTokens(on) {
       rejectAll = on;
+    },
+    parameterSetAs(form) {
+      parameterSetForm = form;
     },
     fullRecords(on) {
       fullRecordsOn = on;
@@ -962,6 +998,10 @@ export function startTapisStandin(options: TapisStandinOptions = {}): TapisStand
       server = listen();
     },
     mints: () => ({ ...mintCounts }),
+    clearFailures() {
+      behaviours = [];
+      rejectAll = false;
+    },
     reset() {
       log.length = 0;
       jobs.clear();
@@ -971,6 +1011,7 @@ export function startTapisStandin(options: TapisStandinOptions = {}): TapisStand
       behaviours = [];
       rejectAll = false;
       fullRecordsOn = false;
+      parameterSetForm = "string";
       fullRecordsServed.length = 0;
       shares.clear();
       mintCounts = { password: 0, service: 0 };

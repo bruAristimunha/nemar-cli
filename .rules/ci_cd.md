@@ -67,6 +67,14 @@ three daily (`.github/workflows/credential-probe.yml`, `--fail-days 14`) and als
 specifically as a labeled pre-flight step in `e2e-upload` itself, so a dead credential fails
 there instead of as two opaque "Bad credentials (HTTP 401)" test failures.
 
+## Fork pull requests: notice, then a maintainer mirror
+
+A fork pull request gets no repository secrets, so every secret-dependent job of `test.yml` prints one notice and succeeds there (ADR 0149).
+Any new job that reads a secret takes the same `FORK_PR` guard and notice; `test/fork-pr-mirror.unit.test.ts` fails a job that does not.
+To run the live tiers, review the fork's head commit (including `.github/` and the package scripts: the mirror's push runs that commit's own push workflows), then run the "Mirror fork pull request" workflow with the pull request number and that commit's full SHA;
+it opens a same-repository mirror where the tiers run with secrets.
+Never add a `pull_request_target` workflow that runs pull request code: it would run in the default branch's cache scope.
+
 ## Key Practices (Think About Pipeline Flow)
 - **Pin versions:** `actions/checkout@v4` (reproducibility)
 - **Cache deps:** Speed matters for developer happiness
@@ -92,6 +100,10 @@ Never use it:
 - on `main` or on a commit that gets a tag (`auto-tag.yml` explains why: a skipped push also
   blocks `npm-publish.yml`);
 - in a pull request title or body.
+- in any commit of a pull request that will be squash-merged into `dev`: the squash commit's body
+  lists every commit message, so the marker lands on `dev`'s head, skips `Auto Bump Dev`, and
+  leaves the open release pull request with no checks at all (0.10.41, 2026-11-26).
+  `gh pr checks` then prints "no checks reported", which a poll must treat as a failure, not as pending.
 
 ## Long jobs: agents push and report, the driver watches
 

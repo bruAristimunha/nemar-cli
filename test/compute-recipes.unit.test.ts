@@ -20,15 +20,25 @@ import {
   RECIPE_IMAGE_DIGEST_FLAG,
   RECIPE_INPUTS,
   RECIPE_INPUT_EXECUTOR,
+  RECIPE_PLACEHOLDER_REFUSAL,
+  RECIPE_PLUGIN_STEPS,
+  RECIPE_PRE_CHECKS,
   RECIPE_PRODUCT_DIR,
+  RECORD_STEP,
   type RecipeExecutor,
   type RecipeInput,
   STAMP_INPUT_FIELDS,
   STAMP_REFUSAL_REASONS,
+  STANDARD_CHECKPOINTS,
+  STORED_CHECKPOINT,
+  checkpointOfStep,
+  declaredCheckpoints,
   defaultInput,
   findRecipe,
+  placeholderRefusal,
   readRecipeRecord,
   recipeArguments,
+  recipeCheckpointMap,
   recipeCommand,
   recipeImageDigestArg,
   recipeLabel,
@@ -38,6 +48,7 @@ import {
   stampInputFields,
 } from "../shared/compute-recipes";
 import {
+  COMPUTE_MAX_OUTPUT_FILES,
   JobSpecSchema,
   LAUNCHER_OUTPUTS_DIR,
   PARTITIONS,
@@ -45,6 +56,8 @@ import {
   estimateSuMilli,
 } from "../shared/contract/compute";
 import { launchSpecFits } from "../shared/contract/compute-launch";
+import { PROGRESS_STEP_RE } from "../shared/contract/compute-progress";
+import { PLUGIN_CHECKPOINTS, PLUGIN_NAME_RE } from "../shared/contract/plugin-manifest";
 
 const DIGEST = `sha256:${"a".repeat(64)}`;
 const IMAGE = `ghcr.io/example/nemar-python@${DIGEST}`;
@@ -86,12 +99,14 @@ describe("the registry", () => {
     expect(ica?.gpus).toBeGreaterThanOrEqual(1);
   });
 
-  test("nemar-floor is ONE entry for both inputs and both executors; nemar-ica reads BIDS on Tapis only", () => {
-    expect(findRecipe("nemar-floor")).toMatchObject({
-      inputs: ["bids", "zarr"],
-      executors: ["tapis", "runner"],
-    });
-    expect(findRecipe("nemar-ica")).toMatchObject({ inputs: ["bids"], executors: ["tapis"] });
+  test("nemar-floor and nemar-ica are each ONE entry for both inputs and both executors (MUTATION: leave zarr or runner out of nemar-ica)", () => {
+    for (const name of ["nemar-floor", "nemar-ica"]) {
+      expect([name, findRecipe(name)?.inputs, findRecipe(name)?.executors]).toEqual([
+        name,
+        ["bids", "zarr"],
+        ["tapis", "runner"],
+      ]);
+    }
     // The transition name is gone from the registry.
     expect(findRecipe("nemar-floor-zarr")).toBeNull();
     expect(COMPUTE_RECIPES.map((r) => r.name)).toEqual(["nemar-floor", "nemar-ica"]);
@@ -116,9 +131,27 @@ describe("the registry", () => {
     expect(RECIPE_INPUTS).toEqual(["bids", "zarr"]);
   });
 
-  test("nemar-ica is a placeholder (its numbers are unverified) and nemar-floor is not", () => {
-    expect(findRecipe("nemar-ica")?.placeholder).toBe(true);
+  test("nemar-ica is no longer a placeholder (lifted 2026-11-27): an administrator's run, BIDS on Tapis and Zarr on a runner, never automatic (MUTATION: set it back)", () => {
+    const ica = findRecipe("nemar-ica");
+    expect(ica?.placeholder).toBe(false);
+    expect([ica?.autoDispatch, ica?.executors, ica?.inputs]).toEqual([
+      false,
+      ["tapis", "runner"],
+      ["bids", "zarr"],
+    ]);
     expect(findRecipe("nemar-floor")?.placeholder).toBeFalsy();
+  });
+
+  test("placeholderRefusal refuses a recipe whose entry says placeholder, and only that (MUTATION: read a missing flag as a placeholder; drop the check)", () => {
+    const floor = findRecipe("nemar-floor");
+    if (floor === null) throw new Error("no nemar-floor");
+    // A registry entry as a future placeholder would be written: the floor's, with the flag set.
+    const future = Object.freeze({ ...floor, name: "nemar-future", placeholder: true });
+    expect(placeholderRefusal(future)).toBe(RECIPE_PLACEHOLDER_REFUSAL);
+    expect(RECIPE_PLACEHOLDER_REFUSAL).toBe("recipe_placeholder");
+    expect(placeholderRefusal({ ...floor, placeholder: false })).toBeNull();
+    const { placeholder: _absent, ...unflagged } = floor;
+    expect(placeholderRefusal(unflagged)).toBeNull();
   });
 
   test("findRecipe is exact: no case fold, no trim, and a non-string is none", () => {
@@ -157,6 +190,17 @@ describe("the registry", () => {
         expect(recipe.engine).toMatch(/^[0-9A-Za-z._+@-]{1,64}$/);
       });
 
+      test("every plugin step sits in its last declared checkpoint, where a skipped plugin cannot break the cascade (ADR 0134 amendment of 2026-11-26)", () => {
+        const plugins: readonly string[] = RECIPE_PLUGIN_STEPS;
+        const last = recipe.checkpoints[recipe.checkpoints.length - 1];
+        for (const c of recipe.checkpoints) {
+          for (const step of c.steps) {
+            if (plugins.includes(step))
+              expect([step, c.checkpoint]).toEqual([step, last.checkpoint]);
+          }
+        }
+      });
+
       test("its required outputs are under the product directory and named by its label", () => {
         const out = recipeRequiredOutputs(recipe);
         const label = recipeLabel(recipe);
@@ -172,6 +216,71 @@ describe("the registry", () => {
     for (const s of PIPELINE_LIVE_STAMP_STATES) {
       expect((PIPELINE_STAMP_STATES as readonly string[]).includes(s)).toBe(true);
     }
+  });
+});
+
+/**
+ * What the image `COMPUTE_RUNTIME_IMAGE` pins (the CUDA image of nemar-process v0.1.2) reports as
+ * `nemar-recipe version`, as `test/fixtures/nemar-recipe-version.json` records it: versions, digests, inputs and
+ * checkpoints. The file is ASSEMBLED, not printed by the image (its `provenance` says how): the source output at the
+ * commit and lock the image's labels name, with the flavor and the amica15 digest read from the image's layers. The
+ * registry's tuple is a copy of it, and the inputs the registry lists are the ones the recipe says it reads.
+ */
+const IMAGE_VERSION = JSON.parse(
+  readFileSync(join(import.meta.dir, "fixtures", "nemar-recipe-version.json"), "utf8"),
+) as {
+  image: string;
+  version: {
+    eegprep: string;
+    flavor: string;
+    recipes: Record<string, string>;
+    inputs: Record<string, string[]>;
+    checkpoints: Record<string, { checkpoint: string; steps: string[] }[]>;
+  };
+};
+
+describe("the registry's tuple is the image's (portable compute card Q1z)", () => {
+  test("every recipe's version and engine equal the image's version output, and its inputs the image's (MUTATION: nemar-ica's version one step off)", () => {
+    expect(Object.keys(IMAGE_VERSION.version.recipes).sort()).toEqual(
+      COMPUTE_RECIPES.map((r) => r.name).sort(),
+    );
+    for (const recipe of COMPUTE_RECIPES) {
+      expect([recipe.name, recipe.version, recipe.engine, [...recipe.inputs]]).toEqual([
+        recipe.name,
+        IMAGE_VERSION.version.recipes[recipe.name],
+        `eegprep@${IMAGE_VERSION.version.eegprep}`,
+        IMAGE_VERSION.version.inputs[recipe.name],
+      ]);
+    }
+    // Each recipe's checkpoint map is the one the version output reports for the same recipe version.
+    for (const recipe of COMPUTE_RECIPES) {
+      expect([
+        recipe.name,
+        recipe.checkpoints.map((c) => ({ checkpoint: c.checkpoint, steps: [...c.steps] })),
+      ]).toEqual([recipe.name, IMAGE_VERSION.version.checkpoints[recipe.name]]);
+    }
+    // The version output is the CUDA image's: the one image every recipe runs on.
+    expect(IMAGE_VERSION.version.flavor).toBe("cuda");
+    expect(IMAGE_VERSION.image).toMatch(/@sha256:[0-9a-f]{64}$/);
+  });
+
+  test("nemar-ica's engine names no device: the device is the run's, not the tuple's", () => {
+    const engine = (findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>).engine;
+    expect(engine).not.toContain("device");
+    expect(engine).not.toMatch(/\b(cuda|gpu)\b/i);
+  });
+
+  test("nemar-ica asks for one GPU as a ceiling and 13312 MB (MUTATION: gpus 0; memoryMb removed)", () => {
+    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+    expect([ica.gpus, ica.memoryMb]).toEqual([1, 13312]);
+  });
+
+  test("minutes and memoryMb are card SZ's measurement of 2026-11: one job over the canary's 240 recordings with a 1.5 margin (MUTATION: memoryMb one step off)", () => {
+    const floor = findRecipe("nemar-floor") as NonNullable<ReturnType<typeof findRecipe>>;
+    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+    // The floor: need 124 minutes, under the 360 kept. nemar-ica: need 786 minutes, to 840; P = 8240 MiB, to 13312.
+    expect([floor.minutes, floor.memoryMb]).toEqual([360, 16384]);
+    expect([ica.minutes, ica.memoryMb]).toEqual([840, 13312]);
   });
 });
 
@@ -204,10 +313,19 @@ describe("which input runs where", () => {
   });
 
   test("a recipe runs only the inputs it lists, even on the executor that runs them", () => {
-    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
-    expect(recipeRunsInput(ica, "bids", "tapis")).toBe(true);
-    expect(recipeRunsInput(ica, "zarr", "runner")).toBe(false);
+    // Every recipe of the registry lists both inputs now, so a synthetic entry that lists one shows the decision.
+    const bidsOnly = { inputs: ["bids"] } as const;
+    expect(recipeRunsInput(bidsOnly, "bids", "tapis")).toBe(true);
+    expect(recipeRunsInput(bidsOnly, "zarr", "runner")).toBe(false);
     expect(recipeRunsInput({ inputs: [] }, "bids", "tapis")).toBe(false);
+    // The registry: nemar-ica reads each input on the executor that runs it, and on no other.
+    const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
+    expect([
+      recipeRunsInput(ica, "bids", "tapis"),
+      recipeRunsInput(ica, "zarr", "runner"),
+      recipeRunsInput(ica, "bids", "runner"),
+      recipeRunsInput(ica, "zarr", "tapis"),
+    ]).toEqual([true, true, false, false]);
   });
 });
 
@@ -224,11 +342,11 @@ describe("where a recipe may run", () => {
     // The input decision is separate: listing an input does not make an executor list it.
     expect(recipeRunsInput(tapisOnly, "zarr", "runner")).toBe(true);
     expect(recipeRunsOn(tapisOnly, "runner")).toBe(false);
-    // The registry: nemar-floor lists both, nemar-ica Tapis only.
+    // The registry: nemar-floor and nemar-ica list both.
     const floor = findRecipe("nemar-floor") as NonNullable<ReturnType<typeof findRecipe>>;
     const ica = findRecipe("nemar-ica") as NonNullable<ReturnType<typeof findRecipe>>;
     expect([recipeRunsOn(floor, "tapis"), recipeRunsOn(floor, "runner")]).toEqual([true, true]);
-    expect([recipeRunsOn(ica, "tapis"), recipeRunsOn(ica, "runner")]).toEqual([true, false]);
+    expect([recipeRunsOn(ica, "tapis"), recipeRunsOn(ica, "runner")]).toEqual([true, true]);
   });
 });
 
@@ -643,5 +761,192 @@ describe("the module", () => {
       .replace(/\/\/.*$/gm, "");
     expect(src).not.toMatch(/^\s*import\b/m);
     expect(src).not.toMatch(/\bfetch\s*\(|Date\.now|Math\.random|process\./);
+  });
+});
+
+// ADR 0134 decision 2 (epic #2324 phase 2): each recipe version declares its checkpoints and the steps
+// that map to each. The step lists below are nemar-process's `STEP_ORDER` plus its `PRE_CHECKS` and, for
+// nemar-ica, its `PLUGINS`, in map order (nemar_floor/steps.py and, for nemar-ica, the floor's steps it re-runs
+// then nemar_ica/steps.py), written out a second time so a change on either side is a change here.
+describe("checkpoint maps (ADR 0134)", () => {
+  const FLOOR_STEP_ORDER = [
+    "load",
+    "signal_channels",
+    "flatline",
+    "drift",
+    "line_noise_measure",
+    "line_noise_50",
+    "line_noise_60",
+    "qc_amplitude",
+    "bad_channels",
+    "bad_windows",
+    "qc",
+  ];
+  const ICA_STEP_ORDER = [
+    ...FLOOR_STEP_ORDER,
+    "ica_eligibility",
+    "iclabel_locations",
+    "asr",
+    "reref",
+    "ica",
+    "iclabel",
+    "nemar-quality",
+    "nemar-spectrum",
+  ];
+
+  test("the standard checkpoints and stored are the ADR's, in order, with no figures (ADR 0137)", () => {
+    expect([...STANDARD_CHECKPOINTS]).toEqual([
+      "import",
+      "preprocess",
+      "ica",
+      "iclabel",
+      "quality",
+      "stored",
+    ]);
+    expect(STANDARD_CHECKPOINTS as readonly string[]).not.toContain("figures");
+    expect(STORED_CHECKPOINT).toBe("stored");
+  });
+
+  test("the plugin steps are nemar-quality then nemar-spectrum, and every plugin checkpoint is a standard one", () => {
+    expect([...RECIPE_PLUGIN_STEPS]).toEqual(["nemar-quality", "nemar-spectrum"]);
+    for (const c of PLUGIN_CHECKPOINTS) {
+      expect(STANDARD_CHECKPOINTS as readonly string[], c).toContain(c);
+    }
+  });
+
+  test("nemar-floor maps exactly as the ADR says", () => {
+    const floor = findRecipe("nemar-floor");
+    expect(floor?.checkpoints.map((c) => [c.checkpoint, [...c.steps]])).toEqual([
+      ["import", ["load", "signal_channels"]],
+      [
+        "preprocess",
+        [
+          "flatline",
+          "drift",
+          "line_noise_measure",
+          "line_noise_50",
+          "line_noise_60",
+          "qc_amplitude",
+          "bad_channels",
+          "bad_windows",
+        ],
+      ],
+      ["quality", ["qc"]],
+    ]);
+  });
+
+  test("nemar-ica maps its re-run qc to preprocess, then ica, iclabel, and its quality plugins at quality", () => {
+    const ica = findRecipe("nemar-ica");
+    expect(ica?.checkpoints.map((c) => c.checkpoint)).toEqual([
+      "import",
+      "preprocess",
+      "ica",
+      "iclabel",
+      "quality",
+    ]);
+    expect(ica && checkpointOfStep(ica, "qc")).toBe("preprocess");
+    expect(ica && checkpointOfStep(ica, "asr")).toBe("preprocess");
+    expect(ica && checkpointOfStep(ica, "iclabel")).toBe("iclabel");
+    expect(ica && checkpointOfStep(ica, "nemar-quality")).toBe("quality");
+    expect(ica && checkpointOfStep(ica, "nemar-spectrum")).toBe("quality");
+    expect(ica?.checkpoints.find((c) => c.checkpoint === "quality")?.steps).toEqual([
+      "nemar-quality",
+      "nemar-spectrum",
+    ]);
+    // the record is written after the plugins: its step counts at quality
+    expect(ica && checkpointOfStep(ica, RECORD_STEP)).toBe("quality");
+  });
+
+  test("every recipe's own result limit is a whole number from 1 to the outputs ceiling (owner, 2026-11-23)", () => {
+    for (const recipe of COMPUTE_RECIPES) {
+      const max = recipe.resultLimits?.maxFiles;
+      if (max === undefined) continue;
+      expect(Number.isSafeInteger(max), recipe.name).toBe(true);
+      expect(max, recipe.name).toBeGreaterThanOrEqual(1);
+      expect(max, recipe.name).toBeLessThanOrEqual(COMPUTE_MAX_OUTPUT_FILES);
+    }
+    expect(findRecipe("nemar-ica")?.resultLimits?.maxFiles).toBe(25_000);
+    expect(findRecipe("nemar-floor")?.resultLimits?.maxFiles).toBe(25_000);
+  });
+
+  test("every plugin step is a step word and a plugin name, mapped only in nemar-ica, at quality", () => {
+    for (const step of RECIPE_PLUGIN_STEPS) {
+      expect(PROGRESS_STEP_RE.test(step), step).toBe(true);
+      expect(PLUGIN_NAME_RE.test(step), step).toBe(true);
+    }
+    const ica = findRecipe("nemar-ica");
+    const floor = findRecipe("nemar-floor");
+    const plugins: readonly string[] = RECIPE_PLUGIN_STEPS;
+    expect(ica?.checkpoints.flatMap((c) => c.steps).filter((s) => plugins.includes(s))).toEqual([
+      ...RECIPE_PLUGIN_STEPS,
+    ]);
+    expect(floor?.checkpoints.flatMap((c) => c.steps).filter((s) => plugins.includes(s))).toEqual(
+      [],
+    );
+    for (const step of RECIPE_PLUGIN_STEPS) {
+      expect(ica ? checkpointOfStep(ica, step) : null).toBe("quality");
+    }
+  });
+
+  test("every pre-check counts at preprocess, so a recording it refuses never passed a later checkpoint", () => {
+    for (const recipe of COMPUTE_RECIPES) {
+      for (const step of recipe.checkpoints.flatMap((c) => c.steps)) {
+        if ((RECIPE_PRE_CHECKS as readonly string[]).includes(step)) {
+          expect(checkpointOfStep(recipe, step), `${recipe.name} ${step}`).toBe("preprocess");
+        }
+      }
+    }
+    const ica = findRecipe("nemar-ica");
+    expect(ica && checkpointOfStep(ica, "ica_eligibility")).toBe("preprocess");
+    expect(ica && checkpointOfStep(ica, "iclabel_locations")).toBe("preprocess");
+    const floor = findRecipe("nemar-floor");
+    expect(floor && checkpointOfStep(floor, "qc_amplitude")).toBe("preprocess");
+  });
+
+  test.each([
+    ["nemar-floor", FLOOR_STEP_ORDER],
+    ["nemar-ica", ICA_STEP_ORDER],
+  ])("every step of %s maps to exactly one checkpoint, in step order", (name, order) => {
+    const recipe = findRecipe(name);
+    if (!recipe) throw new Error(name);
+    const mapped = recipe.checkpoints.flatMap((c) => c.steps);
+    expect(mapped).toEqual(order);
+    expect(new Set(mapped).size).toBe(mapped.length);
+    for (const step of order) expect(checkpointOfStep(recipe, step)).not.toBeNull();
+    expect(checkpointOfStep(recipe, "no_such_step")).toBeNull();
+    // `record`, the recipe writing its own record, is a trailing pseudo-step: the last checkpoint.
+    expect(mapped).not.toContain(RECORD_STEP);
+    expect(checkpointOfStep(recipe, RECORD_STEP)).toBe(
+      recipe.checkpoints[recipe.checkpoints.length - 1]?.checkpoint,
+    );
+  });
+
+  test("checkpoints follow the standard order, never name stored, and each has a step", () => {
+    for (const recipe of COMPUTE_RECIPES) {
+      const names = recipe.checkpoints.map((c) => c.checkpoint);
+      expect(names).not.toContain(STORED_CHECKPOINT);
+      const positions = names.map((n) => (STANDARD_CHECKPOINTS as readonly string[]).indexOf(n));
+      expect(positions.every((p) => p >= 0)).toBe(true);
+      expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+      for (const c of recipe.checkpoints) expect(c.steps.length).toBeGreaterThan(0);
+    }
+  });
+
+  test("declaredCheckpoints ends with stored", () => {
+    const floor = findRecipe("nemar-floor");
+    expect(floor && declaredCheckpoints(floor)).toEqual([
+      "import",
+      "preprocess",
+      "quality",
+      "stored",
+    ]);
+  });
+
+  test("the map belongs to the registry's version only", () => {
+    const floor = findRecipe("nemar-floor");
+    expect(recipeCheckpointMap("nemar-floor", floor?.version)).toBe(floor?.checkpoints ?? null);
+    expect(recipeCheckpointMap("nemar-floor", `${floor?.version}-other`)).toBeNull();
+    expect(recipeCheckpointMap("no-such-recipe", "1.0.0")).toBeNull();
+    expect(recipeCheckpointMap(undefined, undefined)).toBeNull();
   });
 });

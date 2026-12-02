@@ -4,9 +4,8 @@
  * approach `cron-dev-safety.test.ts` uses for the sandbox-cleanup queries.
  *
  * `backend/src/index.ts` exports only `default { fetch, scheduled }` (the
- * Hono `app` is a module-local const; `cron-dev-safety.test.ts` already
- * establishes the precedent of importing named SQL constants rather than
- * `app` itself), so this imports the default export and calls
+ * Hono `app` is a module-local const, and `worker-entry-exports.test.ts`
+ * pins that nothing else is exported), so this imports the default export and calls
  * `worker.fetch(request, env, ctx)` directly, exactly as `wrangler`/workerd
  * would. `ctx` is a minimal `ExecutionContext` fake (`waitUntil` collecting
  * promises, `passThroughOnException` a no-op) -- an infrastructure fake at

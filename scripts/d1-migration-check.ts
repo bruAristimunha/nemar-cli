@@ -49,17 +49,29 @@
  * Stripping only whole-line comments keeps every statement byte-identical, and
  * the schema diff in step 2 is what proves it.
  *
+ * SEEDED DIRTY DATA (#1275). Unless `--no-fixture` is passed, the replay also
+ * seeds a small dirty catalog just before migration 0075 and asserts the
+ * repaired state after 0075 and 0077 (the grant and demotion predicates, the
+ * duplicate flagging, the partial unique indexes), then applies 0075 a second
+ * time to prove the grant lands exactly once. The rows and expectations live in
+ * `scripts/d1-migration-fixture.ts`; `test/d1-migration-fixture.unit.test.ts`
+ * proves the assertions fail when a repair statement is broken.
+ *
  * USAGE
  *   bun run migrations:d1-check
+ *   bun run migrations:d1-check --no-fixture   # replay on an empty database only
  *
- * Roughly a minute (one wrangler invocation per migration), so it is a gate run
- * by hand, not a per-PR CI job (see .rules/testing.md, Test cost).
+ * About 104 s measured, with the seeded fixture (one wrangler invocation per
+ * migration), so it is a gate run by hand, not a per-PR CI job (see
+ * .rules/testing.md, Test cost).
  */
 
 import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type Engine, type Row, replayWithFixture } from "./d1-migration-fixture";
+import { migrationPrefixProblems } from "./migration-prefixes";
 
 const REPO_ROOT = join(import.meta.dir, "..");
 const BACKEND = join(REPO_ROOT, "backend");
@@ -161,9 +173,59 @@ async function wrangler(args: string[]): Promise<{ ok: boolean; output: string }
   return { ok: code === 0, output: `${stdout}\n${stderr}` };
 }
 
+/**
+ * The JSON array in `wrangler d1 execute --json` output: the part between a line
+ * that is just `[` and the last line that is just `]`. `wrangler()` joins stdout
+ * and stderr, and wrangler prints a `[WARNING]` banner (with ANSI color codes)
+ * around the array when, for example, a proxy variable is set; slicing from the
+ * first `[` or to the end of the text hands that banner to JSON.parse.
+ */
+function parseWranglerJson(output: string): { results: unknown[] }[] | null {
+  const jsonStart = output.search(/^\[\s*$/m);
+  const jsonEnd = output.search(/^\]\s*$(?![\s\S]*^\]\s*$)/m);
+  if (jsonStart < 0 || jsonEnd < jsonStart) return null;
+  return JSON.parse(output.slice(jsonStart, jsonEnd + 1)) as { results: unknown[] }[];
+}
+
+/** Run SQL text through real local D1, one temp file per call. */
+async function d1File(tmp: string, name: string, sql: string, json: boolean) {
+  const path = join(tmp, name);
+  writeFileSync(path, sql);
+  const args = ["execute", DB_NAME, "-c", CONFIG, "--local", "--file", path];
+  if (json) args.push("--json");
+  args.push("-y");
+  const res = await wrangler(args);
+  rmSync(path, { force: true });
+  return res;
+}
+
+/** The fixture's view of real D1. */
+function d1Engine(tmp: string): Engine {
+  return {
+    async exec(sql) {
+      const res = await d1File(tmp, "fixture-exec.sql", sql, false);
+      if (!res.ok) throw new Error(res.output.trim());
+    },
+    async query(sqls) {
+      const res = await d1File(tmp, "fixture-query.sql", sqls.map((q) => `${q};`).join("\n"), true);
+      if (!res.ok) throw new Error(res.output.trim());
+      const sets = parseWranglerJson(res.output);
+      if (!sets) throw new Error(`no JSON in wrangler output:\n${res.output.slice(0, 2000)}`);
+      return sets.map((s) => s.results as Row[]);
+    },
+  };
+}
+
 async function main(): Promise<void> {
   if (!existsSync(WRANGLER)) {
     console.error(`wrangler not found at ${WRANGLER}. Run 'bun install' in backend/ first.`);
+    process.exit(1);
+  }
+
+  const prefixProblems = migrationPrefixProblems(MIGRATIONS_DIR);
+  if (prefixProblems.length > 0) {
+    for (const problem of prefixProblems) console.error(problem);
+    console.error("wrangler tracks migrations by file name (scripts/migration-prefixes.ts).");
     process.exit(1);
   }
 
@@ -174,26 +236,57 @@ async function main(): Promise<void> {
   const files = migrationFiles();
   console.log(`Replaying ${files.length} migrations through real D1...`);
 
-  for (const file of files) {
+  const seeded = !process.argv.includes("--no-fixture");
+  if (seeded) console.log("Seeding dirty rows before 0075 and asserting the repairs (#1275).");
+
+  /** Apply one migration; a failure here is reported and ends the run. */
+  const apply = async (file: string): Promise<void> => {
     const stripped = stripFullLineComments(readFileSync(join(MIGRATIONS_DIR, file), "utf-8"));
-    const path = join(tmp, file);
-    writeFileSync(path, stripped);
-    const res = await wrangler(["execute", DB_NAME, "-c", CONFIG, "--local", "--file", path, "-y"]);
+    const res = await d1File(tmp, file, stripped, false);
     if (!res.ok) {
       console.error(`\nFAILED on ${file}\n`);
       console.error(res.output.trim());
       console.error(
-        "\nThis SQL runs on bun:sqlite and NOT on D1. Rewrite the statement; do not " +
-          "relax the check. See the header of 0077_identity_uniqueness.sql for the " +
+        "\nThis SQL runs on bun:sqlite and NOT on D1 (or, with the seeded fixture, fails on " +
+          "the dirty rows: rerun with --no-fixture to tell which). Rewrite the statement; do " +
+          "not relax the check. See the header of 0077_identity_uniqueness.sql for the " +
           "GLOB-length case.",
       );
       rmSync(tmp, { recursive: true, force: true });
       process.exit(1);
     }
+  };
+  const progress = (): void => {
     process.stdout.write(".");
+  };
+
+  if (seeded) {
+    let failures: string[];
+    try {
+      failures = await replayWithFixture(files, apply, d1Engine(tmp), progress);
+    } catch (error) {
+      console.error(`\nFixture step failed: ${error instanceof Error ? error.message : error}`);
+      rmSync(tmp, { recursive: true, force: true });
+      process.exit(1);
+    }
+    if (failures.length > 0) {
+      console.error("\nSeeded-data assertions FAILED on real D1:");
+      for (const failure of failures) console.error(`  ${failure}`);
+      rmSync(tmp, { recursive: true, force: true });
+      process.exit(1);
+    }
+  } else {
+    for (const file of files) {
+      await apply(file);
+      progress();
+    }
   }
   rmSync(tmp, { recursive: true, force: true });
-  console.log("\nAll migrations applied on real D1.");
+  console.log(
+    seeded
+      ? "\nAll migrations applied on real D1; seeded repairs verified."
+      : "\nAll migrations applied on real D1.",
+  );
 
   // Cross-engine catalog diff. A mismatch means the two SQLite builds
   // disagreed about what the same files produce.
@@ -226,22 +319,14 @@ async function main(): Promise<void> {
     console.error("Could not read the resulting D1 catalog:\n", dump.output.trim());
     process.exit(1);
   }
-  // The JSON array is the part between a line that is just `[` and the last line that is just
-  // `]`. `wrangler()` joins stdout and stderr, and wrangler prints a `[WARNING]` banner (with
-  // ANSI colour codes) around the array when, for example, a proxy variable is set; slicing from
-  // the first `[` or to the end of the text hands that banner to JSON.parse.
-  const jsonStart = dump.output.search(/^\[\s*$/m);
-  const jsonEnd = dump.output.search(/^\]\s*$(?![\s\S]*^\]\s*$)/m);
-  if (jsonStart < 0 || jsonEnd < jsonStart) {
+  const resultSets = parseWranglerJson(dump.output);
+  if (!resultSets) {
     console.error(
       "Could not find the JSON catalog in wrangler's output:\n",
       dump.output.slice(0, 2000),
     );
     process.exit(1);
   }
-  const resultSets = JSON.parse(dump.output.slice(jsonStart, jsonEnd + 1)) as {
-    results: unknown[];
-  }[];
   if (resultSets.length !== tableNames.length + 1) {
     console.error(
       `Expected ${tableNames.length + 1} result sets from D1, got ${resultSets.length}.`,

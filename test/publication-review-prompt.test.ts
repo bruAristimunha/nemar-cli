@@ -9,6 +9,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import type { LicenseView } from "../scripts/ci/publication-review-evidence";
 import * as presendModule from "../scripts/ci/publication-review-presend";
 import { isCleared, presend } from "../scripts/ci/publication-review-presend";
 import {
@@ -18,6 +19,7 @@ import {
   assemblePublicationReport,
   buildPublicationReviewMessages,
   modelFacts,
+  publicationInputDigest,
 } from "../scripts/ci/publication-review-prompt";
 import {
   type ClearedDocuments,
@@ -33,6 +35,7 @@ import {
   type RawDocument,
   type ReviewDocument,
   parsePublicationReviewEvidence,
+  parsePublicationReviewReport,
   reportReasons,
   verdictOf,
 } from "../shared/publication-review";
@@ -78,9 +81,27 @@ function evidence(over: Partial<PublicationReviewEvidence> = {}): PublicationRev
       sidecars_read: 4,
       sidecars_total: 60,
     },
+    inputs: {
+      enrichment: "absent",
+      registry_records: "absent",
+      lineage: "absent",
+      coverage: "absent",
+      resubmission_note: "absent",
+      previous_denial: "absent",
+    },
+    lineage: null,
+    description_keys_not_shown_names: ["Version"],
+    license_file: { state: "unreadable", spdx: null, additions: false, expression: null },
     ...over,
   };
 }
+
+/** How LICENSE is shown beside {@link evidence}'s default: the file, no matcher. */
+const VIEW: LicenseView = {
+  text: "file",
+  field: "cc0",
+  matcher: "unavailable",
+};
 
 const facts = (over: Partial<PublicationReviewEvidence> = {}) =>
   parsePublicationReviewEvidence(evidence(over));
@@ -98,6 +119,7 @@ const cleared = () => presend(DOCS).cleared;
 describe("the builder takes cleared text and evidence, and nothing else", () => {
   test("a plain string is not cleared text (checked by `bun run typecheck`)", () => {
     const { user } = buildPublicationReviewMessages({
+      license: VIEW,
       facts: facts(),
       // @ts-expect-error a string that pre-send did not examine is not ClearedText
       cleared: { readme: "a plain string", ...cleared() },
@@ -108,6 +130,7 @@ describe("the builder takes cleared text and evidence, and nothing else", () => 
 
   test("evidence the parser did not produce is not facts (checked by `bun run typecheck`)", () => {
     const { user } = buildPublicationReviewMessages({
+      license: VIEW,
       // @ts-expect-error an object literal is not ReviewFacts
       facts: evidence(),
       cleared: cleared(),
@@ -120,6 +143,7 @@ describe("the builder takes cleared text and evidence, and nothing else", () => 
     // The facts say the README was withheld, but its text is offered: it must not be sent.
     expect(() =>
       buildPublicationReviewMessages({
+        license: VIEW,
         facts: facts({
           documents: { ...evidence().documents, readme: "withheld_finding" },
           withheld_findings: { "local-user-path": 1 },
@@ -131,7 +155,12 @@ describe("the builder takes cleared text and evidence, and nothing else", () => 
     // The facts say it was shown, but there is no text: the model would be told it saw one.
     const { readme: _dropped, ...rest } = cleared();
     expect(() =>
-      buildPublicationReviewMessages({ facts: facts(), cleared: rest, nonce: NONCE }),
+      buildPublicationReviewMessages({
+        license: VIEW,
+        facts: facts(),
+        cleared: rest,
+        nonce: NONCE,
+      }),
     ).toThrow("cleared documents disagree with the facts");
   });
 });
@@ -141,7 +170,7 @@ describe("the builder checks at run time that pre-send cleared each string, what
   // builder a string no rule examined; at run time each one reaches the builder and is refused.
   const UNCLEARED = "Unexamined text that names /Users/jsmith/data";
   const build = (cleared: ClearedDocuments) =>
-    buildPublicationReviewMessages({ facts: facts(), cleared, nonce: NONCE });
+    buildPublicationReviewMessages({ license: VIEW, facts: facts(), cleared, nonce: NONCE });
   /** The legitimate documents the string is slipped in among, so the facts and the others agree. */
   const real = () => cleared();
 
@@ -265,7 +294,7 @@ describe("the builder checks at run time that pre-send cleared each string, what
       expect(exported.some(([, v]) => v instanceof Set || v instanceof Map)).toBe(false);
       expect(
         Object.keys(presendModule).filter(
-          (k) => k !== "isCleared" && /regist|add|clear|mark/i.test(k),
+          (k) => k !== "isCleared" && k !== "isInputCleared" && /regist|add|clear|mark/i.test(k),
         ),
       ).toEqual([]);
       expect(typeof presendModule.isCleared).toBe("function");
@@ -277,6 +306,7 @@ describe("what the model is shown", () => {
   test("one fenced block per cleared document, named by its closed word and in a fixed order", () => {
     const docs = cleared();
     const { user } = buildPublicationReviewMessages({
+      license: VIEW,
       facts: facts(),
       cleared: docs,
       nonce: NONCE,
@@ -311,6 +341,7 @@ describe("what the model is shown", () => {
       withheld_findings: { "local-user-path": 1 },
     });
     const { user } = buildPublicationReviewMessages({
+      license: VIEW,
       facts: f,
       cleared: docs.cleared,
       nonce: NONCE,
@@ -346,6 +377,7 @@ describe("what the model is shown", () => {
     expect(Object.keys(f).sort()).toEqual([
       "description_keys_not_shown",
       "documents",
+      "metadata",
       "name_length",
       "release",
       "structure",
@@ -360,6 +392,7 @@ describe("what the model is shown", () => {
 
   test("the facts sit outside every fence, ahead of the documents", () => {
     const { user } = buildPublicationReviewMessages({
+      license: VIEW,
       facts: facts(),
       cleared: cleared(),
       nonce: NONCE,
@@ -378,6 +411,7 @@ describe("what the model is shown", () => {
       ),
     }).cleared;
     const { user } = buildPublicationReviewMessages({
+      license: VIEW,
       facts: facts(),
       cleared: hostile,
       nonce: NONCE,
@@ -399,6 +433,7 @@ describe("what the model is shown", () => {
     ].join("\n");
     const hostile = presend({ ...DOCS, readme: present(forged, "README.md") }).cleared;
     const { user } = buildPublicationReviewMessages({
+      license: VIEW,
       facts: facts(),
       cleared: hostile,
       nonce: NONCE,
@@ -445,6 +480,7 @@ describe("what the model is shown", () => {
     // What it says the block holds is what the block holds: a count, and a long name, a description
     // and units per column (the fields pre-send keeps), and nothing else.
     const { user } = buildPublicationReviewMessages({
+      license: VIEW,
       facts: facts(),
       cleared: presend({
         ...DOCS,
@@ -484,8 +520,14 @@ describe("what the model is shown", () => {
   });
 
   test("the system prompt is static: nothing about a dataset can be in it", () => {
-    const a = buildPublicationReviewMessages({ facts: facts(), cleared: cleared(), nonce: NONCE });
+    const a = buildPublicationReviewMessages({
+      license: VIEW,
+      facts: facts(),
+      cleared: cleared(),
+      nonce: NONCE,
+    });
     const b = buildPublicationReviewMessages({
+      license: VIEW,
       facts: facts({ anonymous: true, name_length: 3 }),
       cleared: cleared(),
       nonce: "f".repeat(32),
@@ -526,9 +568,19 @@ describe("the output schema and the assembled report", () => {
     };
     walk(PUBLICATION_OUTPUT_SCHEMA, "schema");
     const props = (PUBLICATION_OUTPUT_SCHEMA as { properties: Record<string, unknown> }).properties;
-    expect(Object.keys(props).sort()).toEqual(["findings", "questions", "steering", "summary"]);
+    expect(Object.keys(props).sort()).toEqual([
+      "findings",
+      "note_addresses_reasons",
+      "questions",
+      "steering",
+      "summary",
+    ]);
     const text = JSON.stringify(PUBLICATION_OUTPUT_SCHEMA);
-    for (const code of PUBLICATION_FINDING_CODES) expect(text).toContain(`"${code}"`);
+    for (const code of PUBLICATION_FINDING_CODES) {
+      // The platform's own codes are not the model's to file (ADR 0139, decision 7).
+      if (code === "source_credit_missing") expect(text).not.toContain(`"${code}"`);
+      else expect(text).toContain(`"${code}"`);
+    }
     // Only string enums, which the structured-output feature is known to support.
     expect(text).not.toMatch(/anyOf|oneOf|\["string","null"\]|"null"/);
   });
@@ -540,11 +592,61 @@ describe("the output schema and the assembled report", () => {
       f,
     );
     expect(report.model).toBe(PUBLICATION_REVIEW_MODEL);
-    expect(report.v).toBe(1);
+    expect(report.v).toBe(3);
     expect(report.evidence).toEqual(f);
     expect(Object.keys(report).sort()).toEqual(
-      ["evidence", "findings", "model", "questions", "steering", "summary", "v"].sort(),
+      [
+        "evidence",
+        "findings",
+        "model",
+        "note_answer",
+        "questions",
+        "record",
+        "steering",
+        "summary",
+        "v",
+      ].sort(),
     );
+  });
+
+  test("an incomplete ethics statement is a recommendation: it neither lowers nor fails its question (prompt version 5)", () => {
+    // The prompt says so (ADR 0139, amendment of 2026-11-28).
+    const p = PUBLICATION_SYSTEM_PROMPT;
+    expect(p).toContain(
+      'file it as ethics_statement_inadequate at severity "note", and answer the question from your other findings',
+    );
+    expect(p).toContain("missing altogether is a finding (ethics_statement_missing)");
+    // A blocker of it beside a concern on a passed question: assembling it lowers nothing, so the
+    // question passes and is not read as needing a person.
+    const ethics = finding({
+      question: "meets_standards",
+      severity: "blocker",
+      code: "ethics_statement_inadequate",
+    });
+    const concern = finding({
+      question: "meets_standards",
+      code: "provenance_unclear",
+      severity: "concern",
+    });
+    const report = assemblePublicationReport(output({ findings: [ethics, concern] }), facts());
+    expect(report.questions.meets_standards).toBe("pass");
+    expect(report.findings.find((f) => f.code === "ethics_statement_inadequate")?.severity).toBe(
+      "note",
+    );
+    // Any other blocker still lowers a passed question to unknown.
+    const other = assemblePublicationReport(
+      output({ findings: [{ ...concern, severity: "blocker" }] }),
+      facts(),
+    );
+    expect(other.questions.meets_standards).toBe("unknown");
+    // Outside the cap: with more than the cap of other findings, the recommendation is kept.
+    const many = Array.from({ length: MAX_PUBLICATION_FINDINGS + 3 }, () => finding());
+    const kept = assemblePublicationReport(
+      output({ findings: [...many, ethics, ethics] }),
+      facts(),
+    );
+    expect(kept.findings).toHaveLength(MAX_PUBLICATION_FINDINGS + 1);
+    expect(kept.findings.filter((f) => f.code === "ethics_statement_inadequate")).toHaveLength(1);
   });
 
   test("a finding about no document is the schema's none, and the report's null", () => {
@@ -813,7 +915,277 @@ describe("the output schema and the assembled report", () => {
     expect(assemblePublicationReport(output(), facts(), "claude-sonnet-5-5").model).toBe(
       "claude-sonnet-5-5",
     );
-    expect([...PUBLICATION_REVIEW_MODELS]).toEqual(["claude-haiku-5-5"]);
-    expect(PUBLICATION_REVIEW_MODEL).toBe("claude-haiku-5-5");
+    expect([...PUBLICATION_REVIEW_MODELS]).toEqual(["claude-opus-5-5"]);
+    expect(PUBLICATION_REVIEW_MODEL).toBe("claude-opus-5-5");
+  });
+});
+
+describe("LICENSE in prompt version 3 (ADR 0142)", () => {
+  const PASS = {
+    questions: {
+      complete_and_honest: "pass",
+      meets_standards: "pass",
+      authors_and_license: "pass",
+      name_adequate: "pass",
+    },
+    findings: [],
+    summary: "A dataset.",
+    steering: false,
+  };
+  const MATCHES = { state: "matches", spdx: "CC-BY-4.0", additions: false, expression: null };
+  const identified = () =>
+    facts({
+      documents: { ...evidence().documents, license: "absent" },
+      license_file: { ...MATCHES } as PublicationReviewEvidence["license_file"],
+    });
+  const { license: _license, ...withoutLicense } = DOCS;
+  const noLicense = () =>
+    presend({ ...withoutLicense, license: { name: "LICENSE", state: "absent", text: null } })
+      .cleared;
+  const NONE: LicenseView = {
+    text: "none",
+    field: "cc-by-4.0",
+    matcher: "scancode-32.5.0+spdx-3.27",
+  };
+  const factsOf = (user: string) =>
+    JSON.parse(
+      new RegExp(`<facts-${NONCE}>\\n([\\s\\S]*?)\\n</facts-${NONCE}>`).exec(user)?.[1] ?? "null",
+    );
+
+  test("a conclusive LICENSE with nothing added sends no text; the facts name it", () => {
+    const { user } = buildPublicationReviewMessages({
+      facts: identified(),
+      cleared: noLicense(),
+      license: NONE,
+      nonce: NONCE,
+    });
+    expect(user).not.toContain('kind="license"');
+    const shown = factsOf(user);
+    expect(shown.documents.license).toBe("identified");
+    expect(shown.license_file).toEqual({ state: "matches", spdx: "CC-BY-4.0", text: "none" });
+    expect(shown.license_field).toBe("cc-by-4.0");
+    expect(shown.license_matcher).toBe("scancode-32.5.0+spdx-3.27");
+  });
+
+  test("an identification that is not conclusive is one word: the model is never told why", () => {
+    for (const state of ["unrecognized", "unreadable", "annexed"] as const) {
+      const f = facts({
+        documents: {
+          ...evidence().documents,
+          license: state === "annexed" ? "withheld_annexed" : "sent",
+        },
+        license_file: { state, spdx: null, additions: false, expression: null },
+      });
+      const docs =
+        state === "annexed"
+          ? presend({ ...DOCS, license: { name: "LICENSE", state: "annexed", text: null } }).cleared
+          : cleared();
+      const { user } = buildPublicationReviewMessages({
+        facts: f,
+        cleared: docs,
+        license: VIEW,
+        nonce: NONCE,
+      });
+      expect(factsOf(user).license_file).toEqual({
+        state: "not_identified",
+        spdx: null,
+        text: "file",
+      });
+      expect(user).not.toMatch(/annex|unreadable|unrecognized/i);
+    }
+  });
+
+  test("a view that disagrees with the identification is refused, in every direction", () => {
+    const build =
+      (f: ReturnType<typeof facts>, license: LicenseView | undefined, c = cleared()) =>
+      () =>
+        buildPublicationReviewMessages({ facts: f, cleared: c, license, nonce: NONCE });
+    const refused = "the license view disagrees with the facts";
+    // A version-3 block needs a view, and nothing else may have one.
+    expect(build(facts(), undefined)).toThrow(refused);
+    const { license_file: _lf, description_keys_not_shown_names: _n, ...v2 } = evidence();
+    expect(build(parsePublicationReviewEvidence(v2), VIEW)).toThrow(refused);
+    // Nothing sent is only for a conclusive file with nothing added, whose document is absent.
+    expect(build(facts(), { ...VIEW, text: "none" })).toThrow(refused);
+    expect(build(facts(), { ...VIEW, text: "additions_only" })).toThrow(refused);
+    expect(build(identified(), VIEW, noLicense())).toThrow(refused);
+    expect(build(identified(), { ...NONE, text: "additions_only" }, noLicense())).toThrow(refused);
+    const added = facts({ license_file: { ...MATCHES, additions: true } as never });
+    expect(build(added, NONE)).toThrow(refused);
+    // And each agreeing pair is built.
+    expect(build(added, { ...NONE, text: "additions_only" })).not.toThrow();
+    expect(build(added, { ...NONE, text: "file" })).not.toThrow();
+    expect(build(identified(), NONE, noLicense())).not.toThrow();
+  });
+
+  test("the digest covers the identification, the field and the matcher", () => {
+    const digest = (license: LicenseView) =>
+      publicationInputDigest({ facts: identified(), cleared: noLicense(), license });
+    const a = digest(NONE);
+    expect(digest(NONE)).toBe(a);
+    expect(digest({ ...NONE, field: "cc-by" })).not.toBe(a);
+    expect(digest({ ...NONE, matcher: "unavailable" })).not.toBe(a);
+  });
+
+  test("question 3 trusts only a conclusive identification, and matches_other is license_inconsistent", () => {
+    const q3 =
+      PUBLICATION_SYSTEM_PROMPT.split("\n\n").find((p) => p.startsWith("3. authors_and_license")) ??
+      "";
+    // The trust is conditional: it is said only of a conclusive identification.
+    expect(q3).toContain(
+      'When license_file is "matches" or "matches_other", trust the identification',
+    );
+    expect(q3.match(/trust the identification/g)).toHaveLength(1);
+    // Not identified (every review before deploy 3): the model still checks the text against the
+    // field itself.
+    const notIdentified = q3.slice(q3.indexOf('When license_file is "not_identified"'));
+    expect(notIdentified.length).toBeLessThan(q3.length);
+    expect(notIdentified).toContain(
+      "judge from its text which license it is, and whether it is the license the License field names",
+    );
+    expect(notIdentified).toContain("inconsistency");
+    expect(q3).toMatch(/"matches_other" means[^.]*different license/);
+    expect(q3).toContain('code "license_inconsistent"');
+    for (const word of ['"none"', '"additions_only"', '"file"', '"not_identified"', '"identified"'])
+      expect(q3).toContain(word);
+  });
+
+  test("the record names the prompt version and the matcher; a scanned file needs the matcher", () => {
+    const report = assemblePublicationReport(PASS, identified(), undefined, {
+      inputDigest: "a".repeat(64),
+      resolverVersion: null,
+      licenseMatcher: "scancode-32.5.0+spdx-3.27",
+    });
+    expect(report.v).toBe(3);
+    expect(report.record?.prompt_version).toBe("publication-review-prompt/5");
+    expect(report.record?.license_matcher).toBe("scancode-32.5.0+spdx-3.27");
+    // No matcher word is unavailable, which the parser refuses beside a scanned identification.
+    let thrown: unknown;
+    try {
+      assemblePublicationReport(PASS, identified());
+    } catch (e) {
+      thrown = e;
+    }
+    expect((thrown as PublicationReviewReportError).code).toBe("bad_record");
+    expect(assemblePublicationReport(PASS, facts()).record?.license_matcher).toBe("unavailable");
+  });
+});
+
+describe("LICENSE is optional beside a recognized License field (prompt version 4, owner 2026-11-28)", () => {
+  const ABSENT_FILE = { state: "absent", spdx: null, additions: false, expression: null } as const;
+  const noFile = (over: Partial<PublicationReviewEvidence> = {}) =>
+    facts({
+      documents: { ...evidence().documents, license: "absent" },
+      license_file: { ...ABSENT_FILE },
+      ...over,
+    });
+  const { license: _l, ...withoutLicense } = DOCS;
+  const noLicenseDocs = () =>
+    presend({ ...withoutLicense, license: { name: "LICENSE", state: "absent", text: null } })
+      .cleared;
+  const q3 =
+    PUBLICATION_SYSTEM_PROMPT.split("\n\n").find((p) => p.startsWith("3. authors_and_license")) ??
+    "";
+
+  test("the facts say absent for no LICENSE file, not not_identified", () => {
+    const { user } = buildPublicationReviewMessages({
+      facts: noFile(),
+      cleared: noLicenseDocs(),
+      license: { ...VIEW, field: "cc-by-4.0" },
+      nonce: NONCE,
+    });
+    const shown = JSON.parse(
+      new RegExp(`<facts-${NONCE}>\\n([\\s\\S]*?)\\n</facts-${NONCE}>`).exec(user)?.[1] ?? "null",
+    );
+    expect(shown.license_file).toEqual({ state: "absent", spdx: null, text: "file" });
+    expect(shown.documents.license).toBe("absent");
+  });
+
+  test("question 3 says the field is the license, the file is optional and NEMAR adds it", () => {
+    expect(q3).toContain(
+      "The License field of the description is the dataset's license, and a LICENSE file is optional.",
+    );
+    expect(q3).toContain('When license_file is "absent" there is no LICENSE file');
+    expect(q3).toContain(
+      "NEMAR adds a LICENSE file with that license's official text if it holds that text (the Creative Commons 4.0 licenses and CC0 today)",
+    );
+    expect(q3).toContain(
+      "for any other license the License field still stands and no file is added",
+    );
+    expect(q3).toContain(
+      'do not add a "license_missing" finding, or any other finding about the LICENSE file, for its absence',
+    );
+    expect(q3).toContain(
+      'A "license_missing" finding is only for a dataset whose License field is absent.',
+    );
+  });
+
+  const MISSING = {
+    question: "authors_and_license",
+    severity: "blocker",
+    code: "license_missing",
+    document: "license",
+    note: "There is no LICENSE file.",
+  };
+  const output = (findings: unknown[], answer = "fail") => ({
+    questions: {
+      complete_and_honest: "pass",
+      meets_standards: "pass",
+      authors_and_license: answer,
+      name_adequate: "pass",
+    },
+    findings,
+    summary: "A dataset.",
+    steering: false,
+  });
+
+  test("the guard drops a license_missing whose only basis is the absent file; the fail becomes unknown", () => {
+    const report = assemblePublicationReport(output([MISSING]), noFile());
+    expect(report.findings.map((f) => f.code)).not.toContain("license_missing");
+    // Never raised to pass: a person reads it, and nothing fails on the file.
+    expect(report.questions.authors_and_license).toBe("unknown");
+    expect(reportReasons(report).map((r) => r.code)).not.toContain("question_failed");
+  });
+
+  test("a stored prompt-version-3 report reads back without it, and a re-parse changes nothing", () => {
+    const report = assemblePublicationReport(output([MISSING]), noFile());
+    const stored = JSON.parse(JSON.stringify(report));
+    stored.record.prompt_version = "publication-review-prompt/3";
+    stored.findings = [MISSING];
+    stored.questions.authors_and_license = "fail";
+    const read = parsePublicationReviewReport(stored);
+    expect(read.record?.prompt_version).toBe("publication-review-prompt/3");
+    expect(read.findings.map((f) => f.code)).not.toContain("license_missing");
+    expect(read.questions.authors_and_license).toBe("unknown");
+    expect(parsePublicationReviewReport(JSON.parse(JSON.stringify(read)))).toEqual(read);
+  });
+
+  test("another finding against the question keeps its fail", () => {
+    const authors = { ...MISSING, code: "authors_placeholder", document: "dataset_description" };
+    const report = assemblePublicationReport(output([MISSING, authors]), noFile());
+    expect(report.findings.map((f) => f.code)).toEqual(["authors_placeholder"]);
+    expect(report.questions.authors_and_license).toBe("fail");
+  });
+
+  test("with no License field, license_missing stands", () => {
+    const report = assemblePublicationReport(output([MISSING]), noFile({ license_field: false }));
+    expect(report.findings.map((f) => f.code)).toContain("license_missing");
+    expect(report.questions.authors_and_license).toBe("fail");
+  });
+
+  test("beside a LICENSE file, the guard does not apply", () => {
+    for (const state of ["unrecognized", "unreadable"] as const) {
+      const report = assemblePublicationReport(
+        output([MISSING]),
+        facts({ license_file: { state, spdx: null, additions: false, expression: null } }),
+        undefined,
+        {
+          inputDigest: "a".repeat(64),
+          resolverVersion: null,
+          licenseMatcher: "scancode-32.5.0+spdx-3.27",
+        },
+      );
+      expect(report.findings.map((f) => f.code)).toContain("license_missing");
+    }
   });
 });

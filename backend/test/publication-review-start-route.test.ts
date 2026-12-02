@@ -33,8 +33,8 @@ import {
 } from "../../shared/contract/publication-review-admin";
 import { isOneOf } from "../../shared/pr-review";
 import {
-  DEPOSITOR_DAILY_CAP,
   PLATFORM_DAILY_CAP,
+  REPOSITORY_REVIEW_CAP,
   PUBLICATION_REVIEW_DEADLINE_MINUTES as REVIEW_DEADLINE_MINUTES,
 } from "../../shared/publication-review";
 import { ORIGIN_NOT_ALLOWED_MESSAGE } from "../src/middleware/auth";
@@ -412,7 +412,12 @@ describe("a request that cannot be started", () => {
   test("every refusal the route can make is exercised, and each is a closed code of the contract", () => {
     // The route's own table, not a list typed here: a refusal added to it without a case above (or
     // in the platform's cap, which writes a declined row and so has its own test below) fails here.
-    const exercised = new Set<string>([...refusals.map(([code]) => code), "platform_limit"]);
+    const exercised = new Set<string>([
+      ...refusals.map(([code]) => code),
+      "platform_limit",
+      // Only an administrator's re-review can meet it: the tests of `again` below.
+      "auto_deny_active",
+    ]);
     expect([...exercised].sort()).toEqual(Object.keys(START_REFUSALS).sort());
     expect(Object.keys(START_REFUSALS).sort()).toEqual([...START_REFUSED_REASONS].sort());
     for (const [reason, refusal] of Object.entries(START_REFUSALS)) {
@@ -567,16 +572,17 @@ describe("starting again", () => {
 // ============================================================================
 
 describe("the caps", () => {
-  test("the depositor's allowance does not hold an administrator's start", async () => {
-    // Five model calls by one depositor in a day is the depositor's whole allowance.
-    expect(DEPOSITOR_DAILY_CAP).toBe(5);
+  test("the dataset's allowance does not hold an administrator's start", async () => {
+    // Five model calls on one dataset in seven days is the dataset's whole allowance.
+    expect(REPOSITORY_REVIEW_CAP).toBe(5);
     const { requestId, userId } = request();
-    for (let i = 0; i < DEPOSITOR_DAILY_CAP; i++) {
-      const datasetId = ds(400 + i);
-      const r = request(datasetId, { requestedBy: userId });
+    for (let i = 0; i < REPOSITORY_REVIEW_CAP; i++) {
+      // Earlier requests of the same dataset, each with its own first run.
+      const r = request(PROD_DATASET, { requestedBy: userId });
+      h.db.run("UPDATE publication_requests SET status = 'denied' WHERE id = ?", [r.requestId]);
       seedPublicationReview(h.db, {
         requestId: r.requestId,
-        datasetId,
+        datasetId: PROD_DATASET,
         state: "reported",
         claimed: true,
       });
@@ -592,7 +598,7 @@ describe("the caps", () => {
   });
 
   test("the platform's allowance does: 409 platform_limit, the row is declined, nothing is sent", async () => {
-    expect(PLATFORM_DAILY_CAP).toBe(50);
+    expect(PLATFORM_DAILY_CAP).toBe(1000);
     fillPlatform(PLATFORM_DAILY_CAP);
     const { requestId } = request();
     const before = h.reviews().length;
@@ -838,7 +844,7 @@ describe("what a response carries", () => {
   test("every word the service can answer a start with has exactly one answer, from the contract's words", () => {
     // Over EVERY word of the service's result, not a sample: the route's mapping is total, and the
     // words it puts in a body are the contract's. `duplicate` (a screen result's own answer) and
-    // `depositor_limit` (the depositor's allowance, which holds only a screen result's start) are
+    // `repository_limit` (the dataset's allowance, which holds only a screen result's start) are
     // never an administrator's, so they are the route's unexpected branch: a 500, not a made-up
     // 2xx or 4xx, and not a word the contract does not list.
     const statusOf = new Map<StartResult, number>();
@@ -888,7 +894,7 @@ describe("what a response carries", () => {
     expect(answeredWith(202)).toEqual([...START_STARTED_REASONS]);
     expect(answeredWith(409)).toEqual([...START_REFUSED_REASONS]);
     expect(answeredWith(502)).toEqual([...START_NOT_HANDED_OVER_REASONS]);
-    expect(answeredWith(500)).toEqual(["duplicate", "depositor_limit"]);
+    expect(answeredWith(500)).toEqual(["duplicate", "repository_limit"]);
   });
 });
 
@@ -1061,5 +1067,116 @@ describe("the list's start_offered is what this route would do", () => {
       });
       expect((await bodyOf<ErrorBody>(res)).code).toBe(over ? "not_found" : "review_disabled");
     }
+  });
+});
+
+// ============================================================================
+
+describe("again: an administrator's re-review of a reported review", () => {
+  /** A start with a JSON body, or with the raw text of one. */
+  function startAgain(datasetId: string, body: unknown, raw = false) {
+    return admin.request(
+      `/admin/publish/${datasetId}/review/start`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ADMIN_KEY}`, "Content-Type": "application/json" },
+        body: raw ? (body as string) : JSON.stringify(body),
+      },
+      h.env(),
+    );
+  }
+
+  function reported() {
+    const { requestId } = request();
+    const oldId = seedPublicationReview(h.db, {
+      requestId,
+      datasetId: PROD_DATASET,
+      state: "reported",
+      report: failingReport(),
+      claimed: true,
+    });
+    return { requestId, oldId };
+  }
+
+  test("{again: true} replaces the review that reported: 202 names the review it replaced", async () => {
+    const { oldId } = reported();
+    const res = await startAgain(PROD_DATASET, { again: true });
+    expect(res.status).toBe(202);
+    const rows = h.reviews();
+    expect(rows).toHaveLength(2);
+    expect(await bodyOf<StartPublicationReviewResponse>(res)).toEqual({
+      environment: "production",
+      started: true,
+      reason: "dispatched",
+      review_id: rows[1].id as number,
+      superseded_review_id: oldId,
+    });
+    expect(rows[0]).toMatchObject({ superseded_by: rows[1].id });
+    expect(rows[1]).toMatchObject({ state: "dispatched", started_by: adminId });
+    expect(h.dispatches()).toHaveLength(1);
+    // The audit row says it was a re-review, and of what.
+    const [audit] = auditRows();
+    expect(JSON.parse(audit.details as string)).toMatchObject({
+      review_id: rows[1].id,
+      again: true,
+      superseded_review_id: oldId,
+    });
+  });
+
+  test("a start with no body, or {again: false}, still answers has_result", async () => {
+    reported();
+    for (const res of [
+      await start(PROD_DATASET),
+      await startAgain(PROD_DATASET, { again: false }),
+    ]) {
+      expect(res.status).toBe(409);
+      expect((await bodyOf<ErrorBody>(res)).code).toBe("has_result");
+    }
+    expect(h.reviews()).toHaveLength(1);
+    expect(h.dispatches()).toHaveLength(0);
+  });
+
+  for (const [why, body, raw] of [
+    ["a string", { again: "true" }, false],
+    ["a number", { again: 1 }, false],
+    ["null", { again: null }, false],
+    ["a body that is not an object", [true], false],
+    ["a misspelled key", { agian: true }, false],
+    ["a key beside again", { again: true, force: true }, false],
+    ["text that is not JSON", "again=true", true],
+  ] as const) {
+    test(`${why} is refused 400 invalid_body, and nothing is written`, async () => {
+      reported();
+      const res = await startAgain(PROD_DATASET, body, raw);
+      expect(res.status).toBe(400);
+      expect((await bodyOf<ErrorBody>(res)).code).toBe("invalid_body");
+      expect(h.reviews()).toHaveLength(1);
+      expect(h.dispatches()).toHaveLength(0);
+      expect(auditRows()).toHaveLength(0);
+    });
+  }
+
+  test("409 auto_deny_active while the automatic denial confirms or has acted", async () => {
+    const { oldId } = reported();
+    h.db.run(
+      "UPDATE publication_reviews SET auto_deny_state = 'denied', auto_deny_at = datetime('now') WHERE id = ?",
+      [oldId],
+    );
+    const res = await startAgain(PROD_DATASET, { again: true });
+    expect(res.status).toBe(409);
+    const body = await bodyOf<ErrorBody>(res);
+    expect(body).toEqual(START_REFUSALS.auto_deny_active);
+    expect(PUBLICATION_REVIEW_ERROR_CODES).toContain(body.code);
+    expect(h.reviews()).toHaveLength(1);
+    expect(auditRows()).toHaveLength(0);
+  });
+
+  test("a second {again: true} while the new review runs answers running", async () => {
+    reported();
+    expect((await startAgain(PROD_DATASET, { again: true })).status).toBe(202);
+    const res = await startAgain(PROD_DATASET, { again: true });
+    expect(res.status).toBe(409);
+    expect((await bodyOf<ErrorBody>(res)).code).toBe("running");
+    expect(h.reviews()).toHaveLength(2);
   });
 });

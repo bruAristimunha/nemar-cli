@@ -14,14 +14,20 @@
 import { describe, expect, test } from "bun:test";
 import { DATASET_STATUSES } from "../../shared/identifier-screen-report";
 import {
-  DEPOSITOR_DAILY_CAP,
   NEVER_REACHED_MODEL,
   PLATFORM_DAILY_CAP,
+  REPOSITORY_REVIEW_CAP,
+  REPOSITORY_WINDOW_DAYS,
 } from "../../shared/publication-review";
-import { DEPOSITOR_RANK_SQL, startPublicationReview } from "../src/services/publication-review";
+import {
+  PLATFORM_RANK_SQL,
+  REPOSITORY_RANK_SQL,
+  startPublicationReview,
+} from "../src/services/publication-review";
 import { interceptingD1, realD1, wrapD1, yieldingD1 } from "./helpers/d1";
 import { SCREENED_HEAD } from "./helpers/identifier-screen";
 import {
+  type SeedReview,
   type SeedScreenedRequest,
   seedPublicationReview,
   seedScreenedRequest,
@@ -62,6 +68,7 @@ const REVIEWABLE = [
   "review",
   "unchecked",
   "not-screened",
+  "partially-screened",
   "clean-edf-only-others-unscreened",
 ];
 const NOT_REVIEWABLE = ["direct-identifiers", "error", "unreported"];
@@ -398,7 +405,9 @@ describe("one review of a commit and release kind", () => {
   }
 
   const standing: [string, string][] = [
+    // A row declined under the retired per-depositor rule is never replayed by a screen result.
     ["declined", "depositor_limit"],
+    ["declined", "repository_limit"],
     ["errored", "model_unavailable"],
     ["errored", "workflow_failed"],
     ["unreported", ""],
@@ -422,7 +431,7 @@ describe("one review of a commit and release kind", () => {
   }
 });
 
-describe("the daily caps", () => {
+describe("the caps", () => {
   function depositor() {
     const { requestId } = seedScreenedRequest(h.db, { datasetId: "nm000900" });
     return h.requestRow(requestId).requested_by as number;
@@ -443,31 +452,222 @@ describe("the daily caps", () => {
     }
   }
 
-  test("a depositor's sixth call in a day is declined, and sends nothing", async () => {
-    const who = depositor();
-    spend(DEPOSITOR_DAILY_CAP - 1, who);
-    const { requestId } = pending(PROD_DATASET, { requestedBy: who });
+  /**
+   * `n` reviews of ONE dataset, each of an earlier (denied) request of it, so each is its own
+   * first run; a call that was made unless `seed` says otherwise. Returns the review ids.
+   */
+  function spendOn(
+    dataset: string,
+    n: number,
+    o: { requestedBy?: number; minutesAgo?: number; seed?: Partial<SeedReview> } = {},
+  ): number[] {
+    const ids: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const r = seedScreenedRequest(h.db, {
+        datasetId: dataset,
+        requestedBy: o.requestedBy,
+        requestStatus: "denied",
+      });
+      ids.push(
+        seedPublicationReview(h.db, {
+          requestId: r.requestId,
+          datasetId: dataset,
+          state: "reported",
+          claimed: true,
+          createdMinutesAgo: o.minutesAgo ?? 0,
+          ...o.seed,
+        }),
+      );
+    }
+    return ids;
+  }
+
+  const WINDOW_MINUTES = REPOSITORY_WINDOW_DAYS * 24 * 60;
+
+  /** A further approved member account, so a dataset can be requested by several depositors. */
+  function account(tag: string): number {
+    const row = h.db
+      .query<{ id: number }, [string, string]>(
+        `INSERT INTO users (username, email, password_hash, status, role, email_verified,
+                            service_access, given_name, family_name)
+         VALUES (?, ?, 'x', 'approved', 'member', 1, 1, 'Grace', 'Hopper') RETURNING id`,
+      )
+      .get(`codepositor_${tag}`, `codepositor_${tag}@example.org`);
+    return row?.id as number;
+  }
+
+  test("a dataset's sixth automatic call in seven days is declined, and sends nothing", async () => {
+    spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP - 1);
+    const { requestId } = pending(PROD_DATASET);
     await h.screenResult(requestId, PROD_DATASET);
     expect(h.dispatches()).toHaveLength(1);
 
-    const next = pending(ds(1), { requestedBy: who });
-    await h.screenResult(next.requestId, ds(1));
-    const declined = h.reviews().find((r) => r.dataset_id === ds(1));
+    // The same request's next screened commit is the dataset's sixth call.
+    h.rearmScreen(requestId);
+    await h.screenResult(requestId, PROD_DATASET, { head: OTHER_HEAD });
+    const declined = h.reviews().find((r) => r.head_sha === OTHER_HEAD);
     expect(declined).toMatchObject({
       state: "declined",
-      detail: "depositor_limit",
+      detail: "repository_limit",
       nonce: null,
       attempts: 1,
     });
     expect(h.dispatches()).toHaveLength(1);
   });
 
-  test("another depositor is not held by this one's allowance", async () => {
+  test("the same dataset is held whoever requested: another depositor shares its allowance", async () => {
+    const first = depositor();
+    spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP, { requestedBy: first });
+    // A different account requests the same dataset (repository).
+    const { requestId } = pending(PROD_DATASET);
+    expect(h.requestRow(requestId).requested_by).not.toBe(first);
+    await h.screenResult(requestId, PROD_DATASET);
+    expect(h.reviews().find((r) => r.request_id === requestId)).toMatchObject({
+      state: "declined",
+      detail: "repository_limit",
+    });
+    expect(h.dispatches()).toHaveLength(0);
+  });
+
+  test("one depositor's datasets each have their own allowance", async () => {
+    // The old rule held a depositor at five calls a day across all their datasets; the new one
+    // holds each dataset, so a depositor with ten busy datasets is not held by the others.
     const who = depositor();
-    spend(DEPOSITOR_DAILY_CAP, who);
+    spend(REPOSITORY_REVIEW_CAP * 2, who);
+    const { requestId } = pending(PROD_DATASET, { requestedBy: who });
+    await h.screenResult(requestId, PROD_DATASET);
+    expect(h.reviews().find((r) => r.request_id === requestId)).toMatchObject({
+      state: "dispatched",
+    });
+    // And the dataset the same depositor spent on is held, while this one went.
+    spendOn(ds(2), REPOSITORY_REVIEW_CAP, { requestedBy: who });
+    const held = pending(ds(2), { requestedBy: who });
+    await h.screenResult(held.requestId, ds(2));
+    expect(h.reviews().find((r) => r.request_id === held.requestId)).toMatchObject({
+      state: "declined",
+      detail: "repository_limit",
+    });
+    expect(h.dispatches()).toHaveLength(1);
+  });
+
+  test("a call a minute inside the seven days counts", async () => {
+    spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP, { minutesAgo: WINDOW_MINUTES - 1 });
     const { requestId } = pending(PROD_DATASET);
     await h.screenResult(requestId, PROD_DATASET);
-    expect(h.dispatches()).toHaveLength(1);
+    expect(h.reviews().find((r) => r.request_id === requestId)).toMatchObject({
+      state: "declined",
+      detail: "repository_limit",
+    });
+  });
+
+  test("a call a minute past the seven days does not count", async () => {
+    spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP, { minutesAgo: WINDOW_MINUTES + 1 });
+    const { requestId } = pending(PROD_DATASET);
+    await h.screenResult(requestId, PROD_DATASET);
+    expect(h.reviews().find((r) => r.request_id === requestId)).toMatchObject({
+      state: "dispatched",
+    });
+  });
+
+  test("calls 25 hours old still count: the window is a week, not a day", async () => {
+    spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP, { minutesAgo: 25 * 60 });
+    const { requestId } = pending(PROD_DATASET);
+    await h.screenResult(requestId, PROD_DATASET);
+    expect(h.reviews().find((r) => r.request_id === requestId)).toMatchObject({
+      state: "declined",
+      detail: "repository_limit",
+    });
+  });
+
+  test("a restarted row's earlier calls are counted from the restart's stamp", async () => {
+    // A restart re-stamps created_at and keeps its spent calls in `attempts`: calls made eight
+    // days ago on a row restarted now count now. It over-counts, never under-counts.
+    spendOn(PROD_DATASET, 1, {
+      seed: { attempts: REPOSITORY_REVIEW_CAP, createdMinutesAgo: 0 },
+    });
+    const { requestId } = pending(PROD_DATASET);
+    await h.screenResult(requestId, PROD_DATASET);
+    expect(h.reviews().find((r) => r.request_id === requestId)).toMatchObject({
+      state: "declined",
+      detail: "repository_limit",
+    });
+  });
+
+  test("confirming runs are left out of the dataset's tally and kept in the platform's", async () => {
+    // Five first runs from before the window, each with a confirming run made now: the
+    // confirmations are the platform's own check, not the dataset's automatic spend.
+    const firsts = spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP, {
+      minutesAgo: WINDOW_MINUTES + 60,
+    });
+    for (const first of firsts) {
+      const row = h.review(first);
+      // Seeded at another commit (the first-run key is unique), then made the confirming row of
+      // the first run, at its commit, in one write.
+      const confirming = seedPublicationReview(h.db, {
+        requestId: row.request_id as number,
+        datasetId: PROD_DATASET,
+        head: OTHER_HEAD,
+        state: "reported",
+        claimed: true,
+      });
+      h.db.run("UPDATE publication_reviews SET confirm_of = ?, head_sha = ? WHERE id = ?", [
+        first,
+        row.head_sha as string,
+        confirming,
+      ]);
+    }
+    const platformBefore = (
+      h.db.query(PLATFORM_RANK_SQL).get(Number.MAX_SAFE_INTEGER) as { n: number }
+    ).n;
+    expect(platformBefore).toBe(REPOSITORY_REVIEW_CAP);
+    expect(
+      (h.db.query(REPOSITORY_RANK_SQL).get(PROD_DATASET, Number.MAX_SAFE_INTEGER) as { n: number })
+        .n,
+    ).toBe(0);
+
+    const { requestId } = pending(PROD_DATASET);
+    await h.screenResult(requestId, PROD_DATASET);
+    expect(h.reviews().find((r) => r.request_id === requestId)).toMatchObject({
+      state: "dispatched",
+    });
+    // The platform counted the confirmations and the new call.
+    expect((h.db.query(PLATFORM_RANK_SQL).get(Number.MAX_SAFE_INTEGER) as { n: number }).n).toBe(
+      REPOSITORY_REVIEW_CAP + 1,
+    );
+  });
+
+  test("a call the dataset's allowance declined costs the platform nothing", async () => {
+    spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP);
+    const before = (h.db.query(PLATFORM_RANK_SQL).get(Number.MAX_SAFE_INTEGER) as { n: number }).n;
+    const { requestId } = pending(PROD_DATASET);
+    await h.screenResult(requestId, PROD_DATASET);
+    expect(h.reviews().find((r) => r.request_id === requestId)).toMatchObject({
+      state: "declined",
+      detail: "repository_limit",
+    });
+    expect((h.db.query(PLATFORM_RANK_SQL).get(Number.MAX_SAFE_INTEGER) as { n: number }).n).toBe(
+      before,
+    );
+  });
+
+  test("the platform's allowance still holds a dataset under its own", async () => {
+    // Each by a different dataset, so only the platform's allowance can hold the next.
+    for (let i = 0; i < PLATFORM_DAILY_CAP; i++) {
+      const dataset = ds(1400 + i);
+      const r = seedScreenedRequest(h.db, { datasetId: dataset });
+      seedPublicationReview(h.db, {
+        requestId: r.requestId,
+        datasetId: dataset,
+        state: "reported",
+        claimed: true,
+      });
+    }
+    const { requestId } = pending(PROD_DATASET);
+    await h.screenResult(requestId, PROD_DATASET);
+    expect(h.reviews().find((r) => r.request_id === requestId)).toMatchObject({
+      state: "declined",
+      detail: "platform_limit",
+    });
   });
 
   test("the platform's fifty-first call in a day is declined", async () => {
@@ -496,32 +696,19 @@ describe("the daily caps", () => {
     expect(h.dispatches()).toHaveLength(1);
   });
 
-  test("calls older than a day, declines, and attempts no model saw do not count", async () => {
-    const who = depositor();
-    // Five calls made more than a day ago.
-    spend(DEPOSITOR_DAILY_CAP, who, 25 * 60, 0);
-    // Five declines, and one of each attempt that never reached a model.
-    for (let i = 0; i < DEPOSITOR_DAILY_CAP; i++) {
-      const dataset = ds(800 + i);
-      const r = seedScreenedRequest(h.db, { datasetId: dataset, requestedBy: who });
-      seedPublicationReview(h.db, {
-        requestId: r.requestId,
-        datasetId: dataset,
-        state: "declined",
-        detail: "platform_limit",
+  test("calls older than the window, declines, and attempts no model saw do not count", async () => {
+    // Five calls made more than seven days ago.
+    spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP, { minutesAgo: WINDOW_MINUTES + 60 });
+    // Five declines of every word, and one of each attempt that never reached a model.
+    for (const detail of ["platform_limit", "repository_limit", "depositor_limit"]) {
+      spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP, {
+        seed: { state: "declined", detail, claimed: false },
       });
     }
-    for (const [i, detail] of NEVER_REACHED_MODEL.entries()) {
-      const dataset = ds(820 + i);
-      const r = seedScreenedRequest(h.db, { datasetId: dataset, requestedBy: who });
-      seedPublicationReview(h.db, {
-        requestId: r.requestId,
-        datasetId: dataset,
-        state: "errored",
-        detail,
-      });
+    for (const detail of NEVER_REACHED_MODEL) {
+      spendOn(PROD_DATASET, 1, { seed: { state: "errored", detail, claimed: false } });
     }
-    const { requestId } = pending(PROD_DATASET, { requestedBy: who });
+    const { requestId } = pending(PROD_DATASET);
     await h.screenResult(requestId, PROD_DATASET);
     expect(h.reviews().find((r) => r.request_id === requestId)).toMatchObject({
       state: "dispatched",
@@ -548,24 +735,15 @@ describe("the daily caps", () => {
   ];
   for (const [rowState, detail, claimed, counts] of COSTS) {
     const label = `${rowState}${detail ? ` (${detail})` : ""}, ${claimed ? "claimed" : "never claimed"}`;
-    test(`a depositor's allowance: a ${label} row ${counts ? "counts" : "does not count"}`, async () => {
-      const who = depositor();
-      for (let i = 0; i < DEPOSITOR_DAILY_CAP; i++) {
-        const dataset = ds(1100 + i);
-        const r = seedScreenedRequest(h.db, { datasetId: dataset, requestedBy: who });
-        seedPublicationReview(h.db, {
-          requestId: r.requestId,
-          datasetId: dataset,
-          state: rowState as never,
-          detail,
-          claimed,
-        });
-      }
-      const next = pending(PROD_DATASET, { requestedBy: who });
+    test(`a dataset's allowance: a ${label} row ${counts ? "counts" : "does not count"}`, async () => {
+      spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP, {
+        seed: { state: rowState as never, detail, claimed },
+      });
+      const next = pending(PROD_DATASET);
       await h.screenResult(next.requestId, PROD_DATASET);
       expect(h.reviews().find((r) => r.request_id === next.requestId)).toMatchObject(
         counts
-          ? { state: "declined", detail: "depositor_limit" }
+          ? { state: "declined", detail: "repository_limit" }
           : { state: "dispatched", detail: null },
       );
       expect(h.dispatches()).toHaveLength(counts ? 0 : 1);
@@ -590,49 +768,51 @@ describe("the daily caps", () => {
     });
   });
 
-  test("an administrator's call on a depositor's request still counts against the depositor", async () => {
-    // Intended, not an oversight: an administrator is not held by the depositor's allowance (the
-    // allowance exists to stop a depositor spending the platform's money, and an administrator is
-    // not one), but the call still costs the platform, so it is the depositor's tally that grows
-    // and the depositor's own next request that is held.
-    const who = depositor();
-    spend(DEPOSITOR_DAILY_CAP, who);
-    const first = seedScreenedRequest(h.db, { datasetId: ds(1300), requestedBy: who });
-    const second = pending(ds(1301), { requestedBy: who });
+  test("an administrator's start is not held by the dataset's allowance, and still counts in it", async () => {
+    // Intended, not an oversight: an administrator who starts a review by name is held by the
+    // platform's allowance only (the dataset's exists to stop automatic reviews of one repository
+    // spending the platform's money), but the call still costs the platform, so the dataset's
+    // tally grows and its next automatic review is held.
+    spendOn(PROD_DATASET, REPOSITORY_REVIEW_CAP);
+    const first = seedScreenedRequest(h.db, { datasetId: PROD_DATASET });
     const out = await startPublicationReview(h.env(), {
       requestId: first.requestId,
-      datasetId: ds(1300),
+      datasetId: PROD_DATASET,
       adminUserId: 1,
     });
     expect(out).toMatchObject({ started: true, reason: "dispatched" });
-    const tally = h.db.query(DEPOSITOR_RANK_SQL).get(who, Number.MAX_SAFE_INTEGER) as { n: number };
-    expect(tally.n).toBe(DEPOSITOR_DAILY_CAP + 1);
+    const tally = h.db.query(REPOSITORY_RANK_SQL).get(PROD_DATASET, Number.MAX_SAFE_INTEGER) as {
+      n: number;
+    };
+    expect(tally.n).toBe(REPOSITORY_REVIEW_CAP + 1);
 
-    await h.screenResult(second.requestId, ds(1301));
+    const second = pending(PROD_DATASET);
+    await h.screenResult(second.requestId, PROD_DATASET);
     expect(h.reviews().find((r) => r.request_id === second.requestId)).toMatchObject({
       state: "declined",
-      detail: "depositor_limit",
+      detail: "repository_limit",
     });
+    expect(h.dispatches()).toHaveLength(1);
   });
 
-  test("eight concurrent starts by one depositor leave exactly the allowance", async () => {
-    const who = depositor();
-    const ids: [number, string][] = [];
+  test("eight concurrent starts on one dataset, by different depositors, leave exactly the allowance", async () => {
+    const ids: number[] = [];
+    // Eight requests of the same dataset, each its own depositor account.
     for (let i = 0; i < 8; i++) {
-      const dataset = ds(900 + i);
-      ids.push([pending(dataset, { requestedBy: who }).requestId, dataset]);
+      ids.push(pending(PROD_DATASET, { requestedBy: account(`race${i}`) }).requestId);
     }
     // Real D1 is a round trip per statement, so concurrent callbacks interleave BETWEEN a route's
     // statements. The synchronous test engine would hide a check that is not atomic; this does not.
     const slow = h.env({ DB: yieldingD1(realD1(h.db)) });
-    await Promise.all(ids.map(([id, dataset]) => h.screenResult(id, dataset, { bindings: slow })));
-    const rows = h.reviews().filter((r) => ids.some(([, d]) => d === r.dataset_id));
+    await Promise.all(ids.map((id) => h.screenResult(id, PROD_DATASET, { bindings: slow })));
+    const rows = h.reviews().filter((r) => r.dataset_id === PROD_DATASET);
+    expect(new Set(rows.map((r) => r.requested_by)).size).toBe(8);
     expect(rows).toHaveLength(8);
-    expect(rows.filter((r) => r.state === "dispatched")).toHaveLength(DEPOSITOR_DAILY_CAP);
-    expect(rows.filter((r) => r.detail === "depositor_limit")).toHaveLength(
-      8 - DEPOSITOR_DAILY_CAP,
+    expect(rows.filter((r) => r.state === "dispatched")).toHaveLength(REPOSITORY_REVIEW_CAP);
+    expect(rows.filter((r) => r.detail === "repository_limit")).toHaveLength(
+      8 - REPOSITORY_REVIEW_CAP,
     );
-    expect(h.dispatches()).toHaveLength(DEPOSITOR_DAILY_CAP);
+    expect(h.dispatches()).toHaveLength(REPOSITORY_REVIEW_CAP);
   });
 
   test("concurrent starts by many depositors leave exactly the platform's allowance", async () => {
@@ -643,13 +823,38 @@ describe("the daily caps", () => {
       ids.push([pending(dataset).requestId, dataset]);
     }
     const slow = h.env({ DB: yieldingD1(realD1(h.db)) });
-    await Promise.all(ids.map(([id, dataset]) => h.screenResult(id, dataset, { bindings: slow })));
+    // A thousand simultaneous loopback connections to the GitHub stand-in exhaust the local
+    // sockets (fetch throws a TypeError and the row is recorded dispatch_failed, which frees its
+    // slot and would make the count depend on timing). The hand-overs still go to the real
+    // stand-in over HTTP, at most 64 at a time.
+    const realFetch = globalThis.fetch;
+    let inFlight = 0;
+    const waiting: (() => void)[] = [];
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      while (inFlight >= 64) await new Promise<void>((resolve) => waiting.push(resolve));
+      inFlight++;
+      try {
+        return await realFetch(input, init);
+      } finally {
+        inFlight--;
+        waiting.shift()?.();
+      }
+    }) as typeof fetch;
+    try {
+      await Promise.all(
+        ids.map(([id, dataset]) => h.screenResult(id, dataset, { bindings: slow })),
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
     const rows = h.reviews();
     expect(rows).toHaveLength(total);
+    expect(rows.filter((r) => r.detail === "dispatch_failed")).toHaveLength(0);
     expect(rows.filter((r) => r.state === "dispatched")).toHaveLength(PLATFORM_DAILY_CAP);
     expect(rows.filter((r) => r.detail === "platform_limit")).toHaveLength(6);
     expect(h.dispatches()).toHaveLength(PLATFORM_DAILY_CAP);
-  });
+    // Hundreds of concurrent starts against a yielding D1: give it room on a loaded runner.
+  }, 60_000);
 });
 
 describe("when the review cannot be handed over", () => {

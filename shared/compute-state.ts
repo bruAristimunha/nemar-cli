@@ -22,8 +22,10 @@ export const COMPUTE_WORD_RE = /^[a-z0-9_]{1,64}$/;
  */
 export const COMPUTE_STATES = [
   "created",
-  // `uploading` has NO writer yet: no code moves a job into it. Epic D (the partner contract, which wires
-  // `presignIncomingUploads`, `finalizeBundle` and `finalizeSubmittedFiles`) is what makes a job wait here.
+  // `uploading` is written by the person's submit route (phase D3, #2024: `POST /compute/jobs` for a job
+  // with a code bundle, after the hold and before the upload address is issued). A partner's reservation
+  // (phase D4, #2025) is never `uploading`: it is `created` until a Tapis job is reported and verified, and
+  // its files are records uploaded beside a job that is already `submitted`.
   "uploading",
   "submitted",
   "queued",
@@ -253,6 +255,15 @@ export const PLATFORM_FAILURE_CODES = [
 export type PlatformFailureCode = (typeof PLATFORM_FAILURE_CODES)[number];
 
 /**
+ * Failures the SUBMITTER caused and that are no launcher code: `upload_expired`, a job whose code bundle
+ * was never finalized within the hour (phase D3, #2024). Never a platform failure (the person did not
+ * finish the upload), so `isPlatformFailure` is false for it; the hold is released, nothing is charged.
+ */
+export const SUBMITTER_FAILURE_CODES = ["upload_expired"] as const;
+
+export type SubmitterFailureCode = (typeof SUBMITTER_FAILURE_CODES)[number];
+
+/**
  * Why a runner job ended `runner_lost`, recorded as its failure detail: its lease ran out with no
  * outputs (`lease_expired`), it was claimed the most times a job may be and never finished
  * (`claims_exhausted`), it ran past its deadline (`deadline_exceeded`), or its runner's registration
@@ -411,6 +422,12 @@ export const LAUNCHER_DETAILS = {
     "content_missing",
     "file_not_found",
     "disk_error",
+    // The serving index the Worker staged (ADR 0141) is not the size or SHA-256 the launch specification
+    // names: the platform's copy, so the platform's failure.
+    "serving_index_mismatch",
+    // A stored derivative file the Worker staged (ADR 0148) is not the size or SHA-256 the launch
+    // specification names: the platform's copy, so the platform's failure.
+    "derivative_input_mismatch",
   ],
   entry_not_found: [],
   runtime_error: [
@@ -481,13 +498,15 @@ export const PLATFORM_LAUNCHER_DETAILS = [
   "manifest_too_large",
   "unsafe_path",
   "file_not_found",
+  "serving_index_mismatch",
+  "derivative_input_mismatch",
   "incomplete_plan",
   "upload_failed",
   "outputs_refused",
   "complete_refused",
 ] as const;
 
-export type ComputeFailureCode = LauncherFailureCode | PlatformFailureCode;
+export type ComputeFailureCode = LauncherFailureCode | PlatformFailureCode | SubmitterFailureCode;
 
 /**
  * A detail the launcher itself wrote in `result.json` that {@link LAUNCHER_DETAILS} does not declare for
@@ -503,12 +522,13 @@ export type WorkerFailureDetail = LauncherDetail | VerifyReason | typeof RECORDS
 /** What `failure_detail` may hold when the Worker writes it: a closed word, or the launcher's own undeclared one. */
 export type ComputeFailureDetail = WorkerFailureDetail | LauncherWord;
 
-/** Every code a failed job may carry, each once: the launcher's seven, then the platform's rest. */
+/** Every code a failed job may carry, each once: the launcher's seven, the platform's rest, then the submitter's. */
 export const COMPUTE_FAILURE_CODES: readonly ComputeFailureCode[] = [
   ...LAUNCHER_FAILURE_CODES,
   ...PLATFORM_FAILURE_CODES.filter(
     (c) => !(LAUNCHER_FAILURE_CODES as readonly string[]).includes(c),
   ),
+  ...SUBMITTER_FAILURE_CODES,
 ];
 
 /**
@@ -606,10 +626,28 @@ export const COMPUTE_REFUSAL_CODES = [
   // transient fault of its database. 503 like `compute_disabled`, but a DIFFERENT word, because that one
   // says the platform is switched off and a caller told so stops retrying.
   "policy_unavailable",
+  // Phase D3 (#2024), the person's submit routes. The first three are the dataset gate the pipeline's
+  // `resolveRun` already applies (the same words, one rule); the rest are the submit, finalize, log and
+  // idempotency routes' own.
+  "version_not_found",
+  "version_untagged",
+  "too_many_files",
+  "entry_not_in_bundle",
+  "bundle_incomplete",
+  "idempotency_conflict",
+  "logs_not_available",
+  "upload_expired",
+  "storage_unavailable",
   // Issue #2121, phase P2: NEMAR's tenant-wide ceiling on live jobs is full for this job's class (the
   // owner's `tenant.maxLiveJobs` less the floors kept for the other classes). Retryable once a job ends;
   // it is not a queue, and it never says which class or whose jobs hold the slots.
   "platform_busy",
+  // ADR 0134 (epic #2324 phase 2): a pipeline job reported its live progress sooner than the floor after
+  // its last accepted report. Retryable after `Retry-After`; nothing was stored.
+  "report_too_soon",
+  // ADR 0118 (amendment of 2026-11-14 item 2): a Tapis job (a person's, a partner's hold, a pipeline's run)
+  // while the Worker has no usable Tapis configuration. Nothing was written; retryable once Tapis is set.
+  "tapis_unconfigured",
 ] as const;
 
 export type ComputeRefusalCode = (typeof COMPUTE_REFUSAL_CODES)[number];
@@ -651,7 +689,24 @@ export const COMPUTE_REFUSAL_STATUS = {
   guard_refused: 409,
   results_incomplete: 409,
   policy_unavailable: 503,
+  // 404: a dataset version that does not exist (the pipelines' administrator route has always said so).
+  // 422: the request names something outside what is offered (a version with no tag, an entry that is not
+  // in the bundle, a key already used for another request). 409: the job is in a state that refuses it
+  // (an upload that is not all there, an upload window that closed). 404: no log yet. 503: storage.
+  version_not_found: 404,
+  version_untagged: 422,
+  too_many_files: 422,
+  entry_not_in_bundle: 422,
+  bundle_incomplete: 409,
+  idempotency_conflict: 422,
+  logs_not_available: 404,
+  upload_expired: 409,
+  storage_unavailable: 503,
   platform_busy: 409,
+  // 429: a progress report sooner than the floor after the last accepted one (ADR 0134).
+  report_too_soon: 429,
+  // 503: the platform is not configured for a Tapis job (the administrator's pipeline route says so too).
+  tapis_unconfigured: 503,
 } as const satisfies Record<ComputeRefusalCode, number>;
 
 /**
@@ -665,13 +720,20 @@ export const COMPUTE_ROUTE_SENTENCES = {
   job_not_found: "No such job.",
   bad_state: "The job is not in a state that accepts this.",
   results_expired: "The results of this job have expired.",
-  compute_disabled: "Compute storage is not configured.",
+  compute_disabled: "Compute is not available.",
   invalid_spec: "The request is not valid.",
   too_many_outputs: "The job declared more output files than the owner's limit allows.",
   results_too_large: "The job's results are over the size limit.",
   results_quota_exceeded: "There is no room left in the results budget for this job.",
   results_incomplete: "An object the job declared is missing or short; upload it and ask again.",
   policy_unavailable: "The platform could not read its limits just now; ask again shortly.",
+  // The job-token progress route (ADR 0134, epic #2324 phase 2).
+  report_too_soon:
+    "A progress report came sooner than the floor after the last one; ask again later.",
+  storage_unavailable: "Compute storage could not be reached just now; ask again shortly.",
+  // A Tapis job while the Worker cannot submit to Tapis: a person's job, and the administrator's pipeline run.
+  tapis_unconfigured:
+    "Tapis is not configured on this Worker, so a Tapis job cannot be submitted; nothing was written.",
 } as const satisfies Partial<Record<ComputeRefusalCode, string>>;
 
 export type ComputeRouteSentenceCode = keyof typeof COMPUTE_ROUTE_SENTENCES;
@@ -711,6 +773,9 @@ export const COMPUTE_LEDGER_REASONS = [
   "expired",
   "final_settlement",
   "unreserved_usage",
+  // Phase D4 (#2025): an administrator moved the charge of a job that skipped the reservation from the
+  // partner's pool to a person's (two `adjust` entries, one batch).
+  "charge_moved",
 ] as const;
 
 export type ComputeLedgerReason = (typeof COMPUTE_LEDGER_REASONS)[number];
@@ -738,6 +803,11 @@ export const COMPUTE_CANCEL_REASONS = [
   "unreserved",
   "unattributed",
   "scheduler",
+  // Phase D4 (#2025), a partner's reservation: the partner released it (`DELETE /compute/holds/:id`), or it
+  // went unreported past the owner's reservation wait and NEMAR, finding no Tapis job under its tag,
+  // released it.
+  "partner_release",
+  "hold_expired",
 ] as const;
 
 export type ComputeCancelReason = (typeof COMPUTE_CANCEL_REASONS)[number];

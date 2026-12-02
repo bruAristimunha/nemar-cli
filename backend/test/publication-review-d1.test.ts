@@ -17,8 +17,8 @@ import type { Server } from "bun";
 import { Miniflare } from "miniflare";
 import { parseScreenReport } from "../../shared/identifier-screen-report";
 import {
-  DEPOSITOR_DAILY_CAP,
   PLATFORM_DAILY_CAP,
+  REPOSITORY_REVIEW_CAP,
   parsePublicationReviewReport,
 } from "../../shared/publication-review";
 import { minimumFailureSentence } from "../../shared/submission-minimums";
@@ -111,19 +111,29 @@ async function nonceOf(d1: D1Database, id: number): Promise<string> {
   return row?.nonce as string;
 }
 
-/** A counted call by another depositor: an errored row whose run claimed, so it reached a model. */
-async function spend(d1: D1Database, n: number, requestedBy: number, from = 1000) {
-  for (let i = 0; i < n; i++) {
-    await d1
-      .prepare(
-        `INSERT INTO publication_reviews (request_id, dataset_id, head_sha, anonymous, requested_by,
-                                          state, detail, claimed_at, decided_at)
-         VALUES (?, 'nm000491', ?, 0, ?, 'errored', 'model_unavailable', datetime('now'),
-                 datetime('now'))`,
-      )
-      .bind(from + i, SCREENED_HEAD, requestedBy)
-      .run();
-  }
+/**
+ * A counted call: an errored row whose run claimed and was served its inputs, so it reached a
+ * model. Of another dataset by default; `dataset` puts the calls on a dataset's own tally.
+ */
+async function spend(
+  d1: D1Database,
+  n: number,
+  requestedBy: number,
+  from = 1000,
+  dataset = "nm000491",
+) {
+  // One D1 batch, not one round trip per row: at the platform cap a row-by-row fill took
+  // longer than the test's timeout on a loaded runner.
+  const insert = d1.prepare(
+    `INSERT INTO publication_reviews (request_id, dataset_id, head_sha, anonymous, requested_by,
+                                      state, detail, claimed_at, inputs_served_at, decided_at)
+     VALUES (?, ?, ?, 0, ?, 'errored', 'model_unavailable', datetime('now'),
+             datetime('now'), datetime('now'))`,
+  );
+  const rows = Array.from({ length: n }, (_, i) =>
+    insert.bind(from + i, dataset, SCREENED_HEAD, requestedBy),
+  );
+  for (let i = 0; i < rows.length; i += 100) await d1.batch(rows.slice(i, i + 100));
 }
 
 beforeAll(() => {
@@ -145,7 +155,7 @@ beforeAll(() => {
     script: "export default { fetch() { return new Response(null, { status: 204 }); } };",
     compatibilityDate: "2024-12-01",
     d1Databases: Object.fromEntries(
-      Array.from({ length: 16 }, (_, i) => [`DB${i + 1}`, `DB${i + 1}`]),
+      Array.from({ length: 24 }, (_, i) => [`DB${i + 1}`, `DB${i + 1}`]),
     ),
   });
 });
@@ -180,17 +190,61 @@ describe("the review's statements on D1", () => {
     expect(dispatches).toHaveLength(1);
   });
 
-  test("the depositor's allowance is ranked from attempts after the insert", async () => {
+  test("the repository's allowance is ranked from attempts after the insert", async () => {
     dispatches = [];
     const d1 = await seededD1();
-    await spend(d1, DEPOSITOR_DAILY_CAP, 1);
+    // Five calls on this dataset by another account: the dataset's allowance, not the account's.
+    await spend(d1, REPOSITORY_REVIEW_CAP, 2, 1000, DATASET);
     const out = await startPublicationReview(env(d1), { requestId: 1, datasetId: DATASET });
-    expect(out).toMatchObject({ started: false, reason: "depositor_limit" });
+    expect(out).toMatchObject({ started: false, reason: "repository_limit" });
     expect((await reviews(d1)).find((r) => r.request_id === 1)).toMatchObject({
       state: "declined",
-      detail: "depositor_limit",
+      detail: "repository_limit",
       nonce: null,
     });
+    expect(dispatches).toHaveLength(0);
+  });
+
+  test("the depositor's calls on another dataset do not hold this one, on D1", async () => {
+    dispatches = [];
+    const d1 = await seededD1();
+    await spend(d1, REPOSITORY_REVIEW_CAP * 2, 1);
+    const out = await startPublicationReview(env(d1), { requestId: 1, datasetId: DATASET });
+    expect(out).toMatchObject({ started: true, reason: "dispatched" });
+    expect(dispatches).toHaveLength(1);
+  });
+
+  test("the repository's window is seven days, read on the row's created_at, on D1", async () => {
+    dispatches = [];
+    const d1 = await seededD1();
+    await spend(d1, REPOSITORY_REVIEW_CAP, 2, 1000, DATASET);
+    // A minute past the window: the calls no longer count, and the start goes.
+    await d1
+      .prepare(
+        "UPDATE publication_reviews SET created_at = datetime('now', '-7 days', '-1 minute') WHERE dataset_id = ?",
+      )
+      .bind(DATASET)
+      .run();
+    const out = await startPublicationReview(env(d1), { requestId: 1, datasetId: DATASET });
+    expect(out).toMatchObject({ started: true, reason: "dispatched" });
+  });
+
+  test("a row declined depositor_limit before the change survives on D1 and is not started again", async () => {
+    dispatches = [];
+    const d1 = await seededD1();
+    await d1
+      .prepare(
+        `INSERT INTO publication_reviews (request_id, dataset_id, head_sha, anonymous, requested_by,
+                                          state, detail, decided_at)
+         VALUES (1, ?, ?, 0, 1, 'declined', 'depositor_limit', datetime('now'))`,
+      )
+      .bind(DATASET, SCREENED_HEAD)
+      .run();
+    const out = await startPublicationReview(env(d1), { requestId: 1, datasetId: DATASET });
+    expect(out).toMatchObject({ started: false, reason: "duplicate" });
+    expect(await reviews(d1)).toEqual([
+      expect.objectContaining({ state: "declined", detail: "depositor_limit", attempts: 1 }),
+    ]);
     expect(dispatches).toHaveLength(0);
   });
 
@@ -213,10 +267,10 @@ describe("the review's statements on D1", () => {
     expect(dispatches).toHaveLength(0);
   });
 
-  test("an administrator's start restarts a declined row past the depositor's allowance", async () => {
+  test("an administrator's start restarts a declined row past the repository's allowance", async () => {
     dispatches = [];
     const d1 = await seededD1();
-    await spend(d1, DEPOSITOR_DAILY_CAP, 1);
+    await spend(d1, REPOSITORY_REVIEW_CAP, 1, 1000, DATASET);
     await startPublicationReview(env(d1), { requestId: 1, datasetId: DATASET });
     const declined = (await reviews(d1)).find((r) => r.request_id === 1) as Row;
     const out = await startPublicationReview(env(d1), {
@@ -241,6 +295,11 @@ describe("the review's statements on D1", () => {
     const id = started.reviewId as number;
     const nonce = await nonceOf(d1, id);
     expect(await claimPublicationReview(env(d1), id, DATASET, nonce)).toBe("claimed");
+    // Its inputs were served: no model is called before (#2554).
+    await d1
+      .prepare("UPDATE publication_reviews SET inputs_served_at = datetime('now') WHERE id = ?")
+      .bind(id)
+      .run();
     await storePublicationReviewResult(env(d1), id, DATASET, nonce, {
       kind: "error",
       error: "model_unavailable",
@@ -515,6 +574,11 @@ describe("the review's statements on D1", () => {
     const nonce = first;
     // The run took its claim, so the error it reports came after a model was reached.
     expect(await claimPublicationReview(env(d1), id, DATASET, nonce)).toBe("claimed");
+    // Its inputs were served: no model is called before (#2554).
+    await d1
+      .prepare("UPDATE publication_reviews SET inputs_served_at = datetime('now') WHERE id = ?")
+      .bind(id)
+      .run();
     await storePublicationReviewResult(env(d1), id, DATASET, nonce, {
       kind: "error",
       error: "model_unavailable",

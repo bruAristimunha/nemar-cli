@@ -1,13 +1,14 @@
 /**
- * The compute gateway's two dark switches, and where they are NOT set (epic #2005 phase A4, #2009;
- * ADR 0118 decision 8).
+ * The compute gateway's switches, and where they are set (epic #2005 phase A4, #2009;
+ * ADR 0118 decision 8 and the amendment of 2026-11-14).
  *
  * `COMPUTE_ENABLED`, `COMPUTE_PIPELINES_DISPATCH_ENABLED` and (portable compute, card DM-05)
- * `COMPUTE_RUNNERS_ENABLED` appear in no table of
- * `backend/wrangler-sccn.toml`, so the file turns compute on nowhere. The owner adds them in a
- * reviewed change after the first real job has run by hand; a line added by any other change would
- * turn compute on somewhere nobody decided it should be, and that is what this test refuses. It is
- * pinned until that change, which edits this test.
+ * `COMPUTE_RUNNERS_ENABLED`: `COMPUTE_ENABLED` and `COMPUTE_RUNNERS_ENABLED` are "1" in the
+ * production `[vars]` table of `backend/wrangler-sccn.toml`, decided by the owner on 2026-11-30, on in
+ * release 0.10.67 (runner jobs only, no Tapis credential), and `COMPUTE_PIPELINES_DISPATCH_ENABLED`
+ * appears in no table. Any other line
+ * would turn compute on somewhere nobody decided it should be, and that is what this test refuses;
+ * a change to the switches edits this test in a reviewed change.
  *
  * The Tapis credentials and the tenant they name are not in the file either: a tenant name is not
  * public, so they are Worker secrets or owner-set variables, and the file's comment block lists their
@@ -99,8 +100,17 @@ describe("backend/wrangler-sccn.toml and the compute switches", () => {
     ]);
   });
 
-  test("no switch is set in any table of the file", () => {
-    expect(pathsOfNames(SWITCH_NAMES, config)).toEqual([]);
+  test("only the production runner switches are set, each exactly '1'", () => {
+    expect(pathsOfNames(SWITCH_NAMES, config)).toEqual([
+      "vars.COMPUTE_ENABLED",
+      "vars.COMPUTE_RUNNERS_ENABLED",
+    ]);
+    expect(config.vars?.COMPUTE_ENABLED).toBe("1");
+    expect(config.vars?.COMPUTE_RUNNERS_ENABLED).toBe("1");
+  });
+
+  test("the daily dispatcher's switch is set nowhere", () => {
+    expect(pathsOfNames(["COMPUTE_PIPELINES_DISPATCH_ENABLED"], config)).toEqual([]);
   });
 
   test("no Tapis credential, tenant address, ACCESS key, ACCESS resource name or runtime image is set in any table of the file", () => {

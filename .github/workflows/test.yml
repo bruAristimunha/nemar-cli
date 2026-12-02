@@ -54,7 +54,6 @@ jobs:
       cli: ${{ steps.filter.outputs.cli }}
       backend: ${{ steps.filter.outputs.backend }}
       tests: ${{ steps.filter.outputs.tests }}
-      email: ${{ steps.filter.outputs.email }}
       zarr: ${{ steps.filter.outputs.zarr }}
       shared: ${{ steps.filter.outputs.shared }}
       decisions: ${{ steps.filter.outputs.decisions }}
@@ -131,6 +130,9 @@ jobs:
               # so unit-pure -- the job that actually runs
               # test/probe-github-token.test.ts -- silently skipped it.
               - 'scripts/ci/**'
+              # The migration prefix check, read by test/migration-prefixes.unit.test.ts
+              # (unit-pure); without this entry a change to it alone matched no filter.
+              - 'scripts/migration-prefixes.ts'
               # The Neurobagel gatherer, vocabulary generator and golden regenerator
               # (epic #1586) are imported by test/neurobagel-*.test.ts and type-checked
               # with the root tsconfig; a change to them alone must run lint and unit-pure.
@@ -166,7 +168,7 @@ jobs:
               # member it does not know (KNOWN_BENIGN in scripts/scrub/s3/zarr-json.ts), so a
               # converter change surfaces when an operator runs the stage, never as a silent
               # pass, and the Hallu converter changes often.
-              # Self-reference, mirroring the `email` filter below: the sharded job and its
+              # Self-reference: the sharded job and its
               # aggregator are defined in this file, and editing only them left `scrub` false,
               # so the one change that could break the scrub CI never ran the scrub CI.
               - '.github/workflows/test.yml'
@@ -178,28 +180,8 @@ jobs:
             # backend-facing jobs below.
             shared:
               - 'shared/**'
-            # Email + passwordless auth surface (#569 / #572 / #595).
-            # Gates the passwordless-auth-test job below — that suite
-            # triggers real Resend API calls and burns the daily quota,
-            # so it must not run on unrelated PRs. Keep this list in
-            # lockstep with the modules that produce or consume the
-            # passwordless cookie / email send paths.
-            email:
-              - 'backend/src/services/email.ts'
-              - 'backend/src/services/auth-code.ts'
-              - 'backend/src/services/web-session.ts'
-              - 'backend/src/middleware/webSession.ts'
-              - 'backend/src/middleware/auth.ts'
-              - 'backend/src/routes/auth-web.ts'
-              # admin/users.ts hosts the /admin/test-fixtures/seed-web-user
-              # endpoint the passwordless suite depends on; if the
-              # fixture changes alone, the suite must still run.
-              - 'backend/src/routes/admin/users.ts'
-              - 'backend/src/db/migrations/0026_passwordless_auth.sql'
-              - 'backend/src/db/migrations/0015_email_preferences.sql'
-              - 'backend/src/db/migrations/0017_broadcast_emails.sql'
-              - 'test/auth-passwordless.test.ts'
-              - '.github/workflows/test.yml'
+            # The passwordless suite's `email` filter moved to passwordless-auth.yml, which
+            # runs the suite after the dev deploy (#1318).
             # ADRs and the index that lists them. `test/adr-index.unit.test.ts`
             # exists to validate exactly these files -- gapless numbering, every
             # file present in README.md and vice versa, a superseded ADR naming a
@@ -226,6 +208,10 @@ jobs:
               - 'README.md'
               - '.rules/**'
               - 'test/docs-links.unit.test.ts'
+              # The generator of the identifier-screen reference and its anchor test (card A10):
+              # a change to either must run the test that checks the page against the tables.
+              - 'scripts/docs/**'
+              - 'test/docs-anchors.unit.test.ts'
               - '.github/workflows/test.yml'
             # The repository's own workflows and the dataset-side workflows it deploys.
             # `test/workflow-gh-calls.test.ts` parses every one of them and fails on a `gh`
@@ -264,7 +250,7 @@ jobs:
               # generate_zarr.write_store (#1626), so a new script anywhere
               # under scripts/ must run that scan on the pull request adding it.
               - 'scripts/**/*.py'
-              # Self-reference, mirroring the `email` filter above: without it,
+              # Self-reference: without it,
               # editing only these jobs (a python bump, a new step, a typo in the
               # install line) leaves zarr == 'false' and skips them silently.
               - '.github/workflows/test.yml'
@@ -536,13 +522,14 @@ jobs:
   #
   # TO REFRESH test/scrub/timings.json (after files are added, removed or split, or when the
   # shards drift apart): every shard uploads the durations it measured as the artifact
-  # `scrub-shard-<n>`. From a green run on the branch:
-  #   gh run download <run-id> --pattern 'scrub-shard-*' --dir /tmp/scrub-shards
-  #   jq -S -s '{version: 1, files: (map(.files) | add)}' /tmp/scrub-shards/*/timings.json \
-  #     > test/scrub/timings.json
-  # A file missing from the timings file still runs; it is only balanced less well. A file's
-  # duration varies by up to a third between runs on the same code, so average two runs'
-  # artifacts rather than trusting one.
+  # `scrub-shard-<n>`. A file's duration varies by up to a third between runs on the same code,
+  # so average two green runs, with the recipe in the TO REFRESH note above `unit-pure-shard`
+  # (pattern 'scrub-shard-*', output test/scrub/timings.json).
+  # bun weighs a file the table does not name as almost nothing and cuts the sorted list into
+  # runs of equal summed time, so unnamed files pile into one shard (#2351 measured 262 of
+  # them in unit-pure shard 1). test/ci-tier-routing.unit.test.ts fails when a scrub suite is
+  # missing from this table or the table names a file that is gone; a new file can go in with
+  # an estimate in milliseconds.
   scrub-tools-shard:
     name: scrub-tools shard ${{ matrix.shard }}/${{ strategy.job-total }}
     runs-on: ubuntu-latest
@@ -802,8 +789,8 @@ jobs:
   # deploy-backend.yml's `test-gate` also runs, so the PR gate and the deploy gate
   # assert the same set.
   #
-  # The suite is about 650 files and 17,000 tests. In one process it took about 31
-  # minutes and grew toward its limit, so it runs as a matrix of shards.
+  # The suite is 1,012 files and about 28,500 tests (run 45907601198). In one process it
+  # took about 31 minutes and grew toward its limit, so it runs as a matrix of shards.
   #
   # THE CHECK NAME. `unit-pure-shard` is the matrix; `unit-pure` is a gate that needs it
   # and keeps the name this REQUIRED check always had. The gate is skipped exactly when
@@ -817,12 +804,21 @@ jobs:
   #
   # TO REFRESH test/unit-pure-timings.json (after files are added, removed or split, or
   # when the shards drift apart): every shard uploads the durations it measured as the
-  # artifact `unit-pure-shard-<n>`. From a green run on the branch:
-  #   gh run download <run-id> --pattern 'unit-pure-shard-*' --dir /tmp/up-shards
-  #   jq -S -s '{version: 1, files: (map(.files) | add)}' /tmp/up-shards/*/timings.json \
-  #     > test/unit-pure-timings.json
-  # A file missing from the timings file still runs; it is only balanced less well. A
-  # file's duration varies between runs, so average two runs' artifacts.
+  # artifact `unit-pure-shard-<n>`. A file's duration varies between runs, so take two green
+  # runs on the branch and average them:
+  #   for r in <run-a> <run-b>; do
+  #     gh run download "$r" --pattern 'unit-pure-shard-*' --dir "/tmp/up-$r"
+  #     jq -s '{files: (map(.files) | add)}' /tmp/up-"$r"/*/timings.json > "/tmp/up-$r.json"
+  #   done
+  #   jq -S -n --slurpfile a /tmp/up-<run-a>.json --slurpfile b /tmp/up-<run-b>.json \
+  #     '$a[0].files as $x | $b[0].files as $y | {version: 1, files: ($x + $y | with_entries(
+  #       .value = ([$x[.key], $y[.key]] | map(select(. != null)) | add / length | round
+  #                 | if . < 1 then 1 else . end)))}' > test/unit-pure-timings.json
+  # bun cuts the sorted file list into runs of equal summed time and weighs a file the table
+  # does not name as almost nothing, so unnamed files all land in one shard: 262 of them made
+  # shard 1 run 466 of 992 files and about twice the time of the lightest shard (#2351).
+  # test/ci-tier-routing.unit.test.ts therefore fails when a pure file is missing from the
+  # table or the table names a file that is gone; a new file can go in with an estimate.
   unit-pure-shard:
     name: unit-pure shard ${{ matrix.shard }}/${{ strategy.job-total }}
     runs-on: ubuntu-latest
@@ -963,20 +959,25 @@ jobs:
           ref: staging
 
       # nemar-process's copy of the observation schema and the two documents its observer wrote (and of the
-      # Tapis execution-system template, for the queue-memory drift test), so
+      # Tapis execution-system template, for the queue-memory drift test, and of the two recipes' steps.py,
+      # uv.lock, for the recipe registry's tuple drift test), so
       # test/compute-observation-contract.unit.test.ts can compare them with ours byte for byte (epic
       # #2005 phase A7, ADR 0118 amendment of 2026-11-06). Without it that comparison found no checkout
       # and skipped: the drift claim was enforced on developer machines and nowhere else.
       #
-      # nemarOrg/nemar-process is PUBLIC, so no token is needed. Sparse, non-cone: one schema file and
-      # one fixture directory, a few kilobytes. It lands in process-copy/ at the repo root, which the
-      # unit-pure file glob does not reach.
+      # nemarOrg/nemar-process is PUBLIC, so no token is needed. Sparse, non-cone: one schema file, one
+      # fixture directory and the execution-system template (a few kilobytes), the two recipes'
+      # recipes/nemar_process/{nemar_floor,nemar_ica}/steps.py (a few kilobytes) and uv.lock (about
+      # 600 KB, the one large file: the eegprep version and resolved commit the image installs come from
+      # it, not from pyproject.toml, whose pin text can be commented out). It lands in process-copy/
+      # at the repo root, which the unit-pure file glob does not reach.
       #
-      # `feature/issue-1-epic-process`, the integration branch of that repository, where the copy lands
-      # through its own pull request. Move this to its `main` when that epic merges. Until the pull
-      # request that adds the schema there has merged, this step finds no such files and the test FAILS
-      # (NEMAR_REQUIRE_PROCESS_OBSERVATION_DRIFT below), which is deliberate: a broken checkout must not quietly
-      # disable the comparison.
+      # `dev`, not `main`: nemar-process releases by merging `dev` into `main` (docs/release.md there),
+      # so `main` lags every merged pull request, and a schema change made in both repositories would
+      # fail here until nemar-process released. If a path below is missing there, the drift tests FAIL
+      # (NEMAR_REQUIRE_PROCESS_OBSERVATION_DRIFT, NEMAR_REQUIRE_PROCESS_QUEUES and
+      # NEMAR_REQUIRE_PROCESS_RECIPES below), which is
+      # deliberate: a broken checkout must not quietly disable the comparison.
       - name: Check out nemar-process's observation schema and fixtures
         uses: actions/checkout@v4
         with:
@@ -986,8 +987,11 @@ jobs:
             observer/schema/observation-v1.schema.json
             tests/observer/fixtures/
             deploy/tapis/systems/exec.json.tmpl
+            recipes/nemar_process/nemar_floor/steps.py
+            recipes/nemar_process/nemar_ica/steps.py
+            uv.lock
           sparse-checkout-cone-mode: false
-          ref: feature/issue-1-epic-process
+          ref: dev
 
       # The deployed copies of onboard-openneuro.yml, run-pr-review.yml,
       # run-publication-review.yml and run-upstream-repull.yml, for the same reason
@@ -999,11 +1003,15 @@ jobs:
       # pre-release branch: that repo has no release train, so what is on main is
       # what runs.
       #
-      # nemarDatasets/.github is PUBLIC, so no token is needed. Sparse, non-cone, four
+      # nemarDatasets/.github is PUBLIC, so no token is needed. Sparse, non-cone, five
       # files (non-cone mode takes file paths, one per line). They land in
       # dataset-workflows-live/ at the repo root, which the unit-pure file glob does
       # not reach, so they cannot be mistaken for test files. A workflow added to
-      # this list needs its own NEMAR_*_LIVE variable in the test step below.
+      # this list needs its own NEMAR_*_LIVE variable in the test step below, except
+      # approve-publication.yml: it is not authored here, and
+      # test/approve-publication-path.unit.test.ts reads it from the directory of
+      # NEMAR_DATASET_WORKFLOW_LIVE (#2348), so it skips exactly when the onboarding
+      # parity test does.
       - name: Check out the deployed dataset workflows
         uses: actions/checkout@v4
         with:
@@ -1014,6 +1022,7 @@ jobs:
             .github/workflows/run-pr-review.yml
             .github/workflows/run-publication-review.yml
             .github/workflows/run-upstream-repull.yml
+            .github/workflows/approve-publication.yml
           sparse-checkout-cone-mode: false
           ref: main
 
@@ -1082,6 +1091,10 @@ jobs:
           # in CI, so the drift check ran on developer machines only. A missing template FAILS.
           NEMAR_PROCESS_DIR: process-copy
           NEMAR_REQUIRE_PROCESS_QUEUES: "1"
+          # The same checkout, for test/compute-recipes-process-drift.unit.test.ts: each registry entry's
+          # version and engine are compared with RECIPE_VERSION and the eegprep block of uv.lock (the three
+          # files added to the sparse list above). A missing checkout or file FAILS.
+          NEMAR_REQUIRE_PROCESS_RECIPES: "1"
           NEMAR_DATASET_WORKFLOW_LIVE: dataset-workflows-live/.github/workflows/onboard-openneuro.yml
           NEMAR_PR_REVIEW_WORKFLOW_LIVE: dataset-workflows-live/.github/workflows/run-pr-review.yml
           NEMAR_PUBLICATION_REVIEW_WORKFLOW_LIVE: dataset-workflows-live/.github/workflows/run-publication-review.yml
@@ -1117,54 +1130,107 @@ jobs:
           out="$RUNNER_TEMP/unit-pure-shard-out"
           mkdir -p "$out"
           timings="$out/timings.json"
-          cp test/unit-pure-timings.json "$timings"
           log="$RUNNER_TEMP/unit-pure-shard.log"
 
-          # pipefail keeps bun's own exit status: a failing test fails this step.
+          # #2351: a shard whose runner runs out of memory does not fail, it goes silent (the log stops
+          # mid-test, or ends "The runner has received a shutdown signal") until the job's time limit.
+          # So the runner's memory is printed to the log every 15 s, where it survives the runner, and
+          # kept beside the timings. Not to the bun logs: the checks below read only bun's own output.
+          # The subshell inherits `set -euo pipefail`, which would end the sampler at its first failed
+          # command, so it turns both off; awk reads all of ps's output, so ps cannot get SIGPIPE.
+          ( set +e +o pipefail
+            while sleep 15; do
+              line="[memory] $(free -m | awk '/^Mem:/ {printf "used %d of %d MiB, available %d", $3, $2, $7} /^Swap:/ {printf ", swap used %d MiB", $3}'); largest: $(ps -eo rss=,comm= --sort=-rss | awk 'NR <= 3 {printf "%s %d MiB; ", $2, $1 / 1024}')"
+              echo "$line"
+              echo "$line" >> "$out/memory.txt"
+            done ) &
+          sampler=$!
+          # The sampler and the sleep it is waiting on.
+          trap 'pkill -P "$sampler" 2>/dev/null; kill "$sampler" 2>/dev/null || true' EXIT
+
+          # TWO bun processes per shard, one after the other, each running half of this shard's
+          # files (#2351). A bun worker does not give back what a finished file used: on the 16 GB
+          # runner the two workers of shard 1 climbed from 2.9 to 8.6 GB while its last ~250 short
+          # files ran, and the old shard 1 (466 files in one process) ran the runner out of memory,
+          # which hangs the job rather than failing it. Each half is bun's own shard of a
+          # 2 * SHARD_TOTAL split, so the halves balance on the same timings table (on bun 1.4.4
+          # the 12 parts nest inside the old six slices; that is an observation, not something the
+          # checks rely on: they hold the parts to partitioning the list, and the gate checks the
+          # union across shards). Every half runs even when an earlier one fails, so one
+          # red half does not hide the other.
+          #
           # --parallel=2: worker processes, each file in a fresh global (the default isolation).
           # One shard measured locally: 167 s serial, 92 s at 2 workers, 47 s at 4. Two, not one
           # per core: at 4 workers on the 4-vCPU runner, tests that boot a Miniflare D1 or wait on
           # a short timeout failed under load, three different ones in three runs (the broker byte
           # bound, the markLoaded scan, and the upstream-backfill Miniflare boot).
-          bun test --timings "$timings" --update-timings --shard="$shard/$SHARD_TOTAL" --parallel=2 \
-            --reporter=junit --reporter-outfile="$out/junit.xml" "${files[@]}" 2>&1 | tee "$log"
-
-          # The files this shard actually ran, from the junit report: every test file appears as
-          # a testsuite carrying its path in `file`. The gate compares these lists across shards.
-          grep -o '<testsuite [^>]*' "$out/junit.xml" | sed -nE 's/.* file="([^"]*)".*/\1/p' | sort -u > "$out/ran-files.txt"
-
-          # An empty shard is not an error to bun ("Ran 0 tests across 0 files", exit 0), so
-          # read the run's own summary, refuse an empty shard, and record what it ran.
+          halves=2
           esc=$(printf '\033')
-          plain=$(sed -E "s/${esc}\[[0-9;]*m//g" "$log")
-          header=$(grep -E -m1 '^--shard=[0-9]+/[0-9]+: running [0-9]+/[0-9]+ test files' <<<"$plain" || true)
-          summary=$(grep -E '^Ran [0-9]+ tests? across [0-9]+ files?' <<<"$plain" | tail -1 || true)
-          passline=$(grep -E '^ *[0-9]+ pass$' <<<"$plain" | tail -1 || true)
-          if [ -z "$header" ] || [ -z "$summary" ] || [ -z "$passline" ]; then
-            echo "::error::bun printed no shard header, run summary or pass count, so what this shard ran is unknown"
+          ran=0; tests=0; passed=0; failed=0
+          for half in $(seq 1 "$halves"); do
+            part=$(( (shard - 1) * halves + half ))
+            parts=$(( SHARD_TOTAL * halves ))
+            cp test/unit-pure-timings.json "$out/timings-$half.json"
+            # pipefail keeps bun's own exit status, so a failing test marks the step failed.
+            bun test --timings "$out/timings-$half.json" --update-timings --shard="$part/$parts" --parallel=2 \
+              --reporter=junit --reporter-outfile="$out/junit-$half.xml" "${files[@]}" 2>&1 | tee "$log-$half" \
+              || failed=1
+
+            # An empty run is not an error to bun ("Ran 0 tests across 0 files", exit 0), so read
+            # the run's own summary and refuse an empty half.
+            plain=$(sed -E "s/${esc}\[[0-9;]*m//g" "$log-$half")
+            header=$(grep -E -m1 '^--shard=[0-9]+/[0-9]+: running [0-9]+/[0-9]+ test files' <<<"$plain" || true)
+            summary=$(grep -E '^Ran [0-9]+ tests? across [0-9]+ files?' <<<"$plain" | tail -1 || true)
+            passline=$(grep -E '^ *[0-9]+ pass$' <<<"$plain" | tail -1 || true)
+            if [ -z "$header" ] || [ -z "$summary" ] || [ -z "$passline" ]; then
+              # Recorded, not fatal here, so the next part still runs; the step fails below.
+              echo "::error::bun printed no shard header, run summary or pass count for part $part/$parts, so what this shard ran is unknown"
+              failed=1
+              continue
+            fi
+            read -r h_planned h_discovered < <(sed -E 's#^--shard=[0-9]+/[0-9]+: running ([0-9]+)/([0-9]+) test files.*#\1 \2#' <<<"$header")
+            read -r h_tests h_ran < <(sed -E 's#^Ran ([0-9]+) tests? across ([0-9]+) files?.*#\1 \2#' <<<"$summary")
+            h_passed=$(sed -E 's#^ *([0-9]+) pass$#\1#' <<<"$passline")
+            if [ "$h_ran" -lt 1 ] || [ "$h_tests" -lt 1 ] || [ "$h_passed" -lt 1 ]; then
+              echo "::error::part $part/$parts ran $h_tests tests across $h_ran files and $h_passed passed; an empty or all-skipped part passes bun and asserts nothing"
+              exit 1
+            fi
+            if [ "$h_ran" != "$h_planned" ]; then
+              echo "::error::part $part/$parts was assigned $h_planned files and ran $h_ran"
+              exit 1
+            fi
+            if [ "$h_discovered" != "${#files[@]}" ]; then
+              echo "::error::the classifier listed ${#files[@]} files and bun matched $h_discovered, so a listed file does not exist as a test file"
+              exit 1
+            fi
+            discovered=$h_discovered
+            ran=$((ran + h_ran))
+            tests=$((tests + h_tests)); passed=$((passed + h_passed))
+          done
+          if [ "$failed" != 0 ]; then
+            echo "::error::shard $shard/$SHARD_TOTAL failed: a test failed or a part left no summary (see above)"
             exit 1
           fi
-          read -r planned discovered < <(sed -E 's#^--shard=[0-9]+/[0-9]+: running ([0-9]+)/([0-9]+) test files.*#\1 \2#' <<<"$header")
-          read -r tests ran < <(sed -E 's#^Ran ([0-9]+) tests? across ([0-9]+) files?.*#\1 \2#' <<<"$summary")
-          passed=$(sed -E 's#^ *([0-9]+) pass$#\1#' <<<"$passline")
-          if [ "$ran" -lt 1 ] || [ "$tests" -lt 1 ] || [ "$passed" -lt 1 ]; then
-            echo "::error::shard $shard/$SHARD_TOTAL ran $tests tests across $ran files and $passed passed; an empty or all-skipped shard passes bun and asserts nothing"
+          # Every part was read, so the totals are this shard's: refuse an empty sum as well.
+          if [ "$ran" -lt 1 ] || [ "$tests" -lt 1 ] || [ "$passed" -lt 1 ] || [ "$discovered" != "${#files[@]}" ]; then
+            echo "::error::shard $shard/$SHARD_TOTAL ran $tests tests across $ran files and $passed passed, of $discovered files bun matched; the classifier listed ${#files[@]}"
             exit 1
           fi
-          if [ "$ran" != "$planned" ]; then
-            echo "::error::shard $shard/$SHARD_TOTAL was assigned $planned files and ran $ran"
-            exit 1
-          fi
+
+          # The durations each half measured, as one file per shard as before (see the note above
+          # the job); --update-timings writes only the files its own part ran.
+          jq -s '{version: 1, files: (map(.files) | add)}' "$out"/timings-*.json > "$timings"
+
+          # The files this shard actually ran, read from both parts' junit reports (uploaded as
+          # junit-1.xml and junit-2.xml, not merged into one): every test file appears as a
+          # testsuite carrying its path in `file`. The gate compares these lists across shards.
+          cat "$out"/junit-*.xml | grep -o '<testsuite [^>]*' | sed -nE 's/.* file="([^"]*)".*/\1/p' | sort -u > "$out/ran-files.txt"
           if [ "$(wc -l < "$out/ran-files.txt" | tr -d ' ')" != "$ran" ]; then
-            echo "::error::bun reported $ran files and the junit report names $(wc -l < "$out/ran-files.txt" | tr -d ' ')"
+            echo "::error::bun reported $ran files and the junit reports name $(wc -l < "$out/ran-files.txt" | tr -d ' ') distinct ones"
             exit 1
           fi
           if [ -n "$(comm -23 "$out/ran-files.txt" <(sort "$RUNNER_TEMP/unit-pure-files.txt"))" ]; then
             echo "::error::this shard ran a file the classifier does not list"
-            exit 1
-          fi
-          if [ "$discovered" != "${#files[@]}" ]; then
-            echo "::error::the classifier listed ${#files[@]} files and bun matched $discovered, so a listed file does not exist as a test file"
             exit 1
           fi
 
@@ -1343,6 +1409,11 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6]
     if: needs.changes.outputs.cli == 'true' || needs.changes.outputs.tests == 'true' || needs.changes.outputs.backend == 'true' || needs.changes.outputs.shared == 'true'
     env:
+      # FORK GUARD (ADR 0149). A fork pull request gets no repository secrets, so this job
+      # prints one notice and succeeds instead of failing at authentication; every other step
+      # skips on it. Pushes and same-repository pull requests evaluate it to false and run
+      # unchanged. test/fork-pr-mirror.unit.test.ts pins the guard and the notice.
+      FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
       TEST_API_URL: https://nemar-api-dev.sccn-org.workers.dev
       TEST_ADMIN_API_KEY: ${{ secrets.TEST_ADMIN_API_KEY }}
       TEST_OWNER_API_KEY: ${{ secrets.TEST_OWNER_API_KEY }}
@@ -1353,15 +1424,23 @@ jobs:
       # "Tool versions" names; none of them needs uv or the German locale.
       NEMAR_REQUIRE_SCRUB_TOOLS: "1"
     steps:
+      - name: Fork pull request notice
+        if: env.FORK_PR == 'true'
+        run: |
+          echo "::notice::Fork pull request: this job needs repository secrets, so it does not run here. A maintainer runs it after review with the Mirror fork pull request workflow (ADR 0149)."
+
       - name: Checkout code
+        if: env.FORK_PR != 'true'
         uses: actions/checkout@v4
 
       - name: Setup Bun
+        if: env.FORK_PR != 'true'
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.3
 
       - name: Setup Deno
+        if: env.FORK_PR != 'true'
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -1369,12 +1448,14 @@ jobs:
       # Under 30 s at p95, but the Ubuntu mirror can stall on this one package for minutes
       # (see scrub-tools-shard), and #1667 saw it hang for an hour.
       - name: Install git-annex
+        if: env.FORK_PR != 'true'
         uses: ./.github/actions/install-git-annex
 
       # Under this job's NEMAR_REQUIRE_SCRUB_TOOLS=1 the live suites that drive the real aws CLI
       # against a loopback S3 stand-in fail instead of skipping. The aws CLI comes with the runner
       # image and no step installs it, so name it here and fail by name when it is missing.
       - name: Tool versions
+        if: env.FORK_PR != 'true'
         shell: bash
         run: |
           git --version
@@ -1382,12 +1463,15 @@ jobs:
           aws --version
 
       - name: Install dependencies
+        if: env.FORK_PR != 'true'
         run: bun install
 
       - name: Install backend dependencies
+        if: env.FORK_PR != 'true'
         run: cd backend && bun install
 
       - name: Run live-backend integration tests (shard ${{ matrix.shard }}/${{ strategy.job-total }}, --retry for transient flakes)
+        if: env.FORK_PR != 'true'
         env:
           SHARD_INDEX: ${{ strategy.job-index }}
           SHARD_TOTAL: ${{ strategy.job-total }}
@@ -1451,6 +1535,7 @@ jobs:
           echo "shard $shard/$SHARD_TOTAL: $tests tests across $ran of $discovered files" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload how long each file took
+        if: env.FORK_PR != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: integration-dev-shard-${{ matrix.shard }}
@@ -1467,8 +1552,20 @@ jobs:
     timeout-minutes: 5
     needs: [changes, integration-dev-shard]
     if: always() && (needs.changes.outputs.cli == 'true' || needs.changes.outputs.tests == 'true' || needs.changes.outputs.backend == 'true' || needs.changes.outputs.shared == 'true')
+    env:
+      # FORK GUARD (ADR 0149). A fork pull request gets no repository secrets, so this job
+      # prints one notice and succeeds instead of failing at authentication; every other step
+      # skips on it. Pushes and same-repository pull requests evaluate it to false and run
+      # unchanged. test/fork-pr-mirror.unit.test.ts pins the guard and the notice.
+      FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
     steps:
+      - name: Fork pull request notice
+        if: env.FORK_PR == 'true'
+        run: |
+          echo "::notice::Fork pull request: this job needs repository secrets, so it does not run here. A maintainer runs it after review with the Mirror fork pull request workflow (ADR 0149)."
+
       - name: Every shard must have succeeded
+        if: env.FORK_PR != 'true'
         env:
           SHARDS_RESULT: ${{ needs.integration-dev-shard.result }}
         run: |
@@ -1490,24 +1587,40 @@ jobs:
     timeout-minutes: 10
     needs: changes
     if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.tests == 'true'
+    env:
+      # FORK GUARD (ADR 0149). A fork pull request gets no repository secrets, so this job
+      # prints one notice and succeeds instead of failing at authentication; every other step
+      # skips on it. Pushes and same-repository pull requests evaluate it to false and run
+      # unchanged. test/fork-pr-mirror.unit.test.ts pins the guard and the notice.
+      FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
     steps:
+      - name: Fork pull request notice
+        if: env.FORK_PR == 'true'
+        run: |
+          echo "::notice::Fork pull request: this job needs repository secrets, so it does not run here. A maintainer runs it after review with the Mirror fork pull request workflow (ADR 0149)."
+
       - name: Checkout code
+        if: env.FORK_PR != 'true'
         uses: actions/checkout@v4
 
       - name: Setup Bun
+        if: env.FORK_PR != 'true'
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.3
 
       - name: Setup Deno
+        if: env.FORK_PR != 'true'
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
       - name: Install dependencies
+        if: env.FORK_PR != 'true'
         run: bun install
 
       - name: Run API tests against dev environment
+        if: env.FORK_PR != 'true'
         env:
           # Use dev API - no rate limiting
           TEST_API_URL: https://nemar-api-dev.sccn-org.workers.dev
@@ -1533,21 +1646,36 @@ jobs:
     if: |
       github.event_name == 'pull_request' &&
       (needs.changes.outputs.cli == 'true' || needs.changes.outputs.tests == 'true')
+    env:
+      # FORK GUARD (ADR 0149). A fork pull request gets no repository secrets, so this job
+      # prints one notice and succeeds instead of failing at authentication; every other step
+      # skips on it. Pushes and same-repository pull requests evaluate it to false and run
+      # unchanged. test/fork-pr-mirror.unit.test.ts pins the guard and the notice.
+      FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
     steps:
+      - name: Fork pull request notice
+        if: env.FORK_PR == 'true'
+        run: |
+          echo "::notice::Fork pull request: this job needs repository secrets, so it does not run here. A maintainer runs it after review with the Mirror fork pull request workflow (ADR 0149)."
+
       - name: Checkout code
+        if: env.FORK_PR != 'true'
         uses: actions/checkout@v4
 
       - name: Setup Bun
+        if: env.FORK_PR != 'true'
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.3
 
       - name: Setup Deno
+        if: env.FORK_PR != 'true'
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
       - name: Determine npm tag and wait for publish
+        if: env.FORK_PR != 'true'
         id: npm-tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1563,8 +1691,8 @@ jobs:
             VERSION=$(timeout 10 npm view nemar-cli@PR${PR_NUMBER} version 2>/dev/null || echo "")
             if [[ "$VERSION" == *"$SHORT_SHA"* ]]; then
               echo "Found matching version: $VERSION"
-              echo "tag=PR${PR_NUMBER}" >> $GITHUB_OUTPUT
-              echo "version=$VERSION" >> $GITHUB_OUTPUT
+              echo "tag=PR${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+              echo "version=$VERSION" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "Attempt $i: version=$VERSION (waiting for $SHORT_SHA)..."
@@ -1573,7 +1701,7 @@ jobs:
 
           # Fallback to dev if PR version not found after 5 minutes
           echo "::warning::PR-specific package PR${PR_NUMBER} with commit ${SHORT_SHA} not found after 5 minutes. Falling back to 'dev' tag. E2E tests may not be testing actual PR changes!"
-          echo "tag=dev" >> $GITHUB_OUTPUT
+          echo "tag=dev" >> "$GITHUB_OUTPUT"
 
       # `npm view` above found the PR's version, but bun resolves a tag through its own request
       # to the registry, which can still be served the package document from before the publish:
@@ -1582,6 +1710,7 @@ jobs:
       # wait found (none when it fell back to `dev`, which installs the tag), without bun's cache,
       # and retry for two minutes before failing.
       - name: Install CLI from npm
+        if: env.FORK_PR != 'true'
         env:
           TAG: ${{ steps.npm-tag.outputs.tag }}
           VERSION: ${{ steps.npm-tag.outputs.version }}
@@ -1596,9 +1725,11 @@ jobs:
           echo "Installed version: $(nemar --version)"
 
       - name: Install test dependencies
+        if: env.FORK_PR != 'true'
         run: bun install
 
       - name: Run E2E sandbox tests
+        if: env.FORK_PR != 'true'
         timeout-minutes: 10
         env:
           TEST_API_URL: https://nemar-api-dev.sccn-org.workers.dev
@@ -1694,24 +1825,40 @@ jobs:
     timeout-minutes: 10
     needs: changes
     if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.tests == 'true'
+    env:
+      # FORK GUARD (ADR 0149). A fork pull request gets no repository secrets, so this job
+      # prints one notice and succeeds instead of failing at authentication; every other step
+      # skips on it. Pushes and same-repository pull requests evaluate it to false and run
+      # unchanged. test/fork-pr-mirror.unit.test.ts pins the guard and the notice.
+      FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
     steps:
+      - name: Fork pull request notice
+        if: env.FORK_PR == 'true'
+        run: |
+          echo "::notice::Fork pull request: this job needs repository secrets, so it does not run here. A maintainer runs it after review with the Mirror fork pull request workflow (ADR 0149)."
+
       - name: Checkout code
+        if: env.FORK_PR != 'true'
         uses: actions/checkout@v4
 
       - name: Setup Bun
+        if: env.FORK_PR != 'true'
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.3
 
       - name: Setup Deno
+        if: env.FORK_PR != 'true'
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
       - name: Install dependencies
+        if: env.FORK_PR != 'true'
         run: bun install
 
       - name: Run Zenodo sandbox tests
+        if: env.FORK_PR != 'true'
         env:
           TEST_API_URL: https://nemar-api-dev.sccn-org.workers.dev
           TEST_ADMIN_API_KEY: ${{ secrets.TEST_ADMIN_API_KEY }}
@@ -1720,49 +1867,3 @@ jobs:
           ZENODO_SANDBOX_API_KEY: ${{ secrets.ZENODO_SANDBOX_API_KEY }}
         run: bun test test/zenodo-sandbox.test.ts
 
-  # Passwordless email-code auth tests - only on PRs/pushes to main.
-  # Each run triggers real Resend API calls (even to .test addresses),
-  # so running on every dev PR exhausts the daily email quota quickly.
-  #
-  # Path-gated on the `email` filter so PRs that don't touch the
-  # passwordless or email surface (the vast majority of nemar-cli
-  # changes) skip the suite entirely. Without the filter, a backend
-  # change in any unrelated file would re-trigger this job on the dev
-  # branch and burn the daily Resend quota even though no email code
-  # was touched. The main-branch / PR-base-main gate stays in place as
-  # a second backstop.
-  passwordless-auth-test:
-    runs-on: ubuntu-latest
-    # p95 0.5 min (2 green runs to 2026-10-13); 10 is the floor.
-    timeout-minutes: 10
-    needs: changes
-    if: |
-      needs.changes.outputs.email == 'true' &&
-      (github.ref == 'refs/heads/main' || github.base_ref == 'main')
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.3
-
-      - name: Setup Deno
-        uses: denoland/setup-deno@v2
-        with:
-          deno-version: v2.x
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Run passwordless auth tests
-        env:
-          TEST_API_URL: https://nemar-api-dev.sccn-org.workers.dev
-          TEST_BYPASS_TOKEN: ${{ secrets.TEST_BYPASS_TOKEN }}
-          # Required by the #595 / #572 cases: `seedWebUser` and the
-          # no-row-created admin /users lookup both authenticate as
-          # admin via TEST_ADMIN_API_KEY. Without it the helper 401s
-          # before the test body runs.
-          TEST_ADMIN_API_KEY: ${{ secrets.TEST_ADMIN_API_KEY }}
-        run: bun test test/auth-passwordless.test.ts

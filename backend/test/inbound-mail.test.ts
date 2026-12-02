@@ -16,7 +16,11 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Log, LogLevel, Miniflare } from "miniflare";
 import { clampUtf8Bytes } from "../src/lib/utf8";
 import { INBOUND_REJECT_REASON, handleInboundEmail } from "../src/services/inbound-mail";
-import { bundleWorker, wranglerCompatibility } from "./helpers/worker-bundle";
+import {
+  type WorkerModule,
+  bundleWorkerModules,
+  wranglerCompatibility,
+} from "./helpers/worker-bundle";
 
 const KEY_SHAPE = /^inbound\/raw\/\d{4}\/\d{2}\/\d{2}\/[0-9a-f-]{36}\.eml$/;
 
@@ -243,7 +247,7 @@ describe("handleInboundEmail", () => {
 });
 
 describe("the deployed Worker's email() export", () => {
-  let bundle: string;
+  let bundle: WorkerModule[];
   let withBucket: Miniflare;
   let withoutBucket: Miniflare;
   let deployedBucket: R2Bucket;
@@ -252,7 +256,7 @@ describe("the deployed Worker's email() export", () => {
   const worker = (extra: Record<string, unknown>) => {
     const { date, flags } = wranglerCompatibility();
     return new Miniflare({
-      modules: [{ type: "ESModule", path: "worker.js", contents: bundle }],
+      modules: bundle,
       compatibilityDate: date,
       compatibilityFlags: flags,
       d1Databases: { DB: "nemar-db-inbound-test" },
@@ -269,7 +273,7 @@ describe("the deployed Worker's email() export", () => {
     );
 
   beforeAll(async () => {
-    bundle = bundleWorker();
+    bundle = bundleWorkerModules();
     withBucket = worker({ r2Buckets: ["MAIL_INBOUND"] });
     withoutBucket = worker({ log: rejectionLog });
     await Promise.all([withBucket.ready, withoutBucket.ready]);

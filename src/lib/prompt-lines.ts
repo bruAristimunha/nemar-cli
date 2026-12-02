@@ -37,6 +37,7 @@ export class LineReader {
   private readonly waiting: Array<(line: string | null) => void> = [];
   private readonly output: NodeJS.WritableStream;
   private readonly typeAhead: "keep" | "discard";
+  private readonly terminal: boolean;
   private ended = false;
   private wasInterrupted = false;
 
@@ -46,6 +47,7 @@ export class LineReader {
     options: LineReaderOptions = {},
   ) {
     this.output = output;
+    this.terminal = input.isTTY === true;
     this.typeAhead = options.typeAhead ?? (input.isTTY === true ? "discard" : "keep");
     this.rl = createInterface({ input, output, terminal: input.isTTY === true });
     this.rl.on("line", (line) => {
@@ -90,8 +92,20 @@ export class LineReader {
     this.rl.close();
   }
 
-  /** Print `prompt` and return the next line typed, or null once the input has ended. */
-  ask(prompt: string): Promise<string | null> {
+  /**
+   * Whether a line can be offered for editing: only a terminal's line editor takes one. A pipe's
+   * answers are the script's own, so a draft there would be an answer nobody gave.
+   */
+  get editable(): boolean {
+    return this.terminal;
+  }
+
+  /**
+   * Print `prompt` and return the next line typed, or null once the input has ended. On a terminal
+   * `prefill` is put on the line to be edited (Enter sends it as it stands); anywhere else it is
+   * ignored, and the line that was typed or piped is the answer.
+   */
+  ask(prompt: string, prefill?: string): Promise<string | null> {
     if (this.wasInterrupted) return Promise.resolve(null);
     const queued = this.lines.shift();
     if (queued !== undefined) {
@@ -101,6 +115,7 @@ export class LineReader {
     if (this.ended) return Promise.resolve(null);
     this.rl.setPrompt(prompt);
     this.rl.prompt();
+    if (prefill !== undefined && prefill !== "" && this.terminal) this.rl.write(prefill);
     return new Promise((resolve) => this.waiting.push(resolve));
   }
 

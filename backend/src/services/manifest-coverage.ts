@@ -7,7 +7,7 @@
  *   2. Which ones are missing summary.json entirely?
  *
  * The reports feed `GET /admin/summary/coverage` (used by
- * `nemar admin summary check` and the weekly cron) and inform which
+ * `nemar admin fleet summary check` and the weekly cron) and inform which
  * versions need a backfill dispatch.
  *
  * Why read S3 directly (via loadSummary) instead of fetching through
@@ -21,7 +21,7 @@
  * already uses for its summary fan-in.
  */
 import type { Bindings } from "../types/bindings";
-import { type PresignedUrlOptions, loadSummary } from "./s3";
+import { loadSummary, s3OptionsFromEnv } from "./s3";
 
 export type SchemaState =
   | { kind: "ok"; schema_version: string }
@@ -86,15 +86,6 @@ const PROBE_TIMEOUT_MS = 8_000;
  */
 export type SummaryFetcher = (datasetId: string, version: string) => Promise<string | null>;
 
-function s3OptionsFromEnv(env: Bindings): PresignedUrlOptions {
-  return {
-    bucket: env.S3_BUCKET,
-    region: env.AWS_REGION,
-    accessKeyId: env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: env.AWS_SECRET_ACCESS_KEY,
-  };
-}
-
 function defaultSummaryFetcher(env: Bindings): SummaryFetcher {
   const opts = s3OptionsFromEnv(env);
   return (datasetId, version) => loadSummary(opts, datasetId, version);
@@ -118,8 +109,8 @@ export async function listAllPublishedVersions(env: Bindings): Promise<VersionRo
   // E2E test id (`nm099999`). Both `nm*` and `on*` prefixes are included —
   // on* are OpenNeuro-mirrored datasets that ARE served via data.nemar.org
   // and SHOULD have summary.json (see memory note feedback_catalog_includes_on_prefix).
-  // Do NOT tighten this to `nm` only, even if a sibling sync (e.g.
-  // `nemar admin sync run`, which skips on*) suggests otherwise.
+  // Do NOT tighten this to `nm` only, even if a sibling sync that skips on*
+  // suggests otherwise.
   //
   // `visibility='public'` is load-bearing: the probe path below fetches
   // `data.nemar.org/<id>/<v>/summary.json`, and that route gates on

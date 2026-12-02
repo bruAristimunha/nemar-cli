@@ -1,11 +1,11 @@
 /**
- * `nemar admin repo publish next`: the publication requests that need an administrator, one card at a
+ * `nemar admin dataset publish next`: the publication requests that need an administrator, one card at a
  * time (ADR 0102, section 8; the shape of `nemar admin pr-reviews next`, ADR 0093).
  *
- *   nemar admin repo publish next [--force] [--once] [--dataset <id>]
+ *   nemar admin dataset publish next [--force] [--once] [--dataset <id>]
  *
- * For each request it shows who asked, the screen, a short read of the review and, for a large
- * dataset, what locking it will take, then waits for one answer: `y` approves from this terminal
+ * For each request it shows a short card (who asked, the review's outcome, what is missing or wrong,
+ * what holds the approval and, for a large dataset, what locking it will take), then waits for one answer: `y` approves from this terminal
  * (the loop `approve` runs), `n` denies with a reason you type, `c` mails the depositor a message
  * and leaves the request open, `d` shows the whole review, `s` leaves it, `q` stops.
  *
@@ -29,17 +29,23 @@ import {
   DENIAL_REASON_MAX_LENGTH,
 } from "../../shared/publication-limits.js";
 import { checkedDatasetId, failWith, requireSignedIn } from "../lib/admin-command.js";
+import { getCurrentUser } from "../lib/api/auth.js";
 import { commentOnPublication, denyPublication, listPublishRequests } from "../lib/api/publish.js";
+import { decisionCardLines } from "../lib/decision-card-display.js";
 import { LineReader, PASTE_SETTLE_MS } from "../lib/prompt-lines.js";
 import { type ReviewRead, readReview, reasonViewLine } from "../lib/publication-review-approve.js";
+import { denialDraft, missingItems } from "../lib/publication-review-card.js";
 import { NON_PRODUCTION_NOTE, reviewDetailLines } from "../lib/publication-review-display.js";
 import {
+  type CardInput,
   type NextTally,
   type PublishRow,
   type YAnswer,
+  answerPrompt,
   cardLines,
   emptyTally,
   exitCodeOf,
+  fullCardLines,
   nextQueue,
   parseChoice,
   resumeOf,
@@ -69,9 +75,13 @@ Description:
   Walk the publication requests that need you, oldest first: waiting for your
   decision (unless only waiting for the screen or the review to report), or an
   approval that stopped and can be resumed. Not a request that is blocked (the
-  depositor acts) or has an approval running. For each it shows who asked, the
-  identifier screen, a short read of the review and, for a large dataset, what
-  locking its files will take, then waits for one answer:
+  depositor acts) or has an approval running. For each it shows, in a few lines, who
+  asked, the review's outcome and the suggested next action, what the review found
+  missing or wrong (one line per finding, the model's note under it), what else
+  holds the approval (the identifier screen, BIDS validation, the license lineage)
+  and, for a large dataset, what locking its files will take, then waits for one
+  answer. A cross marks a failed question, ? one that could not be confirmed and a dot one on a question that passed;
+  without a terminal, or with NO_COLOR, they print as x and ?.
 
     y   approve it from this terminal: the loop 'approve' runs, a stopped run
         continues. Not offered for a reason nothing clears (a blocked request, a
@@ -80,9 +90,12 @@ Description:
         500 characters. A review that is not a pass needs --force: y then shows
         the reasons again and asks once more, defaulting to no, and the override
         is recorded with your account for the review and the reasons shown.
-    n   deny it. You are asked for a reason, which the depositor is mailed.
+    n   deny it. You are asked for a reason, which the depositor is mailed. In a
+        terminal the reason starts as the card's "Missing or wrong" list, with the
+        review's note under each item, as sentences to edit before Enter sends it.
     c   mail the depositor a message you type; the request stays open.
-    d   show the whole review, then ask again.
+    d   show the whole review (the decision card, every reason with its cure
+        and command, the model's notes in full), then ask again.
     s   leave it for now (it is not shown again in this run).   q   stop.
 
   An empty reason or message cancels and asks again, and a typed answer is one
@@ -101,10 +114,10 @@ Exit status:
   with Ctrl+C. Skipping, or leaving a request open, is not a failure.
 
 Examples:
-  $ nemar admin repo publish next
-  $ nemar admin repo publish next --force            # y may approve over a review that is not a pass
-  $ nemar admin repo publish next --dataset nm000480
-  $ nemar admin repo publish next --once`,
+  $ nemar admin dataset publish next
+  $ nemar admin dataset publish next --force            # y may approve over a review that is not a pass
+  $ nemar admin dataset publish next --dataset nm000480
+  $ nemar admin dataset publish next --once`,
     )
     .action(async (options: { dataset?: string; force?: boolean; once?: boolean }) => {
       if (!requireSignedIn()) return;
@@ -134,10 +147,12 @@ interface Step {
 }
 
 /** The card being answered: the row, the review as it was read for the card, and what `y` may do. */
-interface Card {
+export interface Card {
   row: PublishRow;
   read: ReviewRead;
   answer: YAnswer;
+  /** What the short card was drawn from, so `d` can print the whole of it from the same read. */
+  input: CardInput;
 }
 
 /** What an answer came to: the card is finished, it asks again, or the input ended. */
@@ -157,7 +172,7 @@ async function walk(options: WalkOptions): Promise<void> {
   const { dataset, force, once } = options;
   console.log(
     chalk.dim(
-      "Going through the publication requests that need you, oldest first. Each card says what y may do; n denies, c comments, d shows the review, s skips, q stops.",
+      "Going through the publication requests that need you, oldest first. Each card lists what is missing or wrong and what holds the approval; n denies, c comments, d shows the whole review, s skips, q stops.",
     ),
   );
   if (force) {
@@ -177,11 +192,12 @@ async function walk(options: WalkOptions): Promise<void> {
   const endedWords = () =>
     reader.interrupted
       ? "Interrupted; stopping."
-      : "Input ended; stopping.\nSee what needs you with: nemar admin repo publish list --needs-me";
+      : "Input ended; stopping.\nSee what needs you with: nemar admin dataset publish list --needs-me";
 
   // Whatever the loop throws (a field this version of the CLI did not expect, from a Worker of
   // another version), the reader is closed and the tally says what was done before it.
   let completed = false;
+  let caller: number | null | undefined;
   try {
     run: for (;;) {
       let rows: PublishRow[];
@@ -234,23 +250,35 @@ async function walk(options: WalkOptions): Promise<void> {
 
       // The review as it is now, read once: the card, `d` and an override all come from this one.
       const read = await readReview(row.dataset_id);
-      const answer = yAnswer(row.dataset_id, read, force, resumeOf(row));
-      const card: Card = { row, read, answer };
-      if (!noted && read.kind === "detail" && read.detail.environment !== "production") {
-        noted = true;
-        console.log(chalk.yellow(`\n  ${NON_PRODUCTION_NOTE}`));
+      // Whose recorded screen acknowledgment counts: the caller's only (ADR 0086). Read once, the
+      // first time a recorded one is met; unread, it is nobody's.
+      if (
+        caller === undefined &&
+        read.kind === "detail" &&
+        read.detail.screen_acknowledgment !== null
+      ) {
+        try {
+          caller = (await getCurrentUser()).id;
+        } catch {
+          caller = null;
+        }
       }
-      console.log();
-      for (const line of cardLines({
+      const answer = yAnswer(row.dataset_id, read, force, resumeOf(row), caller ?? null);
+      const input: CardInput = {
         position: handled.size,
         total: handled.size - 1 + pending.length,
         row,
         read,
         answer,
         force,
-      })) {
-        console.log(line);
+      };
+      const card: Card = { row, read, answer, input };
+      if (!noted && read.kind === "detail" && read.detail.environment !== "production") {
+        noted = true;
+        console.log(chalk.yellow(`\n  ${NON_PRODUCTION_NOTE}`));
       }
+      console.log();
+      for (const line of cardLines(input)) console.log(line);
 
       // What was typed before this card existed was not an answer to it.
       const dropped = await reader.discardTyped();
@@ -259,9 +287,7 @@ async function walk(options: WalkOptions): Promise<void> {
       }
 
       for (;;) {
-        const raw = await reader.ask(
-          `\n${answer.offered ? "y approve, " : ""}n deny, c comment, d details, s skip, q quit > `,
-        );
+        const raw = await reader.ask(answerPrompt(answer));
         if (raw === null) {
           console.log(chalk.dim(`\n${endedWords()}`));
           break run;
@@ -314,30 +340,45 @@ async function walk(options: WalkOptions): Promise<void> {
 // The answers
 // ---------------------------------------------------------------------------------------------
 
-/** `d`: the review as the card was read, with the model's words under their labels. */
+/**
+ * `d`: everything the short card leaves out, from the review the card was read from: the decision
+ * card, the whole review in the Worker's words (every reason with its cure and command, the model's
+ * answers and its notes under their labels), what `y` will do and what locking will take.
+ */
+export function detailsLines(card: Card): string[] {
+  if (card.read.kind !== "detail") {
+    const why =
+      card.read.kind === "unreadable"
+        ? `The review could not be read (${plain(card.read.why)}), so there is nothing more to show.`
+        : "The Worker has no review to show for this request.";
+    return [chalk.dim(`  ${why}`)];
+  }
+  let lines: string[];
+  try {
+    lines = reviewDetailLines(card.read.detail);
+  } catch {
+    // A detail that parsed but lacks what the rendering reads: a Worker of another version.
+    return [
+      chalk.dim(
+        "  The review cannot be shown by this version of the CLI (the NEMAR API sent a shape it does not know). Update the CLI to read it.",
+      ),
+    ];
+  }
+  // The card as it was before the short one: the reasons as lines, the version, the size and what
+  // `y` will ask. The reasons are the review's own lines again, here with what was said under the
+  // short list, so the two can be read side by side.
+  return [
+    ...decisionCardLines(card.read.detail.decision_card),
+    ...lines,
+    "",
+    ...fullCardLines(card.input).slice(1),
+  ];
+}
+
+/** `d`: print {@link detailsLines}. */
 function showDetails(card: Card): void {
   console.log();
-  if (card.read.kind === "detail") {
-    let lines: string[];
-    try {
-      lines = reviewDetailLines(card.read.detail);
-    } catch {
-      // A detail that parsed but lacks what the rendering reads: a Worker of another version.
-      console.log(
-        chalk.dim(
-          "  The review cannot be shown by this version of the CLI (the NEMAR API sent a shape it does not know). Update the CLI to read it.",
-        ),
-      );
-      return;
-    }
-    for (const line of lines) console.log(line);
-    return;
-  }
-  const why =
-    card.read.kind === "unreadable"
-      ? `The review could not be read (${plain(card.read.why)}), so there is nothing more to show.`
-      : "The Worker has no review to show for this request.";
-  console.log(chalk.dim(`  ${why}`));
+  for (const line of detailsLines(card)) console.log(line);
 }
 
 /**
@@ -349,8 +390,9 @@ async function askLine(
   reader: LineReader,
   prompt: string,
   what: string,
+  prefill?: string,
 ): Promise<{ kind: "text"; text: string } | { kind: "cancelled" } | { kind: "ended" }> {
-  const typed = await reader.ask(prompt);
+  const typed = await reader.ask(prompt, prefill);
   if (typed === null) return { kind: "ended" };
   const extra = await reader.discardTyped(PASTE_SETTLE_MS);
   if (extra > 0) {
@@ -451,10 +493,19 @@ async function approve(step: Step, card: Card): Promise<Outcome> {
 /** `n`: deny with the reason typed, which the Worker mails to the depositor. */
 async function deny(step: Step, card: Card): Promise<Outcome> {
   const id = card.row.dataset_id;
+  // On a terminal the reason starts as what the review found missing or wrong, to be edited; a
+  // pipe's line is the script's own.
+  const draft =
+    step.reader.editable && card.read.kind === "detail"
+      ? denialDraft(missingItems(card.read.detail, false), DENIAL_REASON_MAX_LENGTH)
+      : "";
   const got = await askLine(
     step.reader,
-    "Reason for the denial, mailed to the depositor (empty cancels): ",
+    draft === ""
+      ? "Reason for the denial, mailed to the depositor (empty cancels): "
+      : "Reason for the denial, mailed to the depositor (edit it; empty cancels): ",
     "reason",
+    draft,
   );
   if (got.kind === "ended") return "ended";
   if (got.kind === "cancelled") return "again";
@@ -536,10 +587,12 @@ function onInterrupt(step: Step, datasetId: string): () => void {
       "  The approval may still be running, or may have finished on the server. It is not counted below.",
     );
     console.log(
-      chalk.dim(`  nemar admin repo publish show ${id}                find out where it stands`),
+      chalk.dim(`  nemar admin dataset publish show ${id}                find out where it stands`),
     );
     console.log(
-      chalk.dim(`  nemar admin repo publish approve ${id} --resume    continue it if it stopped`),
+      chalk.dim(
+        `  nemar admin dataset publish approve ${id} --resume    continue it if it stopped`,
+      ),
     );
     console.log();
     console.log(tallyLine(step.tally));

@@ -685,6 +685,51 @@ describe("nemar auth login: terminal answers", () => {
     }
   });
 
+  test("an expired code prints only its own sentence, with no bug-report hint (#1299)", async () => {
+    const server = startDeviceServer({
+      interval: 1,
+      token: [{ kind: "expired", reason: "device_code_expired" }],
+    });
+    try {
+      // NEMAR_DEBUG would turn the hint into a log path and make the check vacuous.
+      const result = await run(["auth", "login", "--no-open"], server.url, {
+        env: { NEMAR_DEBUG: undefined },
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.out).toContain(DEVICE_AUTH_MESSAGES.device_code_expired);
+      expect(result.out).not.toContain("--debug");
+      expect(result.out).not.toContain("new issue");
+    } finally {
+      server.stop();
+    }
+  });
+
+  test("a declined sign-in prints only its own sentence, with no bug-report hint (#1299)", async () => {
+    const server = startDeviceServer({
+      interval: 1,
+      token: [{ kind: "denied", reason: "device_code_denied" }],
+    });
+    try {
+      const result = await run(["auth", "login", "--no-open"], server.url, {
+        env: { NEMAR_DEBUG: undefined },
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.out).toContain(DEVICE_AUTH_MESSAGES.device_code_denied);
+      expect(result.out).not.toContain("--debug");
+    } finally {
+      server.stop();
+    }
+  });
+
+  test("a sign-in that fails for another reason still invites a bug report (#1299 control)", async () => {
+    // Nothing listens on port 1: an unreachable API is not an answer, so the hint stays.
+    const result = await run(["auth", "login", "--no-open"], "http://127.0.0.1:1", {
+      env: { NEMAR_DEBUG: undefined },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.out).toContain("Run again with --debug");
+  });
+
   test("access_denied/device_code_denied prints the contract sentence, from reason not error", async () => {
     const server = startDeviceServer({
       interval: 1,
@@ -1507,6 +1552,73 @@ describe("nemar auth logout", () => {
     }
   });
 
+  test("a device key's successful revoke is said out loud (#1300)", async () => {
+    seedConfig({
+      activeAccount: "ada",
+      accounts: {
+        ada: { apiKey: "nm_device_key_0123456789abcdef", username: "ada", keySource: "device" },
+      },
+    });
+    const server = startDeviceServer({
+      interval: 1,
+      token: [{ kind: "success" }],
+      keysRevoke: () => ({ status: 200, body: { ok: true } }),
+    });
+    try {
+      const result = await run(["auth", "logout", "-y"], server.url);
+      expect(result.exitCode).toBe(0);
+      expect(result.out).toContain("This machine's key was revoked");
+      expect(result.out).toContain("nemar auth login");
+      expect(result.out).not.toContain("stays valid");
+    } finally {
+      server.stop();
+    }
+  });
+
+  test("a revoke the server refused does not claim the key was revoked (#1300)", async () => {
+    seedConfig({
+      activeAccount: "ada",
+      accounts: {
+        ada: { apiKey: "nm_device_key_0123456789abcdef", username: "ada", keySource: "device" },
+      },
+    });
+    const server = startDeviceServer({
+      interval: 1,
+      token: [{ kind: "success" }],
+      keysRevoke: () => ({ status: 500, body: { error: "boom" } }),
+    });
+    try {
+      const result = await run(["auth", "logout", "-y"], server.url);
+      expect(result.exitCode).toBe(0);
+      expect(result.out).toContain("stays valid");
+      expect(result.out).not.toContain("was revoked");
+    } finally {
+      server.stop();
+    }
+  });
+
+  test("--all says the keys were revoked once (#1300)", async () => {
+    seedConfig({
+      activeAccount: "ada",
+      accounts: {
+        ada: { apiKey: "nm_ada_device_key_0123456789ab", username: "ada", keySource: "device" },
+        bob: { apiKey: "nm_bob_device_key_0123456789ab", username: "bob", keySource: "device" },
+      },
+    });
+    const server = startDeviceServer({
+      interval: 1,
+      token: [{ kind: "success" }],
+      keysRevoke: () => ({ status: 200, body: { ok: true } }),
+    });
+    try {
+      const result = await run(["auth", "logout", "-y", "--all"], server.url);
+      expect(result.exitCode).toBe(0);
+      expect(result.out.split("was revoked").length - 1).toBe(1);
+    } finally {
+      server.stop();
+    }
+  });
+
   test("a pasted/legacy key sends nothing and says where to revoke it", async () => {
     seedConfig({
       activeAccount: "ada",
@@ -1528,6 +1640,7 @@ describe("nemar auth logout", () => {
       expect(result.exitCode).toBe(0);
       expect(revokes).toEqual([]);
       expect(result.out).toContain("nemar auth keys revoke");
+      expect(result.out).not.toContain("was revoked");
       expect(readRawAccounts().ada).toBeUndefined();
     } finally {
       server.stop();

@@ -12,7 +12,17 @@
  *   bun run scripts/ci/publication-review.ts review \
  *     --repo-dir DIR --head SHA --fetched-head SHA --tags-file FILE --bids-runs-file FILE \
  *     --review-id N --request-id N --dataset nmNNNNNN --anonymous true|false \
- *     --environment production|dev
+ *     --environment production|dev [--license-scan-dir DIR]
+ *
+ * **LICENSE is identified by a pinned matcher** (ADR 0142, section 1). `--license-scan-dir` names the
+ * directory the workflow's sandboxed ScanCode step wrote (`scripts/ci/license-file-fact.ts` reads
+ * it); without it, the identification is `unreadable` (or `absent`, or `annexed`) and the matcher
+ * word `unavailable`, and LICENSE is sent as ADR 0102 sends it. The report is version 3: it carries
+ * the identification (`evidence.license_file`) and the matcher word (`record.license_matcher`). A
+ * conclusive identification sends the model no LICENSE text, or only the text the file adds beyond
+ * the license (the whole file when the license's own text is not all there), and the facts block
+ * names the identification (`publication-review-evidence.ts`, `licenseDocumentFor`). The script
+ * logs one fixed line, `license_file <state>; matcher <word>`, never the SPDX identifier or any text.
  *
  * The callback token comes from the environment (PUBLICATION_REVIEW_CALLBACK_TOKEN), never argv. A
  * job that fails before this script can report is reported by the workflow's own curl step, which
@@ -28,11 +38,20 @@
  * environment's NAME, so a payload cannot steer the report to a host of its choosing. The report
  * echoes the head and the release kind, and the Worker refuses one that does not match its row.
  *
- * **The model sees only cleared text.** Every document goes through `publication-review-presend.ts`
- * and the prompt builder accepts nothing else (ADR 0102, section 2).
+ * **The metadata comes from the Worker.** After the workflow's claim and before anything is
+ * examined, the script asks the Worker for the review's widened inputs
+ * (`POST /webhooks/publication-review-inputs`, with the same callback token; ADR 0139, decision 6):
+ * the enrichment as D1 holds it at review time, the license lineage, the resubmission note, the
+ * previous denial's closed reason codes and the screen's coverage counts. A failed call, or any
+ * answer but a 200 that parses, is the run error `inputs_unavailable`: the review never runs on
+ * part of its inputs. The body is never logged: it is the dataset's metadata.
+ *
+ * **The model sees only cleared text.** Every document, and every section of the inputs, goes
+ * through `publication-review-presend.ts` (`presend`, `presendInputs`), and the prompt builder
+ * accepts nothing else (ADR 0102, section 2).
  *
  * **The public log carries no value.** `nemarDatasets/.github` is public, so this prints a review
- * id, a request id and a fixed word, never a dataset's text, a finding, a count of findings, the
+ * id, a request id and a fixed word, never a dataset's text, an input the Worker served, a finding, a count of findings, the
  * model's output or a token. Every error is reported as a closed word, and only the words a job
  * may post: the Worker's own (`dispatch_failed`, `dispatch_unconfigured`, `review_disabled`) are
  * not in this script's vocabulary.
@@ -44,13 +63,25 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import Anthropic from "@anthropic-ai/sdk";
+import { CONFIRMING_EFFORT, CONFIRMING_MODEL } from "../../shared/publication-auto-deny";
 import {
+  PUBLICATION_REVIEW_EFFORT,
   type PublicationReviewReport,
   PublicationReviewReportError,
   type PublicationRunError,
+  ReviewInputsError,
   type ReviewerModel,
   type WORKER_ONLY_RUN_ERRORS,
+  lineageCredited,
+  parseReviewInputs,
 } from "../../shared/publication-review";
+import {
+  type LicenseIdentification,
+  type ReadScanOptions,
+  identifyLicenseFile,
+  licenseFieldOf,
+  readScanOutput,
+} from "./license-file-fact";
 import {
   PublicationEvidenceError,
   SHA40,
@@ -59,11 +90,13 @@ import {
   readTree,
   structuralSummary,
 } from "./publication-review-evidence";
+import { presendInputs } from "./publication-review-presend";
 import {
   PUBLICATION_OUTPUT_SCHEMA,
   PUBLICATION_REVIEW_MODEL,
   assemblePublicationReport,
   buildPublicationReviewMessages,
+  publicationInputDigest,
 } from "./publication-review-prompt";
 
 // RunFailure, mapError, describeError, the callback poster, flag and need, and CALLBACK_ORIGINS
@@ -79,15 +112,57 @@ export type Environment = keyof typeof CALLBACK_ORIGINS;
 
 const DATASET_ID = /^(nm|xx|on)\d{6}$/;
 
-/** Output budget. Adaptive thinking at high effort counts toward it. */
-export const MAX_TOKENS = 16_000;
+/**
+ * Output budget: 128,000 tokens. Adaptive thinking counts toward it, and 64,000 cut a real review
+ * off before it answered (Haiku 5.5 at `max`, 2026-11-27). A call this large streams.
+ */
+export const MAX_TOKENS = 128_000;
+
+/**
+ * The confirming run's budget (ADR 0139, decision 1): the same 128,000 tokens as the first run,
+ * because both are the same call (Opus 5.5 at `medium` since 2026-11-29) and thinking counts toward
+ * the budget. Both stream (the SDK refuses a request this large that does not).
+ */
+export const CONFIRM_MAX_TOKENS = 128_000;
+
+/**
+ * Every call's deadline, the first run's and the confirming run's. It keeps the call inside the
+ * workflow's limit with the steps before it (20 minutes, and 28 once the license matcher's steps
+ * of ADR 0142 are deployed: 8 more for their own limits); a run that reaches it ends
+ * `model_unavailable`, and a confirming run that does not report never confirms anything. A job
+ * that still runs past its limit is cancelled, reports `workflow_failed`, and the Worker's
+ * 30-minute watchdog is behind that.
+ */
+export const CONFIRM_DEADLINE_MS = 12 * 60_000;
+
+/** How one call is made: the review's own effort and budget, or the confirming run's. */
+export interface ModelCallShape {
+  effort: "medium" | "high" | "max";
+  maxTokens: number;
+  /** Set for a streamed call: abort it after this long. */
+  deadlineMs?: number;
+}
+
+/** The review's own call. */
+export const REVIEW_CALL: ModelCallShape = {
+  effort: PUBLICATION_REVIEW_EFFORT,
+  maxTokens: MAX_TOKENS,
+  deadlineMs: CONFIRM_DEADLINE_MS,
+};
 
 /** The run errors this script may post: everything the Worker does not write itself. */
 export type JobRunError = Exclude<PublicationRunError, (typeof WORKER_ONLY_RUN_ERRORS)[number]>;
 
-export type PublicationReviewResult =
+export type PublicationReviewResult = (
   | { outcome: "reported"; report: PublicationReviewReport }
-  | { outcome: "error"; error: JobRunError; diag?: string };
+  | { outcome: "error"; error: JobRunError; diag?: string }
+) & {
+  /**
+   * LICENSE's identification, when the run got as far as reading the root documents. The report
+   * carries its fact; the leftover and the `partial` flag stay here, internal to the job.
+   */
+  licenseFile?: LicenseIdentification;
+};
 
 class RunFailure extends Error {
   readonly error: JobRunError;
@@ -108,11 +183,46 @@ export interface ReviewArgs {
   /** The BIDS validation workflow's runs at `head`, or `{"unavailable":true}`. */
   bidsRunsFile: string;
   anonymous: boolean;
+  /**
+   * Fetch the widened inputs from the Worker (`POST /webhooks/publication-review-inputs`), for this
+   * claimed review. Resolves to the body of a 200; anything else rejects, and the review is
+   * `inputs_unavailable`.
+   */
+  fetchInputs: () => Promise<unknown>;
+  /** The workflow's license scan directory (ADR 0142), or undefined when the job ran no scan. */
+  licenseScanDir?: string;
+  /** Tests only: the owners the scan files must have (the job's defaults otherwise). */
+  scanOptions?: ReadScanOptions;
+  /** Where the fixed log line goes; the job's standard output. */
+  log?: (line: string) => void;
+}
+
+/**
+ * LICENSE's identification for one review. The scan directory is read only for a LICENSE that is
+ * text in git and was read in full; its blob id ties the scan to this commit's file.
+ */
+export function identifyReviewLicense(
+  args: Pick<ReviewArgs, "licenseScanDir" | "scanOptions">,
+  tree: Awaited<ReturnType<typeof readTree>>,
+  docs: ReturnType<typeof readRootDocuments>,
+): LicenseIdentification {
+  const document = docs.license;
+  const entry = tree.entries.find((e) => e.path === "LICENSE");
+  const oid = document.state === "present" && entry !== undefined ? entry.oid : null;
+  return identifyLicenseFile({
+    document: { state: document.state, text: document.text },
+    licenseField: licenseFieldOf(docs.dataset_description.text),
+    scan:
+      args.licenseScanDir === undefined
+        ? null
+        : readScanOutput(args.licenseScanDir, oid, args.scanOptions),
+  });
 }
 
 /** Map anything that went wrong to a fixed word. The error's text is never forwarded. */
 export function mapError(e: unknown): JobRunError {
   if (e instanceof RunFailure) return e.error;
+  if (e instanceof ReviewInputsError) return "inputs_unavailable";
   if (e instanceof PublicationEvidenceError) return "evidence_unavailable";
   // Our own evidence block failing the parser is a bug on this side, not the model's doing.
   if (e instanceof PublicationReviewReportError) {
@@ -153,7 +263,7 @@ export interface ModelUsage {
 }
 
 /**
- * One call to the model: Haiku 5.5 at high effort, no tools, a schema-constrained answer. The
+ * One call to the model: Opus 5.5 at medium effort, streamed, no tools, a schema-constrained answer. The
  * model can read the prompt and write a JSON object; it cannot do anything else. `model` and
  * `onUsage` are for the offline calibration only; the review never passes them. `onUsage` is told
  * the call's token counts as soon as the answer arrives, before the answer is judged, so a call the
@@ -164,6 +274,7 @@ export async function callPublicationReviewModel(
   user: string,
   model: ReviewerModel = PUBLICATION_REVIEW_MODEL,
   onUsage?: (usage: ModelUsage) => void,
+  shape: ModelCallShape = REVIEW_CALL,
 ): Promise<unknown> {
   // The documents are bounded in characters, not tokens, and the estimate behind the daily caps
   // assumes four characters to a token. Rare characters can cost more, so an adversarial document
@@ -174,16 +285,22 @@ export async function callPublicationReviewModel(
   // (ANTHROPIC_FEDERATION_RULE_ID, _ORGANIZATION_ID, _SERVICE_ACCOUNT_ID, _WORKSPACE_ID and
   // ANTHROPIC_IDENTITY_TOKEN_FILE), exchanges the job's OIDC token, and refreshes it.
   const client = new Anthropic({ maxRetries: 2, timeout: 180_000 });
-  const res = await client.messages.create({
+  const params = {
     model,
-    max_tokens: MAX_TOKENS,
+    max_tokens: shape.maxTokens,
     system,
-    messages: [{ role: "user", content: user }],
+    messages: [{ role: "user" as const, content: user }],
     output_config: {
-      effort: "high",
-      format: { type: "json_schema", schema: PUBLICATION_OUTPUT_SCHEMA },
+      effort: shape.effort,
+      format: { type: "json_schema" as const, schema: PUBLICATION_OUTPUT_SCHEMA },
     },
-  });
+  };
+  const res =
+    shape.deadlineMs === undefined
+      ? await client.messages.create(params)
+      : await client.messages
+          .stream(params, { signal: AbortSignal.timeout(shape.deadlineMs) })
+          .finalMessage();
   if (
     onUsage &&
     Number.isFinite(res.usage?.input_tokens) &&
@@ -222,6 +339,17 @@ function readText(path: string): string | null {
  * and only then is the model called.
  */
 export async function runPublicationReview(args: ReviewArgs): Promise<PublicationReviewResult> {
+  let licenseFile: LicenseIdentification | undefined;
+  const result = await reviewOnce(args, (id) => {
+    licenseFile = id;
+  });
+  return licenseFile === undefined ? result : { ...result, licenseFile };
+}
+
+async function reviewOnce(
+  args: ReviewArgs,
+  onLicense: (id: LicenseIdentification) => void,
+): Promise<PublicationReviewResult> {
   try {
     if (!SHA40.test(args.head) || !SHA40.test(args.fetchedHead)) {
       throw new RunFailure("evidence_unavailable");
@@ -230,25 +358,138 @@ export async function runPublicationReview(args: ReviewArgs): Promise<Publicatio
     // screened one.
     if (args.fetchedHead !== args.head) throw new RunFailure("stale_head");
 
+    // The widened inputs, from the Worker that owns them, before anything is examined. A failure
+    // here reviews nothing: never a review over part of its inputs.
+    let body: ReturnType<typeof parseReviewInputs>;
+    try {
+      body = parseReviewInputs(await args.fetchInputs());
+    } catch {
+      throw new RunFailure("inputs_unavailable");
+    }
+    const inputs = {
+      presend: presendInputs(body),
+      lineage: {
+        outcome: body.lineage.outcome,
+        credited: lineageCredited(body.lineage.sources),
+        // When the Worker resolved it (ADR 0142, decision 3), copied as the inputs give it.
+        resolved_at: body.lineage.resolved_at,
+      },
+      // What the name rule compares the Name with: the same sources the lineage was resolved from.
+      sources: body.lineage.sources,
+    };
+
     const tree = await readTree(args.repoDir, args.head);
     const docs = readRootDocuments(args.repoDir, tree);
-    const { facts, cleared } = evidenceFromDocuments(docs, {
+    const license = identifyReviewLicense(args, tree, docs);
+    // Fixed words only: never the SPDX identifier, the expression or any leftover text.
+    (args.log ?? console.log)(`license_file ${license.fact.state}; matcher ${license.matcher}`);
+    onLicense(license);
+    const {
+      facts,
+      cleared,
+      clearedInputs,
+      license: licenseView,
+    } = evidenceFromDocuments(docs, {
       head: args.head,
       anonymous: args.anonymous,
       tagsText: readText(args.tagsFile),
       bidsRuns: readText(args.bidsRunsFile),
       summary: structuralSummary(args.repoDir, tree),
+      inputs,
+      licenseFile: license,
     });
     const { system, user } = buildPublicationReviewMessages({
       facts,
       cleared,
+      clearedInputs,
+      license: licenseView,
       nonce: randomUUID().replaceAll("-", ""),
     });
-    const modelOutput = await callPublicationReviewModel(system, user);
-    return { outcome: "reported", report: assemblePublicationReport(modelOutput, facts) };
+    const inputDigest = publicationInputDigest({
+      facts,
+      cleared,
+      clearedInputs,
+      license: licenseView,
+    });
+    // A confirming run (ADR 0139, decision 1) is told its model by the Worker, in the inputs; the
+    // inputs, the prompt and so the digest are the first run's, and only the model and its effort
+    // differ. Any other pair is refused, so the inputs can never pick an arbitrary call.
+    const confirm = confirmingCallOf(body.confirm);
+    const model = confirm?.model ?? PUBLICATION_REVIEW_MODEL;
+    const modelOutput = await callPublicationReviewModel(
+      system,
+      user,
+      model,
+      undefined,
+      confirm?.shape ?? REVIEW_CALL,
+    );
+    return {
+      outcome: "reported",
+      report: assemblePublicationReport(modelOutput, facts, model, {
+        inputDigest,
+        resolverVersion: body.lineage.resolver_version,
+        enrichmentSource: body.enrichment?.source ?? null,
+        effort: confirm?.shape.effort ?? PUBLICATION_REVIEW_EFFORT,
+        licenseMatcher: license.matcher,
+      }),
+    };
   } catch (e) {
     return { outcome: "error", error: mapError(e), diag: describeError(e) };
   }
+}
+
+/**
+ * The confirming call the inputs name, or null for the review's own. Exactly the confirming model
+ * at the confirming effort; anything else the inputs name is refused as inputs the job cannot use.
+ */
+export function confirmingCallOf(
+  confirm: ReturnType<typeof parseReviewInputs>["confirm"],
+): { model: ReviewerModel; shape: ModelCallShape } | null {
+  if (confirm === undefined) return null;
+  if (confirm.model !== CONFIRMING_MODEL || confirm.effort !== CONFIRMING_EFFORT) {
+    throw new ReviewInputsError();
+  }
+  return {
+    model: CONFIRMING_MODEL,
+    shape: {
+      effort: CONFIRMING_EFFORT,
+      maxTokens: CONFIRM_MAX_TOKENS,
+      deadlineMs: CONFIRM_DEADLINE_MS,
+    },
+  };
+}
+
+/** The answer of the inputs route that is not a body: a fixed word, never the route's text. */
+class InputsUnavailable extends Error {}
+
+/**
+ * Fetch the widened inputs of a claimed review from the Worker, retrying a network failure or a
+ * 5xx as the callback does. Resolves to the parsed JSON of a 200 and rejects on anything else. The
+ * body is returned, never logged: it holds the dataset's metadata.
+ */
+export async function fetchPublicationReviewInputs(
+  origin: string,
+  token: string,
+  ids: { reviewId: number; datasetId: string },
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+): Promise<unknown> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await sleep(2 ** attempt * 1000);
+    let res: Response;
+    try {
+      res = await fetch(`${origin}/webhooks/publication-review-inputs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Webhook-Token": token },
+        body: JSON.stringify({ review_id: ids.reviewId, dataset_id: ids.datasetId }),
+        signal: AbortSignal.timeout(60_000),
+      });
+    } catch {
+      continue;
+    }
+    if (res.status === 200) return await res.json();
+    if (res.status < 500) break;
+  }
+  throw new InputsUnavailable("inputs_unavailable");
 }
 
 /** POST the result, retrying a network failure or a 5xx. A 4xx will not improve and is not retried. */
@@ -331,6 +572,11 @@ export async function main(
     | "bids-runs-file",
     string
   >;
+  const licenseScanDir = flag(rest, "license-scan-dir");
+  if (rest.includes("--license-scan-dir") && !licenseScanDir) {
+    console.error("missing --license-scan-dir");
+    return 2;
+  }
   try {
     flags = {
       dataset: need(rest, "dataset"),
@@ -377,6 +623,9 @@ export async function main(
     tagsFile: flags["tags-file"],
     bidsRunsFile: flags["bids-runs-file"],
     anonymous: anonymous === "true",
+    licenseScanDir,
+    fetchInputs: () =>
+      fetchPublicationReviewInputs(origins[environment], token, { reviewId, datasetId: dataset }),
   });
 
   const body: Record<string, unknown> = {

@@ -5,8 +5,8 @@
  * Real engine throughout: bun:sqlite behind `realD1` with every migration
  * applied, real Hono dispatch via `app.request()`, real zod validation, real
  * session issuance via `issueSession()`, real API-key hashing via
- * `hashApiKey`, and a local `Bun.serve()` standing in for ORCID (only the
- * "brand-new ORCID account" case needs it). No mocks.
+ * `hashApiKey`, and orcid-mock standing in for ORCID (only the "brand-new
+ * ORCID account" cases need it, each with a record minted for it). No mocks.
  *
  * `authKeysRoutes` is mounted for parity with the app's real routing, even
  * though nothing in this file exercises `/auth/keys` -- that surface has
@@ -34,8 +34,7 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { Server } from "bun";
+import { beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import {
   DEVICE_CODE_TTL_SECONDS,
@@ -60,6 +59,7 @@ import { PENDING_COOKIE_NAME, STATE_COOKIE_NAME, encodeState } from "../src/serv
 import { issueSession } from "../src/services/web-session";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
+import { useOrcidMock } from "./helpers/orcid-mock";
 
 const APP = "https://app.nemar.org";
 const ORIGIN = "https://app.nemar.org";
@@ -67,32 +67,10 @@ const ENCRYPTION_KEY = "device-auth-route-test-encryption-key-0123";
 
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
-let external: Server;
-let externalBase: string;
-/** Which iD the local ORCID token endpoint hands back for the next callback. */
-let tokenOrcid = "0000-0002-8888-9999";
-
-beforeAll(() => {
-  external = Bun.serve({
-    port: 0,
-    fetch(req) {
-      const url = new URL(req.url);
-      if (url.pathname === "/oauth/token") {
-        return Response.json({ orcid: tokenOrcid, name: "New Person", access_token: "unused" });
-      }
-      if (url.pathname.endsWith("/personal-details")) {
-        return Response.json({
-          name: { "given-names": { value: "New" }, "family-name": { value: "Person" } },
-        });
-      }
-      return new Response("not found", { status: 404 });
-    },
-  });
-  externalBase = `http://localhost:${external.port}`;
-});
-
-afterAll(() => {
-  external.stop(true);
+const orcid = useOrcidMock({
+  clientId: "APP-TEST",
+  clientSecret: "test-secret",
+  redirectUri: `${APP}/auth/orcid/callback`,
 });
 
 function env(): Bindings {
@@ -102,8 +80,8 @@ function env(): Bindings {
     ENCRYPTION_KEY,
     ORCID_CLIENT_ID: "APP-TEST",
     ORCID_CLIENT_SECRET: "test-secret",
-    ORCID_API_BASE: externalBase,
-    ORCID_PUB_API_BASE: externalBase,
+    ORCID_API_BASE: orcid.url,
+    ORCID_PUB_API_BASE: orcid.url,
     APP_BASE_URL: APP,
     WEB_SESSION_COOKIE_DOMAIN: "",
     RESEND_API_KEY: "test-resend-key",
@@ -116,7 +94,6 @@ function env(): Bindings {
 
 beforeEach(() => {
   db = freshDb();
-  tokenOrcid = "0000-0002-8888-9999";
   app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
   app.route("/auth", authRoutes);
   app.route("/auth", authWebRoutes);
@@ -975,6 +952,11 @@ describe("account state changes between confirm and collect", () => {
 // --------------------------------------------------------------------------
 
 describe("device flow reached through a brand-new ORCID sign-in", () => {
+  /** An authorization code for a brand-new ORCID record, minted for this case alone. */
+  async function newPersonCode(): Promise<string> {
+    return orcid.code(await orcid.mintUser({ given: "New", family: "Person" }));
+  }
+
   test("pending -> verify -> confirm -> token", async () => {
     // A person who clicks verification_uri_complete but is not signed in is
     // sent through ORCID sign-in first; `next` carries them back to
@@ -985,7 +967,7 @@ describe("device flow reached through a brand-new ORCID sign-in", () => {
     // session finalize issues.
     const csrf = "csrf-device-new-id";
     const callbackRes = await app.request(
-      new Request(`${APP}/auth/orcid/callback?state=${csrf}&code=fake-code`, {
+      new Request(`${APP}/auth/orcid/callback?state=${csrf}&code=${await newPersonCode()}`, {
         method: "GET",
         headers: {
           Cookie: `${STATE_COOKIE_NAME}=${encodeState({
@@ -1072,7 +1054,7 @@ describe("device flow reached through a brand-new ORCID sign-in", () => {
     // the finalize step are already covered by the test above.
     const csrf = "csrf-device-next";
     const callbackRes = await app.request(
-      new Request(`${APP}/auth/orcid/callback?state=${csrf}&code=fake-code`, {
+      new Request(`${APP}/auth/orcid/callback?state=${csrf}&code=${await newPersonCode()}`, {
         method: "GET",
         headers: {
           Cookie: `${STATE_COOKIE_NAME}=${encodeState({
@@ -1096,7 +1078,7 @@ describe("device flow reached through a brand-new ORCID sign-in", () => {
     // render exactly as it did before this change -- no bare `?next=%2F`.
     const csrf = "csrf-device-next-default";
     const callbackRes = await app.request(
-      new Request(`${APP}/auth/orcid/callback?state=${csrf}&code=fake-code`, {
+      new Request(`${APP}/auth/orcid/callback?state=${csrf}&code=${await newPersonCode()}`, {
         method: "GET",
         headers: {
           Cookie: `${STATE_COOKIE_NAME}=${encodeState({ csrf, mode: "login", next: "/" })}`,

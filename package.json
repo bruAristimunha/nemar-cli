@@ -1,7 +1,7 @@
 {
   "name": "nemar-cli",
   "packageManager": "bun@1.4.3",
-  "version": "0.10.36-dev2",
+  "version": "0.10.68-dev29",
   "description": "CLI for NEMAR (Neuroelectromagnetic Data Archive and Tools Resource) dataset management",
   "type": "module",
   "main": "dist/index.js",
@@ -11,7 +11,7 @@
   },
   "scripts": {
     "dev": "bun run src/index.ts",
-    "build": "bun build src/index.ts src/git-annex-remote-nemar.ts --outdir dist --target bun --minify && sed '1s|#!/usr/bin/env node|#!/usr/bin/env bun|' dist/index.js > dist/index.js.tmp && mv dist/index.js.tmp dist/index.js",
+    "build": "bun build src/index.ts src/git-annex-remote-nemar.ts --outdir dist --target bun --minify && sed '1s|#!/usr/bin/env node|#!/usr/bin/env bun|' dist/index.js > dist/index.js.tmp && mv dist/index.js.tmp dist/index.js && chmod +x dist/index.js",
     "test": "bun test",
     "lint": "biome check src/",
     "lint:scrub": "biome check scripts/scrub shared/identifier-scrub.ts test/scrub",
@@ -62,6 +62,7 @@
     "chalk": "^5.3.0",
     "commander": "^12.1.0",
     "conf": "^13.0.1",
+    "fzstd": "0.1.1",
     "inquirer": "^9.2.15",
     "ora": "^8.0.1",
     "semver": "^7.8.5",
@@ -92,6 +93,7 @@
     "lint-staged": "^16.3.2",
     "oauth4webapi": "3.8.8",
     "openid-client": "6.8.9",
+    "orcid-mock": "1.1.0",
     "typescript": "^5.5.4",
     "wrangler": "^4.70.0",
     "yaml": "^2.8.4"

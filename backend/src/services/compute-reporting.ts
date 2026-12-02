@@ -218,7 +218,10 @@ export async function resolveJobRef(db: D1Database, ref: string): Promise<Comput
   return bySlurm === null ? null : getJob(db, bySlurm.id);
 }
 
-/** The launcher's provenance, reduced to the fields that name no one. */
+/**
+ * The launcher's provenance, reduced to the fields that name no one. `device` (a runner's GPU decision)
+ * holds a GPU index and an allocator limit, never the GPU's identifier, and is absent when none was made.
+ */
 const PROVENANCE_FIELDS = [
   "launch_spec_digest",
   "bundle_digest",
@@ -227,6 +230,7 @@ const PROVENANCE_FIELDS = [
   "timings",
   "slurm_job_id",
   "entry_exit_code",
+  "device",
 ] as const;
 
 /** The most bytes of a record read for a summary. */

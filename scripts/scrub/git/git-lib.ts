@@ -1698,7 +1698,7 @@ export async function locationLogs(repo: string, keys: string[]): Promise<string
   if (keys.length === 0) return [];
   const paths = await annex(
     repo,
-    ["examinekey", "--batch", "--format=${hashdirlower}${key}.log\\n"],
+    ["examinekey", "--batch", "--format=${hashdirlower}\\n"],
     `${keys.join("\n")}\n`,
   );
   if (paths.exitCode !== 0) {
@@ -1707,9 +1707,12 @@ export async function locationLogs(repo: string, keys: string[]): Promise<string
   const lines = paths.stdout.toString("utf8").split("\n").filter(Boolean);
   if (lines.length !== keys.length)
     throw new GitScrubError("annex-command-failed", "annex examinekey");
+  // git-annex names the log by the escaped `keyFile`, not by the key as written (a URL key's
+  // `&`, `%`, `:` and `/` are escaped), and `examinekey` has no format variable for it, so the
+  // hash directory comes from git-annex and the name from {@link annexKeyFile}.
   const contents = await readObjects(
     repo,
-    lines.map((p) => `git-annex:${p}`),
+    lines.map((dir, i) => `git-annex:${dir}${annexKeyFile(keys[i] as string)}.log`),
   );
   return contents.map((c) => (c ? c.toString("utf8") : ""));
 }

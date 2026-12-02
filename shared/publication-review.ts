@@ -35,6 +35,15 @@
 
 import type { FindingKind } from "./identifier-scan.js";
 import { FINDING_KINDS, KNOWN_FORMATS, type ScreenGate } from "./identifier-screen-report.js";
+import { LICENSE_FILE_STATES, type LicenseFileFact } from "./license-file.js";
+import {
+  ACTION_REQUIRED_OUTCOMES,
+  LICENSE_EVIDENCE_ADDRESS,
+  LINEAGE_OUTCOMES,
+  type LineageOutcome,
+  MAX_CREATORS,
+} from "./license-lineage.js";
+import { NAME_UPSTREAM_RESULTS, type NameUpstreamResult } from "./name-follows-upstream.js";
 import { SEMVER, isOneOf } from "./pr-review.js";
 import { PUBLICATION_DATASET_ID_RE } from "./publication-limits.js";
 import { MINIMUM_FAILURES, MIN_NAME_LENGTH, type MinimumFailure } from "./submission-minimums.js";
@@ -44,18 +53,85 @@ import { sanitizeNote } from "./untrusted-text.js";
 // Versions, models, timing and caps
 // ---------------------------------------------------------------------------------------------
 
-export const PUBLICATION_REPORT_VERSION = 1;
-
-/** The models a production report may name. A closed set, so a model change is a reviewed code change. */
-export const PUBLICATION_REVIEW_MODELS = ["claude-haiku-5-5"] as const;
-export type PublicationReviewModel = (typeof PUBLICATION_REVIEW_MODELS)[number];
+/**
+ * The version a review job writes. Version 2 (ADR 0139, decisions 5, 6 and 9) adds the widened
+ * inputs to the evidence (`inputs`, `lineage`), the fifth answer (`note_answer`) and the
+ * reproducibility record (`record`). A stored version-1 report still parses, as it was written.
+ *
+ * Version 3 (ADR 0142, decision 2) adds the LICENSE identification (`evidence.license_file`), the
+ * closed names of the description keys not shown (`evidence.description_keys_not_shown_names`),
+ * when the lineage was resolved (`evidence.lineage.resolved_at`) and the license matcher
+ * (`record.license_matcher`). The Worker reads it from the first of ADR 0142's three deploys, and
+ * the job writes it from the second.
+ */
+export const PUBLICATION_REPORT_VERSION = 3;
+/** Every version the parser reads. */
+export const PUBLICATION_REPORT_VERSIONS = [1, 2, 3] as const;
+export type PublicationReportVersion = (typeof PUBLICATION_REPORT_VERSIONS)[number];
 
 /**
- * The models the offline calibration may compare (ADR 0102's call 6). Only the calibration passes
- * this list to {@link parsePublicationReviewReport}; the Worker's parser accepts the production
- * list alone. Verify the second id against the live model list when the calibration runs.
+ * The version of the prompt the job sends (`scripts/ci/publication-review-prompt.ts`): raised with
+ * every change to the system prompt, the output schema or the shape of the user message, so two
+ * reviews with the same prompt version, models and input digest were asked the same thing
+ * (ADR 0139, decision 9). Reviews before this constant existed are version 1 and record none.
+ * Version 3 (ADR 0142): the facts carry the LICENSE identification, the `License` field's
+ * normalized license and the matcher, a conclusive LICENSE is sent as its added text only (or not
+ * at all), and question 3 says to trust the identification. Version 4 (ADR 0142, owner amendment
+ * of 2026-11-28): the facts say `absent` for no LICENSE file, and question 3 says the License field
+ * is the license, a LICENSE file is optional and NEMAR adds it at publication, so no
+ * `license_missing` is filed for a missing file beside a recognized field. Reports made with
+ * version 3 still parse; {@link parsePublicationReviewReport} drops such a finding from any version.
+ * Version 5 (the owner's ruling of 2026-11-28, ADR 0139 as amended that day): an ethics statement
+ * that exists but is incomplete is filed as a recommendation (`ethics_statement_inadequate` at
+ * `note`) and never fails a question. The parser reads every earlier version, and applies the
+ * recommendation rule to them too.
  */
-export const CALIBRATION_MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5"] as const;
+export const PUBLICATION_PROMPT_VERSION = "publication-review-prompt/5";
+
+/**
+ * The effort every call of the review is made at. One word, recorded with the model. `medium` on
+ * Opus 5.5 since 2026-11-29 (owner); Haiku 5.5 at `max` from 2026-11-27 had given the same verdicts
+ * as Opus 5.5 at medium on 37 queue requests.
+ */
+export const PUBLICATION_REVIEW_EFFORT = "medium";
+
+/**
+ * Every effort a record may name: the review's, and the others a call can be made at (the
+ * confirming run of ADR 0139 decision 1 is made at `medium`). A closed list, so a record keeps the
+ * effort it was made at whatever the review's effort is now.
+ */
+export const RECORDED_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type RecordedEffort = (typeof RECORDED_EFFORTS)[number];
+
+/**
+ * The models a new production report may name: Opus 5.5 alone since 2026-11-29 (owner), which
+ * retired Haiku 5.5 and Sonnet 5.5. A closed set, so a model change is a reviewed code change. The
+ * first is the one the review calls.
+ */
+export const PUBLICATION_REVIEW_MODELS = ["claude-opus-5-5"] as const;
+
+/**
+ * The models a STORED first-run report may name when it is read back: every model the review has
+ * ever been made on, so a record made before a model was retired still reads (its card, its
+ * verdict, the denial it may have caused). Never the list a new report is held to.
+ */
+export const STORED_REVIEW_MODELS = [
+  "claude-opus-5-5",
+  "claude-haiku-5-5",
+  "claude-sonnet-5-5",
+] as const;
+export type PublicationReviewModel = (typeof STORED_REVIEW_MODELS)[number];
+
+/**
+ * The models the offline calibration may compare (ADR 0102's call 6). Since 2026-11-27 it names the
+ * same three models as {@link STORED_REVIEW_MODELS}; the parser still requires a report's model
+ * to be on both, so a model added to only one list is refused.
+ */
+export const CALIBRATION_MODELS = [
+  "claude-opus-5-5",
+  "claude-haiku-5-5",
+  "claude-sonnet-5-5",
+] as const;
 export type CalibrationModel = (typeof CALIBRATION_MODELS)[number];
 
 /** Any model a parsed report may name: the production list, or the calibration's. */
@@ -70,11 +146,25 @@ export const PUBLICATION_REVIEW_DEADLINE_MINUTES = 30;
  */
 export const REVIEW_OVERDUE_VIEW_MINUTES = 60;
 
-/** Model calls one depositor's requests may cost in any 24 hours. */
-export const DEPOSITOR_DAILY_CAP = 5;
+/**
+ * Model calls the automatic (screen-started) reviews of one dataset may cost in any
+ * {@link REPOSITORY_WINDOW_DAYS} days (#2574). Counted per `dataset_id`, which names the dataset's
+ * one repository (`nemarDatasets/<dataset_id>`), whoever requested: every request, commit,
+ * release kind and depositor of the dataset shares it. It replaced an allowance of 5 per depositor
+ * account in 24 hours, which let one repository whose branch kept moving spend a slot per screened
+ * commit every day, while one depositor with several datasets was held by the others' reviews.
+ */
+export const REPOSITORY_REVIEW_CAP = 5;
 
-/** Model calls the whole platform may spend in any 24 hours. */
-export const PLATFORM_DAILY_CAP = 50;
+/** The rolling window of {@link REPOSITORY_REVIEW_CAP}, in days. */
+export const REPOSITORY_WINDOW_DAYS = 7;
+
+/**
+ * Model calls the whole platform may spend in any 24 hours: 1,000 from 2026-11-30 (owner, to finish
+ * the Opus 5.5 re-review of the whole queue in one night), 500 from 2026-11-27 (owner, to clear the
+ * queue of more than 360 requests), 150 from 2026-11-25 (epic #2182); ADR 0102 decided 50.
+ */
+export const PLATFORM_DAILY_CAP = 1000;
 
 /**
  * The line every rendering of a review ends with. ADR 0065 leaves README, Funding,
@@ -122,8 +212,98 @@ export const PUBLICATION_FINDING_CODES = [
   "evidence_incomplete",
   "steering_attempt",
   "other",
+  "source_credit_missing",
 ] as const;
 export type PublicationFindingCode = (typeof PUBLICATION_FINDING_CODES)[number];
+
+/**
+ * The finding codes only the platform files, from its own facts. The model's output schema does
+ * not offer them, and the parser decides them from the evidence alone: it removes every one the
+ * report holds and adds exactly one where the evidence calls for it ({@link platformFindingsOf}),
+ * so a model cannot file one and parsing a parsed report changes nothing.
+ */
+export const PLATFORM_FINDING_CODES: readonly PublicationFindingCode[] = ["source_credit_missing"];
+
+/** The words of a platform finding's note, so no surface writes its own. */
+export const PLATFORM_FINDING_NOTE: Record<"source_credit_missing", string> = {
+  source_credit_missing:
+    "An upstream source's license requires attribution, and dataset_description.json does not declare it in SourceDatasets (which becomes IsDerivedFrom on the DOI).",
+};
+
+/**
+ * The finding codes that are a recommendation, never a reason a question cannot pass (the owner's
+ * ruling of 2026-11-28, ADR 0139 as amended that day). An ethics statement that exists but does not
+ * name the approving board or committee or give the approval number is a shortcoming the community
+ * shares, not grounds to hold a dataset back: the parser files it at `note`, and a question that
+ * carries it is answered from its other findings ({@link parsePublicationReviewReport}). Only an
+ * ethics statement that is missing altogether (`ethics_statement_missing`) stays a finding.
+ */
+export const RECOMMENDATION_CODES = [
+  "ethics_statement_inadequate",
+] as const satisfies readonly PublicationFindingCode[];
+export type RecommendationCode = (typeof RECOMMENDATION_CODES)[number];
+
+export function isRecommendationCode(code: unknown): code is RecommendationCode {
+  return isOneOf(RECOMMENDATION_CODES, code);
+}
+
+/** What each recommendation asks, in the words the card, `publish next` and the mail show. */
+export const RECOMMENDATION_TEXT: Record<RecommendationCode, string> = {
+  ethics_statement_inadequate:
+    "Complete the ethics statement: name the ethics board or committee that approved the study, and give the approval number.",
+};
+
+/**
+ * Whether the dataset has an ethics statement, by the platform's own deterministic check (ADR 0026's
+ * minimum, `shared/submission-minimums.ts`), read from the evidence: `present` when
+ * `dataset_description.json` was read and the ethics minimum held (a non-empty `EthicsApprovals`,
+ * or a README matching its closed phrase list: "ethics/ethical" followed by approval, committee,
+ * board, review, statement, clearance or exemption; IRB; REB; HREC; institutional review board;
+ * informed consent; research ethics); `absent` when the minimum failed for it; `unknown` when the
+ * description could not be read, or the README could not be read (the minimum is then left out,
+ * so a statement may be in neither). Only `present` lets `ethics_statement_inadequate` be a
+ * recommendation.
+ */
+export function ethicsStatementFact(
+  evidence: Pick<PublicationReviewEvidence, "minimum_failures" | "documents">,
+): "present" | "absent" | "unknown" {
+  const failures: readonly string[] = evidence.minimum_failures;
+  if (
+    failures.includes("description_missing") ||
+    failures.includes("description_not_json") ||
+    failures.includes("description_not_object")
+  ) {
+    return "unknown";
+  }
+  if (failures.includes("ethics_statement_missing")) return "absent";
+  const readme = evidence.documents.readme;
+  if (
+    readme === "withheld_annexed" ||
+    readme === "withheld_unreadable" ||
+    readme === "withheld_not_utf8"
+  ) {
+    return "unknown";
+  }
+  return "present";
+}
+
+/**
+ * A finding that is a recommendation: its code is one of {@link RECOMMENDATION_CODES} and the parser
+ * filed it at `note`, which it does only where `ethicsStatementFact` says a statement exists. The
+ * same code at another severity is an ordinary finding a person reads.
+ */
+export function isRecommendation(f: { code: unknown; severity: unknown }): boolean {
+  return isRecommendationCode(f.code) && f.severity === "note";
+}
+
+/** The recommendations among `findings`, each once, in {@link RECOMMENDATION_CODES} order. */
+export function recommendationsOf(
+  findings: readonly { code: unknown; severity: unknown }[],
+): RecommendationCode[] {
+  return RECOMMENDATION_CODES.filter((c) =>
+    findings.some((f) => f.code === c && isRecommendation(f)),
+  );
+}
 
 export const MAX_PUBLICATION_FINDINGS = 8;
 export const PUBLICATION_NOTE_MAX = 200;
@@ -183,6 +363,37 @@ export const DESCRIPTION_KEYS_SHOWN = [
 ] as const;
 
 /**
+ * The words a version-3 report names the description keys not shown with (ADR 0142, decision 5):
+ * the keys NEMAR knows that are not in {@link DESCRIPTION_KEYS_SHOWN} (`Version`, which ADR 0102
+ * keeps from the model on purpose, BIDS's `Keywords`, and the deprecated derivative key
+ * `PipelineDescription`), and `other` for any key it does not know. Never a depositor's key name.
+ */
+export const DESCRIPTION_KEYS_NOT_SHOWN_WORDS = [
+  "Version",
+  "Keywords",
+  "PipelineDescription",
+  "other",
+] as const;
+export type DescriptionKeyNotShownWord = (typeof DESCRIPTION_KEYS_NOT_SHOWN_WORDS)[number];
+
+/**
+ * The closed names of the top-level keys of `dataset_description.json` that were not shown, from
+ * those keys: each known key once and `other` once for every key it does not know, in
+ * {@link DESCRIPTION_KEYS_NOT_SHOWN_WORDS} order. A shown key is not named.
+ */
+export function descriptionKeysNotShownNamesOf(
+  keys: readonly string[],
+): DescriptionKeyNotShownWord[] {
+  const shown: readonly string[] = DESCRIPTION_KEYS_SHOWN;
+  const named = new Set<DescriptionKeyNotShownWord>();
+  for (const key of keys) {
+    if (shown.includes(key)) continue;
+    named.add(key !== "other" && isOneOf(DESCRIPTION_KEYS_NOT_SHOWN_WORDS, key) ? key : "other");
+  }
+  return DESCRIPTION_KEYS_NOT_SHOWN_WORDS.filter((w) => named.has(w));
+}
+
+/**
  * What happened to each document. `sent` and `sent_cut` reached the model (the second cut at its
  * cap); `absent` means no such file; every `withheld_*` state kept the whole file from the model:
  * a finding of the shared rules, a file it could not read in full, bytes that are not UTF-8, a root
@@ -208,6 +419,60 @@ export const WITHHELD_DOCUMENT_STATES: readonly DocumentState[] = DOCUMENT_STATE
 export function isWithheld(state: DocumentState): boolean {
   return WITHHELD_DOCUMENT_STATES.includes(state);
 }
+
+/**
+ * The metadata a review reads besides the root documents (ADR 0139, decision 6), each a fenced
+ * section of its own. The Worker serves them to the job (`POST /webhooks/publication-review-inputs`)
+ * and the job's pre-send module examines each one immediately before it is sent, as it does a
+ * document. None of them is data: no header value, table, recording, finding kind or finding count.
+ *
+ *  - `enrichment`: the fields {@link ENRICHMENT_FIELDS_SHOWN} of `.nemar/metadata.json` as D1 keeps
+ *    it (`datasets.enrichment_json`). Model-written, so it is as untrusted as the README.
+ *  - `registry_records`: what the license-lineage resolver read about each upstream source.
+ *  - `lineage`: the lineage outcome and each source's normalized license.
+ *  - `coverage`: the identifier screen's counts per format (files, read, partial, failed).
+ *  - `resubmission_note`: the depositor's note (ADR 0139, decision 5), when the request has one.
+ *  - `previous_denial`: when the request follows a denial, the closed reason codes it was denied
+ *    for and whether an automated agent denied it. Codes only: never the denial's free text.
+ */
+export const REVIEW_INPUTS = [
+  "enrichment",
+  "registry_records",
+  "lineage",
+  "coverage",
+  "resubmission_note",
+  "previous_denial",
+] as const;
+export type ReviewInput = (typeof REVIEW_INPUTS)[number];
+
+/** The most characters of each section the model is shown; a longer one is cut, and the cut is a fact. */
+export const INPUT_CHAR_CAPS: Record<ReviewInput, number> = {
+  enrichment: 12_000,
+  registry_records: 8_000,
+  lineage: 2_000,
+  coverage: 1_000,
+  resubmission_note: 2_000,
+  previous_denial: 1_000,
+};
+
+/** The fields of the enrichment the model is shown; every other field is left out unread. */
+export const ENRICHMENT_FIELDS_SHOWN = [
+  "title",
+  "description",
+  "keywords",
+  "license",
+  "related_identifiers",
+  "funding_references",
+  "creators",
+] as const;
+export type EnrichmentField = (typeof ENRICHMENT_FIELDS_SHOWN)[number];
+
+/** Which question the note's answer is: asked only when a note was shown (ADR 0139, decision 5). */
+export const NOTE_QUESTION = "note_addresses_reasons";
+
+/** The fifth answer: a question's three, and `not_asked` when no note was shown. */
+export const NOTE_ANSWERS = ["pass", "fail", "unknown", "not_asked"] as const;
+export type NoteAnswer = (typeof NOTE_ANSWERS)[number];
 
 /** Which documents each question needs. A withheld or cut one lowers that question to at best unknown. */
 export const QUESTION_NEEDS: Record<Question, readonly ReviewDocument[]> = {
@@ -353,8 +618,73 @@ export interface PublicationReviewEvidence {
   withheld_findings: Partial<Record<FindingKind, number>>;
   description_keys_shown: number;
   description_keys_not_shown: number;
+  /**
+   * The closed names of the keys not shown ({@link descriptionKeysNotShownNamesOf}). Present only
+   * in a version-3 report, so a stored version-1 or version-2 report reads back byte for byte.
+   */
+  description_keys_not_shown_names?: DescriptionKeyNotShownWord[];
+  /**
+   * The LICENSE identification (ADR 0142, decision 1). Present only in a version-3 report. A
+   * `matches_other` lowers `authors_and_license` to at best unknown ({@link answersOf}) and keeps
+   * its fail from any automatic denial (`shared/publication-auto-deny.ts`).
+   */
+  license_file?: LicenseFileFact;
+  /**
+   * Whether the `Name` follows an upstream dataset source's title (`shared/name-follows-upstream.ts`,
+   * the owner's rule of 2026-11-27): the job's closed word, from the Name at the reviewed commit and
+   * the sources the Worker served. Present only in a version-3 block that has a lineage, and absent
+   * from every block written before the rule, which then reads as it was written. `differs` is the
+   * reason `name_differs_from_upstream` and `unknown` the reason `name_upstream_unconfirmed`; a
+   * `matches` keeps a `name_not_descriptive` finding from any automatic denial
+   * (`shared/publication-auto-deny.ts`). It is never sent to the model.
+   */
+  name_upstream?: NameUpstreamResult;
   summary: StructuralSummary;
+  /**
+   * What happened to each widened input ({@link REVIEW_INPUTS}), in the states a document has
+   * ({@link INPUT_STATES}). Null in a version-1 report, which had none.
+   */
+  inputs: Record<ReviewInput, DocumentState> | null;
+  /**
+   * The license-lineage outcome the Worker resolved for the reviewed commit, and whether
+   * `dataset_description.json` declares an upstream source in `SourceDatasets` (`credited`). Null
+   * in a version-1 report, and in the offline calibration, which resolves none.
+   */
+  lineage: ReviewLineage | null;
 }
+
+/** The lineage facts a report carries: a closed word and a boolean. */
+export interface ReviewLineage {
+  outcome: LineageOutcome;
+  credited: boolean;
+  /**
+   * When the outcome was resolved (ADR 0142, decision 3): a D1 instant (`YYYY-MM-DD HH:MM:SS`) or
+   * an ISO 8601 UTC instant, or null when the resolver did not say. Present only in a version-3
+   * report.
+   */
+  resolved_at?: string | null;
+}
+
+/** A lineage's `resolved_at`: a D1 instant, or an ISO 8601 instant in UTC. */
+export const LINEAGE_RESOLVED_AT_RE =
+  /^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2}|T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z)$/;
+
+/** The states an input may have: a document's, less the ones that only a git file can be in. */
+export const INPUT_STATES = [
+  "sent",
+  "sent_cut",
+  "absent",
+  "withheld_finding",
+  "withheld_unreadable",
+] as const satisfies readonly DocumentState[];
+
+/**
+ * The lineage outcomes that need action before a release (ADR 0139, decision 7, as amended on
+ * 2026-11-25): each is the reason `license_lineage_unconfirmed`, which never denies automatically
+ * and which a recorded license permission (`LiveFacts.license_permission`) or an override clears.
+ * Declared once, beside the outcomes, in `shared/license-lineage.ts`.
+ */
+export const LINEAGE_UNCONFIRMED_OUTCOMES: readonly LineageOutcome[] = ACTION_REQUIRED_OUTCOMES;
 
 declare const factsBrand: unique symbol;
 
@@ -400,6 +730,330 @@ export interface PreSendResult {
 
 export type PreSend = (docs: Record<ReviewDocument, RawDocument>) => PreSendResult;
 
+/** The cleared widened inputs of one review; an input that was absent or withheld has no entry. */
+export type ClearedInputs = Partial<Record<ReviewInput, ClearedText>>;
+
+/** What the pre-send check made of the widened inputs. */
+export interface InputPreSendResult {
+  cleared: ClearedInputs;
+  states: Record<ReviewInput, DocumentState>;
+  /** Counts by kind of what withheld an input for a finding. Never sent to the model. */
+  withheld_findings: Partial<Record<FindingKind, number>>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The widened inputs, as the Worker serves them (ADR 0139, decision 6)
+// ---------------------------------------------------------------------------------------------
+
+/** The version of the inputs body; the job refuses any other. */
+export const REVIEW_INPUTS_VERSION = 1;
+
+/** One reader's or format's files in the identifier screen, and how their reads ended. Counts only. */
+export interface CoverageTally {
+  files: number;
+  read: number;
+  partial: number;
+  failed: number;
+}
+
+/** Which screen report the coverage counts were read from: version 1, version 2, or none stored. */
+export const COVERAGE_SOURCES = ["screen_v1", "screen_v2", "none"] as const;
+export type CoverageSource = (typeof COVERAGE_SOURCES)[number];
+
+/**
+ * A coverage key: a reader id (version 2) or a format the screen names, as the screen report's
+ * own format keys are spelled, an archive's inner format (`zip:.xdf`) included. Never a path.
+ */
+export const COVERAGE_KEY =
+  /^(?:[a-z][a-z0-9-]{0,31}|(?:zip:)?(?:\.[a-z0-9]{1,12}(?:\.[a-z0-9]{1,12})?\/?|\(no extension\)))$/;
+/** The most coverage keys an inputs body carries; a screen names far fewer. */
+export const MAX_COVERAGE_KEYS = 64;
+
+/** One upstream source of the lineage, as the resolver described it. Text fields are untrusted. */
+export interface InputSource {
+  id: string;
+  resolver: string | null;
+  resource_type: string | null;
+  /** The registry record's title, creators (at most ten names) and publisher. */
+  title: string | null;
+  creators: string[];
+  publisher: string | null;
+  license: string | null;
+  license_version: string | null;
+  evidence_url: string | null;
+  status: string;
+  origin: string;
+  outcome: LineageOutcome;
+  /**
+   * The record was resolved to its latest version rather than a declared one (`isLatestRef`);
+   * absent otherwise, and from a Worker before the name rule. The name rule reads it.
+   */
+  resolved_latest?: true;
+}
+
+/** The most upstream sources an inputs body carries (the resolver checks at most this many). */
+export const MAX_INPUT_SOURCES = 32;
+
+/**
+ * `POST /webhooks/publication-review-inputs`: everything the review reads besides git, for one
+ * claimed review. Served by the Worker, which owns every part of it, so the dispatch payload stays
+ * as it is and the workflow is unchanged.
+ */
+export interface ReviewInputsBody {
+  v: typeof REVIEW_INPUTS_VERSION;
+  /**
+   * The fields {@link ENRICHMENT_FIELDS_SHOWN} of `datasets.enrichment_json`, and when D1 last
+   * stored it (`source`, an instant); null when the dataset has no enrichment.
+   */
+  enrichment: { fields: Partial<Record<EnrichmentField, unknown>>; source: string | null } | null;
+  /** The resolver's result for the reviewed commit, computed by the Worker. */
+  lineage: {
+    outcome: LineageOutcome;
+    target_license: string | null;
+    sources: InputSource[];
+    resolver_version: string;
+    /**
+     * When the Worker resolved this lineage, at serve time (ADR 0142 decision 3); null from a
+     * Worker of resolver version 2, which sent none.
+     */
+    resolved_at: string | null;
+  };
+  /** The request's resubmission note (ADR 0139, decision 5), or null. */
+  resubmission_note: string | null;
+  /**
+   * The denial the request answers (`previous_request_id`), when it was a denial and not a
+   * withdrawal: whether an automated agent made it, and the closed reason codes it named
+   * ({@link previousDenialReasonsOf}). Null when the request follows no denial.
+   */
+  previous_denial: { automated: boolean; reasons: ReasonCode[] } | null;
+  coverage: { source: CoverageSource; formats: Record<string, CoverageTally> };
+  /**
+   * Present only for a confirming run (ADR 0139, decision 1): the model and effort the job calls
+   * instead of the review's own. The Worker sets it for a row that confirms another, and stores a
+   * confirming row's report only when it was made on exactly that model and effort. It is not part
+   * of what the model reads, so it changes no input digest.
+   */
+  confirm?: { model: ReviewerModel; effort: RecordedEffort };
+}
+
+/** Why an inputs body was refused: one fixed word, never its content. */
+export class ReviewInputsError extends Error {
+  constructor() {
+    super("inputs_invalid");
+    this.name = "ReviewInputsError";
+  }
+}
+
+function badInputs(): never {
+  throw new ReviewInputsError();
+}
+
+const strOrNullIn = (v: unknown): string | null =>
+  v === null || v === undefined ? null : typeof v === "string" ? v : badInputs();
+
+/**
+ * Read an inputs body as the job receives it. Exact keys at the top, closed words where the
+ * vocabulary is closed, counts where there are counts; the lineage result keeps only the fields the
+ * review reads. Throws {@link ReviewInputsError}, never quoting the body; the job reports that as
+ * `inputs_unavailable` and reviews nothing.
+ */
+export function parseReviewInputs(raw: unknown): ReviewInputsBody {
+  if (!isRecord(raw)) badInputs();
+  const r = raw as Record<string, unknown>;
+  const keys = ["v", "enrichment", "lineage", "resubmission_note", "coverage", "previous_denial"];
+  if (!hasExactKeys(r, keys) && !hasExactKeys(r, [...keys, "confirm"])) badInputs();
+  let confirm: ReviewInputsBody["confirm"];
+  if ("confirm" in r) {
+    const k = r.confirm;
+    if (
+      !isRecord(k) ||
+      !hasExactKeys(k, ["model", "effort"]) ||
+      !isOneOf(CALIBRATION_MODELS, k.model) ||
+      !isOneOf(RECORDED_EFFORTS, k.effort)
+    ) {
+      badInputs();
+    }
+    const c = k as Record<string, unknown>;
+    confirm = { model: c.model as ReviewerModel, effort: c.effort as RecordedEffort };
+  }
+  if (r.v !== REVIEW_INPUTS_VERSION) badInputs();
+
+  let enrichment: ReviewInputsBody["enrichment"] = null;
+  if (r.enrichment !== null) {
+    const e = r.enrichment;
+    if (!isRecord(e) || !hasExactKeys(e, ["fields", "source"]) || !isRecord(e.fields)) badInputs();
+    const raw = (e as Record<string, Record<string, unknown>>).fields;
+    const fields: Partial<Record<EnrichmentField, unknown>> = {};
+    for (const key of Object.keys(raw)) {
+      if (!isOneOf(ENRICHMENT_FIELDS_SHOWN, key)) badInputs();
+      fields[key] = raw[key];
+    }
+    enrichment = { fields, source: strOrNullIn((e as Record<string, unknown>).source) };
+  }
+
+  const l = r.lineage;
+  if (!isRecord(l) || !isOneOf(LINEAGE_OUTCOMES, l.outcome)) badInputs();
+  const lineage = l as Record<string, unknown>;
+  if (
+    typeof lineage.resolver_version !== "string" ||
+    !RESOLVER_VERSION_RE.test(lineage.resolver_version) ||
+    !Array.isArray(lineage.sources)
+  ) {
+    badInputs();
+  }
+  if ((lineage.sources as unknown[]).length > MAX_INPUT_SOURCES) badInputs();
+  const sources = (lineage.sources as unknown[]).map((s): InputSource => {
+    if (!isRecord(s) || !isOneOf(LINEAGE_OUTCOMES, s.outcome)) badInputs();
+    const x = s as Record<string, unknown>;
+    if (typeof x.id !== "string" || typeof x.status !== "string" || typeof x.origin !== "string") {
+      badInputs();
+    }
+    if (
+      !Array.isArray(x.creators) ||
+      x.creators.length > MAX_CREATORS ||
+      !x.creators.every((c) => typeof c === "string")
+    ) {
+      badInputs();
+    }
+    return {
+      id: x.id as string,
+      resolver: strOrNullIn(x.resolver),
+      resource_type: strOrNullIn(x.resource_type),
+      title: strOrNullIn(x.title),
+      creators: [...(x.creators as string[])],
+      publisher: strOrNullIn(x.publisher),
+      license: strOrNullIn(x.license),
+      license_version: strOrNullIn(x.license_version),
+      evidence_url: strOrNullIn(x.evidence_url),
+      status: x.status as string,
+      origin: x.origin as string,
+      outcome: x.outcome as LineageOutcome,
+      // Anything but `true` is no flag, so a body from an older Worker reads as before.
+      ...(x.resolved_latest === true ? { resolved_latest: true as const } : {}),
+    };
+  });
+
+  const c = r.coverage;
+  if (!isRecord(c) || !hasExactKeys(c, ["source", "formats"])) badInputs();
+  const coverage = c as Record<string, unknown>;
+  if (!isOneOf(COVERAGE_SOURCES, coverage.source) || !isRecord(coverage.formats)) badInputs();
+  const entries = Object.entries(coverage.formats as Record<string, unknown>);
+  if (entries.length > MAX_COVERAGE_KEYS) badInputs();
+  const formats: Record<string, CoverageTally> = {};
+  for (const [key, t] of entries) {
+    if (!COVERAGE_KEY.test(key) || !isRecord(t)) badInputs();
+    if (!hasExactKeys(t as Record<string, unknown>, ["files", "read", "partial", "failed"])) {
+      badInputs();
+    }
+    const tally = t as Record<string, unknown>;
+    const n = (v: unknown) =>
+      typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= MAX_COUNT
+        ? v
+        : badInputs();
+    const out = {
+      files: n(tally.files),
+      read: n(tally.read),
+      partial: n(tally.partial),
+      failed: n(tally.failed),
+    };
+    if (out.read + out.partial + out.failed > out.files) badInputs();
+    formats[key] = out;
+  }
+
+  let previous_denial: ReviewInputsBody["previous_denial"] = null;
+  if (r.previous_denial !== null) {
+    const p = r.previous_denial;
+    if (!isRecord(p) || !hasExactKeys(p, ["automated", "reasons"])) badInputs();
+    const d = p as Record<string, unknown>;
+    if (typeof d.automated !== "boolean" || !Array.isArray(d.reasons)) badInputs();
+    const reasons = d.reasons as unknown[];
+    if (
+      reasons.length > REASON_CODES.length ||
+      !reasons.every((c) => isOneOf(PREVIOUS_DENIAL_SENDABLE, c)) ||
+      new Set(reasons).size !== reasons.length
+    ) {
+      badInputs();
+    }
+    previous_denial = { automated: d.automated as boolean, reasons: reasons as ReasonCode[] };
+  }
+
+  return {
+    v: REVIEW_INPUTS_VERSION,
+    previous_denial,
+    enrichment,
+    lineage: {
+      outcome: l.outcome as LineageOutcome,
+      target_license: strOrNullIn(lineage.target_license),
+      sources,
+      resolver_version: lineage.resolver_version as string,
+      // Null from a Worker of resolver version 2; anything else must be an instant.
+      resolved_at:
+        lineage.resolved_at === null || lineage.resolved_at === undefined
+          ? null
+          : typeof lineage.resolved_at === "string" &&
+              LINEAGE_RESOLVED_AT_RE.test(lineage.resolved_at)
+            ? lineage.resolved_at
+            : badInputs(),
+    },
+    resubmission_note: strOrNullIn(r.resubmission_note),
+    coverage: { source: coverage.source as CoverageSource, formats },
+    ...(confirm === undefined ? {} : { confirm }),
+  };
+}
+
+/**
+ * The reason codes a previous denial may show the model (ADR 0139, decision 5, under ADR 0102 §2).
+ * An allowlist, so a new code is sendable only on purpose: the reasons about the dataset's own
+ * documents, answers, metadata and release. Never a screen code (every `identifier_screen_*`,
+ * which would tell the model what the identifier screen found or could not read), never
+ * `text_withheld` (its cause is the shared identifier rules), never `request_blocked` (its block
+ * reason can be the screen's), and never a code about the review's own running.
+ */
+export const PREVIOUS_DENIAL_SENDABLE = [
+  "submission_minimum_failed",
+  "version_kept_after_anonymous_release",
+  "question_failed",
+  "steering_attempt",
+  "name_differs_from_upstream",
+  "bids_failed_at_review",
+  "version_already_released",
+  "version_malformed",
+  "stored_verdict_fail",
+  "question_unknown",
+  "license_lineage_unconfirmed",
+  "resubmission_note_unaddressed",
+  "bids_unconcluded_at_review",
+  "version_missing",
+  "doi_state_unexpected",
+] as const satisfies readonly ReasonCode[];
+
+/**
+ * The reason codes a denial named that the model may be shown, from its `denied_reason` column: a
+ * JSON array of codes, or codes separated by commas or spaces. Codes only: a column holding
+ * anything that is not a reason code (an administrator's own words) gives none, so no free text can
+ * reach the model; and of the codes, only {@link PREVIOUS_DENIAL_SENDABLE}, so no screen code does
+ * (ADR 0102 §2). Each code once, in {@link REASON_CODES} order.
+ */
+export function previousDenialReasonsOf(deniedReason: string | null): ReasonCode[] {
+  if (deniedReason === null) return [];
+  let tokens: unknown[];
+  try {
+    const parsed: unknown = JSON.parse(deniedReason);
+    tokens = Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    tokens = deniedReason.split(/[\s,]+/).filter((t) => t !== "");
+  }
+  if (tokens.length === 0 || !tokens.every((t) => isOneOf(REASON_CODES, t))) return [];
+  const named = new Set(tokens as ReasonCode[]);
+  const sendable: readonly ReasonCode[] = PREVIOUS_DENIAL_SENDABLE;
+  return REASON_CODES.filter((c) => named.has(c) && sendable.includes(c));
+}
+
+/** Whether a lineage's attribution is declared where the DOI's IsDerivedFrom is made from. */
+export function lineageCredited(sources: readonly InputSource[]): boolean {
+  return sources.some((s) => s.origin === "source_datasets");
+}
+
 // ---------------------------------------------------------------------------------------------
 // The report
 // ---------------------------------------------------------------------------------------------
@@ -414,8 +1068,49 @@ export interface PublicationFinding {
   note: string;
 }
 
+/** One model call of a review: the model and the effort it was asked at (ADR 0139, decision 9). */
+export interface ReviewModelCall {
+  model: ReviewerModel;
+  effort: RecordedEffort;
+}
+
+/**
+ * What a job records so a review can be compared with another (ADR 0139, decision 9): the prompt
+ * version, every model call, the SHA-256 of the exact input it sent (the system prompt and the
+ * user message, the run's fence nonce replaced by a fixed one), and the license-lineage resolver's
+ * version. The scanner and its readers are the identifier screen's, which the Worker records from
+ * its own copy of the screen's report. Null in a version-1 report.
+ */
+export interface ReviewReproducibility {
+  prompt_version: string;
+  models: ReviewModelCall[];
+  input_digest: string;
+  resolver_version: string | null;
+  /**
+   * Which enrichment the review read: the copy of `.nemar/metadata.json` that D1 held at review
+   * time, named by when D1 stored it (or the commit it was read at); null when there was none.
+   */
+  enrichment_source: string | null;
+  /**
+   * The license matcher (ADR 0142; ADR 0139 decision 9 as amended on 2026-11-27): the pinned
+   * matcher's version (`LICENSE_MATCHER_VERSION` when the job ran, an older pin in an older
+   * report) or `unavailable`. Present only in a version-3 report.
+   */
+  license_matcher?: string;
+}
+
+/**
+ * A recorded matcher word: any pinned `scancode-X.Y.Z+spdx-A.B`, so a report stored under an
+ * earlier pin still parses after the pin moves, or `unavailable`.
+ */
+export const LICENSE_MATCHER_RE =
+  /^(?:scancode-\d{1,4}\.\d{1,4}\.\d{1,4}\+spdx-\d{1,4}\.\d{1,4}|unavailable)$/;
+
+/** An enrichment's source: a stored instant (`datetime('now')` text) or a commit. */
+export const ENRICHMENT_SOURCE_RE = /^(?:\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}|[0-9a-f]{40})$/;
+
 export interface PublicationReportShape {
-  v: typeof PUBLICATION_REPORT_VERSION;
+  v: PublicationReportVersion;
   model: ReviewerModel;
   /** The model's answers, after the report's own agreement rules (before the facts). */
   questions: Record<Question, Answer>;
@@ -425,6 +1120,13 @@ export interface PublicationReportShape {
   /** The text tried to instruct the reviewer. Always a fail reason. */
   steering: boolean;
   evidence: ReviewFacts;
+  /**
+   * The fifth answer, {@link NOTE_QUESTION}: `not_asked` exactly when no note was shown (always,
+   * in a version-1 report). It can only add a reason that needs action ({@link reportReasons}).
+   */
+  note_answer: NoteAnswer;
+  /** The reproducibility record; null in a version-1 report. */
+  record: ReviewReproducibility | null;
 }
 
 declare const reportBrand: unique symbol;
@@ -449,6 +1151,8 @@ export const PUBLICATION_REPORT_ERRORS = [
   "bad_summary",
   "bad_steering",
   "bad_evidence",
+  "bad_note_answer",
+  "bad_record",
 ] as const;
 export type PublicationReportErrorCode = (typeof PUBLICATION_REPORT_ERRORS)[number];
 
@@ -598,6 +1302,99 @@ const EVIDENCE_KEYS = [
   "summary",
 ] as const;
 
+/** A version-2 evidence block's keys: version 1's, and the widened inputs and the lineage. */
+const EVIDENCE_V2_KEYS = [...EVIDENCE_KEYS, "inputs", "lineage"] as const;
+
+/** A version-3 evidence block's keys: version 2's, the LICENSE identification and the key names. */
+const EVIDENCE_V3_KEYS = [
+  ...EVIDENCE_V2_KEYS,
+  "license_file",
+  "description_keys_not_shown_names",
+] as const;
+
+/** A version-3 block written since the name rule: version 3's keys and the name's closed word. */
+const EVIDENCE_V3_NAMED_KEYS = [...EVIDENCE_V3_KEYS, "name_upstream"] as const;
+
+function parseLineage(raw: unknown, v3: boolean): ReviewLineage | null {
+  if (raw === null) return null;
+  const keys = v3 ? ["outcome", "credited", "resolved_at"] : ["outcome", "credited"];
+  if (!isRecord(raw) || !hasExactKeys(raw, keys)) badEvidence();
+  const r = raw as Record<string, unknown>;
+  const lineage: ReviewLineage = {
+    outcome: word(LINEAGE_OUTCOMES, r.outcome),
+    credited: bool(r.credited),
+  };
+  if (v3) {
+    const at = r.resolved_at;
+    if (at !== null && (typeof at !== "string" || !LINEAGE_RESOLVED_AT_RE.test(at))) badEvidence();
+    lineage.resolved_at = at as string | null;
+  }
+  return lineage;
+}
+
+/** One SPDX-listed identifier, as the job's decision rule takes it: no `LicenseRef-`, no operator. */
+export const SPDX_ID_RE = /^(?!LicenseRef-)[A-Za-z0-9][A-Za-z0-9.+-]{0,63}$/;
+/** ScanCode's file expression: identifiers, `LicenseRef-` terms, operators and parentheses only. */
+export const LICENSE_EXPRESSION_RE = /^[A-Za-z0-9.+\-() ]{1,512}$/;
+
+/**
+ * The LICENSE identification (ADR 0142, decision 1), and its agreement with itself and with the
+ * license document's state: `spdx` names an identifier exactly when the identification was
+ * conclusive (and may when it was `unrecognized`), `additions` only for a conclusive one,
+ * `expression` only for `unrecognized`. An absent document is an absent file, or a conclusive file
+ * with nothing added; an annexed file is exactly a `withheld_annexed` document. So leftover text, an
+ * unrecognized file and an unreadable one all reached the model in some state other than `absent`
+ * (the job reports `absent` and `annexed` even with no matcher).
+ */
+function parseLicenseFile(raw: unknown, license: DocumentState): LicenseFileFact {
+  if (!isRecord(raw) || !hasExactKeys(raw, ["state", "spdx", "additions", "expression"])) {
+    badEvidence();
+  }
+  const r = raw as Record<string, unknown>;
+  const state = word(LICENSE_FILE_STATES, r.state);
+  const conclusive = state === "matches" || state === "matches_other";
+  const spdx = r.spdx;
+  if (spdx !== null && (typeof spdx !== "string" || !SPDX_ID_RE.test(spdx))) badEvidence();
+  if (conclusive && spdx === null) badEvidence();
+  if (!conclusive && state !== "unrecognized" && spdx !== null) badEvidence();
+  const additions = bool(r.additions);
+  if (additions && !conclusive) badEvidence();
+  const expression = r.expression;
+  if (
+    expression !== null &&
+    (typeof expression !== "string" || !LICENSE_EXPRESSION_RE.test(expression))
+  ) {
+    badEvidence();
+  }
+  if (expression !== null && state !== "unrecognized") badEvidence();
+  // Exact: an absent document is no file, or a conclusive file with nothing added (nothing to send);
+  // an annexed document is exactly an annexed file, which is never scanned.
+  if (state === "absent" && license !== "absent") badEvidence();
+  if (license === "absent" && state !== "absent" && !(conclusive && !additions)) badEvidence();
+  if ((state === "annexed") !== (license === "withheld_annexed")) badEvidence();
+  return {
+    state,
+    spdx: spdx as string | null,
+    additions,
+    expression: expression as string | null,
+  };
+}
+
+/**
+ * The closed names of the keys not shown: unique, in {@link DESCRIPTION_KEYS_NOT_SHOWN_WORDS}
+ * order, and agreeing with the count, so each known name stands for one key and `other` for the
+ * rest (one at least).
+ */
+function parseKeysNotShownNames(raw: unknown, notShown: number): DescriptionKeyNotShownWord[] {
+  if (!Array.isArray(raw) || raw.length > DESCRIPTION_KEYS_NOT_SHOWN_WORDS.length) badEvidence();
+  const names = (raw as unknown[]).map((n) => word(DESCRIPTION_KEYS_NOT_SHOWN_WORDS, n));
+  const order = names.map((n) => DESCRIPTION_KEYS_NOT_SHOWN_WORDS.indexOf(n));
+  if (order.some((n, i) => i > 0 && n <= order[i - 1])) badEvidence();
+  const known = names.filter((n) => n !== "other").length;
+  if (names.includes("other") ? notShown <= known : notShown !== known) badEvidence();
+  return names;
+}
+
 /** The Authors words that belong to one kind of release only (`shared/submission-minimums.ts`). */
 const NAMED_ONLY_FAILURES: readonly MinimumFailure[] = ["authors_missing"];
 const ANONYMOUS_ONLY_FAILURES: readonly MinimumFailure[] = [
@@ -626,7 +1423,14 @@ function parseMinimumFailures(raw: unknown, anonymous: boolean): MinimumFailure[
  * for one, and formats that add up to the recordings. Throws `bad_evidence`, never the input.
  */
 export function parsePublicationReviewEvidence(raw: unknown): ReviewFacts {
-  if (!isRecord(raw) || !hasExactKeys(raw, EVIDENCE_KEYS)) badEvidence();
+  if (!isRecord(raw)) badEvidence();
+  // Version 1's keys exactly, version 2's exactly or version 3's exactly: a block is one of them,
+  // never between. Version 3 is version 2 with more, so everything said of version 2 holds of it.
+  // A version-3 block carries the name's word or not; nothing else may be added to it.
+  const named = hasExactKeys(raw as Record<string, unknown>, EVIDENCE_V3_NAMED_KEYS);
+  const v3 = named || hasExactKeys(raw as Record<string, unknown>, EVIDENCE_V3_KEYS);
+  const v2 = v3 || hasExactKeys(raw as Record<string, unknown>, EVIDENCE_V2_KEYS);
+  if (!v2 && !hasExactKeys(raw as Record<string, unknown>, EVIDENCE_KEYS)) badEvidence();
   const r = raw as Record<string, unknown>;
   if (typeof r.head !== "string" || !HEAD.test(r.head)) badEvidence();
   const anonymous = bool(r.anonymous);
@@ -663,11 +1467,29 @@ export function parsePublicationReviewEvidence(raw: unknown): ReviewFacts {
     if (c === 0) badEvidence();
     withheld_findings[kind as FindingKind] = c;
   }
-  const withheldForFinding = REVIEW_DOCUMENTS.some((d) => documents[d] === "withheld_finding");
+  // A version-1 block read back after a store carries both new keys as null (the parsed shape is
+  // serialized whole); it is still a version-1 block, and the lineage is null with it.
+  let inputs: Record<ReviewInput, DocumentState> | null = null;
+  if (v2 && r.inputs === null && r.lineage !== null) badEvidence();
+  if (v2 && r.inputs !== null) {
+    if (!isRecord(r.inputs) || !hasExactKeys(r.inputs, REVIEW_INPUTS)) badEvidence();
+    const rawInputs = r.inputs as Record<string, unknown>;
+    inputs = {} as Record<ReviewInput, DocumentState>;
+    for (const i of REVIEW_INPUTS) inputs[i] = word(INPUT_STATES, rawInputs[i]);
+  }
+  // A version-3 block is about the widened inputs, as a version-2 report's is.
+  if (v3 && r.inputs === null) badEvidence();
+  const lineage = v2 ? parseLineage(r.lineage, v3) : null;
+
+  // The finding counts exist exactly when a document or an input was withheld for a finding.
+  const withheldForFinding =
+    REVIEW_DOCUMENTS.some((d) => documents[d] === "withheld_finding") ||
+    (inputs !== null && REVIEW_INPUTS.some((i) => inputs[i] === "withheld_finding"));
   if (withheldForFinding !== Object.keys(withheld_findings).length > 0) badEvidence();
 
   const description_keys_shown = count(r.description_keys_shown);
   if (description_keys_shown > DESCRIPTION_KEYS_SHOWN.length) badEvidence();
+  const description_keys_not_shown = count(r.description_keys_not_shown);
 
   const evidence: PublicationReviewEvidence = {
     head: r.head as string,
@@ -685,9 +1507,24 @@ export function parsePublicationReviewEvidence(raw: unknown): ReviewFacts {
     documents,
     withheld_findings,
     description_keys_shown,
-    description_keys_not_shown: count(r.description_keys_not_shown),
+    description_keys_not_shown,
     summary: parseSummary(r.summary),
+    inputs,
+    lineage,
   };
+  // Set only on a version-3 block, so a version-1 or version-2 one serializes as it was written.
+  if (v3) {
+    evidence.description_keys_not_shown_names = parseKeysNotShownNames(
+      r.description_keys_not_shown_names,
+      description_keys_not_shown,
+    );
+    evidence.license_file = parseLicenseFile(r.license_file, documents.license);
+  }
+  // The name's word is computed from the lineage's sources, so a block without a lineage has none.
+  if (named) {
+    if (lineage === null) badEvidence();
+    evidence.name_upstream = word(NAME_UPSTREAM_RESULTS, r.name_upstream);
+  }
   return evidence as ReviewFacts;
 }
 
@@ -709,6 +1546,146 @@ function parseFinding(raw: unknown): PublicationFinding {
 }
 
 const REPORT_KEYS = ["v", "model", "questions", "findings", "summary", "steering", "evidence"];
+/**
+ * A version-2 report's keys: version 1's, the fifth answer and the record. A version-1 report read
+ * back after a store has them too, because the parsed shape is serialized whole (`not_asked` and
+ * null), and it is still read as version 1.
+ */
+const REPORT_V2_KEYS = [...REPORT_KEYS, "note_answer", "record"];
+const PROMPT_VERSION_RE = /^publication-review-prompt\/[1-9]\d{0,3}$/;
+const RESOLVER_VERSION_RE = /^license-lineage\/[1-9]\d{0,3}$/;
+const DIGEST_RE = /^[0-9a-f]{64}$/;
+/** A review makes one model call today; a confirming call (ADR 0139, decision 1) makes two. */
+export const MAX_RECORDED_CALLS = 4;
+
+function badRecord(): never {
+  throw new PublicationReviewReportError("bad_record");
+}
+
+const RECORD_KEYS = [
+  "prompt_version",
+  "models",
+  "input_digest",
+  "resolver_version",
+  "enrichment_source",
+] as const;
+/** A version-3 record's keys: version 2's and the license matcher. */
+const RECORD_V3_KEYS = [...RECORD_KEYS, "license_matcher"] as const;
+
+/** A record of the calls the report's own model made: the first call is always that model's. */
+function parseRecord(raw: unknown, model: ReviewerModel, v3: boolean): ReviewReproducibility {
+  if (!isRecord(raw) || !hasExactKeys(raw, v3 ? RECORD_V3_KEYS : RECORD_KEYS)) {
+    badRecord();
+  }
+  const r = raw as Record<string, unknown>;
+  if (typeof r.prompt_version !== "string" || !PROMPT_VERSION_RE.test(r.prompt_version)) {
+    badRecord();
+  }
+  if (typeof r.input_digest !== "string" || !DIGEST_RE.test(r.input_digest)) badRecord();
+  if (
+    r.resolver_version !== null &&
+    (typeof r.resolver_version !== "string" || !RESOLVER_VERSION_RE.test(r.resolver_version))
+  ) {
+    badRecord();
+  }
+  if (!Array.isArray(r.models) || r.models.length < 1 || r.models.length > MAX_RECORDED_CALLS) {
+    badRecord();
+  }
+  if (
+    r.enrichment_source !== null &&
+    (typeof r.enrichment_source !== "string" || !ENRICHMENT_SOURCE_RE.test(r.enrichment_source))
+  ) {
+    badRecord();
+  }
+  const models = (r.models as unknown[]).map((m): ReviewModelCall => {
+    if (!isRecord(m) || !hasExactKeys(m, ["model", "effort"])) badRecord();
+    const call = m as Record<string, unknown>;
+    if (!isOneOf(CALIBRATION_MODELS, call.model) || !isOneOf(RECORDED_EFFORTS, call.effort)) {
+      badRecord();
+    }
+    return { model: call.model as ReviewerModel, effort: call.effort as RecordedEffort };
+  });
+  if (models[0]?.model !== model) badRecord();
+  const record: ReviewReproducibility = {
+    prompt_version: r.prompt_version as string,
+    models,
+    input_digest: r.input_digest as string,
+    resolver_version: r.resolver_version as string | null,
+    enrichment_source: r.enrichment_source as string | null,
+  };
+  if (v3) {
+    if (typeof r.license_matcher !== "string" || !LICENSE_MATCHER_RE.test(r.license_matcher)) {
+      badRecord();
+    }
+    record.license_matcher = r.license_matcher as string;
+  }
+  return record;
+}
+
+/**
+ * The findings only the platform files, decided from the evidence: `source_credit_missing` when an
+ * upstream source's license asks for attribution and `dataset_description.json` declares no source
+ * in `SourceDatasets`.
+ */
+export function platformFindingsOf(evidence: PublicationReviewEvidence): PublicationFinding[] {
+  const l = evidence.lineage;
+  if (l === null || l.outcome !== "compatible_attribution" || l.credited) return [];
+  return [
+    {
+      question: "authors_and_license",
+      severity: "concern",
+      code: "source_credit_missing",
+      document: "dataset_description",
+      note: PLATFORM_FINDING_NOTE.source_credit_missing,
+    },
+  ];
+}
+
+/**
+ * Whether a `license_missing` finding can only be about the LICENSE file: the platform read a
+ * `License` field, and there is no LICENSE file (a version-3 identification of `absent`; before
+ * version 3, a LICENSE document that is `absent`). The field is the dataset's license and the file
+ * is optional, so "no license" is not true of it (ADR 0142, owner amendment of 2026-11-28).
+ */
+export function licenseFileIsOptional(evidence: PublicationReviewEvidence): boolean {
+  if (!evidence.license_field) return false;
+  return evidence.license_file !== undefined
+    ? evidence.license_file.state === "absent"
+    : evidence.documents.license === "absent";
+}
+
+/**
+ * The guard for a model's `license_missing` beside a License field with no LICENSE file
+ * ({@link licenseFileIsOptional}): the finding is dropped, whatever the prompt version, so a stored
+ * version-3 report and a model's slip alike never show it in the detail, the next command or the
+ * mail. A question the model failed with nothing left against it becomes `unknown`, never `pass`:
+ * a person reads it, and its fail was never the model's on anything that stands. In place, before
+ * the report's own agreement rules, so parsing a parsed report changes nothing.
+ */
+function dropFileOnlyLicenseMissing(
+  findings: PublicationFinding[],
+  questions: Record<Question, Answer>,
+  evidence: PublicationReviewEvidence,
+): void {
+  if (!licenseFileIsOptional(evidence)) return;
+  const touched = new Set<Question>();
+  for (let i = findings.length - 1; i >= 0; i--) {
+    const f = findings[i] as PublicationFinding;
+    if (f.code !== "license_missing") continue;
+    touched.add(f.question);
+    findings.splice(i, 1);
+  }
+  for (const q of touched) {
+    if (questions[q] === "fail" && !findings.some((f) => f.question === q))
+      questions[q] = "unknown";
+  }
+}
+
+/** Whether the note was shown to the model, so that its question was asked. */
+function noteShown(evidence: PublicationReviewEvidence): boolean {
+  const s = evidence.inputs?.resubmission_note;
+  return s === "sent" || s === "sent_cut";
+}
 
 /**
  * Validate a report. Accepts only the keys declared above, only members of the closed sets, and
@@ -721,6 +1698,8 @@ const REPORT_KEYS = ["v", "model", "questions", "findings", "summary", "steering
  * becomes `unknown`; a failed question with no finding gets one `other` finding, made room for by
  * dropping the model's LAST findings (never the first finding of another failed question), so a
  * fail always has something for a person to read, and parsing a parsed report changes nothing.
+ * A `license_missing` beside a License field with no LICENSE file is dropped first
+ * ({@link licenseFileIsOptional}).
  *
  * `options.models` is for the offline calibration only, and is still limited to
  * {@link CALIBRATION_MODELS}; the Worker passes nothing.
@@ -730,9 +1709,19 @@ export function parsePublicationReviewReport(
   options: { models?: readonly ReviewerModel[] } = {},
 ): PublicationReviewReport {
   if (!isRecord(raw)) throw new PublicationReviewReportError("not_an_object");
-  if (!hasExactKeys(raw, REPORT_KEYS)) throw new PublicationReviewReportError("unknown_key");
-  if (raw.v !== PUBLICATION_REPORT_VERSION) throw new PublicationReviewReportError("bad_version");
-  const models = options.models ?? PUBLICATION_REVIEW_MODELS;
+  const v1Keys = hasExactKeys(raw, REPORT_KEYS);
+  if (!v1Keys && !hasExactKeys(raw, REPORT_V2_KEYS)) {
+    throw new PublicationReviewReportError("unknown_key");
+  }
+  const versions: readonly unknown[] = PUBLICATION_REPORT_VERSIONS;
+  if (!versions.includes(raw.v)) throw new PublicationReviewReportError("bad_version");
+  const v = raw.v as PublicationReportVersion;
+  // A version-2 or version-3 report carries the fifth answer and the record; a version-1 one
+  // carries neither, or (read back after a store) carries them as `not_asked` and null.
+  if (v !== 1 && v1Keys) throw new PublicationReviewReportError("unknown_key");
+  // Any model a report has ever been made on reads; the store holds a NEW report to the review's
+  // current model (`reportFitsRow` in the Worker), so a retired model's report is refused there.
+  const models = options.models ?? STORED_REVIEW_MODELS;
   if (!isOneOf(models, raw.model) || !isOneOf(CALIBRATION_MODELS, raw.model)) {
     throw new PublicationReviewReportError("bad_model");
   }
@@ -746,14 +1735,93 @@ export function parsePublicationReviewReport(
     if (!isOneOf(ANSWERS, a)) throw new PublicationReviewReportError("bad_questions");
     questions[q] = a;
   }
-  if (!Array.isArray(raw.findings) || raw.findings.length > MAX_PUBLICATION_FINDINGS) {
+  // A recommendation is outside the cap (ADR 0139, amendment of 2026-11-28): at most one of each
+  // code rides beside the cap's findings, so it is never the one a cut drops.
+  if (
+    !Array.isArray(raw.findings) ||
+    raw.findings.length > MAX_PUBLICATION_FINDINGS + RECOMMENDATION_CODES.length
+  ) {
     throw new PublicationReviewReportError("bad_findings");
   }
-  const findings = raw.findings.map(parseFinding);
   if (typeof raw.summary !== "string") throw new PublicationReviewReportError("bad_summary");
   if (typeof raw.steering !== "boolean") throw new PublicationReviewReportError("bad_steering");
   const evidence = parsePublicationReviewEvidence(raw.evidence);
+  // The platform's findings are decided below from the evidence; whatever the report held under
+  // their codes, the model's or a stored copy of the platform's own, is set aside here.
+  // An incomplete ethics statement is a recommendation only where the platform's own fact says a
+  // statement exists (`ethicsStatementFact`); there it is filed at `note`, so it is never a blocker
+  // anywhere a severity is read, and is kept once. Where the fact says none, or cannot tell, it is
+  // `ethics_statement_missing`, a finding as before (ADR 0139, amendment of 2026-11-28).
+  const ethics = ethicsStatementFact(evidence);
+  const seenRecommendation = new Set<string>();
+  const findings = raw.findings
+    .map(parseFinding)
+    .filter((f) => !PLATFORM_FINDING_CODES.includes(f.code))
+    .map((f): PublicationFinding => {
+      if (!isRecommendationCode(f.code)) return f;
+      // Present: a recommendation, at note. Absent: no statement at all, so it is the missing one.
+      // Unknown (a document could not be read): an ordinary concern, never eligible for an
+      // automatic denial, and never a recommendation; a person decides.
+      if (ethics === "present") return { ...f, severity: "note" };
+      if (ethics === "absent") return { ...f, code: "ethics_statement_missing" };
+      return { ...f, severity: "concern" };
+    })
+    .filter((f) => {
+      if (!isRecommendation(f)) return true;
+      if (seenRecommendation.has(f.code)) return false;
+      seenRecommendation.add(f.code);
+      return true;
+    });
+  if (findings.filter((f) => !isRecommendation(f)).length > MAX_PUBLICATION_FINDINGS) {
+    throw new PublicationReviewReportError("bad_findings");
+  }
+  // A version-2 or version-3 report is about the widened inputs, and a version-1 report never saw
+  // them; only a version-3 report carries the LICENSE identification, and it always does.
+  if ((v !== 1) !== (evidence.inputs !== null)) badEvidence();
+  if ((v === 3) !== (evidence.license_file !== undefined)) badEvidence();
+  dropFileOnlyLicenseMissing(findings, questions, evidence);
 
+  let note_answer: NoteAnswer = "not_asked";
+  let record: ReviewReproducibility | null = null;
+  if (v !== 1) {
+    if (!isOneOf(NOTE_ANSWERS, raw.note_answer)) {
+      throw new PublicationReviewReportError("bad_note_answer");
+    }
+    // Asked exactly when a note was shown. An answer about a note that was not shown is dropped
+    // (nothing was asked); a note that was shown and not answered is unknown, never a pass.
+    note_answer = !noteShown(evidence)
+      ? "not_asked"
+      : raw.note_answer === "not_asked"
+        ? "unknown"
+        : raw.note_answer;
+    record = parseRecord(raw.record, raw.model, v === 3);
+    // A file the matcher identified, or failed to, was scanned, so the matcher ran (ADR 0142):
+    // `unavailable` is only ever beside `unreadable`, `absent` or `annexed`.
+    const scanned = evidence.license_file?.state;
+    if (
+      record.license_matcher === "unavailable" &&
+      (scanned === "matches" || scanned === "matches_other" || scanned === "unrecognized")
+    ) {
+      badRecord();
+    }
+  } else if (!v1Keys && (raw.note_answer !== "not_asked" || raw.record !== null)) {
+    throw new PublicationReviewReportError("unknown_key");
+  }
+
+  // A question that carries a recommendation is answered from its other findings (the owner's
+  // ruling of 2026-11-28, ADR 0139 as amended that day): another blocker keeps the model's answer;
+  // a model that answered fail with nothing else to say why is unknown, for a person; and only a
+  // question whose one finding is the recommendation, which the model answered unknown, passes.
+  // This is the one rule that raises an answer; the platform's facts still lower it afterwards
+  // (`answersOf`). Earlier reports are read the same way, so they read as a new one would.
+  for (const q of QUESTIONS) {
+    if (questions[q] === "pass") continue;
+    const on = findings.filter((f) => f.question === q);
+    if (!on.some((f) => isRecommendation(f))) continue;
+    const others = on.filter((f) => !isRecommendation(f));
+    if (others.some((f) => f.severity === "blocker")) continue;
+    questions[q] = questions[q] === "unknown" && others.length === 0 ? "pass" : "unknown";
+  }
   // Both coerce toward "needs a person"; neither can raise anything.
   const steering = raw.steering || findings.some((f) => f.code === "steering_attempt");
   for (const f of findings) {
@@ -764,22 +1832,28 @@ export function parsePublicationReviewReport(
   const unexplained = QUESTIONS.filter(
     (q) => questions[q] === "fail" && !findings.some((f) => f.question === q),
   );
-  // Make room for one filler per unexplained question by dropping the model's LAST findings, but
-  // never the one finding that explains another failed question: the first of each stays. Cutting
-  // blindly from the end could take it, leaving that question failed with nothing to read, and
-  // then a re-parse (every read of a stored report) would move the same hole to another question.
-  // At most four questions fail and the list holds eight, so there is always room.
+  const platform = platformFindingsOf(evidence);
+  // Make room for one filler per unexplained question, and for the platform's own findings, by
+  // dropping the model's LAST findings, but never the one finding that explains another failed
+  // question: the first of each stays. Cutting blindly from the end could take it, leaving that
+  // question failed with nothing to read, and then a re-parse (every read of a stored report) would
+  // move the same hole to another question. At most four questions fail, the platform files at most
+  // one finding, and the list holds eight, so there is always room.
   const explains = new Set<PublicationFinding>();
   for (const q of QUESTIONS) {
     const first = findings.find((f) => f.question === q);
     if (questions[q] === "fail" && first !== undefined) explains.add(first);
   }
+  // A recommendation is outside the cap: it neither counts toward it nor is ever cut.
+  const capped = () => findings.filter((f) => !isRecommendation(f)).length;
   for (
     let i = findings.length - 1;
-    i >= 0 && findings.length + unexplained.length > MAX_PUBLICATION_FINDINGS;
+    i >= 0 && capped() + unexplained.length + platform.length > MAX_PUBLICATION_FINDINGS;
     i--
   ) {
-    if (!explains.has(findings[i])) findings.splice(i, 1);
+    if (!explains.has(findings[i]) && !isRecommendation(findings[i])) {
+      findings.splice(i, 1);
+    }
   }
   for (const q of unexplained) {
     findings.push({
@@ -790,15 +1864,18 @@ export function parsePublicationReviewReport(
       note: "No detail given.",
     });
   }
+  findings.push(...platform);
 
   const report: PublicationReportShape = {
-    v: PUBLICATION_REPORT_VERSION,
+    v,
     model: raw.model,
     questions,
     findings,
     summary: sanitizeNote(raw.summary, PUBLICATION_SUMMARY_MAX),
     steering,
     evidence,
+    note_answer,
+    record,
   };
   return report as PublicationReviewReport;
 }
@@ -818,6 +1895,7 @@ export const QUESTION_FACTS = [
   "license_field_missing",
   "name_too_short",
   "placeholder_author",
+  "license_file_differs",
 ] as const;
 export type QuestionFactWord = (typeof QUESTION_FACTS)[number];
 
@@ -833,6 +1911,8 @@ export const QUESTION_FACT_TEXT: Record<QuestionFactWord, string> = {
   license_field_missing: "dataset_description.json sets no License",
   name_too_short: `the Name in dataset_description.json is shorter than ${MIN_NAME_LENGTH} characters`,
   placeholder_author: "Authors names a placeholder instead of a person",
+  license_file_differs:
+    "the LICENSE file identifies a different license from the License in dataset_description.json",
 };
 
 /** A fact from the evidence that moved a question away from what the model said. */
@@ -860,6 +1940,12 @@ const ANSWER_RANK: Record<Answer, number> = { pass: 2, unknown: 1, fail: 0 };
  *  - A `Name` shorter than ADR 0026's floor: `name_adequate` fails.
  *  - A placeholder author on a NAMED release: `authors_and_license` fails. For an anonymous
  *    release the Authors half is answered by ADR 0065's inverted rule, which is a minimum.
+ *  - A version-3 LICENSE identified as another license than the `License` field
+ *    (`license_file.state` `matches_other`): `authors_and_license` is at best unknown, never a
+ *    fail (ADR 0142). A `matches` LICENSE is seen when its leftover was: the license document is
+ *    the leftover then, so the rule for a cut or withheld document above is the whole rule, and
+ *    the parser refuses additions beside an absent document. Every other identification
+ *    keeps ADR 0102's rule through the document's state.
  *
  * `notes` lists only the facts that moved an answer, so a question the model itself failed has no
  * note. Every surface that explains a failed or unknown question reads them
@@ -905,6 +1991,9 @@ export function answersOf(report: PublicationReviewReport): {
   if (!e.anonymous && e.placeholder_authors > 0) {
     lower("authors_and_license", "placeholder_author", "authors_placeholder", "fail");
   }
+  if (e.license_file?.state === "matches_other") {
+    lower("authors_and_license", "license_file_differs", "license_inconsistent", "unknown");
+  }
   return { answers, notes };
 }
 
@@ -940,9 +2029,28 @@ export const PUBLICATION_REVIEW_STATES = [
 ] as const;
 export type PublicationReviewState = (typeof PUBLICATION_REVIEW_STATES)[number];
 
-/** Which cap declined a review. Both read as `review_limit_reached`; the word says whether a start can help. */
-export const PUBLICATION_DECLINE_DETAILS = ["depositor_limit", "platform_limit"] as const;
+/**
+ * Which cap declined a review. Every one reads as `review_limit_reached`; the word says which
+ * limit, and so whether an administrator's start can help (only `platform_limit` holds one).
+ *
+ * `depositor_limit` is a stored word only: the per-depositor daily allowance it names was replaced
+ * by the per-dataset one (`repository_limit`, #2574, migration 0170), and nothing writes it any
+ * more. A row declined under it keeps its word and is read and worded as it was declined, never
+ * rewritten or started again by the change.
+ */
+export const PUBLICATION_DECLINE_DETAILS = [
+  "depositor_limit",
+  "platform_limit",
+  "repository_limit",
+] as const;
 export type PublicationDeclineDetail = (typeof PUBLICATION_DECLINE_DETAILS)[number];
+
+/** The decline words a start may still write: every one but the retired `depositor_limit`. */
+export const WRITTEN_DECLINE_DETAILS = [
+  "platform_limit",
+  "repository_limit",
+] as const satisfies readonly PublicationDeclineDetail[];
+export type WrittenDeclineDetail = (typeof WRITTEN_DECLINE_DETAILS)[number];
 
 /** Why a review ended without a report. Some are the Worker's own words ({@link WORKER_ONLY_RUN_ERRORS}). */
 export const PUBLICATION_RUN_ERRORS = [
@@ -958,6 +2066,7 @@ export const PUBLICATION_RUN_ERRORS = [
   "dispatch_unconfigured",
   "review_disabled",
   "workflow_failed",
+  "inputs_unavailable",
 ] as const;
 export type PublicationRunError = (typeof PUBLICATION_RUN_ERRORS)[number];
 
@@ -971,6 +2080,8 @@ export const WORKER_ONLY_RUN_ERRORS = [
 /** Attempts that never reached a model: not counted against a cap, restarted by a new screen result. */
 export const NEVER_REACHED_MODEL = [
   "stale_head",
+  // The job could not read its inputs; it calls the model only after they are read.
+  "inputs_unavailable",
   "dispatch_failed",
   "dispatch_unconfigured",
   "review_disabled",
@@ -1021,6 +2132,7 @@ export const REASON_CODES = [
   "identifier_screen_needs_acknowledgment",
   "question_failed",
   "steering_attempt",
+  "name_differs_from_upstream",
   "bids_failed_at_review",
   "version_already_released",
   "version_malformed",
@@ -1032,6 +2144,9 @@ export const REASON_CODES = [
   "review_could_not_run",
   "text_withheld",
   "question_unknown",
+  "license_lineage_unconfirmed",
+  "name_upstream_unconfirmed",
+  "resubmission_note_unaddressed",
   "bids_unconcluded_at_review",
   "version_missing",
   "doi_state_unexpected",
@@ -1085,13 +2200,14 @@ const NOT_STARTABLE = `A review starts only for a request that is waiting for it
 // state asks for them, and the `--force` of the gate's own sentences, which are prose about a flag
 // rather than a command to run. `COMMAND_ACKNOWLEDGE` is `next` only when neither of those two is
 // appended, so the one is not a prefix check of the other.
-const COMMAND_SCREEN = "nemar admin repo publish screen <dataset>";
-const COMMAND_START = "nemar admin repo publish start <dataset>";
-const COMMAND_SHOW = "nemar admin repo publish show <dataset>";
-const COMMAND_APPROVE = "nemar admin repo publish approve <dataset>";
-const COMMAND_DENY = "nemar admin repo publish deny <dataset>";
+export const COMMAND_SCREEN = "nemar admin dataset publish screen <dataset>";
+export const COMMAND_START = "nemar admin dataset publish start <dataset>";
+export const COMMAND_SHOW = "nemar admin dataset publish show <dataset>";
+export const COMMAND_APPROVE = "nemar admin dataset publish approve <dataset>";
+export const COMMAND_DENY = "nemar admin dataset publish deny <dataset>";
+const COMMAND_LINEAGE = "nemar admin dataset publish license-lineage <dataset>";
 const ACKNOWLEDGE_FLAG = '--acknowledge-identifier-screen "<reason>"';
-const COMMAND_ACKNOWLEDGE = `${COMMAND_APPROVE} ${ACKNOWLEDGE_FLAG}`;
+export const COMMAND_ACKNOWLEDGE = `${COMMAND_APPROVE} ${ACKNOWLEDGE_FLAG}`;
 
 /** A command or sentence with its `<dataset>` filled; the caller passes an id already validated. */
 function fill(template: string, datasetId: string): string {
@@ -1167,6 +2283,15 @@ export const REASONS: Record<ReasonCode, ReasonRule> = {
     sentence: "Text in the dataset tried to instruct the reviewer.",
     cure: `Read the dataset's text yourself; the review's answers cannot be relied on. ${OVERRIDE}`,
   },
+  // The owner's rule of 2026-11-27 (ADR 0102, amended): a platform fact, from the Name and the
+  // upstream records alone, so it fails the request whatever the model answered; an automatic
+  // denial rests on it only when the model's own name question failed too (ADR 0139, amended).
+  name_differs_from_upstream: {
+    class: "fail",
+    clearedBy: "override",
+    sentence: "The dataset's Name is not the title of the upstream dataset it was derived from.",
+    cure: `The depositor sets Name in dataset_description.json to the upstream dataset's title; a version and an author-year naming the dataset's authors may follow it. ${OVERRIDE}`,
+  },
   bids_failed_at_review: {
     class: "fail",
     clearedBy: "override",
@@ -1218,7 +2343,7 @@ export const REASONS: Record<ReasonCode, ReasonRule> = {
   review_limit_reached: {
     class: "unknown",
     clearedBy: "override",
-    sentence: "The daily limit of automated reviews was reached.",
+    sentence: "A limit on automated reviews was reached.",
     cure: `Start it later: ${COMMAND_START}; an administrator's start is held by the platform's limit only. ${OVERRIDE}`,
     command: COMMAND_START,
     cureNotStartable: NOT_STARTABLE,
@@ -1242,6 +2367,34 @@ export const REASONS: Record<ReasonCode, ReasonRule> = {
     clearedBy: "override",
     sentence: "A question of the review could not be answered.",
     cure: `Answer it yourself from the dataset. ${OVERRIDE}`,
+  },
+  // ADR 0139, decision 7 (amended 2026-11-25): every lineage outcome that needs action is this one
+  // reason, of the unknown class, so it never fails a request and never denies one automatically.
+  license_lineage_unconfirmed: {
+    class: "unknown",
+    clearedBy: "override",
+    sentence:
+      "The license of an upstream source of this dataset could not be confirmed as allowing this release.",
+    cure: `Read the license lineage: ${COMMAND_LINEAGE}. The depositor sends the original authors' evidence to ${LICENSE_EVIDENCE_ADDRESS} and an administrator records it against the request, which clears this reason; or the depositor corrects License in dataset_description.json. ${OVERRIDE}`,
+    command: COMMAND_LINEAGE,
+  },
+  // The name rule cannot be decided (a declared source's record or title could not be read, or the
+  // Name could not): NEMAR's failure, not the depositor's, so an administrator decides and nobody is
+  // mailed (the owner's ruling of 2026-11-27: never a guess).
+  name_upstream_unconfirmed: {
+    class: "unknown",
+    clearedBy: "override",
+    sentence:
+      "Whether the dataset's Name follows the title of its upstream dataset could not be determined.",
+    cure: `Compare the Name with the upstream dataset's title yourself, as the upstream may have been renamed since the copy; the Name should be that title, and a version and an author-year naming the dataset's authors may follow it. ${OVERRIDE}`,
+  },
+  // ADR 0139, decision 5: the note's answer can only ask for a person, never fail or pass a request.
+  resubmission_note_unaddressed: {
+    class: "unknown",
+    clearedBy: "override",
+    sentence:
+      "The reviewer could not confirm that the depositor's resubmission note addresses why the previous request was denied.",
+    cure: `Read the note and the previous denial yourself. ${OVERRIDE}`,
   },
   bids_unconcluded_at_review: {
     class: "unknown",
@@ -1413,9 +2566,20 @@ export function reportReasons(report: PublicationReviewReport): Reason[] {
   if (e.bids === "fail") add("bids_failed_at_review");
   if (e.tag === "elsewhere") add("version_already_released");
   if (e.version_shape === "malformed") add("version_malformed");
-  const withheld = REVIEW_DOCUMENTS.filter((d) => isWithheld(e.documents[d]));
+  const withheld: string[] = REVIEW_DOCUMENTS.filter((d) => isWithheld(e.documents[d]));
+  const inputs = e.inputs;
+  if (inputs !== null) withheld.push(...REVIEW_INPUTS.filter((i) => isWithheld(inputs[i])));
   if (withheld.length > 0) add("text_withheld", withheld.join(","));
   for (const q of QUESTIONS) if (answers[q] === "unknown") add("question_unknown", q);
+  if (e.lineage !== null && LINEAGE_UNCONFIRMED_OUTCOMES.includes(e.lineage.outcome)) {
+    add("license_lineage_unconfirmed", e.lineage.outcome);
+  }
+  if (e.name_upstream === "differs") add("name_differs_from_upstream");
+  if (e.name_upstream === "unknown") add("name_upstream_unconfirmed");
+  // Fail and unknown alike ask for a person; a pass adds nothing, so a note never raises a verdict.
+  if (report.note_answer === "fail" || report.note_answer === "unknown") {
+    add("resubmission_note_unaddressed", report.note_answer);
+  }
   if (e.bids === "unconcluded" || e.bids === "unknown") add("bids_unconcluded_at_review");
   if (e.version_shape === "missing") add("version_missing");
   return normalize(out);
@@ -1460,6 +2624,13 @@ export interface LiveFacts {
     /** The concept DOI's EZID status (`datasets.ezid_status`). */
     concept_ezid_status: string | null;
   };
+  /**
+   * A recorded license permission that covers the lineage of the review in force
+   * (`permissionCovers`, `shared/license-permission.ts`; ADR 0139 decision 7, amendment of
+   * 2026-11-25), or null when none does. It clears `license_lineage_unconfirmed` and no other
+   * reason. Who and when only; the evidence text is never part of the facts.
+   */
+  license_permission: { recorded_at: string; recorded_by: string | null; ticket_id: number } | null;
 }
 
 /** The review in force as the reasons need it. `none`: no row of the screened head and flag. */
@@ -1563,7 +2734,9 @@ export function reasonsOf(input: { live: LiveFacts; row: ReviewRowView }): Reaso
         break;
       }
       const own = reportReasons(row.report);
-      out.push(...own);
+      // A recorded license permission clears the lineage reason, and only that one; the checks
+      // below still read the report's own reasons, so a stored verdict is explained as before.
+      out.push(...(live.license_permission === null ? own : withoutPermittedLineage(own)));
       if (row.stored === "fail" && !own.some((r) => REASONS[r.code].class === "fail")) {
         add("stored_verdict_fail");
       }
@@ -1574,6 +2747,32 @@ export function reasonsOf(input: { live: LiveFacts; row: ReviewRowView }): Reaso
     }
   }
   return normalize(out);
+}
+
+/** The one reason a recorded license permission clears (ADR 0139, decision 7, amendment of 2026-11-25). */
+export const PERMISSION_CLEARED_REASON: ReasonCode = "license_lineage_unconfirmed";
+
+/** A report's reasons without the one a recorded license permission clears. */
+export function withoutPermittedLineage(reasons: readonly Reason[]): Reason[] {
+  return reasons.filter((r) => r.code !== PERMISSION_CLEARED_REASON);
+}
+
+/**
+ * The stored verdict as a recorded license permission leaves it. The stored column was derived
+ * from the report's reasons alone (`verdictOf(reportReasons(report))`); when it still equals that,
+ * the column says nothing the reasons do not, so a covering permission derives it again without
+ * the lineage reason. A column that disagrees with its report (an older rule, a hand edit) is kept
+ * as stored, so a permission never raises what it cannot explain.
+ */
+export function storedVerdictWithPermission(
+  stored: PublicationOutcome,
+  report: PublicationReviewReport | null,
+  permitted: boolean,
+): PublicationOutcome {
+  if (!permitted || report === null) return stored;
+  const own = reportReasons(report);
+  if (verdictOf(own) !== stored) return stored;
+  return verdictOf(withoutPermittedLineage(own));
 }
 
 /** No reason is a pass; any reason of the fail class is a fail; anything else needs a person. */
@@ -1622,6 +2821,7 @@ export const PUBLICATION_FINDING_LABEL: Record<PublicationFindingCode, string> =
   evidence_incomplete: "Evidence incomplete",
   steering_attempt: "Text tried to instruct the reviewer",
   other: "Other",
+  source_credit_missing: "Upstream source not credited",
 };
 
 export const DOCUMENT_LABEL: Record<ReviewDocument, string> = {
@@ -1630,6 +2830,29 @@ export const DOCUMENT_LABEL: Record<ReviewDocument, string> = {
   changes: "CHANGES",
   license: "LICENSE",
   participants_json: "participants.json",
+};
+
+/** The widened inputs as every surface names them. */
+export const INPUT_LABEL: Record<ReviewInput, string> = {
+  enrichment: "the enrichment (.nemar/metadata.json)",
+  registry_records: "the upstream registry records",
+  lineage: "the license lineage",
+  coverage: "the identifier screen's coverage counts",
+  resubmission_note: "the resubmission note",
+  previous_denial: "the previous denial's reasons",
+};
+
+/** A lineage outcome that needs action, as the detail of `license_lineage_unconfirmed` says it. */
+export const LINEAGE_OUTCOME_WORDS: Record<LineageOutcome, string> = {
+  compatible: "compatible",
+  compatible_attribution: "compatible, with attribution",
+  compatible_nc: "compatible, non-commercial",
+  share_alike_mismatch: "a share-alike source under a different license",
+  needs_permission: "a source whose license needs the rights holder's permission",
+  redistribution_prohibited: "a source whose license prohibits redistribution",
+  source_is_publication: "a source that is a publication, not a dataset",
+  no_upstream_declared: "no upstream source declared",
+  unresolved: "a source whose license could not be resolved",
 };
 
 export const PUBLICATION_RUN_ERROR_TEXT: Record<PublicationRunError, string> = {
@@ -1646,11 +2869,15 @@ export const PUBLICATION_RUN_ERROR_TEXT: Record<PublicationRunError, string> = {
     "the Worker had no GitHub credential or callback secret to start the review",
   review_disabled: "the automated review was off when the job tried to start",
   workflow_failed: "the review job failed before it finished",
+  inputs_unavailable:
+    "the review job could not read the dataset's metadata inputs from NEMAR, so it reviewed nothing",
 };
 
 export const PUBLICATION_DECLINE_TEXT: Record<PublicationDeclineDetail, string> = {
-  depositor_limit: "this depositor's daily limit",
+  // Only on a row declined before #2574: the rule it was declined under, said as that rule.
+  depositor_limit: "this depositor's daily limit, the rule before the per-dataset limit",
   platform_limit: "the platform's daily limit",
+  repository_limit: `this dataset's limit of ${REPOSITORY_REVIEW_CAP} automated reviews in any ${REPOSITORY_WINDOW_DAYS} days`,
 };
 
 const OUTCOME_WORD: Record<PublicationOutcome, string> = {
@@ -1694,8 +2921,18 @@ function detailText(reason: Reason, report: PublicationReviewReport | null): str
     case "text_withheld":
       return d
         .split(",")
-        .map((doc) => (isOneOf(REVIEW_DOCUMENTS, doc) ? DOCUMENT_LABEL[doc] : doc))
+        .map((doc) =>
+          isOneOf(REVIEW_DOCUMENTS, doc)
+            ? DOCUMENT_LABEL[doc]
+            : isOneOf(REVIEW_INPUTS, doc)
+              ? INPUT_LABEL[doc]
+              : doc,
+        )
         .join(", ");
+    case "license_lineage_unconfirmed":
+      return isOneOf(LINEAGE_OUTCOMES, d) ? LINEAGE_OUTCOME_WORDS[d] : d;
+    case "resubmission_note_unaddressed":
+      return d === "fail" ? "the reviewer found it does not" : "the reviewer could not tell";
     case "review_could_not_run":
       return isPublicationRunError(d) ? PUBLICATION_RUN_ERROR_TEXT[d] : d;
     case "review_limit_reached":
@@ -2050,15 +3287,19 @@ export type PublicationCallbackOutcome =
  * through {@link parsePublicationReviewReport}; one it refuses is `report_invalid`, and `onRefused`
  * is told the parser's fixed word. An error word outside the vocabulary, or one only the Worker may
  * write ({@link WORKER_ONLY_RUN_ERRORS}), is `workflow_failed`, and so is anything else (a missing
- * or unknown `outcome`, `"pass"` included): it can never become a verdict.
+ * or unknown `outcome`, `"pass"` included): it can never become a verdict. `options.models` is the
+ * confirming run's model list, which the route passes for a row that confirms another (ADR 0139);
+ * every other report is parsed against {@link STORED_REVIEW_MODELS}, and the Worker's store then
+ * holds a first run to {@link PUBLICATION_REVIEW_MODELS}, the review's current model.
  */
 export function parsePublicationCallbackOutcome(
   body: { outcome: unknown; report: unknown; error: unknown },
   onRefused?: (code: PublicationReportErrorCode) => void,
+  options: { models?: readonly ReviewerModel[] } = {},
 ): PublicationCallbackOutcome {
   if (body.outcome === "reported") {
     try {
-      return { kind: "reported", report: parsePublicationReviewReport(body.report) };
+      return { kind: "reported", report: parsePublicationReviewReport(body.report, options) };
     } catch (err) {
       if (!(err instanceof PublicationReviewReportError)) throw err;
       onRefused?.(err.code);
@@ -2075,4 +3316,152 @@ export function parsePublicationCallbackOutcome(
         ? error
         : "workflow_failed",
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The reproducibility record, as every surface shows it (ADR 0139, decision 9)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * A review's reproducibility record, read back from its row. Every field is checked against its
+ * own shape on the way out, so a column edited by hand is shown as absent, never printed.
+ */
+export interface PublicationReviewReproducibility {
+  head_sha: string;
+  scanner_id: string | null;
+  reader_versions: Record<string, string> | null;
+  resolver_version: string | null;
+  models: { model: string; effort: string }[] | null;
+  prompt_version: string | null;
+  input_digest: string | null;
+  /** The enrichment the review read, as D1 held it at review time (see {@link ReviewReproducibility}). */
+  enrichment_source: string | null;
+  /**
+   * The license matcher of a version-3 report (migration 0162), or null. Optional so an older
+   * Worker's answer reads.
+   */
+  license_matcher?: string | null;
+}
+
+const RECORD_SCANNER_RE = /^identifier-scan@[0-9a-f]{7,40}$/;
+const RECORD_READER_KEY = /^[a-z][a-z0-9-]{0,31}$/;
+const RECORD_READER_VERSION = /^[0-9a-z][0-9a-z.+-]{0,31}$/;
+
+function parseJsonOrNull(text: string | null): unknown {
+  if (text === null) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The record of a stored row, each column checked: null when the row has no record at all (a
+ * review that did not report, or one reported before the record existed).
+ */
+export function reproducibilityOf(row: {
+  headSha: string;
+  scannerId: string | null;
+  readerVersions: string | null;
+  resolverVersion: string | null;
+  models: string | null;
+  promptVersion: string | null;
+  inputDigest: string | null;
+  enrichmentSource: string | null;
+  /** Migration 0162's column; a caller that predates it reads as unrecorded. */
+  licenseMatcher?: string | null;
+}): PublicationReviewReproducibility | null {
+  const models = parseJsonOrNull(row.models);
+  const shownModels =
+    Array.isArray(models) &&
+    models.length > 0 &&
+    models.length <= MAX_RECORDED_CALLS &&
+    models.every(
+      (m) =>
+        isRecord(m) && isOneOf(CALIBRATION_MODELS, m.model) && isOneOf(RECORDED_EFFORTS, m.effort),
+    )
+      ? (models as { model: string; effort: string }[]).map((m) => ({
+          model: m.model,
+          effort: m.effort,
+        }))
+      : null;
+  const readers = parseJsonOrNull(row.readerVersions);
+  const shownReaders =
+    isRecord(readers) &&
+    Object.entries(readers).every(
+      ([k, v]) =>
+        RECORD_READER_KEY.test(k) && typeof v === "string" && RECORD_READER_VERSION.test(v),
+    )
+      ? (readers as Record<string, string>)
+      : null;
+  const record: PublicationReviewReproducibility = {
+    head_sha: row.headSha,
+    scanner_id:
+      row.scannerId !== null && RECORD_SCANNER_RE.test(row.scannerId) ? row.scannerId : null,
+    reader_versions: shownReaders,
+    resolver_version:
+      row.resolverVersion !== null && RESOLVER_VERSION_RE.test(row.resolverVersion)
+        ? row.resolverVersion
+        : null,
+    models: shownModels,
+    prompt_version:
+      row.promptVersion !== null && PROMPT_VERSION_RE.test(row.promptVersion)
+        ? row.promptVersion
+        : null,
+    input_digest:
+      row.inputDigest !== null && DIGEST_RE.test(row.inputDigest) ? row.inputDigest : null,
+    enrichment_source:
+      row.enrichmentSource !== null && ENRICHMENT_SOURCE_RE.test(row.enrichmentSource)
+        ? row.enrichmentSource
+        : null,
+    license_matcher:
+      typeof row.licenseMatcher === "string" && LICENSE_MATCHER_RE.test(row.licenseMatcher)
+        ? row.licenseMatcher
+        : null,
+  };
+  const empty =
+    record.scanner_id === null &&
+    record.reader_versions === null &&
+    record.resolver_version === null &&
+    record.models === null &&
+    record.prompt_version === null &&
+    record.input_digest === null &&
+    record.enrichment_source === null &&
+    record.license_matcher === null;
+  return empty ? null : record;
+}
+
+/** What a reproducible review is and is not, in the words every surface uses (ADR 0139, decision 9). */
+export const REPRODUCIBILITY_LINE =
+  "Reproducible means the evidence can be recomputed (nemar dataset screen --committed, nemar dataset license-check) and the inputs, prompt version and models are recorded; a model may still answer differently when asked again.";
+
+/**
+ * The record as lines of fixed words and checked values, for the terminal and the status answer.
+ * A field that is not recorded says so; nothing here is model or depositor text.
+ */
+export function reproducibilityLines(record: PublicationReviewReproducibility): string[] {
+  const unrecorded = "not recorded";
+  const readers =
+    record.reader_versions === null
+      ? unrecorded
+      : Object.entries(record.reader_versions)
+          .map(([k, v]) => `${k} ${v}`)
+          .join(", ");
+  const models =
+    record.models === null
+      ? unrecorded
+      : record.models.map((m) => `${m.model} (effort ${m.effort})`).join(", ");
+  return [
+    `Reviewed commit: ${record.head_sha}`,
+    `Identifier scanner: ${record.scanner_id ?? unrecorded}`,
+    `Format readers: ${readers}`,
+    `License-lineage resolver: ${record.resolver_version ?? unrecorded}`,
+    `Models: ${models}`,
+    `Prompt version: ${record.prompt_version ?? unrecorded}`,
+    `Input digest (SHA-256): ${record.input_digest ?? unrecorded}`,
+    `Enrichment read: ${record.enrichment_source === null ? "none, or not recorded" : `the copy stored at ${record.enrichment_source}`}`,
+    `License matcher: ${record.license_matcher ?? unrecorded}`,
+    REPRODUCIBILITY_LINE,
+  ];
 }

@@ -1,8 +1,9 @@
 # Throwaway config for the MCP smoke script (epic #1065 phase 2, issue
 # #1294; issue #1324). Points at mcp-smoke-entry.ts (not backend/src/index.ts
-# -- see that file's header comment for why), so `wrangler dev --local` can
-# start under real workerd without the unrelated NON_PROD_SANDBOX_CLEANUP_QUERY
-# export-shape blocker. Never deployed; --local never contacts Cloudflare, so
+# -- see that file's header comment), kept for isolation: the real entry no
+# longer exports non-handler values (#1324, fixed by PR #2613), so this pair is
+# no longer required to get `wrangler dev --local` started, only to run the
+# mcp sub-app alone with a local-only D1. Never deployed; --local never contacts Cloudflare, so
 # database_id below is a placeholder, not a real D1 database.
 
 name = "nemar-mcp-smoke"

@@ -1069,6 +1069,9 @@ export interface ExecuteDatasetSearchOptions {
   /** Layer 1: narrow the vector query by its `visibility`/`dataset_id` labels.
    *  Off until the metadata index exists and every vector carries the labels. */
   vectorMetadataFilter?: boolean;
+  /** `false` searches the words as typed: no misspelling is corrected and the
+   *  envelope carries no `corrected_query` (`correct=0` on the route). Default true. */
+  correct?: boolean;
 }
 
 /** Return shape of {@link executeDatasetSearch} -- the full GET
@@ -1250,7 +1253,7 @@ export async function executeDatasetSearch(
     // What the query is made of: the words that discriminate between datasets
     // drive the lexical leg ("study" is in 59% of the catalog and must not
     // decide a match); the caller's own words drive the embedding.
-    const analysis = await analyzeQuery(db, trimmed);
+    const analysis = await analyzeQuery(db, trimmed, { correct: opts.correct });
     correctedQuery = analysis.correctedQuery;
     modalityBoost = analysis.modalityBoost;
     let semanticFailed = false;

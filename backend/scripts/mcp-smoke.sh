@@ -3,11 +3,11 @@
 # derived from the phase 1 spike's smoke.sh (backend/spike/mcp-transport/,
 # deleted by this phase). Starts `wrangler dev --local` against
 # mcp-smoke-entry.ts / mcp-smoke.wrangler.toml -- a throwaway entry/config
-# pair, NOT backend/wrangler-sccn.toml -- because `wrangler dev --local`
-# cannot start the real backend/src/index.ts in this environment at all
-# (issue #1324: that entry module also exports two plain string constants
-# alongside the default handler, and this local workerd runtime rejects any
-# named export that isn't a function/ExportedHandler). The throwaway config
+# pair, NOT backend/wrangler-sccn.toml. The pair was first needed because
+# `wrangler dev --local` could not start the real backend/src/index.ts
+# (issue #1324: it exported non-handler constants, which this local workerd
+# runtime rejects). That blocker was removed by PR #2613 (the real entry now
+# exports only its default handler); the pair is kept for isolation. The throwaway config
 # pins the SAME compatibility_date/compatibility_flags as wrangler-sccn.toml
 # (see that file's comment) so this run still proves the real config works.
 #

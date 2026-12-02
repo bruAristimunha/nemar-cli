@@ -26,8 +26,21 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { RECIPE_INPUTS, findRecipe, recipeRequiredOutputs } from "../../shared/compute-recipes";
-import { resultsOutputKey } from "../../shared/contract/compute-launch";
+import {
+  COMPUTE_RECIPES,
+  RECIPE_INPUTS,
+  RECIPE_INPUT_EXECUTOR,
+  RECIPE_SERVING_INDEX_FLAG,
+  RECIPE_SOURCE_COMMIT_FLAG,
+  type RecipeExecutor,
+  findRecipe,
+  recipeRequiredOutputs,
+} from "../../shared/compute-recipes";
+import { COMPUTE_EXECUTORS } from "../../shared/compute-state";
+import {
+  SERVING_INDEX_CONTAINER_PATH,
+  resultsOutputKey,
+} from "../../shared/contract/compute-launch";
 import {
   PIPELINE_CANDIDATES_SQL,
   type StampRow,
@@ -39,7 +52,7 @@ import {
   syncPipelineStamps,
   tupleHeld,
 } from "../src/services/compute-pipeline";
-import { sha256Hex } from "../src/services/compute-records";
+import { recordKey, servingIndexKey, sha256Hex } from "../src/services/compute-records";
 import type { Bindings } from "../src/types/bindings";
 import {
   COMPUTE_KEYS,
@@ -441,51 +454,228 @@ describe("an input the executor does not run is refused before anything is writt
     expect(await snapshot(w.d1)).toEqual(before);
   });
 
-  test("an executor the recipe does not list is refused before anything else, through the route, the service and the dry run (MUTATION: if (false) at each call site of recipeRunsOn)", async () => {
+  /** Every registry recipe paired with each word of `words` it does not list in `listed`. */
+  const unlisted = <W extends string>(
+    words: readonly W[],
+    listed: (r: (typeof COMPUTE_RECIPES)[number]) => readonly string[],
+  ) =>
+    COMPUTE_RECIPES.flatMap((r) =>
+      words.filter((w) => !listed(r).includes(w)).map((w) => [r.name, w] as const),
+    );
+
+  test("an executor a registry recipe does not list is refused before anything else, through the route, the service and the dry run (MUTATION: if (false) at each call site of recipeRunsOn)", async () => {
+    // Driven by the registry: today every recipe lists both executors (card Q1z), so the set is empty and the
+    // decision is shown on synthetic entries in `test/compute-recipes.unit.test.ts`. The loop activates itself as
+    // soon as a recipe lists fewer executors.
+    const pairs = unlisted(COMPUTE_EXECUTORS, (r) => r.executors);
+    expect(pairs).toEqual([]);
     const [w] = worlds() as [World];
     await ready(w);
     const env = w.env();
     const id = await dataset(w);
     const before = await snapshot(w.d1);
-    // `nemar-ica` lists Tapis only. It is a placeholder, and asking where it may run comes first, so the real
-    // registry shows the answer for an unlisted executor (nemar-floor lists both).
-    for (const extra of [{}, { dry_run: true }]) {
-      const r = await call(
-        "POST",
-        "/compute/pipeline/run",
-        "admin",
-        { recipe: "nemar-ica", dataset: id, executor: "runner", ...extra },
-        env,
-      );
-      expect([extra, r.status, r.body.code]).toEqual([extra, 400, "invalid_body"]);
-      expect(String(r.body.error)).toContain("executor");
+    for (const [recipe, executor] of pairs) {
+      for (const extra of [{}, { dry_run: true }]) {
+        const r = await call(
+          "POST",
+          "/compute/pipeline/run",
+          "admin",
+          { recipe, dataset: id, executor, ...extra },
+          env,
+        );
+        expect([recipe, executor, extra, r.status, r.body.code]).toEqual([
+          recipe,
+          executor,
+          extra,
+          400,
+          "invalid_body",
+        ]);
+        expect(String(r.body.error)).toContain("executor");
+      }
+      expect(await dispatch(env, id, { recipe, executor })).toMatchObject({
+        ok: false,
+        code: "invalid_spec",
+        field: "executor",
+      });
+      expect(await pipelineDryRun(env, { recipe, datasetId: id, executor })).toEqual({
+        ok: false,
+        code: "invalid_spec",
+        field: "executor",
+      });
     }
-    expect(await dispatch(env, id, { recipe: "nemar-ica", executor: "runner" })).toMatchObject({
-      ok: false,
-      code: "invalid_spec",
-      field: "executor",
-    });
+    expect(await snapshot(w.d1)).toEqual(before);
+  });
+
+  test("an input a registry recipe does not list is refused naming input, on the executor that runs that input, writing nothing", async () => {
+    // Driven by the registry like the executor case: empty today (every recipe lists both inputs). A pair whose
+    // input runs only on executors the recipe does not list is left out: it is refused for its executor first,
+    // which the executor case covers.
+    const pairs = unlisted(RECIPE_INPUTS, (r) => r.inputs).filter(([name, input]) =>
+      (RECIPE_INPUT_EXECUTOR[input] as readonly string[]).some((e) =>
+        (findRecipe(name)?.executors as readonly string[] | undefined)?.includes(e),
+      ),
+    );
+    expect(pairs).toEqual([]);
+    const [w] = worlds() as [World];
+    await ready(w);
+    const env = w.env();
+    const id = await dataset(w);
+    const before = await snapshot(w.d1);
+    for (const [recipe, input] of pairs) {
+      const executor = RECIPE_INPUT_EXECUTOR[input].find((e) =>
+        (findRecipe(recipe)?.executors as readonly string[]).includes(e),
+      ) as RecipeExecutor;
+      for (const extra of [{}, { dry_run: true }]) {
+        const r = await call(
+          "POST",
+          "/compute/pipeline/run",
+          "admin",
+          { recipe, dataset: id, executor, input, ...extra },
+          env,
+        );
+        expect([recipe, input, extra, r.status, r.body.code, r.body.field]).toEqual([
+          recipe,
+          input,
+          extra,
+          400,
+          "invalid_spec",
+          "input",
+        ]);
+      }
+      expect(await dispatch(env, id, { recipe, executor, input })).toMatchObject({
+        ok: false,
+        code: "invalid_spec",
+        field: "input",
+      });
+      expect(await pipelineDryRun(env, { recipe, datasetId: id, executor, input })).toMatchObject({
+        ok: false,
+        code: "invalid_spec",
+        field: "input",
+      });
+    }
+    expect(await snapshot(w.d1)).toEqual(before);
+  });
+
+  test("a runner run of nemar-ica is decided by its input: bids there is invalid_spec naming input, and the dry run of zarr would dispatch", async () => {
+    const [w] = worlds() as [World];
+    await ready(w);
+    const env = w.env();
+    const id = await dataset(w);
+    const before = await snapshot(w.d1);
+    const r = await call(
+      "POST",
+      "/compute/pipeline/run",
+      "admin",
+      { recipe: "nemar-ica", dataset: id, executor: "runner", input: "bids", dry_run: true },
+      env,
+    );
+    expect([r.status, r.body.code, r.body.field]).toEqual([400, "invalid_spec", "input"]);
+    expect(
+      await dispatch(env, id, { recipe: "nemar-ica", executor: "runner", input: "bids" }),
+    ).toMatchObject({ ok: false, code: "invalid_spec", field: "input" });
     expect(
       await pipelineDryRun(env, { recipe: "nemar-ica", datasetId: id, executor: "runner" }),
-    ).toEqual({ ok: false, code: "invalid_spec", field: "executor" });
-    // Where it does run, the placeholder is still refused as one, through every door.
-    expect(await dispatch(env, id, { recipe: "nemar-ica" })).toMatchObject({
-      ok: false,
-      code: "recipe_placeholder",
-    });
-    expect(await pipelineDryRun(env, { recipe: "nemar-ica", datasetId: id })).toEqual({
-      ok: false,
-      code: "recipe_placeholder",
-    });
-    const placeholder = await call(
+    ).toMatchObject({ ok: true, would_dispatch: [{ dataset_id: id, version: "v1.0.0" }] });
+    expect(await snapshot(w.d1)).toEqual(before);
+  });
+
+  /** The job's RECORDED specification: what the launcher is handed and what the derivative key reads. */
+  async function recordedSpec(jobId: string): Promise<Record<string, unknown>> {
+    const object = await fx.harness.records.get(recordKey(jobId, "spec.json"));
+    if (object === null) throw new Error("no recorded specification");
+    return JSON.parse(await object.text());
+  }
+
+  /** An administrator's run of nemar-ica over one dataset through the real route, and the job it made. */
+  async function icaRun(w: World, id: string) {
+    const env = w.env();
+    const r = await call(
       "POST",
       "/compute/pipeline/run",
       "admin",
       { recipe: "nemar-ica", dataset: id },
       env,
     );
-    expect([placeholder.status, placeholder.body.code]).toEqual([422, "recipe_placeholder"]);
-    expect(await snapshot(w.d1)).toEqual(before);
+    expect([r.status, r.body.ok, r.body.code]).toEqual([201, true, undefined]);
+    const [stamp] = await stampsOf(w.d1, id);
+    expect([stamp?.recipe, stamp?.input, stamp?.state]).toEqual([
+      "nemar-ica",
+      "bids",
+      "dispatched",
+    ]);
+    const job = await w.d1
+      .prepare("SELECT executor, source FROM compute_jobs WHERE id = ?1")
+      .bind(stamp?.job_id)
+      .first<{ executor: string; source: string }>();
+    expect(job).toEqual({ executor: "tapis", source: "pipeline" });
+    return { jobId: stamp?.job_id as string, spec: await recordedSpec(stamp?.job_id as string) };
+  }
+
+  const servingCopies = async (): Promise<string[]> =>
+    (await fx.harness.records.list({ prefix: "serving-index/" })).objects.map((o) => o.key);
+
+  test("where it runs, nemar-ica is no longer refused as a placeholder: the dry run gives the run's verdict and an administrator's run dispatches it on Tapis, recording that the index it could not use was not staged (MUTATION: set placeholder back to true)", async () => {
+    const [w] = worlds() as [World];
+    await ready(w);
+    // Its pool is the GPU allocation: a job of 6 cores and a GPU for 12 hours is held against it.
+    await fundPipelines(w.env(), 100_000_000, true);
+    const env = w.env();
+    // The world's index names the tag's commit but lists no stores, which the recipe could not use.
+    const id = await dataset(w);
+    const dry = await pipelineDryRun(env, { recipe: "nemar-ica", datasetId: id });
+    expect(dry).toMatchObject({
+      ok: true,
+      would_dispatch: [{ dataset_id: id, version: "v1.0.0" }],
+    });
+    const { spec } = await icaRun(w, id);
+    expect(spec.serving_index).toEqual({ reason: "index_unusable" });
+    expect(spec.args as string[]).not.toContain(RECIPE_SERVING_INDEX_FLAG);
+    expect(await servingCopies()).toEqual([]);
+  });
+
+  test("an administrator's run with a well-formed index of the tag's commit stages it: the specification records its digest and size, hands the run its path and the commit, and the copy is kept under its digest (MUTATION: stage nothing on the route's path)", async () => {
+    const [w] = worlds() as [World];
+    await ready(w);
+    await fundPipelines(w.env(), 100_000_000, true);
+    const id = await dataset(w);
+    github.index(id, {
+      format_version: 3,
+      dataset_id: id,
+      source_commit: COMMIT,
+      store_count: 1,
+      stores: [
+        {
+          path: "sub-01/eeg/sub-01_task-rest_eeg.set",
+          zarr: "sub-01/eeg/sub-01_task-rest_eeg.zarr",
+          groups: [
+            {
+              name: "eeg_250hz",
+              modality: "EEG",
+              rate: 250,
+              n_channels: 64,
+              n_samples: 75000,
+            },
+          ],
+        },
+      ],
+    });
+    const { spec } = await icaRun(w, id);
+    const staged = spec.serving_index as { sha256: string; size: number };
+    expect(Object.keys(staged).sort()).toEqual(["sha256", "size"]);
+    expect(staged.sha256).toMatch(/^[0-9a-f]{64}$/);
+    const args = spec.args as string[];
+    const at = args.indexOf(RECIPE_SERVING_INDEX_FLAG);
+    expect(args.slice(at, at + 4)).toEqual([
+      RECIPE_SERVING_INDEX_FLAG,
+      SERVING_INDEX_CONTAINER_PATH,
+      RECIPE_SOURCE_COMMIT_FLAG,
+      COMMIT,
+    ]);
+    expect(SERVING_INDEX_CONTAINER_PATH).toBe("/data/serving-index/index.json");
+    expect(await servingCopies()).toEqual([servingIndexKey(staged.sha256)]);
+    const kept = await fx.harness.records.get(servingIndexKey(staged.sha256));
+    const bytes = new Uint8Array(await (kept as R2ObjectBody).arrayBuffer());
+    expect([bytes.byteLength, await sha256Hex(bytes)]).toEqual([staged.size, staged.sha256]);
   });
 
   test("a word that is not an input is invalid_body, not a refusal of the registry", async () => {
@@ -642,7 +832,7 @@ describe("the queue and the dry run read the input", () => {
         .prepare(
           `INSERT INTO compute_pipeline_stamps
              (dataset_id, version, recipe, recipe_version, engine, input, attempt, state, refusal_code, updated_at)
-           VALUES (?1, 'v1.0.0', 'nemar-floor', '1.0.0', 'eegprep@0.5.0', 'zarr', ?2, 'failed',
+           VALUES (?1, 'v1.0.0', 'nemar-floor', '1.0.0-b2', 'eegprep@0.5.0+4df5bbe8cd4adcdcc9e1235b59d05854338778f4', 'zarr', ?2, 'failed',
                    'outputs_missing', datetime('now', '-30 days'))`,
         )
         .bind(id, attempt)
@@ -769,8 +959,8 @@ describe("a succeeded stamp records what the run read", () => {
     expect((await stampsOf(w.d1, id))[0]).toMatchObject({
       state: "succeeded",
       input: "zarr",
-      recipe_version: "1.0.0",
-      engine: "eegprep@0.5.0",
+      recipe_version: "1.0.0-b2",
+      engine: "eegprep@0.5.0+4df5bbe8cd4adcdcc9e1235b59d05854338778f4",
       reader: READER,
       input_engine: "0.4.2",
       input_digest: DIGEST,

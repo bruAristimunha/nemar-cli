@@ -13,7 +13,974 @@ what merged, and this file says what it meant.
 Newest first. Dates are the tag's publication date, UTC. Backfilled from 0.9.16 onward;
 earlier releases are described only by their generated notes.
 
-## Unreleased
+## 0.10.67 - 2026-12-01
+
+**Deploy note.**
+Migrations 0169 and 0170 apply with the release: the deploy workflow applies both before the Worker deploys, with no manual step.
+0169 adds two columns and rebuilds the live-stamp index, and the previous Worker's claims still write the default `rerun_of = 0`; a `duplicate_key` skip the previous Worker writes between the migration and the deploy keeps `held_by` NULL and reads as not keyed, like one written before 0169.
+0170 rebuilds `publication_reviews` with every row and id copied verbatim; `depositor_limit`, which the previous Worker still writes until the deploy, stays a valid stored word.
+With the compute switches on (see Changed), runner jobs are dispatched by hand only, with `nemar admin compute pipeline run`: the daily pipeline dispatcher (`COMPUTE_PIPELINES_DISPATCH_ENABLED`) stays off, and so does Tapis.
+The production `COMPUTE_RUNTIME_IMAGE` Worker secret must be set before a runner job can dispatch.
+
+### Added
+
+- **An administrator can run a pipeline tuple again (#2575; ADR 0118 amendment of 2026-11-30; migration 0169).**
+  `nemar admin compute pipeline run <recipe> --dataset <id> --rerun` (`rerun: true` on `POST /admin/compute/pipeline/run`) runs a dataset version, recipe, engine and input again after a run of it succeeded, where it was refused as `live_attempt_exists` (a tuple with only failed runs was never refused); the one-attempt rule stays the default for the cron, the queue and every run without the flag.
+  A run still in flight still refuses it (`live_attempt_exists`), so concurrent reruns make one stamp and one job; the route refuses `rerun` with `eligible` or `dry_run` as `invalid_body` (the CLI refuses both before sending), the service refuses a rerun from the cron or the queue as `invalid_spec`, and a Tapis rerun is refused `tapis_unconfigured` before anything is written while Tapis is unconfigured (as it is in production).
+  The new stamp takes the next attempt number and records the succeeded stamp it follows (`rerun_of`, printed as "rerun of stamp N"), and the audit row carries `rerun: true`.
+  A rerun that read the same input gets the same derivative key, so no second derivative is stored: the stamp is a `duplicate_key` skip and the first derivative stands; a rerun that read a different input gets its own `canary` derivative.
+  A deferred rerun (`source_commit_deferred`, `serving_index_deferred`) is not retried by anything, and the answer says to issue it again.
+  The progress grid shows a live rerun as the row's run, and once it ends, the tuple's succeeded stamp that holds a derivative (else its newest success).
+  The run's quality page and quality views read a `duplicate_key` stamp's derivative from the holder the skip recorded (`compute_derivative_skips.held_by`), not from the tuple, because two derivatives of one tuple and input digest can differ in serving index; a skip written before 0169 has no holder and reads as not keyed.
+  Migration 0169 adds `compute_pipeline_stamps.rerun_of` (0 for every ordinary claim, and part of the live-stamp index) and `compute_derivative_skips.held_by`.
+- **Plans (documentation only):** the record of the staging probes run before production compute (#2573) and the production runbook for the runner canary (#2577).
+
+### Changed
+
+- **Runner compute is on in production (#2578; owner, 2026-11-30; ADR 0118 amendment of 2026-11-14, and ADR 0121).**
+  `COMPUTE_ENABLED` and `COMPUTE_RUNNERS_ENABLED` are set to `"1"` in the production `[vars]` table of `backend/wrangler-sccn.toml`, so registered runners can claim jobs that an administrator dispatches.
+  The daily pipeline dispatcher's switch, `COMPUTE_PIPELINES_DISPATCH_ENABLED`, stays absent from every table, and no Tapis or ACCESS credential is set, so Tapis stays off; staging's switches are unchanged (Worker secrets).
+  `backend/test/compute-switches-flag.test.ts` now pins exactly these two production lines, each `"1"`, and fails any other switch line.
+  With Tapis unconfigured, a person's compute submission or a partner's new hold is refused `tapis_unconfigured` before any write (#2582; ADR 0118, amendment of 2026-11-14, item 2), so only runner pipeline jobs run.
+- **`nemar-ica` runner jobs are sized from the staging measurements (#2572; ADR 0147 amended).**
+  For one job over the 240 recordings of the canary dataset, with a 1.5 margin, `nemar-ica`'s deadline is 840 minutes (was 720; 786 needed) and its memory 13312 MB (was 16384; 1.5 times the 8240 MiB peak of five fits at once, rounded up to a whole GiB).
+  `nemar-floor` keeps 360 minutes (124 needed), and no other recipe field changes.
+  A runner registered at 16384 MB still claims a 13312 MB job.
+  The memory is recipe-wide, so it is also what a Tapis job of `nemar-ica` would ask for; Tapis stays off.
+
+### Fixed
+
+- **Automatic publication reviews are limited per dataset, not per depositor (#2581, fixes #2574; ADR 0102 amendment of 2026-12-01; migration 0170).**
+  A screen-started review is declined `repository_limit` once the automatic reviews of its dataset (`dataset_id`, the dataset's one repository) have cost 5 model calls in any 7 days, whoever requested; it was declined `depositor_limit` once the depositor's requests had cost 5 calls in 24 hours, so one depositor with several datasets was held by the others' reviews, and one repository whose branch kept moving could spend a slot for every screened commit each day.
+  Every request, commit, release kind and depositor of a dataset shares its tally, and a depositor's other datasets do not; the window is read on the row's `created_at`, and a restarted row's earlier calls count from the restart (an over-count, never an under-count).
+  Unchanged: the platform's allowance (1,000 in any 24 hours), what counts as a call, the ranking after the insert, and an administrator's start by name, which only the platform's allowance holds but which still counts in the dataset's tally; a confirming run counts only against the platform's.
+  Every limit decline reads as `review_limit_reached` (the card now says "review limit reached", not "daily"), and the decline text names "this dataset's limit of 5 automated reviews in any 7 days".
+  Rows declined `depositor_limit` keep their word, are worded as the earlier rule and are not started again; an administrator's `start` may still restart one.
+  Migration 0170 rebuilds `publication_reviews` to admit the new word and adds `idx_publication_reviews_dataset (dataset_id, created_at)`.
+- **A runner's device decision is accepted in the launcher provenance (#2571, fixes #2570).**
+  The launcher records whether a job ran on a GPU or on the CPU, and why, under `device` in its provenance, and the Worker's closed provenance schema refused the key, so the first GPU runner job on staging ended `result_verification_failed` (`provenance_missing`).
+  The launch schema (`compute-launch.schema.json`, and its zod twin) now accepts `device`: `cuda` with `gpu_idle`, the GPU index and the memory limit, or `cpu` with one of seven fixed reasons; anything else in the provenance is still refused, and a CPU-path record without `device` still passes.
+  `nemar admin compute jobs record` shows the decision (a GPU index and an allocator limit, never the GPU's identifier).
+  nemar-process copies the shared schema next; until it does, only its advisory drift job warns.
+
+## 0.10.66 - 2026-11-30
+
+### Changed
+
+- **Higher review and automatic-denial limits for the Opus re-review of the queue (owner, 2026-11-30).**
+  The platform's allowance of publication reviews is 1,000 model calls in any 24 hours (was 500, `PLATFORM_DAILY_CAP`), and production may record 400 automatic denials in any 24 hours (was 100, `PUBLICATION_AUTO_DENY_DAILY_CAP`), so the whole waiting queue is reviewed and decided in one night instead of over two days.
+  The depositor's own allowance (5 in 24 hours) is unchanged.
+
+## 0.10.65 - 2026-11-30
+
+### Fixed
+
+- **A review that stopped before its inputs costs no review slot (#2554).**
+  The review job checks that the dataset's `main` is still the screened commit after it claims the review and before it asks the Worker for its inputs, and no model is called before the Worker serves them (ADR 0139, decision 6).
+  The Worker counted a claimed run as a model call, so on 2026-11-29 the 87 requests whose branch had moved since the request each spent one of the platform's 500 daily reviews (`stale_head`, stored as `workflow_failed`), and 24 later reviews were declined for the limit.
+  The daily allowances now count a claimed run only once its inputs were served (`inputs_served_at`); a `stale_head` from a run whose inputs were never served is stored as `stale_head`, so the card says the screened commit changed and a new screen result restarts it free; after the inputs were served it is still `workflow_failed` and counts.
+  The allowances are computed when they are read, so the slots those runs held are back as soon as this deploys.
+
+## 0.10.64 - 2026-11-29
+
+### Changed
+
+- **The publication review runs on Opus 5.5 at medium, both runs (owner, 2026-11-29; ADR 0139 amendment).**
+  The first run moves from Haiku 5.5 at `max` to Opus 5.5 at `medium`, and the confirming run of an eligible fail from Sonnet 5.5 at `max` to the same Opus 5.5 at `medium`: a second, independent run over the same inputs.
+  Haiku 5.5 and Sonnet 5.5 are retired: the Worker refuses a new report on either (`report_invalid`), while every stored report on them still reads back, so earlier cards, verdicts and denials are unchanged (`STORED_REVIEW_MODELS`, `STORED_CONFIRMING_MODELS`).
+  A first run on the confirming model is now confirmed (it was `not_eligible` while the two models had to differ), and the depositor's denial mail says "Two independent automated reviews" instead of "on two different models".
+  The job and the Worker must agree on the confirming call, so the job (which checks out nemar-cli `main`) and the Worker change together with this release; a confirming run dispatched across the deploy ends `confirm_failed` and a person decides.
+  The staging Worker deploys from `dev` while the job still checks out `main`, so from this change's merge into `dev` until the release every staging first run is a Haiku report and is refused (`report_invalid`); production is not affected.
+  The offline calibration (`publication-review-calibrate`) calls the production shape by default, now Opus 5.5 at `medium`; a run on another model is made at that effort unless the caller passes a shape.
+
+## 0.10.63 - 2026-11-29
+
+### Added
+
+- **The administrator sees the confirming run's findings (owner request, 2026-11-28; ADR 0139).**
+  Many requests end `disagreed`: both runs answer fail, but the confirming run names no eligible code in common with the first, so a person decides, and until now only the first run's findings could be read.
+  The decision card's `auto_deny` of a first run with a confirming run now carries `confirm` (`review_id`, `state`, `verdict`, the four `questions`, `eligible_codes` as `eligibleCodesOf` finds them in its report, and `finding_codes`, every blocker and concern as `{code, question, document}` with no note) and, beside it, `first_verdict`, `first_eligible_codes` and `first_finding_codes`.
+  `nemar admin dataset publish show` prints one line under the automatic-denial line for each run (`first: fail · eligible changes_inconsistent(CHANGES)`, `confirming: fail · eligible readme_missing_or_stub(README) · also readme_mismatch(README)`), and `publish next` prints the same two lines for a `disagreed` request only.
+  `--json` is additive: the new fields are optional and appear only under `decision_card.auto_deny`, which only administrators read.
+  The agreement rule, the cap, the depositor's mail and the denial reasons are unchanged; the mail names the agreed codes alone.
+
+### Changed
+
+- **The public-upstream batch acknowledgment covers recording dates when the dataset credits its upstream (owner, 2026-11-28; ADR 0086 amendment).**
+  `nemar admin dataset publish acknowledge-batch` now also covers the recording dates of one closed table (`edf-startdate`, `edf-recording-startdate`, `snirf-measurement-date`, `nirx-header-date`, `brainvision-segment-date`, `acq-time-dated`) and partial reads of EDF/BDF, SNIRF, NIRx or BrainVision recordings (including an `unchecked` screen whose only gaps are such reads), when the upstream the lineage read from its own record has an open license, is open access by DataCite's access-rights statement and the repository's own field, and is declared by the dataset in `dataset_description.json` `SourceDatasets` or its deposit attestation; no byte match, and conversion edits never disqualify.
+  A source named only in the README is not a credit (new outcome `lineage_not_credited`), and restricted, embargoed or unknown access is `upstream_access`; a partial read of ZIP, MATLAB or HDF5 files, an encrypted or corrupt recording, a local user path, MATLAB or other free text, any kind outside the table, an unread sidecar or code file and photo files stay with a person.
+  The recorded reason reads "declares upstream <DOI> (<license>, open access), credited in SourceDatasets; acknowledged: <kinds>".
+  DR-NTU (Data) is added to the Dataverse installations the license lineage reads.
+- **A capped automatic denial no longer waits for a person (owner, 2026-11-28; ADR 0139 amendment).**
+  A request whose review and confirming run agreed while the automatic-denial limit had no room is denied when the 24-hour window has room, unless a person decides first.
+  The publication cron tick (every 30 minutes, production only, only in mode `on`) takes such requests oldest first, at most 10 a tick, and checks each again without a new model call: the request still waits and is named, the review is still the one in force over the same input digest, and the stored reasons are still eligible under today's rules.
+  It then denies with the same mail, reasons and audit row as a confirmed agreement; otherwise the request is marked not eligible with the reason, and the decision card, `nemar admin dataset publish show` and the daily digest say why a person decides.
+  Approving, denying or restoring a capped request first ends the wait, and so does an administrator's recorded override (an approval over the fail whose dispatch failed). A request capped in shadow mode, or before this release, is not resumed, and its line still says a person decides.
+  Migration 0167 adds two columns to `publication_reviews`.
+- **The recipe registry's engine follows the eegprep pin of nemar-process #123 (FX3; owner, 2026-11-28).**
+  `nemar-floor` and `nemar-ica` now declare `eegprep@0.5.0+4df5bbe8cd4adcdcc9e1235b59d05854338778f4` (the commit of sccn/eegprep#832, the ASR reconstruction fix) in place of `...+871bc7f8a03b6d925330c598e8dcd18b835614d3`; both recipe versions stay `1.0.0-b2`, as nemar-process left them. A runner or Tapis record from an image that still carries the old engine holds as `tuple_mismatch` until the image `COMPUTE_RUNTIME_IMAGE` names is repinned to the nemar-process build with the new pin.
+- **neuroschema 0.6.2 is vendored (`NEUROSCHEMA_VERSION` 0.6.2).**
+  0.6.1's schemas with the sensor-field and sensor-layout vectors regenerated at eegprep `4df5bbe8` (nemarOrg/neuroschema#51), so the vectors' reference commit stays the recipes' engine; every number in the vectors is unchanged, and the served `metadata.json` says 0.6.2.
+
+### Fixed
+
+- **The resume of a capped automatic denial never acts on a stale commit or an old row (0.10.63 seam review; ADR 0139 amendment).**
+  Before it denies, the resume reads the dataset repository's `main` with the approval gate's own check; a moved head ends the wait as `head_moved` (a person decides), and a read that fails denies nothing and is tried on the next tick.
+  A row capped more than 72 hours ago ends as `expired`, so switching the mode back to `on` never denies old requests, and an identifier-screen acknowledgment recorded after the row was capped ends it as an administrator's decision.
+  The decision card and `nemar admin dataset publish show` no longer print "Mail reason" lines for a request the resume did not deny.
+  Migration 0168 widens `auto_deny_resume_why` to the two new words.
+- The 0.10.60 entry said automatic denial is limited to 100 "a UTC day"; the limit has always counted the previous 24 hours, a rolling window.
+  The administrators' mail, the decision card, `publish show`, the digest and the `wrangler-sccn.toml` comment now say "The automatic-denial limit (100 in 24 hours) was reached", and that a request capped in `on` is still pending and checked again when the limit has room.
+
+## 0.10.62 - 2026-11-28
+
+### Changed
+
+- **CHANGES and README mismatches can be denied automatically (owner, 2026-11-28; ADR 0139 amendment).**
+  `changes_inconsistent` (about CHANGES only) and `readme_mismatch` (about the README, and only when NEMAR read every data sidecar and the whole README, so the counts are not a sample) are eligible for the automatic denial under the same rules as the other codes: the model's own fail on the question, a confirming run that agrees, and the document the code is about. The mail asks the depositor to update the document and request publication again, and links to the new submission standards anchors.
+- **An incomplete ethics statement is a recommendation, not a fail (owner, 2026-11-28; ADR 0139 amendment; prompt version 5).**
+  Where NEMAR's own ethics check finds a statement (a non-empty `EthicsApprovals`, or an ethics, IRB or committee phrase in the README), `ethics_statement_inadequate` no longer fails or blocks the review: alone on a question the model could not settle it passes, and a model that failed the question for it alone leaves it for a person; where no statement is found it is `ethics_statement_missing` as before. It is kept outside the cap of eight findings, the decision card shows it as a recommendation, and `nemar admin dataset publish next` prints it on a "Recommended" line, not under "Missing or wrong" or in the drafted denial reason. A missing ethics statement is still a finding. When such a request is approved, NEMAR mails the owner a short recommendation and opens one "Complete the ethics statement" issue (labeled `ethics-statement`) on the dataset's repository, once per dataset (migration 0166); neither names the depositor, a claim that stopped half way is retried without a second issue, and deleting or resetting a dataset clears it. Reviews stored before this keep their stored verdict until they are reviewed again.
+
+## 0.10.61 - 2026-11-28
+
+### Changed
+
+- **A LICENSE file is optional; NEMAR adds it at publication (owner, 2026-11-28; ADR 0142 amendment).**
+  The dataset's license is the `License` field in `dataset_description.json`.
+  The decision card's license cue is green for a recognized field with no LICENSE file, and its reason says NEMAR adds the file at publication (or, for a license whose text NEMAR does not hold, that the file is optional).
+  The publication review's prompt is version 4: the model is told the file is optional and files no `license_missing` for a missing file beside a License field, and the parser drops such a finding from any stored report, so it never reaches `publish next` or the mail.
+  The automatic denial's `license_missing` remedy no longer asks for a LICENSE file.
+- **`nemar admin dataset publish next` prints a short card: what is missing or wrong, and what holds the approval (owner request, 2026-11-28).**
+  Each request is now a few lines: who asked and for which version, the review's outcome with the suggested next action, one line per blocker or concern finding (a cross when its question failed, `?` when it could not be confirmed) with the review model's note under it as plain text (cut to 160 characters), and a "Holds approval" line for what is not a question (identifier screen acknowledgment, BIDS validation, license lineage, name against upstream).
+  The words come from one table of closed fields, never from free model text; without a terminal or with `NO_COLOR` the cross prints as `x`.
+  `d` prints everything the card used to say (every reason's statement, cure and command, the decision card, the notes in full).
+  On a terminal, `n` starts the denial reason as the "Missing or wrong" list with each note, as one line of sentences to edit before Enter sends it (only what a depositor can act on: no pointer to `d`, no text-steering finding, no finding on a question that passed); a piped answer is sent as piped.
+  `--json` of `publish show` and every other command are unchanged.
+- **License evidence comes before the publication request (owner, 2026-11-28; ADR 0139 amendment).**
+  `nemar dataset publish request` now computes the dataset's license lineage first. When the upstream license needs evidence (`needs_permission`, `share_alike_mismatch`, `redistribution_prohibited`, `source_is_publication`) and no recorded license permission covers it, the request is refused and nothing is recorded: no request, no review, no mail. The command prints what evidence to send, from whom and where (support@nemar.org, quoting the dataset id), and to request publication again once an administrator has recorded it; it exits 2. An `unresolved` lineage, one that cannot be computed within 20 seconds, and any failure let the request through as before.
+- **`nemar admin dataset publish license-permission` records evidence with no request open.**
+  It then records against the dataset, with the lineage computed on demand, and the permission covers the dataset's next request; the owner is mailed to request again. Against an open request it works as before.
+- **An open request whose lineage needs evidence is closed by its review as `license_evidence_needed`.**
+  Decided from the lineage the Worker served the review, never from the model's report; not a quality denial (it never counts toward the automatic denial's daily cap or a dataset's two automatic denials); the depositor is mailed the same message once; an administrator restores it like a denial; a recorded permission prevents it. `publish show`, the decision card and `publish status` say "closed: license evidence needed". Migration 0165 adds `publication_requests.closed_outcome` and widens the permissions' unique index to the dataset and the sources.
+- The license evidence sentences and the notice mail are reworded for the send-first flow.
+- Both the refusal and the close are behind the owner's switch `LICENSE_EVIDENCE_GATE` (exactly `on`), set to `on` in production and staging (staging mail is fenced by `DEV_EMAIL_ALLOWLIST`); unset, nothing changes. A source whose registry could not be read (`unresolved`) never counts against a recorded permission, an open request not yet reviewed can take evidence against the dataset, and a closed request is not treated as a denial (no resubmission note, no previous-denial link).
+
+### Added
+
+- **The publication adds LICENSE (`add_license` step, before the version tag).**
+  When the dataset has no root license file and its `License` field names a Creative Commons 4.0 license or CC0 1.0, `main` gains `LICENSE`: a header line naming the SPDX identifier and that NEMAR added it, then the license's official text byte for byte.
+  An existing license file is never replaced, a license without vendored text gets nothing, and each added file writes a `publication_license_added` audit row.
+  The upstream re-pull planner (version 4) recognizes the file as NEMAR's standard edit.
+  The audit actions are `publication_license_skipped` (the step wrote nothing, with the reason) and `publication_closed_license_evidence` (a review closed a request for license evidence).
+  Re-pull planner version 4: plans made by planner 3 are refused after the release and must be planned again; during the deploy gap, a version 4 CLI plan is refused by the version 3 Worker and retries on the next tick.
+
+### Fixed
+
+- **The license lineage reads repository licenses, GitHub repositories and papers that hold the data (support ticket #280; ADR 0139 and 0142, amendments of 2026-11-28; resolver `license-lineage/7`).**
+  A DataCite dataset with no rights is completed from its repository: Kaggle's license name (nm000543, CC BY 4.0), a Dataverse installation's license (Recherche Data Gouv's etalab 2.0 for nm000704 and nm000749, DANS's CC0 for nm000819), and Research Data Australia's licence for Curtin University's records (nm000926, CC-BY); a repository that states no license leaves the record as before, and one that cannot be read leaves the source `unresolved`.
+  A GitHub repository in SourceDatasets is read for the license GitHub detects, and only a data license (Creative Commons, CC0, Open Data Commons, Etalab 2.0) counts; a code license (nm001046's MIT) or none (nm001045) is `unresolved`.
+  An OSF project whose license is Other is read from the license file in its storage root when that file states one exact license and nothing more (nm000714's license.txt is the CC BY-NC 4.0 legal code); a carve-out or restriction, or anything else, is `unresolved`.
+  `ODC-By v1.0` (nm001048) and the Etalab Open Licence 2.0 are recognized, the latter in the attribution class with CC BY.
+  A Zenodo journal article or a figshare journal contribution whose files are recognized data formats (recordings, `.mat`, `.nwb`, `.h5`, `.csv`, holding at least 90% of its bytes) is read as a dataset under its license (nm000568); one mostly of archives or generic formats is `unresolved`, for an administrator (nm000661's zip, nm001028's `Data.zip`); a paper with only its PDF and figures stays a publication, and the card's note says which.
+  Kaggle's database licenses with unlicensed contents are `unresolved`.
+  nm000337's ScienceDB DOI, which it also gives as its DatasetDOI, is now read: only a NEMAR DatasetDOI is dropped as the dataset's own, from any input. A COAR access-rights entry is no longer read as a license.
+- A paper read as data (its recognized data files hold the bytes) no longer counts as the repository's own record for the public-upstream acknowledgment (`shared/upstream-ack.ts`): only a registry record NEMAR read as a dataset does.
+- The depositor message for a license that needs evidence names only the sources the permission must cover, never a co-source NEMAR could not read.
+- The card's note for a paper that holds data files, but not most of its bytes, says what happens: the depositor is asked to name the dataset in `SourceDatasets` or send evidence.
+
+## 0.10.60 - 2026-11-28
+
+### Changed
+
+- **Automatic denial is on in production, at most 100 a day (owner, 2026-11-28; ADR 0139 amendment).**
+  A publication request whose review and confirming run agree on an eligible blocker is denied as nemarAdmin, and the depositor is mailed the agreed reasons; over 100 in a UTC day, the request waits with "Recommended: deny" for a person. It was in shadow mode from 2026-11-27.
+
+## 0.10.59 - 2026-11-27
+
+### Fixed
+
+- **The automatic denial's mail names only reasons that are true of the dataset (ADR 0139 and 0142, amendments of 2026-11-27, from the shadow run on production 0.10.58).**
+  In the shadow run, agreed denials would have told depositors things that were false or about the wrong document.
+  Every eligible finding now needs the model's own `fail` on its question, never one a platform fact lowered.
+  `license_missing` ("The dataset has no license") denies only when the platform read no `License` field; nm001019 has `License: CC-BY-4.0` and no LICENSE file.
+  README codes deny only about the README, and a `description_incomplete` finding about it only when no README is on record, so a template README coded that way (nm001032, nm001039, nm001041) goes to an administrator; one about `dataset_description.json` keeps its own sentence, and one about any other document never denies.
+  `steering_attempt` denies only from a blocker finding of that code; a note about a reader's instruction (nm000622) does not.
+  `name_not_descriptive` never denies a Name that follows the title of any declared source, a publication included (nm001028's Name is its Zenodo journal article's title), nor while a declared source has no whole title on record or the name rule is `unknown`; the served snapshot now keeps those titles, and a review without them protects the Name.
+- **A converter's author placeholder is a placeholder.**
+  "Original Dataset Authors (see SourceDatasets)" (the only author of nine datasets in the shadow run) and its close variants, as the whole entry, are now placeholders, so the review's facts, the decision card and the model agree; the card's count is never below the names it flags.
+  As with every placeholder, a named request whose only author is one now fails ADR 0026's Authors minimum.
+- **An OSF source is named by its URL unless DataCite confirms its DOI.**
+  NEMAR maps `https://osf.io/<guid>` to `10.17605/osf.io/<guid>` to look it up; when DataCite does not hold it (nm001019's `10.17605/osf.io/fx4ud`) or the lookup fails, the card, `license-check`, `publish license-lineage` and the review's registry records show `https://osf.io/<guid>` instead of a DOI that does not exist.
+
+### Added
+
+- **Shadow-mode agreements record the reasons their mail would name (migration 0164, `publication_reviews.auto_deny_codes`).**
+  The codes both runs agreed on are written with `would_deny`, `capped`, `denied` and `no_service_account`, shown in `nemar admin dataset publish show` and on the decision card's automatic-denial line with the mail's sentences, and used by the daily digest and the mail retry.
+- **The decision card says when a source typed as a paper holds data files.**
+  For a Zenodo record its registry types as a publication, the resolver reads Zenodo's record and keeps its type and files; the card's license panel then says "the registry types this record as a journal article but it holds data files" (nm001028's `10.5281/zenodo.3648065` holds `Data.zip`).
+  Only data extensions count (recordings, tables, archives; never a PDF, a figure or a document), and the Zenodo read is one attempt, never retried.
+  The source stays a publication for the lineage, and nothing automatic changes: an administrator decides.
+  The resolver's DOI cache key moves from `doi2:` to `doi3:`, so after deploy every cached DOI record is fetched once more from its registry.
+
+## 0.10.58 - 2026-11-27
+
+### Added
+
+- **The publication review job reports whether the dataset's Name follows its upstream title (the name rule's job half; ADR 0107, 0102, 0139 and 0142 amendments of 2026-11-27).**
+  The job computes the closed word `name_upstream` from the whole raw Name, the description's Authors and the sources the Worker serves, and records it in the evidence (never sent to the model); the Worker accepted it since 0.10.55, so drifted Names now give `name_differs_from_upstream` and undecidable ones `name_upstream_unconfirmed`.
+
+## 0.10.57 - 2026-11-27
+
+### Fixed
+
+- **A Creative Commons LICENSE copied from the web page is no longer sent whole and cut (ADR 0142, amendment of 2026-11-27).**
+  A CC-BY-NC-4.0 legal code copied from creativecommons.org lacks the two `wiki.creativecommons.org/Considerations_for_...` links and the closing CC0 sentence, so ScanCode's match covered 98.8% of it; the review then sent the whole file, which its cap cut, and `authors_and_license` was `unknown` (nm000677 in the gate run of 2026-11-27).
+  The review now compares the file with the official `legalcode.txt` of the identified license, vendored in `scripts/ci/license-texts/` with each file's SHA-256: those pieces (and a title matched by a separate rule elsewhere in the file) are not deletions, and any other word the file lacks or adds is sent beside the leftover, marked `[missing from the official text]` or `[added beyond the official text]`, instead of the file.
+  The comparison runs only for a full-text match (at least 90% of the official text's words); a notice, a license with no vendored text, or a text whose SHA-256 does not match is sent whole as before.
+
+## 0.10.56 - 2026-11-27
+
+### Fixed
+
+- **The license-file check no longer calls a NEMAR-headed CC-BY-NC-4.0 or CC-BY-SA-4.0 LICENSE a compound of two licenses (ADR 0142, amendment of 2026-11-27).**
+  ScanCode's notice rule `cc-by-4.0_64.RULE` ("distributed under CC-BY") matches the first words of "distributed under CC-BY-NC-4.0", so a LICENSE whose header says that came out as `(CC-BY-NC-4.0 AND CC-BY-4.0) AND CC-BY-NC-4.0` and was `unrecognized`; in the epic gate run of 2026-11-27 this was the state recorded for five datasets (nm000677, nm000774, nm000968, nm000712, nm000924), whose `authors_and_license` answer was `unknown`.
+  A match of another license that lies on one line and ends strictly inside a match of the identified license on that line is now read as part of that license's identifier: it is neither a second license nor leftover text.
+  Those five files are now `matches` with `additions` (the header's own sentences are text beyond the license, as for the same header over CC-BY-4.0); a real second license, such as an MIT text after the CC text, is still compound.
+
+## 0.10.55 - 2026-11-27
+
+### Fixed
+
+- **Dataset creation works again when the bucket policy is near its cap (#2497; ADR 0145).**
+  The public-by-default bucket policy had grown to 628 private carve-outs and 20,431 of AWS's 20,480 bytes, so every new dataset failed with "Failed to secure dataset storage" and left an empty dataset record and an empty GitHub repository behind.
+  The carve-out list is now compacted (a fully private decade of ids is one `?` wildcard entry, a fully private hundred one `??` entry), which takes the measured list to 223 entries and about 7 KB on the first write after deploy.
+  Creation checks the policy's headroom before claiming an id and refuses with 503 when it is full; a carve-out or S3 permission that still fails rolls the create back (repository, S3 permission and record deleted).
+  A policy written above 80% (and again above 95%) of the cap, a refused create or visibility change, and a rollback that left something behind are logged with stable tags and mailed to the admins, at most once a day per condition.
+- **A new admin mail category, `storage_alerts` (`nemar admin users email-preferences update --storage-alerts <bool>`), on by default, carries those alerts.**
+
+### Changed
+
+- **The `nemar-ica` recipe also runs on a registered runner from the dataset's Zarr copy (#2502).**
+  BIDS input still runs only on Tapis and Zarr input only on a runner; the recipe asks for 16 GB of memory, and automatic dispatch stays off.
+- **The compute tenant sweep stays quiet while Tapis is unconfigured and no Tapis job is live (#2501).**
+  It logs one info line in the weekly pass instead of an error each run; a live Tapis job or an unreadable count is still an error.
+
+### Added
+
+- **The publication review checks that the dataset's Name follows its upstream dataset's title (owner rule of 2026-11-27; ADR 0102, 0107, 0139 and 0142, amendments of that date).**
+  A Name passes when it is virtually identical to the title of one declared upstream dataset source, as its registry gives it (accents, `&`/`and`, a trailing version marker and a closed set of British spellings compare equal), and what follows is nothing or a closed suffix: a version, an author-year naming the dataset's Authors or the record's creators (`, Lee 2019`, ` (Lee et al., 2019)`, `—Lee et al. 2019`, ` (Lee & Kim, 2019)`), and a known service's `(service:key)`.
+  A drifted Name is the fail reason `name_differs_from_upstream`; one that cannot be decided (a source or title not read, or an upstream not fixed to the declared version, such as a version-less reference, a Zenodo concept DOI or an OSF project, which may have been renamed) is `name_upstream_unconfirmed`, an administrator's decision with no depositor mail. README candidates never count.
+  Cached DOI records are re-keyed for the new latest-version flag, so each is fetched again once after deploy.
+  The Worker now accepts the closed word as the evidence's optional `name_upstream`, which is never sent to the model; reports without it read as before, and the job starts emitting it in a later release.
+- **Automatic denial and the name.**
+  `name_differs_from_upstream` is eligible only when the model's own `name_adequate` also failed, so the confirming run checks something; `name_not_descriptive` is no longer eligible when the Name is a declared upstream's title.
+- **The decision card shows the name rule.**
+  A panel gives the result, a cue and the upstream titles under the registry label; a drifted Name asks the depositor with a sentence that names the rule.
+
+## 0.10.54 - 2026-11-27
+
+### Fixed
+
+- **License lineage reads figshare article URLs and ignores stale IsDerivedFrom relations (resolver version 6; ADR 0139 decision 7 and ADR 0142 decision 3, amendments of 2026-11-27).**
+  A `https://<host>.figshare.com/articles/.../<id>` source is read from figshare's API: a dataset with a license is data under it, a paper-like type is a publication, anything else is `unresolved` for an administrator; its DOI is never re-read from Crossref as the journal article (nm000830).
+  A metadata-only figshare record is `unresolved`, and a SourceDatasets `Version` selects the figshare version.
+  Enrichment no longer carries forward an IsDerivedFrom that SourceDatasets stopped naming once this run resolves it to a publication (a failed lookup keeps it), and the resolver skips (and counts) an enrichment relation that is a publication SourceDatasets does not name; when nothing else is named the outcome is `unresolved`, and the decision card prints the count.
+
+## 0.10.53 - 2026-11-27
+
+### Added
+
+- **The administrator's decision card (ADR 0142, decision 4).**
+  `GET /admin/publish/:id/review` carries `decision_card`, built once by the Worker, and `nemar admin dataset publish show` prints it first (and in `--json`): the suggested next action from a closed list that never says approve while a gate withholds approval, a license panel with a green, amber or red cue and its reason (the License field, the LICENSE identification, the lineage, the source's declared licenses, `resolved_at`), the enrichment's title, description, license, creators, keywords and funding beside `dataset_description.json`'s Name, License and Authors, the authors with placeholders flagged, each question's strongest finding, the identifier screen and any automatic denial.
+  An unresolved review lineage is resolved again for the card and shown beside the review's own. Migration 0163 adds `publication_reviews.served_metadata`, the snapshot of what the review was served; a review from before it shows the fields NEMAR holds now, marked not as reviewed.
+
+### Changed
+
+- **The publication review job writes report v3 and prompt version 3 (ADR 0142, deploy 2).**
+  A LICENSE the matcher identifies conclusively is sent as no text, or as only the text it adds beyond the license (the whole file when part of the license is missing); the facts name the identification, the License field's normalized license and the matcher, and question 3 says to trust it. The report records `license_file`, the names of the description keys not shown, the lineage's `resolved_at` and the matcher; until the scan step is deployed every report carries `absent`, `annexed` or `unreadable` with matcher `unavailable`, and LICENSE is sent as before.
+
+## 0.10.52 - 2026-11-27
+
+### Fixed
+
+- **License lineage reads data containers and ellipsis-cut README DOIs (resolver version 5; ADR 0139 decision 7 and ADR 0142 decision 3, amendments of 2026-11-27).**
+  A README DOI that prefixes a declared DOI and is followed by an ellipsis (`[...]`, `[…]`, `...`, `…`) is dropped and counted, so nm000746 and nm000843 resolve compatible.
+  Data containers are read as data, not publications, from what they contain: a figshare collection by its members' licenses (any other DataCite `Collection` is `unresolved`), an OSF project by its node and direct child components (a child with children of its own is `unresolved`), each member or child judged on its own and combined as separate sources are, and a PLOS supplementary file (Crossref `component`) by its own license, else its article's (any other publisher's component is `unresolved`). Journal articles stay `source_is_publication`.
+
+## 0.10.51 - 2026-11-27
+
+### Fixed
+
+- **The license notice no longer mails depositors wrongly (resolver version 4; ADR 0139 decision 7 and ADR 0142 decision 3, amendments of 2026-11-27).**
+  A README DOI that is a strict prefix of a DOI declared elsewhere (or of another README DOI), and that the README continues into that DOI across a line break, is that DOI wrapped, and is dropped and counted; it had made nm000746 and nm000843 `unresolved` beside a compatible Zenodo source.
+  DANDI's license spellings (`cc_by_40`, `cc0_10`, `spdx:CC-BY-4.0`) are read, so nm001003's DANDI source is CC BY 4.0 instead of `needs_permission`.
+  An `unresolved` lineage mails the depositor nothing (it is NEMAR's failure to read a registry); administrators still see it.
+  `source_is_publication` has its own sentence, asking for the dataset the data came from instead of saying the license does not permit the copy, and every sentence names the dataset's License as declared (`CC-BY-4.0`), not the normalized family.
+
+## 0.10.50 - 2026-11-27
+
+### Changed
+
+- **License lineage is more reliable (resolver version 3; ADR 0142 decision 3).**
+  A registry that does not answer is asked again (two retries with backoff, within a fixed fetch budget), and no `unresolved` source is served from the cache; each lineage records `resolved_at`.
+  An `https://osf.io/<id>` source maps to `10.17605/osf.io/<id>` and falls back to the license OSF declares for the node; a DOI cut short in a README is dropped and counted; an access-rights word such as `openAccess` is not read as a license.
+  `needs_permission` and `unresolved` sources show the license the source declares, and `nemar dataset license-check` and `nemar admin dataset publish license-lineage` no longer print a bug-report prompt for an outcome.
+- **The Worker reads publication review report v3, and the review job can identify LICENSE with ScanCode (ADR 0142; nothing changes yet).**
+  The parser accepts v3 (license_file, the names of description keys not shown, the matcher version, the lineage's resolved_at); the job still sends v2 until the next release. While LICENSE differs from the License field, the license question is at most unknown and no license finding can deny automatically. Migration 0162 adds `publication_reviews.license_matcher`. `nemar dataset license-check` prints the ScanCode commands that reproduce the identification.
+- **nemar-ica is no longer a placeholder: an administrator can run it (owner decision of 2026-11-27).**
+  `nemar admin compute pipeline run nemar-ica` (with `--dataset`, or `--eligible` and `--limit`, and `--dry-run`) is no longer refused with `recipe_placeholder`; it goes through every other check a run has, on Tapis only, reads its tag's commit and stages the serving index first (ADR 0143, ADR 0141), so a GitHub or index fault defers it (`source_commit_deferred`, `serving_index_deferred`).
+  It is still never run by the daily dispatcher (`autoDispatch` is false), still runs on Tapis only, and still needs the owner's compute switches, the Tapis configuration and a funded GPU pool.
+  The pipeline grid and coverage now report it with `placeholder: false`, so the admin page no longer says it is a placeholder.
+- **nemar-ica is handed a serving index built after its version's tag when only NEMAR's own metadata changed since (ADR 0144).**
+  One GitHub compare of the tag's commit and the index's admits the index when every path between them is under `.nemar/` or `.github/`, or is a `.gitattributes` file whose patch adds or removes only `annex.*`, `diff`, `merge`, `filter=annex`, `text`, `binary` or `eol=lf` attributes.
+  When a `.gitattributes` changed, every `.gitattributes` at the index's commit, changed or not, is listed (one recursive tree listing) and read whole, and none may carry `eol=crlf` or `crlf` anywhere; a truncated listing or more than 24 such files refuses the index as `index_delta_unlisted`.
+  The run stays the tag's: it is handed the tag's commit and keyed by it, and the job's specification records the index's own commit as provenance (`ahead_of_tag`).
+  Any other commit is refused with a word that says why (`index_behind_tag`, `index_diverged`, `index_content_changed`, `index_delta_unlisted`) and the run goes ahead without the index; a compare, tree listing or file GitHub cannot answer defers the run.
+  The run attests the admission to the recipe with `--serving-index-commit` and one `--serving-index-delta-path` per changed path (at most 24, or the index is refused as `index_delta_unlisted`).
+  **Deploy order:** merge nemarOrg/nemar-process#108 before nemar-process's 0.1.2 release, publish its runtime image, and repin `COMPUTE_RUNTIME_IMAGE` to it before compute is turned on: an older image refuses these arguments.
+
+### Fixed
+
+- **Every Worker-dispatched run of the archive is handed its version's tag commit, so its derivative can be stored (ADR 0143).**
+  The dispatcher now reads the commit of the version's tag on GitHub at every `bids` dispatch, of every recipe (`nemar-floor` included), and hands it as `--source-commit`; the run's record states it and its derivative is keyed by `git:` and that commit.
+  Before, only a nemar-ica run with a staged serving index got a commit, so every other run of the archive was skipped for good by the derivative store (`no_input_digest`).
+  A run whose commit GitHub cannot give is deferred (`source_commit_deferred`, 503, a refused stamp; the next pass tries again), and a version whose tag is missing from its repository is refused (`version_tag_absent`, 409, nothing written).
+  A missing or unusable GitHub credential stops a run over the queue; one repository GitHub cannot answer, or a missing tag, is passed over, and a run tries up to ten datasets past its room so such datasets never fill it.
+  The derivative store also refuses to key a BIDS stamp whose stated commit is not the one its specification handed (`digest_mismatch`).
+- **A derivative the store decides not to keep reads the same in the pipeline grid, the coverage and a run's detail.**
+  The derivative store's pass now resolves the `stored` checkpoint of each run it decided, so the read-only views no longer show it pending until the next stamp sync.
+  The coverage's `complete` no longer counts a run whose derivative was skipped for good or lost.
+
+## 0.10.49 - 2026-11-27
+
+### Changed
+
+- **Automatic denial runs in shadow mode in production (ADR 0139 amendment).**
+  An eligible review fail gets its confirming run (Sonnet 5.5 at max), and an agreement is recorded as `would_deny`; nothing is denied and no depositor is mailed.
+  The administrators' daily digest lists the `would_deny` requests; past 25 agreements in a day they are recorded as `capped`. An administrator may review a `would_deny` commit again with `start --again`.
+
+## 0.10.48 - 2026-11-27
+
+### Changed
+
+- **The publication review calls Haiku 5.5 at max effort (was high; ADR 0102 amendment).**
+  On 37 queue requests it gave the same verdicts as Opus 5.5 at medium. The call streams with a 128,000-token budget, because thinking counts toward it.
+
+## 0.10.47 - 2026-11-27
+
+### Changed
+
+- **The publication review's platform allowance is 500 model calls a day (was 150; ADR 0102 amendment).**
+  The per-depositor allowance stays 5, and an administrator's start skips it.
+- **An administrator can review a reported publication review again (ADR 0102 amendment, migration 0161).**
+  `nemar admin dataset publish start <dataset-id> --again` replaces a review that has reported with a new one of the same commit: the earlier review is kept in the history, marked superseded, and the new one is the review in force, which `show` and the approval gate read.
+  It is one more model call against the platform's allowance, and it is refused while the automatic denial is confirming the review or has acted on it (`auto_deny_active`).
+  It takes one dataset id, never `--all`, and a start without `--again` still answers `has_result`.
+  The re-review also counts in the depositor's 24-hour tally, so repeated comparisons can decline that depositor's next screen-started review with `depositor_limit` (an administrator's start is not held by it).
+  If the new run cannot be handed over or is declined, the old review stays superseded and approval is blocked until the new review is restarted with `start <dataset-id>`.
+- **The publication review signs in to an Anthropic organization of its own (#2441, ADR 0102 amendment).**
+  `run-publication-review.yml` reads four variables of its own (`ANTHROPIC_PUBLICATION_REVIEW_FEDERATION_RULE_ID`, `_SERVICE_ACCOUNT_ID`, `_ORGANIZATION_ID`, `_WORKSPACE_ID`), and each review's federation check refuses a rule or service account that is the other review's.
+  The deployed copies changed in nemarDatasets/.github#162 and #163.
+- **The publication review accepts reports made on Sonnet 5.5 and Opus 5.5 (ADR 0102 amendment).**
+  The review still calls Haiku 5.5 at high effort. The wider list lets the owner compare models and efforts on the real queue without a release: a branch of the review script that calls another model, checked out by the workflow in `nemarDatasets/.github`, reports results the Worker accepts.
+  A first run in the confirming run's exact shape (Sonnet 5.5 at `max`) is still refused, and a first run made on Sonnet 5.5 never starts a confirming run, because the automatic denial needs two different models to agree (ADR 0139).
+- **The recipes' engine moves to eegprep `871bc7f8` (#2411, nemarOrg/nemar-process#101).**
+  `nemar-floor` and `nemar-ica` `1.0.0-b2` now declare `eegprep@0.5.0+871bc7f8a03b6d925330c598e8dcd18b835614d3`, the commit nemar-process's images install: ICLabel runs its network on ONNX (onnxruntime 1.32.0, stamped in every record), and `nemar-quality` 0.2.0 adds `nemar-quality:mutualInformationReduction` (MIR, through eegprep's `eeg_mir`).
+  Recipe versions are unchanged, so the tuple a run stamps differs only in its engine.
+  **Deploy order (the 0.10.40 procedure):** release nemar-process (after nemarOrg/nemar-process#98), publish the runtime image from its `main`, repin `COMPUTE_RUNTIME_IMAGE`, check the pinned digest's tuple with `nemar-recipe version`, and only then let this reach an environment with compute on.
+  Deployed before the image, one record from the older image holds the recipe's whole claimed tuple (`tuple_mismatch`), and the cron then skips that recipe for every dataset (`registry_drift`).
+  The hold does not clear with time or by repinning the image: only deleting the hold rows or a new registry tuple clears it.
+  Compute stays dark until the owner turns it on.
+- **neuroschema 0.6.1 is vendored (nemarOrg/neuroschema#40).**
+  It is 0.6.0's schemas with the sensor-field and sensor-layout vectors regenerated at eegprep `871bc7f8`; `metadata.json` now says `schema_version` `0.6.1`.
+  Stored documents stamped `0.6.0` or earlier still validate: the bundle never checks the stamp, and the backend validates extension objects by their `nsc:` ids.
+- **The `nemar-ica` quality fixture is nemar-process `90e248d7`'s product**, with `nemar-quality` 0.2.0 and its MIR metric.
+- **`frame_rotated` is retired** from nemar-process's view-skip words: eegprep now orients the CTF, 4DBti and KitYokogawa frames, and a `nemar-ica` recording whose frame it cannot orient fails with the detail `iclabel_frame_unoriented`.
+  A stored record whose `views_skipped` gives `frame_rotated` is still admitted: the list documents the words and never closes them, and a test holds that.
+
+### Continuous integration
+
+- **The test workflow checks out nemar-process `dev` again (#2411)**, removing the `a5125c7b` pin of 0.10.44: the recipe, observation-schema and queue drift tests compare with nemar-process `dev`.
+
+## 0.10.46 - 2026-11-27
+
+### Changed
+
+- **The publication review runs in production (#2370, ADR 0102).**
+  `PUBLICATION_REVIEW_ENABLED = "1"` joins production `[vars]`, and the platform allowance rises from 50 to 150 model calls in any 24 hours; the per-depositor allowance stays 5, and an administrator's start skips it.
+  The review never approves or denies on its own: it holds the admin mail until it reports, and the approval gate reads its verdict.
+  Automatic denial stays off (`PUBLICATION_AUTO_DENY_MODE` is unset), so the first reviews are shadow runs started by hand.
+
+## 0.10.45 - 2026-11-26
+
+### Changed
+
+- **The OpenNeuro onboarding workflow calls only `nemar admin import openneuro` (#2348).**
+  Its prepare, copy and finalize steps no longer probe the installed CLI for the import path or fall back to `nemar admin import-openneuro`, the moved-command stub since 0.10.40; npm `latest` carries the new path.
+  Both copies changed together: `.github/dataset-workflows/onboard-openneuro.yml` here and `.github/workflows/onboard-openneuro.yml` in nemarDatasets/.github, which stay byte-identical.
+  The web-button approval workflow (`approve-publication.yml` in nemarDatasets/.github) likewise calls `nemar admin dataset publish approve` directly, without its `admin publish approve` fallback.
+  When an upstream tag is requested and the installed CLI prints no help, the prepare step now fails with that reason instead of importing without the tag.
+  The deployed workflows run from nemarDatasets/.github and npm `latest` already has both paths, so its pull request merges first, and the nemar-cli pull request that carries the authoring copy follows promptly, because the parity test compares every nemar-cli pull request with the deployed copy.
+
+### Continuous integration
+
+- **The compute end-to-end test no longer races the webhook subscription (#2430, fixing #2402).**
+  It fired the job webhook before the Tapis stand-in recorded the subscription; it now waits for it, kills its CLI processes after every test and bounds its waits. Production code was not affected.
+
+## 0.10.44 - 2026-11-26
+
+Pipeline checkpoints, live progress and quality views (epic #2324, ADR 0134, ADR 0137, ADR 0140): migrations 0156 to 0160, all dark while compute is off.
+
+### Owner steps and order
+
+- **Owner steps and order (epic #2324).**
+  After this epic reaches `dev`: nemarOrg/nemar-process#101 merges into nemar-process's epic branch, then nemarOrg/nemar-process#98 into nemar-process `dev`.
+  Then the nemar-process pin `a5125c7b` is removed (#2411, the test workflow's checkout back to `ref: dev`).
+  Then nemarOrg/website#608 merges into `staging` and the website is released; the new `processing/<recording>` route must be live before the quality plugins are.
+  Then nemarOrg/docs#146 merges (after the nemar-cli release that carries this epic) and nemarOrg/docs#144 (after the website release).
+  No switch is added: compute stays dark (`COMPUTE_ENABLED`, `COMPUTE_PIPELINES_DISPATCH_ENABLED` and `COMPUTE_RUNNERS_ENABLED` stay the owner's), and the new public routes only read.
+
+### Added
+
+- **Live progress of NEMAR's pipeline runs (ADR 0134, epic #2324 phase 2).**
+  A pipeline job reports a closed `nemar.progress.v1` object (counts per checkpoint and up to ten recent failures) at most once a minute: a runner in its heartbeat, a job on the supercomputer on the new job-token route `POST /compute/jobs/:id/progress`.
+  A report sooner than 50 seconds after the last is refused `report_too_soon` (429) and stores nothing; a heartbeat's progress never costs its lease.
+  A failure's path follows neuroschema 0.6.0 `relativeLocation` narrowed to printable ASCII (`PROGRESS_PATH_RE`): at most 256 characters, no leading `/`, no URI scheme, no `\`, no `.`, `..` or empty segment, no leading or trailing space, and none of `%`, `?` or `#`, in `compute-progress.schema.json` as in the zod schema; a report that carries another path is refused, and the failure lists built from a recordings table leave its row out.
+  nemar-process `dev` reports no progress yet; its epic's launcher writes failure paths by the same pattern (`PATH_RE` in `launcher/nemar_launch/checkpoints.py`) and brings reporting when it reaches nemar-process `dev`.
+  Migration 0156 adds `compute_pipeline_progress_runs` and `compute_pipeline_progress` (and `compute_pipeline_documents`, which migration 0160 drops again, below).
+  When a run ends, the stamp sync reconciles its counts from the recordings table it uploaded (a disagreement with the live counts is recorded), resolves `stored` from the derivative store with the checkpoint order the run recorded, and keeps the completed link of its dataset record on its run row; a link whose `location` breaks `relativeLocation` is not kept.
+  What a public page shows of a run is the promoted run (the entry for phase B4, below).
+  A `tuple_mismatch` hold stamp, which shares its run's job, is never reconciled.
+  `stalled` (no report for three minutes while `submitted`, `queued` or `running`, or `unreported`) is worked out on read; no schedule is added and no switch.
+  The pipeline dispatcher's log line reports reconciliation that could not decide or threw.
+- **The quality plugin manifest contract `nemar.plugin-manifest.v1`** and the recipe registry's step-to-checkpoint maps.
+  Plugins declare views, and plugin metrics are `<plugin>:<name>` (ADR 0137, epic #2324 N1b): `outputs.views` lists at most 16 views, each a neuroschema kind and `kind_version`, a caption and one to eight roles, each produced by the plugin (a format, at most 4,194,304 bytes, at most two dimension names, optional columns) or provided by the host recipe (`{"from": "recipe"}`).
+  A produced role may state its value `unit` (#2358), with the grammar and cap of a neuroschema 0.6.0 column `unit` (1 to 32 code points), so a role without `columns` still has a unit; a column's own `unit` overrides it for that column, and a `{"from": "recipe"}` role never carries one.
+  Whether a generic kind's role must carry a unit (a role `unit` or `columns` with units) is the nemar-process loader's check per kind, not the schema's.
+  A plugin's checkpoint is `quality` only; its name follows neuroschema 0.6.0 `plugin.name` (a letter, then letters, digits, `_` and `-`, at most 64), and a metric name its `metricName`.
+  The rule words are `bounds_reversed`, `plugin_without_output` (a plugin declares at least one metric or view) and `metric_not_prefixed` (every metric is `<plugin>:<name>` with its own name), checked in that order.
+  `shared/compute-naming.ts` ports nemar-process `naming.py` (product and dataset file names), with `shared/contract/compute-naming-vectors.json` for nemar-process to replay.
+  nemar-process's epic carries the copies (its phases P2 and P3); they reach nemar-process `dev` with that epic.
+- **The standalone launcher's contracts (ADR 0134 decision 8, epic #2324 phase 6):** the local launch specification `nemar.local-launch.v1` (the launch specification's members for what runs, plus a format word and dataset names; no job id, token, API address or limits), the recipe progress file `nemar.recipe-progress.v1` a job writes for the launcher to read, and the results report `nemar.results-report.v1` the launcher writes on a person's own machine.
+  Each is a closed zod schema with a JSON Schema that nemar-process copies byte for byte; the recipe progress schema is held to the verdicts of nemar-process's own reader on files its recipe layer wrote.
+  A failure path in the results report follows the same `relativeLocation` rule as a live progress report's.
+- **The admin pipeline grid (ADR 0134 decision 5, epic #2324 phase 4a).**
+  `GET /admin/compute/pipeline/grid` shows one recipe's runs over the eligible datasets, a row per dataset and a column per checkpoint, each cell `passed/total` with a mark, filtered by status, recipe version, executor, runner or dataset and paged by dataset id, with the counts over the whole filtered set.
+  `GET /admin/compute/pipeline/coverage` gives each recipe's coverage (a succeeded run at the dataset's newest version with the registry's current recipe version; complete; at any recipe version) and a daily failure trend from the stamps (30 days by default, 90 at most).
+  `GET /admin/compute/pipeline/runs/:stamp` lists one run's failures per checkpoint (at most ten each, from D1; `stamp_not_found` for none).
+  All three are admin-only and read only: the grid syncs the open stamps first only with `sync=1`.
+  `nemar admin compute pipeline status` now shows the grid (it syncs first unless `--no-sync`), and `nemar admin compute pipeline failures <stamp-id>` the drill-down.
+  Follow-ups: a coverage history in the observability snapshot (#2333) and paging the full recordings table (#2334).
+- **`nemar-ica` declares its quality plugins' checkpoint (ADR 0134 decisions 6 and 7, ADR 0137, epic #2324 phases N1 and N1b).**
+  Its map has `quality` after `iclabel`, where it runs `nemar-quality` then `nemar-spectrum`, so the step `record` counts at `quality`; `RECIPE_PLUGIN_STEPS` names the plugin steps, and only `nemar-ica` runs plugins.
+  A plugin that fails is absorbed and named in the recordings table's existing `skipped_steps` column (`step:reason`, comma-joined): a succeeded recording that skipped a plugin counts `skipped` at that plugin's checkpoint and passed elsewhere, and is listed among that checkpoint's failures; a table without the column reads as before, and a malformed plugin pair is refused `bad_skipped_steps`.
+  `shared/contract/plugin-manifest-vectors.json` gives the manifest verdicts (schema and rule word) for nemar-process to replay.
+  The recipe drift test reads nemar-process's `PLUGINS` literal once a `steps.py` declares it, leaves the plugin steps out of the comparison until then, and fails on a `PLUGINS` assignment it cannot read.
+- **A pipeline job is held to its recipe's own result limit (owner decision of 2026-11-23).**
+  A registry entry may declare `resultLimits.maxFiles` (never above 100,000); the outputs route, its body cap and the launcher-document bound let it raise the limit (never lower it) for a NEMAR pipeline job a stamp names, and every other job keeps the owner's policy.
+  `nemar-floor` and `nemar-ica` declare 25,000: about 6 and 17 files per recording, so the policy's 5,000 stopped at about 830 and 294 recordings.
+  The launcher still caps its outputs request at 1 MiB (about 8,000 entries), so raising its cap is a nemar-process change before a job lists more.
+- **Dataset quality summaries in D1 and `metadata.json` (ADR 0137 decision 8, epic #2324 phase B1).**
+  When a succeeded run is reconciled, the backend reads its dataset `dataQuality` document (`product/desc-<label>_dataquality.json`, at most 65,536 bytes) and keeps the recipe's entry for the run's stamp (migration 0157, `compute_quality_documents`) once it has checked it.
+  The checks: UTF-8 I-JSON (no duplicate member, lone surrogate, noncharacter or nesting past 64); the zod mirror of neuroschema 0.6.0 (`level` and `recipes` only, every integer at most 2^53 - 1); the writer's rules run again (counts that add up, the listed and left-out recordings, each histogram's `n`, the `observed_range`); the stamp's recipe, recipe version, dataset version and input; the digest of the dataset record the run wrote; the recordings table's counts; metric names that are the recipe's own or a plugin's it runs; and an entry, written again, of at most 65,536 characters (`entry_too_large`, since a number such as `1000e17` prints longer than it was written).
+  The counts rule (owner ruling of 2026-11-25): `passed` is the recordings that succeeded, so a recording whose plugin was skipped still counts as passed, as nemar-process writes it; neuroschema's `processing-extensions.md`, which ties `passed` to the last checkpoint's, is to change in 0.6.1.
+  A refused document is logged with a fixed word (`quality_not_written reason=...`) and never holds the run back; the dataset a summary belongs to is the stamp's, never the document's.
+  `/<id>/metadata.json` serves `extensions.dataQuality` (`level: dataset`) with the summary of each recipe's current public derivative only: stored, `catalog` or `published`, not a superseded `catalog` row (a `published` row stays public, superseded or not) and not past its date, the newest by `stored_at`.
+  A `canary` run shows nothing until an administrator promotes it, a superseded `catalog` run is replaced by the one that superseded it, and a concealed deposit or a withdrawn dataset gets none.
+  `/<id>/page-bundle.json` now carries `processing`, `signalJourney` and `dataQuality` by the same read (#2331); when that read fails, the bundle keeps its metadata without them, says so in `pipeline_degraded`, and is not `complete` (so `no-store`).
+  `shared/contract/view-digest.ts` holds the I-JSON reader and `nemar.view-digest.v1` (RFC 8785), replaying neuroschema's nine cases and fourteen refusals; `shared/contract/data-quality.ts` holds `nemar.record-checks.v1`.
+  The projection of a recording's entry (served by phase B2) takes the recipe's metrics from `extensions.nemar.metrics` and each plugin's from its step's `qualityMetrics`, and admits nemar-process's own `views_skipped` words.
+- **The public quality view route (ADR 0137 decisions 6 and 7, epic #2324 phase B2).**
+  `GET /<id>/quality/v1/<recipe>/record/<recording>` serves a recording's `dataQuality` document (`level: record`) from the recipe's current public derivative, with the derivative's key and dataset version and each view's `nemar.view-digest.v1`; `GET /<id>/quality/v1/<recipe>/file/<key>/<sha256>/<recording>` serves one file a view of that recording declares.
+  A dataset that is not active, public, first published, unconcealed (ADR 0065), unwithdrawn and untombstoned answers as an unknown one (`quality_not_found`), checked in D1 before any cache; a public derivative that expired answers `views_expired` (410).
+  The record (at most 512 KiB) is checked whole before anything of it is served: the vendored neuroschema schema over every view, an integer literal past 2^53 - 1 anywhere in it (`integer_unsafe`), each plugin view's plugin against the `quality` plugins the derivative row recorded for its recipe version when it was keyed (so a derivative of a version the registry has moved past is still served; a row without them serves nothing), recording scope, and the record's own dataset and recording.
+  A file is served only when a validated view declares its digest, at its declared size, hashed again (`view_data_corrupt` otherwise, 502); an unlisted format is an `application/octet-stream` attachment, and every file carries `nosniff`.
+  Public answers carry `Cache-Control: public, max-age=300`, `Cache-Tag: nemar-dq-<id>` and a strong `ETag` (the SHA-256 of the body), and sit in the edge cache under the dataset's epoch (migration 0158, `dataset_quality_epochs`, advanced by a trigger on every change of a gate column; the table has no CHECK, so it never refuses a gate-column update); no refusal is cached.
+  An unpublish, a withdrawal or a concealment purges the tag `nemar-dq-<id>` from Cloudflare's cache after its D1 write, best effort (`purgeQualityCache`, a failure is logged and never blocks the write); a copy already in a browser or a shared cache outside Cloudflare may still be served for up to 300 seconds.
+  The dataset summary on `metadata.json` and the page bundle now uses the route's own gate (`QUALITY_DATASET_GATE_SQL`), so a tombstoned or never-published dataset shows no `dataQuality` either.
+  The Worker checks JSON Schema with `shared/contract/schema-check.ts`, an interpreter of the vendored schemas held to python-jsonschema's verdicts and to Ajv.
+  A page on a NEMAR web origin can read the route's `ETag`: its answers add `ETag` to `Access-Control-Expose-Headers`, on this route only, so the website can check the body's digest before it parses it (nemarOrg/website#596); the shared CORS list, the origin and credentials policy and the admin quality views are unchanged.
+- **nemar-ica's archive runs are keyed by the serving index they were given (ADR 0140, owner ruling of 2026-11-25).**
+  A recipe that reads the serving index on the archive input has a version 2 derivative key, `nemar.derivative-key.v2`, whose ninth line is `serving_index` (`none`, or the SHA-256 of the index file), so runs with and without an index never share a key; every other key stays version 1, byte for byte (migration 0159 keeps the field on the row, with the recipe version's `quality` plugins).
+- **The dispatcher stages the serving index for nemar-ica's archive runs, and the launch specification is version 2 (ADR 0141, epic #2324 phase B2b).**
+  `nemar.launch-spec.v2` is version 1 and one optional member, `serving_index: {sha256, size}`; every version 1 document keeps its bytes, and the member is written only for a recipe that keys the serving index on the archive input, which runs on Tapis only.
+  At dispatch the Worker reads `<id>/zarr/index.json` and the tag's commit, and stages the index only when its `source_commit` is exactly that commit (never under the Zarr input's `metadata_only` allowance); the bytes are kept under `serving-index/<sha256>.json` in the records bucket before the job exists, and the job's specification records the digest and size, or a fixed word for why none was staged.
+  When GitHub or the index cannot be read, or the copy cannot be kept, the run is deferred (a `refused` stamp, and the dispatch answers `serving_index_deferred`, 503, with the fault's word and `runs_without_index_after`) and tried again on later passes, for up to 24 hours from its first deferral, after which it runs without the index; an absent index, one of another commit, or one the recipe cannot use (`index_unusable`: not strict JSON, or not the shape the recipe reads) runs it at once without one; a 403 from S3 (the Worker's credentials lack `s3:ListBucket`, so a missing object answers 403) is an absent index unless the dataset row says the copy is `ready` with stores.
+  A staged run is handed `--serving-index /data/serving-index/index.json --source-commit <tag commit>`; the launcher fetches the copy with its job token from `POST /compute/jobs/<id>/serving-index` (a ten-minute presigned GET of the copy the recorded specification names), checks it, and binds it read-only (`dataset_fetch_failed`, `serving_index_mismatch` otherwise).
+  The derivative key reads the recorded digest (`sha256:<hex>`); a run whose arguments do not match what was recorded is not keyed (`serving_index_unattested`).
+  nemar-ica is still a placeholder that no path dispatches.
+- **A run's quality, for administrators (ADR 0137 decision 7, epic #2324 phase B3).**
+  `GET /admin/compute/pipeline/runs/:stamp/quality` says where the run's derivative stands in one word (`run_in_progress` for a dispatched stamp, `run_not_succeeded`, `not_keyed` with the store's skip word, `awaiting_derivative`, `failed`, `expired`, `copying`, `canary`, `current`, `superseded` or `not_current`), with its retention, `stored_at` and `expires_at`, and `dataset_public` (the quality route's gate now: a `current` row is what public pages read only while it is true); a canary past its date is `expired` before the sync marks it, and no state is a 500.
+  When the derivative's files stand, it lists the recordings that succeeded, 100 a page in path order (`after` continues; a cursor that is not a recording path is `invalid_query`), from the recordings table stored under the derivative's key: read once, at most 32 MiB, and kept in the edge cache under that key, so a later page reads no store. Every answer is `no-store`.
+  `nemar admin compute pipeline quality <stamp-id> [--after <path>]` prints it.
+- **A run's quality record and files, for administrators (ADR 0137 decision 7, epic #2324 phase B3b).**
+  `GET /admin/compute/pipeline/runs/:stamp/quality/record/<recording>` and `.../quality/file/<sha256>/<recording>` answer what the public quality route answers, of the run's own derivative: canary, catalog or published, superseded included, while it is `stored` and not past `expires_at`.
+  Otherwise the answer is one word with no store read: `stamp_not_found`, `derivative_not_keyed`, `derivative_copying`, `derivative_failed` or `views_expired`.
+  The record and file checks are the public route's own code (`services/quality-serve.ts`): the whole schema, recording scope, the record's own dataset and recording, the row's `quality_plugins`, declared files only, the size bounds and a re-hash.
+  There is no dataset gate, so the mount never reads or writes the edge cache; every answer the handler gives is `no-store`, with no `Cache-Tag` and no `ETag` (a refusal from the router's middleware or the rate limiter is the website proxy's to make `no-store`).
+  The path must be `record/<recording>` or `file/<64 hex>/<recording>`, with no `.` or `..` segment, no encoded `/`, `\` or `.`, a decoded recording that passes the one shared recording rule (`isQualityRecordingPath`, which the public route and the run-quality listing now use too), and no `?` anywhere, and the method must be GET.
+  The website's proxy builds its upstream path with `qualityAdminForwardPath(stamp, rest)` in `shared/contract/quality-route.ts`, whose docblock lists the proxy's obligations; every log line of the mount leads with `stamp=<id>`.
+- **What a public page shows of a run is the promoted run, at the dataset and the record level (ADR 0134 decision 9 as amended 2026-11-26, epic #2324 phase B4).**
+  `/<id>/metadata.json` and the page bundle build each recipe's dataset-level `processing` entry and `signalJourney` link from its current public derivative, as `dataQuality` already was: the run's reconciled counts, with `stored` worked out as kept, and the link reconciliation keeps on the run's row.
+  A run in progress, a canary run and a failed run show nothing on a public page, and no `in_progress` link is served; administrators keep the grid.
+  New: `GET /<id>/quality/v1/<recipe>/processing/<recording>` answers a recording's `processing` entry (each declared checkpoint's status, code and step, then `stored`) and its `signalJourney` link (`completed`, with its record's location, SHA-256 and signalJourney version, or `failed` for a recording the run wrote no record for), as `nemar.processing-record.v1`, built on request from the same derivative's recordings table and record.
+  It sits behind the quality route's gate, epoch-keyed edge cache, `Cache-Tag` and `ETag`, adds no word, finds the recording by its exact path with a scan of ranged reads of the whole table (at most 32 MiB, lines of at most 65,536 characters, a table over that refused unread), and answers for a failed recording too.
+  A cache miss of that endpoint is charged to the caller's data miss budget (`checkDataMissBudget`, as a brokered git file's miss is) and refused past it (429 `data-miss-ip`); a recording the table does not list is remembered in the edge cache under the same key, while the client still gets `quality_not_found` with `no-store`.
+  `stored` follows the recipe's last declared checkpoint (`quality`): a recording whose quality plugin was skipped shows `stored: skipped` with the plugin's code, as the dataset counts do, although its other files are stored.
+  A failure code that does not fit neuroschema's `failureCode` (such as `ValueError`) is written `unrecorded_code` in a recording's entry; the counts keep the row as it is.
+  A recording with no checkpoint map (its derivative row has none and the registry no longer holds its version) answers `record_unreadable`; the derivative sync now fills a row's missing map while the registry holds its version.
+  Every dataset-level entry and link is checked against the vendored neuroschema before it is shown, as a recording's is.
+- **A recordings table that names one path twice is refused (`duplicate_path`).**
+  Reconciliation gives such a run the outcome `table_unreadable` and no counts, so no dataset `processing` entry is shown for it (its link still is, once promoted), and the processing endpoint answers `record_unreadable` for the repeated recording; the admin run-quality listing refuses the table too.
+  `TABLE_READ_MAX_BYTES` is now the contract's `QUALITY_TABLE_MAX_BYTES`, one bound for every reader of a run's table.
+  Migration 0160 adds `compute_pipeline_progress_runs.link` (backfilled from the last documents) and `compute_derivatives.checkpoint_map` (written at keying, so a derivative of a recipe version the registry has moved past is read with its own map), and drops `compute_pipeline_documents`.
+  `shared/contract/quality-route.ts` gains `QUALITY_PROCESSING_SEGMENT`, `QUALITY_PROCESSING_FORMAT`, `QUALITY_TABLE_MAX_BYTES`, `QUALITY_TABLE_LINE_MAX` and `qualityProcessingPath`; `shared/compute-checkpoints.ts` gains the record-level builders, which nemar-process's advisory drift check notes (no vector changes).
+
+### Changed
+
+- **`nemar admin compute pipeline status` is the grid; the stamp list it printed is now `nemar admin compute pipeline stamps`**, with the same options.
+  The route it read, `GET /admin/compute/pipeline/status`, is unchanged, so a released CLI keeps working.
+- **neuroschema 0.6.0 is vendored with a record root and the view files** (`NEUROSCHEMA_VERSION` 0.6.0, a minor bump over the deployed 0.4.1; ADR 0134 and 0137, epic #2324).
+  The epic's earlier 0.5.0 step was never deployed. The live `schema_version` checks also accept 0.4.x, not 0.5.x, until the backend that serves 0.6.0 is deployed.
+  neuroschema's view registry, parity vectors, montages (with their provenance) and example product are copied byte for byte into `shared/contract/neuroschema/views/`, each held to `views/SHA256SUMS.json` by the contract tests.
+  A `data_papers` DOI narrows to 0.6.0's rule, printable ASCII (`^10\.[0-9]{4,9}/[!-~]+$`, where any DOI without whitespace passed before): the sync refuses a list that holds any other DOI, and `metadata.json` serves no `data_papers` for a stored list that holds one.
+- **`nemar-floor` and `nemar-ica` move to `1.0.0-b2` (epic #2324, nemarOrg/nemar-process#81).**
+  nemar-process `v0.1.1`, a source release, already carries `1.0.0-b1` with the old decisions; `1.0.0-b2` names full ICA preprocessing, typed channel rows, the ASR burst fraction and the AMICA settings.
+  The engine is unchanged; the deploy order and the effects on existing rows are the same as for `1.0.0-b1` in 0.10.40 below.
+- **CI: until nemar-process's epic reaches its `dev`, the test workflow checks out nemar-process at `a5125c7b` (the head of `feature/issue-65-epic-pipeline-progress`), not `dev`.**
+  This epic's recipe registry (`1.0.0-b2`, the quality plugins) is ahead of nemar-process `dev`, so the recipe drift test fails against `dev`; set the checkout back to `ref: dev` once nemar-process's epic merges there, and keep that epic branch until the pin is gone from nemar-cli `main`.
+  The observation-schema and fixtures comparison and the queue comparison read the same checkout, so they are frozen at that commit too until the pin is removed (#2411).
+
+## 0.10.43 - 2026-11-26
+
+### Publication queue: evidence (epic #2182)
+
+**Release note.**
+The identifier screen now reads EEG, fNIRS and MATLAB formats beyond EDF and BDF, so far fewer datasets end with recordings that were not screened.
+The Worker accepts screen report version 2 in the same release that starts emitting it; a request screened in the deploy window is re-screened with `nemar admin dataset publish screen-batch`.
+A new CLI that sends a version 2 upload preflight to an older Worker gets a refusal: the CLI prints a warning that the preflight was not recorded (`warnUnrecordedPreflight` in `src/lib/upload/transfer.ts`), and the upload continues.
+
+Owner steps after the release:
+
+- **O2, the quiet re-screen of the queue.** Run `nemar admin dataset publish screen-batch --all-active` as a dry run and read the count, then `nemar admin dataset publish screen-batch --all-active --per-minute 4 --apply`. Wait for the digest, then compare it with the counts in `.context/plans/publication-queue/plan.md`.
+- **O5, SNIRF birth dates in queued conversions.** 29 of 296 public SNIRF files carry a day-precision `DateOfBirth` (ds004514, ds004541, ds005963), so queued conversions that carry one will block. Tell the depositor to scrub it, and consider notifying OpenNeuro.
+
+- **Coverage contract and reader registry (#2374).** Each recording format has a bounded reader (`shared/identifier-readers.ts`) with its own read, byte and time limits over a page-cached range source. Every read ends complete, partial (with a reason), failed, or not read, and one shared builder serves the fleet scan, the CI screen and the upload preflight.
+- **Screen report version 2.** It adds counts per reader (`read_by_format`), missing companions and reader versions. `clean` and `dates-only` now require every recording format to have a reader and every file to be read completely. `partially-screened` replaces `clean-edf-only-others-unscreened` in new reports; both gate to acknowledgment, and `--acknowledge-identifier-preflight` still accepts the old word. Version 1 reports render as before.
+- **Remedies with every finding.** The screen's states, finding kinds and incomplete reasons come from one set of copy tables (`shared/identifier-screen-copy.ts`), each with a remedy and a docs.nemar.org anchor; the identifier-screening docs page is generated from them (#2398), and a test fails when an anchor is missing from the page.
+- **New readers.** BrainVision (`.vhdr`, `.vmrk`) and NIRx (`.hdr`, `.inf`) text headers (#2381); SNIRF and generic HDF5 (`.snirf`, `.h5`, `.hdf5`) through a bounded, dependency-free HDF5 metadata walker checked against h5py (#2378, #2385); EEGLAB `.set` (classic and v7.3), Homer `.nirs` and generic `.mat` through a bounded MAT v5 walker (#2395); and ZIP archives, screened by entry name with small inner recordings read by their own reader (#2392). No reader reads a signal array.
+- **`nemar dataset screen [path] [--json] [--committed]` (#2389).** It reproduces the publication screen on the depositor's own copy, with the server's readers and limits, no login, no network and no write. It says what a local run cannot see. Exit status is 0 for clean, dates-only or no-recordings, 3 for direct identifiers, and 2 otherwise.
+- **Memory on the depositor's machine.** `nemar dataset screen` and the upload preflight read at most 2 MAT/EEGLAB, HDF5 (SNIRF, NWB) or ZIP files at once, and other files 16 at once; the CI screen is unchanged.
+- **Review coverage keys.** The review's coverage counts now carry an archive's unread inner formats (`zip:.xdf`), which the Worker's reading of the screen report dropped before.
+- **Migration 0155** rebuilds `upstream_repull_screens` so that both status checks accept `partially-screened`; rows, ids, the index and the foreign key carry over.
+
+## 0.10.42 - 2026-11-26
+
+### Publication queue: decide (epic #2182, ADR 0139)
+
+**Release note.**
+Publication requests can now be decided at scale with evidence that the depositor can check.
+Deploy the Worker and the review script together.
+The review script runs from `main` as soon as the release merges, while the Worker deploys a few minutes later:
+a review that starts in that window gets no inputs from the older Worker and ends `unreported` (an older Worker does not know the `inputs_unavailable` word the new script sends), and one started against the new Worker without inputs reports `inputs_unavailable`.
+Either way, restart it with `nemar admin dataset publish start <id>`.
+Production runs no reviews until `PUBLICATION_REVIEW_ENABLED` is on, so this matters only on staging today.
+Two switches stay off until the owner turns them on, each in a reviewed change: `PUBLICATION_REVIEW_ENABLED` in production (pull request #2370), and `PUBLICATION_AUTO_DENY_MODE` (`off`, `shadow` or `on`) with its owner-set `PUBLICATION_AUTO_DENY_DAILY_CAP`; neither may appear in `backend/wrangler-sccn.toml` except through such a change.
+
+- **Upstream license lineage.** `nemar dataset license-check <path>` and `nemar admin dataset publish license-lineage <id>` find a dataset's upstream sources and read each license from DataCite, Crossref, OpenAlex, or OpenNeuro's and PhysioNet's own records. They return one outcome: compatible, attribution, NC, share-alike mismatch, needs permission, redistribution prohibited, source is a publication, no upstream declared, or unresolved. Unresolved is never compatible.
+- **License permission workflow.** When lineage needs permission, the depositor is told to send evidence from the original authors to support@nemar.org. `nemar admin dataset publish license-permission <id> --ticket <n>` records it against the support ticket. A recorded permission clears only the license reason.
+- **Batch acknowledgment on a public upstream.** `nemar admin dataset publish acknowledge-batch` acknowledges, in one audited act, the screens of conversions whose public, redistributable upstream NEMAR confirmed. It covers unread formats and images only, and never photos, questionnaires or content findings (ADR 0086 amendment).
+- **Quiet re-screen.** `nemar admin dataset publish screen-batch` re-screens many requests, paced, with no per-request mail and one digest.
+- **Review inputs and record.** The review also reads the enrichment, the upstream registry records, the lineage outcome, the screen's coverage counts, the resubmission note and the previous denial's non-screen reason codes, all scanned before sending. It never reads data. Each review stores its head, scanner, models, prompt version and input digest.
+- **Resubmission note.** `nemar dataset publish request --note` (or the prompt after a denial) tells the reviewer what changed.
+- **Automatic denial (off by default).** A review fail with a reason that is eligible for automatic denial, confirmed by a second Sonnet run on the same inputs, denies the request as nemarAdmin. The denial mail says an automated agent decided, gives remedies and reproduce commands, and invites a resubmission. A pass with a clear screen mails administrators "Ready to approve". `nemar admin dataset publish restore <id>` reverses a denial.
+- Migrations 0150 to 0154.
+
+### Continuous integration
+
+- **The unit-pure shards no longer run out of memory (#2423, fixing #2351).**
+  The shard 1 "hangs" were the runner running out of memory: `test/unit-pure-timings.json` missed 262 files, which bun then weighed as almost nothing and piled into shard 1.
+  The table now covers every pure file (a test fails when one is missing, and the scrub table has the same check), and each shard runs as two bun processes, in `test.yml` and in `deploy-backend.yml`'s test gate.
+
+## 0.10.41 - 2026-11-26
+
+### Local Zarr reader (#2144, ADR 0120)
+
+The CLI can read a time window of a public dataset's Zarr recording itself, through a local engine that shares one read core with the MCP server (ADR 0120).
+It carries no migration and sets no Worker variable or secret, and the API gains one public schema route.
+The MCP server's read, assemble and array-metadata code moved into `shared/zarr/`: `taste.ts` delegates assembly to the shared `assembleWindow`, `array-metadata.ts` is rebuilt on `shared/zarr`, `projection-cache.ts` gains `mcpJsonCache`, and `index-reader.ts` drops `isV3Index`.
+The MCP output is pinned by the `read_window` golden test (its result and request log match byte for byte, apart from the server version stamp).
+
+**Added.**
+- **`nemar zarr read <dataset> <recording> --start <s> --duration <s>` reads a window of a public recording.**
+  It fetches only the chunks the window needs from the dataset's Zarr store and prints a summary (rate, channels, samples, filled ranges and the first values).
+  `--channels`, `--units physical|digital` and `--representation` choose what is read; `--out <file>` writes raw little-endian, channel-major values, and the summary prints the numpy and MATLAB lines that load them; `--json` prints the window's description.
+  Each engine error (not found, not ready, out of range, too large, upstream error, decode error) exits 1 with a hint; the decode error's hint names `nemar engine cache clear`.
+- **A window cannot make the engine fetch more than it needs.**
+  Every range read, and the total of all range reads of one window, is capped by what the store's geometry allows, so a shard footer that claims larger chunks is an upstream error and the read past the cap is never sent.
+  A chunk whose header claims another decoded size than the store's geometry is refused before anything is allocated, and the engine reads a large reply in linear time.
+- **A disk cache, so a repeated read of a cached window sends no range request, even after a restart.**
+  A window whose entries were evicted, or a disk error (reported as one stderr line, never a failed read), sends the read to the host again.
+  A window that fails to decode drops the cached entries it read or stored, so the next read fetches them again.
+  It holds public data only, at `<config dir>/zarr-cache/public/v1/` (made private, mode 0700), up to 2 GiB by default and evicting the least recently used entries.
+  `NEMAR_ZARR_DISK_CACHE_DIR` moves it and `NEMAR_ZARR_DISK_CACHE_BYTES` sets the limit (`0` turns it off).
+  A `NEMAR_ZARR_DISK_CACHE_DIR` that names an existing, non-empty directory the cache did not create is left untouched (no chmod, no writes): the cache is off, with one stderr line, and `nemar engine status` and `nemar doctor` say why.
+  Entries are keyed by the store's identity (dataset, conversion commit and time), so a re-converted store is fetched again; the dataset index is never cached on disk and is read at each engine start.
+- **Three more engine settings, listed in `nemar zarr read --help`.**
+  `NEMAR_ZARR_MAX_PAYLOAD_BYTES` sets the largest window the engine returns (default 256 MiB, at most 1 GiB), `NEMAR_ZARR_RANGE_CACHE_BYTES` bounds the in-memory range cache (default 256 MiB) and `NEMAR_ZARR_DATA_PLANE` moves the data plane's `/data` mount (default: the API origin plus `/data`).
+  A byte limit that is not a positive integer, or a payload limit above 1 GiB, is reported as a configuration error naming the setting.
+- **`nemar engine status` and `nemar engine cache clear`.**
+  `status` starts the engine and shows its version, protocol, largest window, the Zarr host and data plane in use, and the cache's size and limit.
+  `cache clear` removes only the files the cache wrote and reports the bytes freed.
+- **`nemar doctor` has a "Zarr engine" section**: the engine answers within 10 seconds and the cache directory is writable. Doctor's exit code is unchanged, and an unexpected error in the cache check is a failed check, not a crash.
+- **The Zarr host follows the account's API host**: `api.nemar.org` reads from `zarr.nemar.org` and `api-test.nemar.org` from `zarr-test.nemar.org`; `NEMAR_ZARR_BASE` overrides it.
+- **`GET /schemas/zarr-engine-protocol-v0.json` serves the engine's protocol schema.**
+  v0 is unstable and may change in place, so a client can see the previous v0 for up to a day after a change.
+- The CLI gains one runtime dependency, `fzstd` 0.1.1, the zstd decoder the backend already uses.
+
+**Changed.**
+- **The MCP server's Zarr read path now lives in `shared/zarr/`, shared with the CLI's engine (ADR 0120).**
+  It ships with the Worker; `read_window` output is pinned by its golden test.
+  The shared decoder checks a chunk's declared size against the geometry before decoding, so `render_overview` reports a view chunk of the wrong size as a read failure, and the shared code's log lines start with `[zarr]` instead of `[mcp]`.
+
+**Known limits.**
+- `nemar zarr read` reads public datasets only. Private data needs its own cache rules, which ADR 0120 leaves to a later decision.
+- A public dataset that is made private later keeps its already cached bytes on a machine until `nemar engine cache clear` or eviction removes them.
+- The engine speaks protocol v0, which may still change; only the CLI uses it, and the Python and MATLAB clients are not in this release.
+
+## 0.10.40 - 2026-11-26
+
+### Admin command tree (epic #2307, ADR 0135)
+
+**Release note.**
+Every administrator relearns the admin paths once: `nemar admin` is now fourteen groups named for an object (`users`, `dataset`, `rework`, `repull`, `import`, `fleet`, `compute`, `oidc`, `pr-reviews`, `neurobagel`, `mail`, `notice`, `notify`, `docs`), at most three levels deep.
+A moved path is not forwarded: it runs nothing, prints one line naming its new path, and exits 1, so a script or cron that still calls it fails where someone reads it.
+- Announce the release a week ahead with `nemar admin notice set`, naming this section.
+- Update the CLI before following new mail or refusal text: the backend names the new paths (for example `nemar admin users approve <username>` in the approval mail), which an older CLI does not have.
+- The stubs stay until 0.12.0 and are then removed in one change with its own release note (#2349).
+- Callers outside this repository ship in the same release: docs.nemar.org, the website, nemar-observability and nemarDatasets/.github.
+  The OpenNeuro onboarding workflow already probes for `admin import openneuro` and falls back to `admin import-openneuro`; that fallback is removed from both copies after this release has reached npm (#2348).
+
+**Every moved and retired path**, old to new (generated from the moved-command table; see `scripts/moved-commands-changelog.ts`):
+
+<!-- moved-commands:start (generated by scripts/moved-commands-changelog.ts) -->
+- `nemar admin publish` -> `nemar admin dataset publish`
+- `nemar admin withdraw` -> `nemar admin dataset withdraw`
+- `nemar admin restore` -> `nemar admin dataset restore`
+- `nemar admin ci` -> `nemar admin dataset ci`
+- `nemar admin ci check` -> `nemar admin dataset ci check`
+- `nemar admin ci add` -> `nemar admin dataset ci add`
+- `nemar admin ci validate` -> `nemar admin dataset ci validate`
+- `nemar admin ci sync` -> `nemar admin dataset ci sync`
+- `nemar admin doi` -> `nemar admin dataset doi`
+- `nemar admin doi create` -> `nemar admin dataset doi create`
+- `nemar admin doi info` -> `nemar admin dataset doi info`
+- `nemar admin doi update` -> `nemar admin dataset doi update`
+- `nemar admin doi enrich` -> `nemar admin dataset doi enrich`
+- `nemar admin exemplar` -> `nemar admin dataset exemplar`
+- `nemar admin exemplar create` -> `nemar admin dataset exemplar create`
+- `nemar admin exemplar status` -> `nemar admin dataset exemplar status`
+- `nemar admin exemplar remint-dois` -> `nemar admin dataset exemplar remint-dois`
+- `nemar admin doctor scan` -> `nemar admin dataset doctor scan`
+- `nemar admin doctor fix` -> `nemar admin dataset doctor fix`
+- `nemar admin regenerate-iam`: retired. S3 access uses backend-scoped credentials, so there are no per-user IAM keys to regenerate.
+- `nemar admin make-public`: retired. A bare visibility flip that skipped the publication request and screen no longer exists; use 'nemar admin dataset publish'.
+- `nemar admin delete-dataset` -> `nemar admin dataset delete`
+- `nemar admin bulk-delete` -> `nemar admin dataset bulk-delete`
+- `nemar admin reindex` -> `nemar admin dataset reindex`
+- `nemar admin s3` -> `nemar admin dataset s3`
+- `nemar admin s3 lock` -> `nemar admin dataset s3 lock`
+- `nemar admin s3 credential-check` -> `nemar admin dataset s3 credential-check`
+- `nemar admin s3 regenerate-iam`: retired. S3 access uses backend-scoped credentials, so there are no per-user IAM keys to regenerate.
+- `nemar admin approve` -> `nemar admin users approve`
+- `nemar admin revoke` -> `nemar admin users revoke`
+- `nemar admin role` -> `nemar admin users role`
+- `nemar admin verify` -> `nemar admin users verify`
+- `nemar admin kind` -> `nemar admin users kind`
+- `nemar admin keys` -> `nemar admin users keys`
+- `nemar admin keys create` -> `nemar admin users keys create`
+- `nemar admin keys list` -> `nemar admin users keys list`
+- `nemar admin keys revoke` -> `nemar admin users keys revoke`
+- `nemar admin email-preferences` -> `nemar admin users email-preferences`
+- `nemar admin email-preferences show` -> `nemar admin users email-preferences show`
+- `nemar admin email-preferences update` -> `nemar admin users email-preferences update`
+- `nemar admin duplicates` -> `nemar admin users duplicates`
+- `nemar admin backfill-usernames` -> `nemar admin users backfill-usernames`
+- `nemar admin doctor` -> `nemar admin dataset doctor`
+- `nemar admin doctor kinds` -> `nemar admin users kind-check`
+- `nemar admin backfill-names`: retired. Names now come from ORCID at sign-up, and the backfill has nothing left to fill. An ORCID-linked owner makes the name public on their ORCID record and signs in again; an owner with no verified ORCID link types it into Settings on nemar.org.
+- `nemar admin revert` -> `nemar admin rework revert`
+- `nemar admin annex-normalize` -> `nemar admin rework annex normalize`
+- `nemar admin fleet annex-policy` -> `nemar admin rework annex policy`
+- `nemar admin fleet key-registration` -> `nemar admin rework annex key-registration`
+- `nemar admin fleet content-recovery` -> `nemar admin rework annex content-recovery`
+- `nemar admin recover` -> `nemar admin rework recover`
+- `nemar admin recover status` -> `nemar admin rework recover status`
+- `nemar admin import-openneuro` -> `nemar admin import openneuro`
+- `nemar admin import-issue-triage` -> `nemar admin import triage`
+- `nemar admin import-coverage` -> `nemar admin import coverage`
+- `nemar admin import-weekly` -> `nemar admin import weekly`
+- `nemar admin upstream-status` -> `nemar admin repull upstream-status`
+- `nemar admin upstream-backfill` -> `nemar admin repull upstream-backfill`
+- `nemar admin hed-sweep` -> `nemar admin fleet sweep hed`
+- `nemar admin recording-stats-sweep` -> `nemar admin fleet sweep recording-stats`
+- `nemar admin signal-defaults-sweep` -> `nemar admin fleet sweep signal-defaults`
+- `nemar admin data-integrity-sweep` -> `nemar admin fleet sweep data-integrity`
+- `nemar admin zarr-fidelity-sweep` -> `nemar admin fleet sweep zarr-fidelity`
+- `nemar admin anonymity-sweep` -> `nemar admin fleet sweep anonymity`
+- `nemar admin availability-report` -> `nemar admin fleet sweep availability`
+- `nemar admin summary` -> `nemar admin fleet summary`
+- `nemar admin summary check` -> `nemar admin fleet summary check`
+- `nemar admin zarr-catalog` -> `nemar admin fleet zarr-catalog`
+- `nemar admin zarr-catalog publish` -> `nemar admin fleet zarr-catalog publish`
+- `nemar admin e2e-test` -> `nemar admin fleet e2e-test`
+<!-- moved-commands:end -->
+
+`nemar admin repo` keeps working as an alias of `nemar admin dataset` (so `nemar admin repo publish approve` still runs); it is the one alias the restructure keeps.
+`nemar admin fleet` keeps `drift`, `enforce`, `require-review` and `revalidate`, and `nemar admin users` still lists and searches accounts itself.
+
+**One write flag: `--apply`.**
+A command that writes only when asked takes `--apply`; the spellings it had before stay accepted as hidden aliases, so a script keeps working while it is changed:
+- `--execute`: `admin dataset unpublish`, `withdraw` and `restore`; `admin rework recover`; `admin repull upstream-backfill`; `admin neurobagel regenerate`.
+- `--write`: `admin fleet sweep availability`.
+- `--fix`: `admin fleet summary check` (`--yes` still skips its prompt; `--yes` alone is still a report).
+- `--dry-run`: `admin dataset doctor fix` and `admin rework annex normalize`, where it is now the default and changes nothing.
+The request fields on the wire are unchanged (`execute=1`, `dry_run`).
+
+**Three defaults, stated.**
+- `admin dataset doctor fix` is a dry run unless `--apply` is given (it used to write by default). `--apply` with `--dry-run` is refused.
+- `admin rework annex normalize` is a dry run unless `--apply` is given (it used to commit and push by default). It also takes `-n, --no` to decline its prompt.
+- `admin fleet sweep availability --all` still runs the sweep and writes without `--apply`, as it always did; a single dataset is a preview unless `--apply`. Its help now says so.
+
+**Other changes.**
+- Retired: `admin make-public` (the `POST /datasets/:id/publish` route stays, with no break-glass flag), `admin regenerate-iam` and `admin s3 regenerate-iam` (the route still answers 410), and `admin backfill-names` (the route stays). Their lines say why; see the list above.
+- `admin dataset doi create` no longer takes `--provider`, which could only ever be refused (EZID is the registrar, ADR 0007).
+- The hint for a dataset whose owner has no researcher name is one shared sentence (`cli.admin.owner_name_missing.fix` in `shared/contract/account-copy.ts`): an ORCID-linked owner makes the name public on their ORCID record and signs in again, and only an owner with no verified ORCID link types it into Settings on nemar.org.
+- Plain `nemar admin --help` lists all fourteen groups with their descriptions; the "More commands" fold it needed for about fifty commands is gone.
+- Backend mail and refusal text, and the weekly summary drift issue, name the new paths. No workflow, script or cron runs a moved command unattended.
+
+### Request for Comments program (epic #2239, ADR 0130)
+
+- **The weekly report shows the Request for Comments (RFC) clock (#2278).**
+  The Monday report gains an `## RFC clock` section, and `nemar admin import weekly` prints an `rfcs:` line (`listed`, `closed_awaiting_decision`, `clock`, `last_run`), both read from `nemarOrg/rfcs` through the public GitHub API.
+  The command exits 1 when the clock workflow is stopped, an RFC is past its decision date, or the backend sends no `rfcs` field, and exits 2 when the field could not be read (`rfcs=unknown`).
+  Deploy order: the backend first. A new CLI against an older backend exits 1, the same way it does for the re-pull section.
+  No secret, binding, cron or migration.
+- **New decision records:** ADR 0130 (community input goes through a time-boxed RFC in `nemarOrg/rfcs`), ADR 0131 (biosig-zarr has its own home and packing rules; partly supersedes ADR 0128) and ADR 0133 (format conformance vectors are canonical in biosig-zarr and nemar-cli vendors them by digest; partly supersedes ADR 0124 decision 3).
+
+### Tickets: the legal-process queue (#2304, ADR 0112 amendment of 2026-11-22)
+
+- **Mail to `legal-process@` lands in a restricted queue whose tickets are kept seven years.**
+  Migration 0149 seeds the `legal-process` queue (`INSERT OR IGNORE`, so a queue an owner already made keeps its settings); it is restricted to owners and starts as a pool with no assignee.
+  The purge keeps a ticket until both `MAIL_RETENTION_DAYS` and its queue's own period have passed; `legal-process` is kept 2557 days (`QUEUE_RETENTION_DAYS`).
+  A legal-process message never joins a ticket of another queue: ingest refuses it as `retention_mismatch`.
+  The restriction and the period are declared in code, not in the row, so once a legal-process ticket exists do not roll the Worker back below 0.10.40: an older Worker purges it at the general period.
+
+### Decision records
+
+- **ADR 0138 (accepted): rootless Podman is supported through one path (#2355).**
+  Site and user container configuration and OCI hooks are shut out, the container's `config.json` is checked against the declared binds before it starts, and anything else is refused as `runtime_unusable`.
+  It supersedes only ADR 0122 decision 6's Podman clause; the runtime is built in nemar-process#85, and no nemar-cli code changes.
+
+### Changed
+
+- **The compute recipe registry declares `nemar-floor` and `nemar-ica` `1.0.0-b1`, engine `eegprep@0.5.0+edf694c8344b9c4c68672eac3acf9a819f1462a8` (#2329).**
+  These are the values the nemar-process images report once its release carries them (the pre-release recipe version, and eegprep with the commit the image installs it from); before, the registry said `1.0.0` and `eegprep@0.5.0`.
+  Deploy order: release nemar-process, publish the runtime image from its `main`, repin `COMPUTE_RUNTIME_IMAGE` wherever compute is or will be on, check the pinned digest's tuple with `nemar-recipe version`, and only then deploy this, at a moment with no open `nemar-floor` stamps.
+  Deployed before the image, the first finished run holds the new tuple (`tuple_mismatch`), and a hold of a tuple the registry still declares never clears.
+  Effects on existing rows: succeeded stamps on the old tuple stop blocking re-dispatch; failures on the old tuple stop counting toward the retry cooldown and cap; holds on the old tuple stop applying; an in-flight stamp on the old tuple does not block a claim of the new one, so a dataset can run twice, the second ending `tuple_already_stamped`.
+  No derivative key, migration or DOI changes.
+  CI now compares the registry with nemar-process `dev` (`test/compute-recipes-process-drift.unit.test.ts`).
+- **CI: the test workflow checks out `nemarOrg/nemar-process` at `dev`, not its epic branch.**
+  `dev` rather than `main`, because nemar-process's `main` moves only at its releases and lags every merged pull request.
+  The epic branch `feature/issue-1-epic-process` must not be deleted until this change is on nemar-cli `main`: until then, `main`'s copy of the workflow still names it.
+
+## 0.10.39 - 2026-11-22
+
+Release with the website: the website's compute tab (admin decision notice) is already on website `staging`, and a suspension or ending without a notice is refused by this Worker, so promote website `staging` to `main` in the same hour as this release.
+
+### Compute for people and partners (epic #2116, ADR 0118 and 0119)
+
+Everything below is built and deployed dark in production: a person cannot ask for compute access until the owner publishes the compute terms (`COMPUTE_TERMS_PUBLISHED`), no job can be held or submitted while `COMPUTE_ENABLED` is off, and a partner needs an owner-registered sign-in client with `compute.reserve`.
+Staging runs all of it.
+
+- **A person can ask for compute access, and an admin decides.**
+  `nemar compute request-access` (and `POST /users/me/compute-access/request`) records a one-time request with a stated purpose; in production it answers 503 `terms_unpublished` until the terms are published.
+  `nemar admin compute access list|grant|deny|suspend|revoke` manages the states (`none`, `requested`, `active`, `suspended`, `denied`, `revoked`), and the person is mailed each decision.
+  Admins get the request in a new admin alert category, `compute_requests` (on by default; `--compute-requests` on `nemar admin email-preferences update`).
+  Ending an account, revoking its access or suspending compute ends the person's compute sign-in grants that carry a `compute.` scope; the tombstone sets `compute_access` to `revoked`.
+- **An institution on the account.**
+  `nemar auth profile set-affiliation <text>` sets it, and sign-up asks for it once the terms are published; the profile shows an `affiliation` gap and a `compute_access` block only then.
+- **Running jobs: `nemar compute ...`.**
+  `submit` runs a script, a folder or a container image; `list`, `status`, `logs`, `results` (list or download), `cancel`, `balance`, `limits` and `queue` read and manage your own jobs.
+  The API is `POST /compute/jobs`, `POST /compute/jobs/:id/finalize`, `POST /compute/jobs/:id/results/renew`, `GET /compute/me`, `/compute/me/usage`, `/compute/me/jobs`, `/compute/me/jobs/:id`, `/compute/stats`, `GET /compute/jobs/:id/logs` and `/compute/jobs/:id/results`; a sign-in access token with `compute.read`, `compute.stats` or `compute.reserve` is accepted on them.
+  CORS adds the request header `Idempotency-Key` and exposes `X-Nemar-Truncated` and `Idempotent-Replayed`.
+- **Partners reserve compute for their users.**
+  `POST /compute/holds` reserves, `POST /compute/jobs/:id/report` reports what a job used (any excess is charged to the partner's pool) and `DELETE /compute/holds/:id` releases; idempotency keys are stored.
+- **Two new production-only crons:** an upload that was never finished fails as `upload_expired` and releases its hold (ten jobs a tick), and an expired partner hold is reaped.
+- **Migrations 0131, 0132 and 0134** add the access columns on `users`, indexes, the idempotency-key table and the partner columns on `compute_jobs`.
+  They are numbered below migrations already applied in production (0140 to 0147) and apply on this deploy; all are additive.
+
+### Compute access decisions
+
+- **A suspension or an ending of compute access now tells the person why.**
+  `POST /admin/compute/access/{suspend|revoke}/...` requires a `notice`, plain text for the person of up to 1000 characters (newline and tab allowed, other control characters refused); a denial may carry one and a grant refuses one (400 `invalid_body`, field `notice`).
+  The decision mail shows it under a fixed heading and, for a denial, a suspension or an ending, says how to ask for a review (reply to the mail or write to the support address the mail replies to, support@nemar.org in production).
+  The audit `reason` is unchanged and is still never mailed.
+  A notice longer than the bound is refused as `notice_too_long`, however it is padded.
+  `nemar admin compute access suspend` and `revoke` take a required `--notice <text>`, and `deny` an optional one; the CLI sends it trimmed.
+  A client that suspends or revokes without a notice is refused, so the website compute tab and the Worker ship together: website staging first, then nemar-cli `dev`, and the two `main` promotions are a pair.
+
+### Community mail (epic #2260, ADR 0132)
+
+- **The unsubscribe link in a message now opens the website's page.**
+  `GET /mail/unsubscribe/<token>` (also under `/nemar/mail`) answers `303 See Other` to `https://app.nemar.org/unsubscribe/<token>` (`https://test.nemar.org/...` on staging) instead of the API's own confirmation page, with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`; it still changes nothing by itself.
+  Only a link in the token format is forwarded, whether or not it still works (the website page says so); anything else answers 410 `link_invalid` with no redirect.
+  The redirect needs no mail-link secret, so it no longer answers 503 when that secret is unset; `GET .../info` and the one-click `POST` are unchanged.
+- **Migration 0148 removes the retired `announcements` key** from stored mail preferences.
+  Nothing has read it since 0.10.38; every account's `news`, `rfcs` and `maintenance` choices are unchanged.
+
+### Compute switch
+
+- **Turning compute off now stops new holds, not only submits (ADR 0118, amendment of 2026-11-22).**
+  `createJob` refuses `compute_disabled` unless `COMPUTE_ENABLED` is on, after its pure argument validation and before it reads or writes anything of its own, so a person's `POST /compute/jobs` and a partner's `POST /compute/holds` answer `503 compute_disabled` with compute off and write no job, ledger entry or idempotency claim.
+  A route may still answer an earlier refusal of its own (an invalid specification, no compute access) first.
+  Before this, either could take a hold that sat until the submit step refused it.
+  A hold taken while compute was on is still settled, reaped or expired as before.
+  The `compute_disabled` sentence is now "Compute is not available." (it was "Compute storage is not configured.", which was wrong when the switch is what is off); the code and the 503 status are unchanged.
+
+### Plans and records
+
+- ADR 0134 (proposed): pipeline checkpoints and plugins.
+- BIDS quality guidelines research under `.context/`, with generated quality tables.
+
+## 0.10.38 - 2026-11-21
+
+### Community mail (epic #2260, ADR 0132)
+
+- **Group mail now has four categories: `news`, `rfcs`, `maintenance` and `recall`.**
+  `news`, `rfcs` and `maintenance` are on by default and any account can turn each off; a recall (something NEMAR distributed or issued must stop being used, for privacy, integrity or security) is always on and has no switch.
+  `news` and `rfcs` reach `person` accounts at `verified` or `approved`, `maintenance` also reaches `service` accounts, and a recall also reaches `revoked` accounts, because a person whose access ended may still hold the recalled data.
+  `verified` accounts, who received no group mail before, now receive community mail unless they turn it off; that is the widest change here and it is deliberate.
+  Existing accounts keep what they had: whoever turned `announcements` off has all three categories off, and everyone else has all three on.
+- **Every community message carries a one-click unsubscribe.**
+  Each recipient's footer names the category, says why they receive it, and carries an unsubscribe link, a link to manage preferences and NEMAR's postal address; the message also carries the RFC 8058 headers `List-Unsubscribe` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, so a mail client's Unsubscribe button works without opening anything.
+  The link turns off only that message's category; its confirmation page (`GET /mail/unsubscribe/<token>`, which never changes anything by itself) has a second button that turns off all three.
+  The new public routes are `GET` and `POST /mail/unsubscribe/<token>` and `GET /mail/unsubscribe/<token>/info` (JSON for the website page), also under `/nemar/mail`; they need no sign-in, stay open in every maintenance mode, and answer 410 `link_invalid` for any link that no longer works.
+  A recall carries no unsubscribe link.
+- **`nemar auth mail` shows and changes your own mail categories, for any account, not only admins.**
+  `nemar auth mail` (or `nemar auth mail show`) lists them, and `nemar auth mail set <news|rfcs|maintenance> <on|off>` or `nemar auth mail set all off` changes them; the API is `GET` and `PUT /users/me/email-preferences`, which a `pending` account may also use.
+  Every change, from the CLI, the link or an admin, is recorded in the audit log.
+- **`nemar admin notify --to <group>` now requires `--category <news|rfcs|maintenance|recall>`.**
+  Recipients who turned the category off are skipped, including those who turn it off after the send is queued; group sends always go through the outbox.
+  An older CLI that sends a group mail without a category gets `category_required` and is told to upgrade.
+  `--user <username>` (direct contact) takes no category.
+- **A recall is owner only and needs `--recall-ref` and `--confirm-recall`.**
+  `--recall-ref` names what is recalled: a dataset id with an optional version (`nm000104@v1.2.0`, which must exist) or a `nemarOrg` or `nemarDatasets` issue, pull request or security advisory URL.
+  `--confirm-recall` must repeat the reference exactly (`--yes` does not replace it); the subject gets the `[NEMAR recall]` prefix and the body must have the headings "What is affected" and "What to do".
+  A recall sent with `--to all` that queued at least one email publishes a `critical` site notice naming the reference and subject, and a second send of the same reference within 24 hours reuses it; a send to `admins` or `members` (a canary) or one that queued nothing publishes none (`notice_skipped: canary` or `nothing_queued`). Clear the notice with `nemar admin notice clear <id>` when the recall is resolved.
+- **The same category, subject and group cannot go out twice within 24 hours unless `--allow-repeat` is given.**
+  The guard keys on the recipient group too, so a canary to `admins` does not block the send to `all`; subjects match after Unicode NFKC folding, trimming, collapsing any run of whitespace to one space and ignoring case, and a recall's subject is compared with its `[NEMAR recall]` prefix; `--dry-run` reports a send the guard would refuse, and a send that queued nothing does not count.
+- **A declined confirmation no longer goes ahead in `nemar admin notify` or `nemar admin notice clear`.**
+  The confirmation result was checked for truthiness, and a declined or cancelled answer is a non-empty string.
+- **`nemar admin email-preferences update` gains `--news`, `--rfcs` and `--maintenance`; `--announcements` is retired.**
+  `--announcements` now fails with a message naming the three new flags, and the backend refuses an older CLI that sends it (`announcements_retired`).
+  `--all` sets every switchable category and admin alert (recalls stay on).
+  With `--user`, the owner and any admin can show or change another account's community categories; another account's admin alerts stay the owner's.
+- **Migrations.**
+  0146 copies each live account's `announcements` value into `news`, `rfcs` and `maintenance` and writes one summary audit row; it keeps the stored `announcements` key so the previous Worker still reads it during the deploy, and a migration in the following release drops it. Do not roll back to the previous Worker once this one has run: it reads only `announcements`, so anyone who turned a category off here would get group mail again.
+  0147 adds `broadcast_emails.subject_key`, the normalized subject the 24-hour guard compares.
+- **New Worker secret `MAIL_LINK_SECRET`, required on dev and production before any categorized send.**
+  It signs the unsubscribe links: 32 characters or more (`openssl rand -hex 32`), a different value on dev (`--env dev`) and production, never a `[vars]` entry.
+  Unset or too short, a categorized send is refused before anything is queued (`mail_link_secret_unset`) and the unsubscribe routes answer 503 (`mail_links_unconfigured`); a recall carries no link and is not held back.
+  `MAIL_LINK_SECRET_PREVIOUS` is optional, the rotation slot: copy the old value there before rotating, or every link already in a mailbox stops working.
+- **Docs (nemarOrg/docs#130).**
+  New pages `policies/community-mail` (what each category is, the defaults and how to opt out) and `admin/operations/community-mail-sends` (the categorized-send and recall runbook), and the privacy policy describes the categories and the unsubscribe path.
+- **Not in this release:** the website's preferences and unsubscribe pages, the `nemar auth mail` docs page, and the monthly newsletter (#2267).
+- **Before the first categorized send after this release:** confirm the production API reports 0.10.38 (an older Worker drops `--category` and would send a plain announcement), and release the website (its Settings email card is what the footer's "Manage your email preferences" link opens).
+
+### Zarr conversion
+
+- **Zarr conversion pins biosigIO 1.2.14 (`>=1.2.14,<1.2.15`) and refuses a gapped EDF+D or BDF+D file.**
+  An EDF+D or BDF+D file whose data records have gaps used to convert with every sample after a gap placed too early on the time axis; biosigIO 1.2.14 refuses it (`discontinuous_recording`, biosigio#180) and the converter records it as a terminal data failure, with the gaps named in the failure's `detail`, never as a retry.
+  A +D file whose records are contiguous still converts and carries `edf_discontinuous_verified_contiguous` in the store's recording metadata.
+  A catalog scan found real gaps only in nm000456 v1.0.2 (102 files, 51 recordings).
+  `ZARR_ENGINE_VERSION` is not bumped (ADR 0033), so its published stores keep the shifted time axis until that dataset is requeued by itself.
+  The rebuild then publishes each gapped recording as a typed failure in place of its store, as long as at least one recording of the dataset converts, which holds for nm000456 (69 recordings, 51 gapped); a dataset whose every attempted recording is gapped keeps serving its old stores, because that run ends "all N conversion(s) failed; index left untouched".
+  Deploying the pin costs one skipped Hallu tick: the first tick after the merge still runs the old `hallu-zarr.sh`, which installs 1.2.14 and then refuses it at its old `<1.2.14` cap, and the next tick runs the new script; no queue row is touched.
+
+### iEEG geometry (ADR 0129, ADR 0111 amendment of 2026-11-19)
+
+- **`pr --from-ref` opens the integration pull request when the geometry adds nothing.**
+  When the collaborator's branch already holds the files the label track would write, and the other tracks skip, the apply used to be refused as "nothing to propose".
+  Now no geometry commit is made and no ownership file is written; `--bump-version` still applies (a "Set Version to X.Y.Z" commit only when the Version changes), the branch is pushed only if there is a new commit, and the pull request is opened or updated with a body that says the geometry adds no files and lists what each track decided.
+  A plain `pr` from `main` with nothing to add, and any errored track, still refuse.
+
+## 0.10.37 - 2026-11-21
+
+### iEEG geometry (ADR 0129, ADR 0111 amendment of 2026-11-19)
+
+- **The geometry pull request body shows the table cleaning.**
+  A `Table cleaning` section lists, per written electrodes file, the columns dropped, the column added, the cells set to n/a per column and the hemisphere values rewritten, so the owner merging the pull request (which mints a version DOI) sees what was not carried over from the authors' files; it is omitted when nothing was cleaned and cut with a count when long.
+  `pr` now refuses a mirror (`on` id) without `--bump-version`, pointing to the integration flow (`--from-ref <branch> --bump-version`), because the old "run `nemar dataset release`" step contradicts it.
+- **The geometry package reads renamed channels files.**
+  Collaborator pull requests write `channels.tsv` names as the recording headers do (`POL A1-AV`, `EEG G_03-REF`, `EEGGA_01REF`, `A1-A2`) while `electrodes.tsv` keeps the contact names; `ieeg_geometry/names.py` pairs them by one rule (the same as the website's Brain panel from nemarOrg/website#574) so contact types still come from `channels.tsv`.
+  A contact whose types disagree, whether through renamed channels or the same exact name in two channels files, stays untyped, with a warning; no data file is changed.
+- **The `space-` electrodes files the geometry pipeline writes add no BIDS validator errors.**
+  They used to repeat the source file's errors (`NaN` sizes, columns that no sidecar defines).
+  Every written electrodes table now uses `n/a` for any missing value, puts `name`, `x`, `y`, `z`, `size` first, and keeps a column BIDS does not define only when the dataset's own `*_electrodes.json` defines it; other columns stay in the authors' file only.
+  The fetch now also checks out `*_electrodes.json` sidecars at every level; a row with a missing or repeated `name`, or a short or long row, is refused with a named reason (`electrodes-names`, `electrodes-rows`, `electrodes-columns`), and the report gains an optional `electrodes_cleaning` list of what each written table dropped, added or coerced.
+  The package version is 0.1.1.
+  Checked with the pinned validator on `on004457`: 16 errors on the 4 written files before, 0 after.
+- **`pr` computes from `main` when it is ahead of the release and records the paths.**
+  A mirror whose `main` changed dataset files after its latest release tag is no longer refused; the pull request body states that `main` is ahead, lists every changed path (50 paths and 8,000 characters at most, then a count) and says the files were computed from `main`, which the patch release publishes.
+  A missing release tag still refuses, and so does an input that changed after the release and could not be fetched (annexed bytes are downloaded at the release); other fetch failures are listed in the body.
+- **`pr --from-ref <branch>` opens one integration pull request, and `--bump-version` sets the release version.**
+  The clone is of an existing branch (collaborator changes plus NEMAR's BIDS fixes), the geometry is one commit on top pushed to that branch (fast-forward only), and the pull request into `main` is opened or updated; the body lists the commits not on `main`.
+  `--bump-version` keeps a branch Version that is above `main`'s and every tag, otherwise sets the next patch above both (a byte-preserving edit of the `Version` value), so the central version check passes and merging tags the release without a separate `nemar dataset release`; a `CHANGES` entry ahead of it is reported, not refused.
+- **`pr` no longer sees CRLF blobs as modified.**
+  The clone ignores line-ending rules (`info/attributes` and `core.autocrlf=false`), so a dataset that committed CRLF files under `text eol=lf` is not refused and the commit renormalizes nothing.
+- **Release order, for operators (replaces step (d) of 0.10.36).**
+  A mirror's N.0.1 is one integration pull request: a branch from `main` that merges any collaborator branch and NEMAR's BIDS fixes, with the geometry added on top by `pr --from-ref <branch> --bump-version`.
+  Merging it into `main` tags the version (the central `run-pr-merge.yml`), and the tag push dispatches `run-version-doi.yml`, which mints the DOI; so never merge a collaborator pull request that changes `Version` on its own, and do not run `nemar dataset release` afterwards.
+  `run-pr-merge.yml` skips silently when the tag already exists, so a merge that leaves `Version` unchanged makes no release.
+  Merge 0.1.1 integration pull requests only after 0.10.37 is published (step (c) of 0.10.36 still applies): a re-pull runs the pipeline pinned to the released CLI, and a 0.10.36 checkout would regenerate the files as 0.1.0.
+  The nine open pipeline-0.1.0 pull requests (branch `nemar/ieeg-geometry-0.1.0`) are superseded: close each when its mirror's integration pull request opens.
+  Release a dataset with renamed channels only after nemarOrg/website#574 (merged to `staging`) reaches production, so the Brain panel pairs its channels.
+- **Central BIDS validation reads annexed content (nemarDatasets/.github#157).**
+  The check fetches the `git-annex` branch so the validator resolves annexed files over public remotes, and filters only errors on files it could not read; real errors that the old location-only filter hid (for example a missing `TaskName` on `on002799`) now show.
+
+## 0.10.36 - 2026-11-20
+
+### iEEG geometry (ADR 0129, ADR 0111 amendment of 2026-11-19)
+
+- **NEMAR can compute iEEG electrode positions in a template space and propose them as BIDS `space-` files.**
+  The new `scripts/ieeg_geometry` Python package (run with uv) fits a dataset's own electrodes to the claimed space's reference surface and writes a `space-<label>` electrodes and coordinate-system pair only when the fit passes, marked "Computed by NEMAR"; the authors' files are never changed.
+  Its commands are `python -m ieeg_geometry run <id>` (a report, or `--apply` to write), `pr <id>` (opens a pull request with the owner's own `gh` login; never merges) and `upload-surfaces <id>` (writes display surfaces under `<id>/zarr/geometry/` with the owner's AWS profile).
+  A new `ieeg-geometry.yml` workflow runs the package's lint, type check and tests in CI.
+- **Re-pull planner version 2 to 3.**
+  A path listed in `.nemar/ieeg-geometry.json` is now `pipeline-owned`: it is not a correction, so it no longer holds an automatic re-pull, and N.0.1 regenerates it by running the pipeline from a CLI checkout pinned to the release.
+  `nemar admin repull status` gains the counts `pipeline_owned`, `pipeline_failed` and `pipeline_attempts`; only a failure to run retries (at most three times), and a failure that reproduces completes N.0.1 without the pipeline files.
+- **Release order, for operators.**
+  (a) Have the Worker on planner 3 before running the new CLI on a geometry dataset.
+  The Worker refuses another planner's plan on the automatic path (`auto-planner-version`).
+  A manual 0.10.36 CLI against a 0.10.35 Worker gets a 400 when it writes a new count: `invalid-body` at create, `field-invalid` on a transition.
+  The backend deploy and the npm publish run concurrently from `main`, so check the `version` in `/health` and `npm view nemar-cli version` before step (c).
+  (b) The central `nemarDatasets/.github` `run-upstream-repull.yml` carries the geometry step (applied 2026-11-20, nemarDatasets/.github#156).
+  It skips for a CLI tag that lacks `scripts/ieeg_geometry`.
+  (c) Merge geometry pull requests only after the CLI release carrying the package is published and the patch is live.
+  (d) A mirror's N.0.1 is two steps: merge the `pr` pull request, then run `nemar dataset release <id> --type patch`.
+- **Rollback.** Roll the Worker and the CLI back together, never the Worker alone.
+  A 0.10.35 Worker stores and returns the new counts on records that already hold them.
+  It refuses with a 400 (`invalid-body` at create, `field-invalid` on a transition) any write that names `pipeline_owned`, `pipeline_failed` or `pipeline_attempts`, which a 0.10.36 CLI sends.
+  Records holding `pipeline_owned` were planned under planner 3, and 0.10.35 cannot execute or regenerate them: plan them again, or leave them until the roll forward.
+- **Zarr `--wipe` keeps `<id>/zarr/geometry/`.**
+  `generate_zarr.py --wipe` erases a dataset's Zarr prefix except the subject-surface display data the pipeline uploads there.
+- **Not in this release:** the central workflow and Worker dispatch that would run the pipeline on future pushes (P3b) are deferred, behind a dark switch, to #2235.
+
+### Decisions
+
+- **ADR 0128: the Zarr serving copy is not an NWB container (#2218).** A decision record only; no behavior change.
 
 ### CLI
 

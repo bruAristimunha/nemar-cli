@@ -221,6 +221,12 @@ const searchQuerySchema = z.object({
     .describe(
       "Minimum semantic similarity score, 0-1. Default 0.6. Applies to single-word searches and to the fused fallback; a phrase answered by relevance (response `reranked: true`) ignores it.",
     ),
+  correct: z
+    .string()
+    .optional()
+    .describe(
+      'Send "0" to search the words as typed: no misspelled word is replaced and the response carries no `corrected_query`. Absent or any other value keeps the correction.',
+    ),
   ...LEGACY_FILTER_PARAMS,
   ...FACET_QUERY_PARAMS,
 });
@@ -364,7 +370,7 @@ export function buildOpenApiDocument(): OpenAPIObject {
       "Combines exact dataset-id lookup, Vectorize semantic similarity (when configured), " +
       "and D1 FTS5 text search. A phrase of two or more content words is judged for relevance " +
       "and returns only the datasets judged to answer it (`reranked: true`); a single word is " +
-      "not cut. A misspelled word is corrected and reported as `corrected_query`; a modality " +
+      "not cut. A misspelled word is corrected and reported as `corrected_query` (send correct=0 to search the words as typed); a modality " +
       "named in the query lists its datasets first (`modality_boost`). Shares the same filter table as GET /datasets, minus " +
       "`search` (the free text here is `q` instead).",
     tags: ["Datasets"],

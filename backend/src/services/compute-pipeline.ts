@@ -53,12 +53,17 @@ import {
   type ZarrCommitAttestation,
   defaultInput,
   findRecipe,
+  placeholderRefusal,
   readRecipeRecord,
   recipeArguments,
   recipeCommand,
+  recipeKeysServingIndex,
   recipeRequiredOutputs,
   recipeRunsInput,
   recipeRunsOn,
+  recipeServingIndexArguments,
+  recipeServingIndexAttestationArguments,
+  recipeSourceCommitArguments,
   recipeZarrArguments,
   recipeZarrBase,
   stampInputFields,
@@ -68,7 +73,10 @@ import {
   COMPUTE_PIPELINE_RUN_PER_INVOCATION,
   type ComputePipelineLimitedBy,
 } from "../../../shared/contract/compute-admin.js";
-import { resultsOutputKey } from "../../../shared/contract/compute-launch.js";
+import {
+  SERVING_INDEX_CONTAINER_PATH,
+  resultsOutputKey,
+} from "../../../shared/contract/compute-launch.js";
 import {
   type ComputePolicy,
   type ComputePool,
@@ -76,6 +84,7 @@ import {
   PARTITIONS,
   PIPELINES_TAPIS_OWNER,
   type PartitionName,
+  type ServingIndexAbsentReason,
   dataTagForVersion,
   estimateSuMilli,
   runnersPolicyOf,
@@ -111,13 +120,25 @@ import {
   pickVersion,
   pipelineTermsFor,
 } from "./compute-pipeline-eligibility.js";
+import { reconcilePipelineProgress } from "./compute-pipeline-progress.js";
 import { getPolicy } from "./compute-policy.js";
 import { sha256Hex } from "./compute-records.js";
 import { readRuntimeImage } from "./compute-runtime-image.js";
 import { computeEnabled, computeRunnersEnabled } from "./compute-switches.js";
 import { tenantFacts, tenantRoom } from "./compute-tenant.js";
 import { isNonProductionEnv } from "./environment.js";
-import { checkZarrSource } from "./zarr-source-check.js";
+import {
+  SERVING_INDEX_DEFER_MINUTES,
+  type StagedServingIndex,
+  ZARR_COPY_SQL,
+  isServingIndexFault,
+  stageServingIndex,
+} from "./serving-index-staging.js";
+import {
+  type VersionTagCommitReason,
+  checkZarrSource,
+  versionTagCommit,
+} from "./zarr-source-check.js";
 
 // --- Words ------------------------------------------------------------------------------------------
 
@@ -214,6 +235,9 @@ export type PipelineRefusal =
   | "zarr_copy_not_ready"
   | "zarr_source_mismatch"
   | "zarr_source_unverifiable"
+  | "serving_index_deferred"
+  | "source_commit_deferred"
+  | "version_tag_absent"
   | "recipe_not_automatic"
   | "recipe_placeholder"
   | "runners_disabled"
@@ -222,7 +246,8 @@ export type PipelineRefusal =
   | "daily_cap_reached"
   | "run_failed"
   | "create_failed"
-  | CreateJobRefusal;
+  // A pipeline job asks for no compute access (a service account, a platform pool).
+  | Exclude<CreateJobRefusal, "no_compute_access">;
 
 /** What the cron or an administrator is acting as. A cron may dispatch only an automatic recipe. */
 export type PipelineActor = { kind: "admin"; userId: number } | { kind: "cron" };
@@ -245,6 +270,13 @@ export interface DispatchInput {
    * run, is `invalid_spec` naming `input`, refused before anything is claimed.
    */
   input?: RecipeInput;
+  /**
+   * An administrator's rerun (ADR 0118, amendment of 2026-11-30): the claim passes a tuple whose newest stamps
+   * are finished (`succeeded` or `failed`), and is still refused `live_attempt_exists` while one is `dispatched`.
+   * The stamp records it in `rerun_of` and its attempt number. The cron never sets it: a cron dispatch that does
+   * is `invalid_spec` naming `rerun`, before anything is read.
+   */
+  rerun?: boolean;
 }
 
 export type DispatchResult =
@@ -256,6 +288,8 @@ export type DispatchResult =
       version: string;
       recipe: string;
       attempt: number;
+      /** A rerun: the id of the succeeded stamp it follows; null for an ordinary claim. */
+      rerunOf: number | null;
       /**
        * What the immediate submit said; a job that waits is submitted by the 30-minute tick. A runner job is
        * never submitted: `waiting_for_runner` says it waits to be pulled.
@@ -279,8 +313,13 @@ export type DispatchResult =
       stampId?: number;
       /** The field of the specification that was invalid, for `invalid_spec`. */
       field?: string;
-      /** For a Zarr source refusal: one of `ZARR_SOURCE_REASONS`, a fixed word that says what was not shown. */
+      /**
+       * For a Zarr source refusal: one of `ZARR_SOURCE_REASONS`, a fixed word that says what was not shown; for
+       * `serving_index_deferred` and `source_commit_deferred`, the fault's word.
+       */
       reason?: string;
+      /** `serving_index_deferred` only: when the run goes ahead without the index (ISO 8601, UTC). */
+      runsWithoutIndexAfter?: string;
     };
 
 // --- Rows -------------------------------------------------------------------------------------------
@@ -304,12 +343,18 @@ export interface StampRow {
   input_engine: string | null;
   /** A succeeded stamp: `sha256:` and what a Zarr run read, or `git:` and the commit a BIDS run read; null otherwise. */
   input_digest: string | null;
+  /**
+   * An administrator's rerun (migration 0169): the id of the newest succeeded stamp of the tuple when it was
+   * claimed, and 0 for every ordinary claim. Part of the live index's key, so a rerun is not refused by the
+   * success it follows, and an ordinary claim still is.
+   */
+  rerun_of: number;
   created_at: string;
   updated_at: string;
 }
 
 export const STAMP_COLUMNS = `id, dataset_id, version, recipe, recipe_version, engine, input, attempt,
-  state, job_id, refusal_code, reader, input_engine, input_digest, created_at, updated_at`;
+  state, job_id, refusal_code, reader, input_engine, input_digest, rerun_of, created_at, updated_at`;
 
 /**
  * Claim a tuple: `?1` dataset, `?2` version tag, `?3` recipe, `?4` recipe version, `?5` engine, `?6` input.
@@ -323,6 +368,31 @@ export const CLAIM_STAMP_SQL = `INSERT INTO compute_pipeline_stamps
                     WHERE s.dataset_id = ?1 AND s.version = ?2 AND s.recipe = ?3
                       AND s.recipe_version = ?4 AND s.engine = ?5 AND s.input = ?6), 0) + 1,
          'dispatched'`;
+
+/**
+ * Claim a tuple for an administrator's RERUN (ADR 0118, amendment of 2026-11-30), with the binds of
+ * {@link CLAIM_STAMP_SQL}. `rerun_of` is the id of the tuple's newest succeeded stamp, read inside the statement
+ * (0 when there is none, and then this is an ordinary claim). A live stamp of the tuple holds the same key (it was
+ * claimed when that stamp was the newest success), so the insert still fails on the live index while a run is in
+ * flight; a finished one no longer refuses it.
+ */
+export const RERUN_CLAIM_STAMP_SQL = `INSERT INTO compute_pipeline_stamps
+  (dataset_id, version, recipe, recipe_version, engine, input, attempt, state, rerun_of)
+  SELECT ?1, ?2, ?3, ?4, ?5, ?6,
+         COALESCE((SELECT MAX(s.attempt) FROM compute_pipeline_stamps s
+                    WHERE s.dataset_id = ?1 AND s.version = ?2 AND s.recipe = ?3
+                      AND s.recipe_version = ?4 AND s.engine = ?5 AND s.input = ?6), 0) + 1,
+         'dispatched',
+         COALESCE((SELECT MAX(s.id) FROM compute_pipeline_stamps s
+                    WHERE s.dataset_id = ?1 AND s.version = ?2 AND s.recipe = ?3
+                      AND s.recipe_version = ?4 AND s.engine = ?5 AND s.input = ?6
+                      AND s.state = 'succeeded'), 0)`;
+
+/** A stamp's `rerun_of` as the answers show it: the stamp a rerun follows, or null for an ordinary run (0). */
+export const rerunOfView = (rerunOf: number): number | null => (rerunOf === 0 ? null : rerunOf);
+
+/** The claim statement of a dispatch: the rerun's only when an administrator asked for one. */
+const claimSql = (rerun: boolean): string => (rerun ? RERUN_CLAIM_STAMP_SQL : CLAIM_STAMP_SQL);
 
 const STAMP_BY_ID_SQL = `SELECT ${STAMP_COLUMNS} FROM compute_pipeline_stamps WHERE id = ?1`;
 
@@ -341,10 +411,17 @@ export const END_STAMP_SQL = `UPDATE compute_pipeline_stamps
  * version, `?3` engine, `?4` reader, `?5` Zarr engine version, `?6` input digest (each of the last three NULL
  * or in the shape of its column: `stampInputFields` made it so). The stamp's `input` is the claim's and is
  * never rewritten. May meet the partial unique index, which the caller handles.
+ *
+ * A rerun stamp keeps its `rerun_of` while its record names the tuple it claimed. When the record names another
+ * version or engine, `rerun_of` becomes 0, so the rewritten rerun meets the live index exactly as a rewritten
+ * ordinary stamp does: it becomes that tuple's success, or ends `tuple_already_stamped` when the tuple already holds
+ * a live or succeeded stamp. Nothing is recomputed against the other tuple, so no rerun key of it can be taken.
  */
 export const SUCCEED_STAMP_SQL = `UPDATE compute_pipeline_stamps
    SET state = 'succeeded', recipe_version = ?2, engine = ?3, refusal_code = NULL,
-       reader = ?4, input_engine = ?5, input_digest = ?6, updated_at = datetime('now')
+       reader = ?4, input_engine = ?5, input_digest = ?6,
+       rerun_of = CASE WHEN recipe_version = ?2 AND engine = ?3 THEN rerun_of ELSE 0 END,
+       updated_at = datetime('now')
  WHERE id = ?1 AND state = 'dispatched' AND job_id IS NOT NULL`;
 
 const looksUnique = (err: unknown) => /UNIQUE constraint failed/i.test(String(err));
@@ -424,6 +501,14 @@ const partitionOf = (recipe: ComputeRecipe) => recipe.partition as PartitionName
  * Zarr host ({@link pipelineZarrBase}, from `env`, never from a request or a dataset row). A `zarr` run with
  * no verified attestation is a programming error here, never a job, and so is an input the recipe does not
  * list.
+ *
+ * A `bids` run is handed the commit of its version's tag (`sourceCommit`, `--source-commit`, ADR 0143), which its
+ * record states as the `git:` input digest its derivative is keyed by: alone when no serving index was staged, and
+ * with a staged index as the index's own arguments end (ADR 0141). An index admitted ahead of the tag (ADR 0144)
+ * changes none of that: the run is still the tag's, and the arguments then attest the index's own commit and every
+ * changed path (`--serving-index-commit`, `--serving-index-delta-path`), which the record keeps as provenance. A `bids`
+ * run with no commit, or an admitted index that names another tag commit than the one handed, or one whose index
+ * commit is the tag's, is a programming error here.
  */
 export function recipeJobSpec(
   recipe: ComputeRecipe,
@@ -435,14 +520,41 @@ export function recipeJobSpec(
     image: { ref: string; digest: string };
     /** Required for a `zarr` input, never read for a `bids` one. */
     zarrSource?: ZarrCommitAttestation | null;
+    /** The commit of the version's tag (`versionTagCommit`): required for a `bids` input, never read for a `zarr` one. */
+    sourceCommit?: string;
     /** The Worker's bindings the Zarr origin is read from; only a `zarr` input reads them. */
     env: Pick<Bindings, "ENVIRONMENT" | "ZARR_HOSTNAME">;
+    /**
+     * What `stageServingIndex` staged (ADR 0141). Required for a recipe that keys the serving index on this
+     * input (`recipeKeysServingIndex`), never read for any other.
+     */
+    servingIndex?: StagedServingIndex;
   },
 ) {
   if (!recipe.inputs.includes(input.input)) {
     throw new RangeError("the recipe does not read that input");
   }
   const zarr = input.input === "zarr";
+  const keysIndex = recipeKeysServingIndex(recipe, input.input);
+  if (keysIndex && input.servingIndex === undefined) {
+    throw new RangeError("a recipe that keys the serving index needs what was staged");
+  }
+  const staged = keysIndex ? (input.servingIndex as StagedServingIndex) : null;
+  if (!zarr && input.sourceCommit === undefined) {
+    throw new RangeError("a run of the archive is handed the commit of its version's tag");
+  }
+  const ahead = staged?.staged === true ? staged.ahead : undefined;
+  if (ahead !== undefined) {
+    // The admission was decided against the commit the run is handed, and names a commit ahead of it.
+    if (ahead.tagCommit !== input.sourceCommit) {
+      throw new RangeError(
+        "an admitted index was compared with another tag commit than the one handed",
+      );
+    }
+    if (ahead.indexCommit === ahead.tagCommit) {
+      throw new RangeError("an index ahead of its tag names another commit than the tag's");
+    }
+  }
   return JobSpecSchema.parse({
     name: `${recipe.name} ${input.datasetId} ${input.tag}`.slice(0, 80),
     runtime: "image",
@@ -457,10 +569,48 @@ export function recipeJobSpec(
           imageDigest: input.image.digest,
           zarrBase: pipelineZarrBase(input.env),
         })
-      : recipeArguments({
-          datasetId: input.datasetId,
-          tag: input.tag,
-          imageDigest: input.image.digest,
+      : [
+          ...recipeArguments({
+            datasetId: input.datasetId,
+            tag: input.tag,
+            imageDigest: input.image.digest,
+          }),
+          // The tag's commit, always (ADR 0143): after the staged index's file when one was staged (ADR 0141), and
+          // alone otherwise. An index admitted ahead of the tag is still handed with the TAG's commit (ADR 0144).
+          ...(staged?.staged === true
+            ? recipeServingIndexArguments({
+                path: SERVING_INDEX_CONTAINER_PATH,
+                sourceCommit: input.sourceCommit as string,
+              })
+            : recipeSourceCommitArguments(input.sourceCommit as string)),
+          // An index admitted ahead of the tag (ADR 0144): the commit it was built from and every changed path, so
+          // the recipe uses its rows for the tag's commit (nemarOrg/nemar-process#108).
+          ...(ahead === undefined
+            ? []
+            : recipeServingIndexAttestationArguments({
+                tagCommit: ahead.tagCommit,
+                indexCommit: ahead.indexCommit,
+                deltaPaths: ahead.deltaPaths,
+              })),
+        ],
+    ...(staged === null
+      ? {}
+      : {
+          serving_index: staged.staged
+            ? {
+                sha256: staged.sha256,
+                size: staged.size,
+                ...(staged.ahead === undefined
+                  ? {}
+                  : {
+                      ahead_of_tag: {
+                        tag_commit: staged.ahead.tagCommit,
+                        index_commit: staged.ahead.indexCommit,
+                        changed_path_count: staged.ahead.deltaPaths.length,
+                      },
+                    }),
+              }
+            : { reason: staged.reason },
         }),
     datasets: zarr ? [] : [{ id: input.datasetId, version: input.tag }],
     partition: recipe.partition,
@@ -486,7 +636,7 @@ export function recipeEstimateMilli(recipe: ComputeRecipe): number {
 
 // --- What a run needs of the dataset ------------------------------------------------------------------
 
-type ResolvedRun =
+export type ResolvedRun =
   | {
       ok: true;
       tag: string;
@@ -511,13 +661,7 @@ type ResolvedRun =
       extra: { version?: string; blockedBy?: PipelineTermId[]; reason?: string };
     };
 
-/**
- * What the dataset row says of its Zarr serving copy (`zarr-ready` writes it): the conversion's state and its
- * store count. Every consumer of the copy reads it only while `zarr_status = 'ready'` and there is a store (as
- * `zarr-catalog.ts` does). The commit the copy was built from is NOT read from the row (it can be left over
- * from a conversion that has since failed): it is the serving index's own, read by `checkZarrSource`.
- */
-const ZARR_COPY_SQL = "SELECT zarr_status, zarr_store_count FROM datasets WHERE dataset_id = ?1";
+// `ZARR_COPY_SQL` is declared beside the serving index's 403 rule, which reads the same row.
 
 /**
  * The part of a run that is decided from the dataset's own rows, in one place so the dry run and the
@@ -532,22 +676,27 @@ const ZARR_COPY_SQL = "SELECT zarr_status, zarr_store_count FROM datasets WHERE 
  * commit S is the tag's commit T, or differs from it by metadata only (`zarr_source_mismatch` when it is
  * not, `zarr_source_unverifiable` when GitHub or the index could not be read), and the verified attestation is
  * what the recipe is given. Nothing is written by a refusal, so no stamp, hold or job comes of one. The manifest
- * bound (`too_many_files`) is a BIDS staging limit: a Zarr run stages no files. The input is the LAST
- * parameter (the order of the others is another card's merge checklist). A caller refuses an input the recipe
- * does not list before it gets here, so meeting one is a programming error and a throw.
+ * bound (`too_many_files`) is a BIDS staging limit: a Zarr run stages no files. The input is the last
+ * parameter but `except` (the order of the others is another card's merge checklist). A caller refuses an input
+ * the recipe does not list before it gets here, so meeting one is a programming error and a throw.
+ *
+ * A PERSON's submission (phase D3, #2024) calls the same function, so the two front doors cannot disagree about
+ * which datasets a job may read; it reads the `bids` input with no recipe and sets aside only the terms in
+ * `PERSON_EXCEPT_TERMS` (the pipelines' modality).
  */
-async function resolveRun(
+export async function resolveRun(
   db: D1Database,
   datasetId: string,
   wanted: string | undefined,
   recipe: ComputeRecipe | undefined,
   env: Bindings,
   input: RecipeInput,
+  except: readonly PipelineTermId[] = [],
 ): Promise<ResolvedRun> {
   if (recipe !== undefined && !recipe.inputs.includes(input)) {
     throw new RangeError("the recipe does not read that input");
   }
-  const loaded = await loadPipelineRow(db, datasetId, env);
+  const loaded = await loadPipelineRow(db, datasetId, env, except);
   if (!loaded.eligible) {
     return { ok: false, code: "dataset_not_eligible", extra: { blockedBy: loaded.blockedBy } };
   }
@@ -644,6 +793,223 @@ export async function tupleHeld(
   return row !== null;
 }
 
+// --- A deferred run ------------------------------------------------------------------------------------------
+
+/**
+ * Record a deferral of the tuple (`?1` dataset to `?6` input) as a `refused` stamp with `word`, or say that a live or
+ * succeeded stamp of the tuple refuses its claim (`null`), as the claim of a run would. A refused stamp holds no
+ * slot (the partial unique index is over live and succeeded stamps), never counts toward the cooldown or the cap
+ * (those read `failed` stamps), and is left out of the grid, so the dataset stays a candidate and the next dispatch
+ * pass tries again. No migration: the stamp's own columns carry it.
+ */
+async function deferTuple(
+  db: D1Database,
+  tuple: readonly [string, string, string, string, string, RecipeInput],
+  word: string,
+  rerun: boolean,
+): Promise<number | null> {
+  let stampId: number;
+  try {
+    const claimed = await db
+      .prepare(claimSql(rerun))
+      .bind(...tuple)
+      .run();
+    const id = claimed.meta?.last_row_id;
+    if (typeof id !== "number") throw new Error("a stamp that was just claimed has no id");
+    stampId = id;
+  } catch (err) {
+    if (looksUnique(err)) return null;
+    throw err;
+  }
+  await finishStamp(db, stampId, "refused", word);
+  return stampId;
+}
+
+// --- The commit of a run of the archive (ADR 0143) -----------------------------------------------------------
+
+/**
+ * The word of a `refused` stamp that records a run of the archive deferred because GitHub could not give the commit
+ * of its version's tag (`github_unreadable`, `token_mint_failed`, `no_github_credentials`). Like
+ * {@link SERVING_INDEX_DEFERRED_WORD} it holds no slot and leaves the dataset a candidate, and unlike it it never
+ * runs out: a run of the archive is never dispatched without its commit, because its derivative could never be
+ * keyed (ADR 0143).
+ */
+export const SOURCE_COMMIT_DEFERRED_WORD = "source_commit_deferred";
+
+export type SourceCommitDecision =
+  | { kind: "commit"; commit: string }
+  /** The repository has no tag for the version: refused, nothing written (`version_tag_absent`). */
+  | { kind: "tag_absent" }
+  | { kind: "deferred"; reason: Exclude<VersionTagCommitReason, "tag_absent">; stampId: number }
+  | { kind: "live_attempt_exists" };
+
+/**
+ * The commit a run of the archive is handed (ADR 0143): the commit of its version's tag (`versionTagCommit`), read
+ * on every dispatch of every recipe. A tag the repository does not have is `tag_absent`, which the dispatch refuses
+ * with nothing written (a version the data plane serves whose tag is missing is an integrity fault an administrator
+ * mends, and a run without its commit could never be stored); a fault of GitHub or its credentials DEFERS the run,
+ * recorded as a `refused` stamp with {@link SOURCE_COMMIT_DEFERRED_WORD}, for as long as the fault lasts. A live or
+ * succeeded stamp of the tuple makes the deferral's claim fail: `live_attempt_exists`.
+ */
+export async function sourceCommitForRun(
+  env: Bindings,
+  recipe: ComputeRecipe,
+  input: RecipeInput,
+  datasetId: string,
+  tag: string,
+  rerun = false,
+): Promise<SourceCommitDecision> {
+  const read = await versionTagCommit(env, datasetId, tag);
+  if (read.ok) return { kind: "commit", commit: read.commit };
+  if (read.reason === "tag_absent") {
+    console.error(`[compute-pipeline] version_tag_absent dataset=${datasetId} version=${tag}`);
+    return { kind: "tag_absent" };
+  }
+  const tuple = [datasetId, tag, recipe.name, recipe.version, recipe.engine, input] as const;
+  const stampId = await deferTuple(env.DB, tuple, SOURCE_COMMIT_DEFERRED_WORD, rerun);
+  if (stampId === null) return { kind: "live_attempt_exists" };
+  console.error(
+    `[compute-pipeline] source_commit_deferred dataset=${datasetId} reason=${read.reason} stamp=${stampId}`,
+  );
+  return { kind: "deferred", reason: read.reason, stampId };
+}
+
+/**
+ * The dispatch's answer to a commit decision that does not run: `version_tag_absent` (409) with nothing written,
+ * `source_commit_deferred` (503) with the fault's word and the stamp that records it, or `live_attempt_exists`.
+ */
+export function sourceCommitRefusal(
+  decided: Exclude<SourceCommitDecision, { kind: "commit" }>,
+  datasetId: string,
+  tag: string,
+): DispatchResult {
+  if (decided.kind === "live_attempt_exists") {
+    return fail("live_attempt_exists", datasetId, { version: tag });
+  }
+  if (decided.kind === "tag_absent") return fail("version_tag_absent", datasetId, { version: tag });
+  return fail("source_commit_deferred", datasetId, {
+    version: tag,
+    reason: decided.reason,
+    stampId: decided.stampId,
+  });
+}
+
+// --- The serving index of a run of the archive (ADR 0141, amended) ----------------------------------------
+
+/**
+ * The word of a `refused` stamp that records a run deferred because its serving index could not be staged for
+ * a fault (`isServingIndexFault`). It is the pending state of the deferral: a refused stamp holds no slot
+ * (the partial unique index is over live and succeeded stamps), never counts toward the cooldown or the cap
+ * (those read `failed` stamps), and is left out of the grid, so the dataset stays a candidate and the next
+ * dispatch pass tries again. No migration: the stamp's own columns carry it.
+ */
+export const SERVING_INDEX_DEFERRED_WORD = "serving_index_deferred";
+
+/**
+ * Whole minutes (whole seconds divided by 60, so the 24-hour boundary is exact) since the FIRST deferral of a tuple's current run (`?1` dataset, `?2` version, `?3` recipe, `?4`
+ * recipe version, `?5` engine, `?6` input), on SQLite's clock: the oldest deferred stamp newer than the
+ * tuple's newest stamp of any other kind, so an earlier run's deferrals never shorten a later run's wait.
+ * A deferral of the run's commit ({@link SOURCE_COMMIT_DEFERRED_WORD}, ADR 0143) is a pause of the same run,
+ * not another kind: it does not restart the 24 hours. NULL when the run was never deferred.
+ */
+export const SERVING_INDEX_DEFERRAL_AGE_SQL = `SELECT (CAST(strftime('%s', 'now') AS INTEGER) - CAST(strftime('%s', MIN(d.created_at)) AS INTEGER)) / 60 AS minutes
+  FROM compute_pipeline_stamps d
+ WHERE d.dataset_id = ?1 AND d.version = ?2 AND d.recipe = ?3 AND d.recipe_version = ?4
+   AND d.engine = ?5 AND d.input = ?6
+   AND d.state = 'refused' AND d.refusal_code = '${SERVING_INDEX_DEFERRED_WORD}'
+   AND d.id > COALESCE((SELECT MAX(o.id) FROM compute_pipeline_stamps o
+                         WHERE o.dataset_id = ?1 AND o.version = ?2 AND o.recipe = ?3
+                           AND o.recipe_version = ?4 AND o.engine = ?5 AND o.input = ?6
+                           AND NOT (o.state = 'refused'
+                                    AND o.refusal_code IN ('${SERVING_INDEX_DEFERRED_WORD}',
+                                                           '${SOURCE_COMMIT_DEFERRED_WORD}'))), 0)`;
+
+export type ServingIndexDecision =
+  | { kind: "run"; servingIndex: StagedServingIndex }
+  | {
+      kind: "deferred";
+      reason: ServingIndexAbsentReason;
+      stampId: number;
+      /** When the run goes ahead without the index: 24 hours after its first deferral. */
+      runsWithoutIndexAfter: string;
+    }
+  | { kind: "live_attempt_exists" };
+
+/**
+ * The dispatch's answer to a serving index decision that does not run (ADR 0141, amended): a deferral is
+ * `serving_index_deferred` (503) with the fault's word, the stamp that records it and when the run goes ahead
+ * without the index, and a live stamp is `live_attempt_exists`. Typed to take only those two, so the call site
+ * must narrow first and cannot read a run's index without having returned the refusal.
+ */
+export function servingIndexRefusal(
+  decided: Exclude<ServingIndexDecision, { kind: "run" }>,
+  datasetId: string,
+  tag: string,
+): DispatchResult {
+  if (decided.kind === "live_attempt_exists") {
+    return fail("live_attempt_exists", datasetId, { version: tag });
+  }
+  return fail("serving_index_deferred", datasetId, {
+    version: tag,
+    reason: decided.reason,
+    stampId: decided.stampId,
+    runsWithoutIndexAfter: decided.runsWithoutIndexAfter,
+  });
+}
+
+/**
+ * What a run of the archive by a recipe that keys the serving index is handed (ADR 0141, amended), given the commit
+ * of its version's tag (`sourceCommitForRun`, read first, ADR 0143):
+ *  - a staged index, or a word that is not a fault (no index, another commit, too large, unusable): run now;
+ *  - a fault (the index could not be read, the copy could not be kept): the run is DEFERRED, recorded
+ *    as a `refused` stamp with {@link SERVING_INDEX_DEFERRED_WORD}, and the dispatch refuses with
+ *    `serving_index_deferred` and the fault's word, so a later pass tries again;
+ *  - a fault {@link SERVING_INDEX_DEFER_MINUTES} or more after the run's first deferral: run without the index,
+ *    and the specification records the fault's word; the run still has its commit.
+ * A live or succeeded stamp of the tuple makes the deferral's claim fail: `live_attempt_exists`, as the claim
+ * of a run would say.
+ */
+export async function servingIndexForRun(
+  env: Bindings,
+  recipe: ComputeRecipe,
+  input: RecipeInput,
+  datasetId: string,
+  tag: string,
+  tagCommit: string,
+  rerun = false,
+): Promise<ServingIndexDecision> {
+  const staged = await stageServingIndex(env, datasetId, tagCommit);
+  if (staged.staged) return { kind: "run", servingIndex: staged };
+  if (!isServingIndexFault(staged.reason)) {
+    console.error(
+      `[compute-pipeline] serving_index_absent dataset=${datasetId} reason=${staged.reason}`,
+    );
+    return { kind: "run", servingIndex: staged };
+  }
+  const tuple = [datasetId, tag, recipe.name, recipe.version, recipe.engine, input] as const;
+  const age = await env.DB.prepare(SERVING_INDEX_DEFERRAL_AGE_SQL)
+    .bind(...tuple)
+    .first<{ minutes: number | null }>();
+  const minutes = age?.minutes ?? null;
+  if (minutes !== null && minutes >= SERVING_INDEX_DEFER_MINUTES) {
+    console.error(
+      `[compute-pipeline] serving_index_deferral_ended dataset=${datasetId} reason=${staged.reason}`,
+    );
+    return { kind: "run", servingIndex: staged };
+  }
+  const stampId = await deferTuple(env.DB, tuple, SERVING_INDEX_DEFERRED_WORD, rerun);
+  if (stampId === null) return { kind: "live_attempt_exists" };
+  console.error(
+    `[compute-pipeline] serving_index_deferred dataset=${datasetId} reason=${staged.reason} stamp=${stampId}`,
+  );
+  // The first deferral is this one when there was none, else `minutes` ago, on the same clock.
+  const firstMs = Date.now() - (minutes ?? 0) * 60_000;
+  const runsWithoutIndexAfter = new Date(
+    firstMs + SERVING_INDEX_DEFER_MINUTES * 60_000,
+  ).toISOString();
+  return { kind: "deferred", reason: staged.reason, stampId, runsWithoutIndexAfter };
+}
+
 // --- dispatchPipelineJob ----------------------------------------------------------------------------
 
 const fail = (
@@ -677,6 +1043,12 @@ export async function dispatchPipelineJob(
   if (input.actor.kind === "cron" && !recipe.autoDispatch) {
     return fail("recipe_not_automatic", datasetId);
   }
+  // A rerun is an administrator's, of one named dataset: the daily dispatcher never passes a finished tuple
+  // (ADR 0118, amendment of 2026-11-30). Before anything is read or written.
+  const rerun = input.rerun === true;
+  if (rerun && input.actor.kind !== "admin") {
+    return fail("invalid_spec", datasetId, { field: "rerun" });
+  }
   // The executor, decided from the registry: a recipe is run only where it lists, and a runner needs its
   // switch. The route has said so already in its own words; this is the boundary that holds if another caller
   // reaches the service (the cron passes none, so it is always `tapis`). It is asked before the placeholder, so
@@ -686,7 +1058,8 @@ export async function dispatchPipelineJob(
     return fail("invalid_spec", datasetId, { field: "executor" });
   }
   // A placeholder is on no path: not an administrator's run, not the queue, not the cron.
-  if (recipe.placeholder === true) return fail("recipe_placeholder", datasetId);
+  const placeholder = placeholderRefusal(recipe);
+  if (placeholder !== null) return fail(placeholder, datasetId);
   // The cron is the Tapis queue's: `autoDispatch` says a recipe may be run automatically on Tapis, and a runner
   // run is an administrator's (the daily dispatcher never names an executor, so this holds for any other caller).
   if (input.actor.kind === "cron" && executor !== "tapis") {
@@ -720,6 +1093,31 @@ export async function dispatchPipelineJob(
   const accountId = await pipelinesAccountId(db);
   if (accountId === null) return fail("pipelines_account_missing", datasetId, { version: tag });
 
+  // A run of the archive, of any recipe, is handed the commit of its version's tag, read now: a tag the repository
+  // lacks is refused and a GitHub fault defers the run, so no run is spent that could never be keyed (ADR 0143).
+  // A recipe that keys the serving index is then handed the index built from that commit, or none with the word
+  // for why; an index fault defers it (ADR 0141, amended). Before the claim, like the specification.
+  let sourceCommit: string | undefined;
+  if (recipeInput === "bids") {
+    const decided = await sourceCommitForRun(env, recipe, recipeInput, datasetId, tag, rerun);
+    if (decided.kind !== "commit") return sourceCommitRefusal(decided, datasetId, tag);
+    sourceCommit = decided.commit;
+  }
+  let servingIndex: StagedServingIndex | undefined;
+  if (recipeKeysServingIndex(recipe, recipeInput)) {
+    const decided = await servingIndexForRun(
+      env,
+      recipe,
+      recipeInput,
+      datasetId,
+      tag,
+      sourceCommit as string,
+      rerun,
+    );
+    if (decided.kind !== "run") return servingIndexRefusal(decided, datasetId, tag);
+    servingIndex = decided.servingIndex;
+  }
+
   // The specification, BEFORE the claim: a registry entry or an image the job schema refuses is a word
   // (`invalid_spec`) with nothing written, never a throw that leaves a claimed stamp and aborts a run.
   let spec: ReturnType<typeof recipeJobSpec>;
@@ -731,6 +1129,8 @@ export async function dispatchPipelineJob(
       image,
       zarrSource: resolved.zarrSource,
       env,
+      ...(sourceCommit === undefined ? {} : { sourceCommit }),
+      ...(servingIndex === undefined ? {} : { servingIndex }),
     });
   } catch (err) {
     console.error(
@@ -739,11 +1139,11 @@ export async function dispatchPipelineJob(
     return fail("invalid_spec", datasetId, { version: tag });
   }
 
-  // The claim, first: a live or succeeded stamp for the tuple refuses it.
+  // The claim, first: a live or succeeded stamp for the tuple refuses it (a rerun: a live one only).
   let stampId: number;
   try {
     const claimed = await db
-      .prepare(CLAIM_STAMP_SQL)
+      .prepare(claimSql(rerun))
       .bind(datasetId, tag, recipe.name, recipe.version, recipe.engine, recipeInput)
       .run();
     const id = claimed.meta?.last_row_id;
@@ -825,6 +1225,7 @@ export async function dispatchPipelineJob(
         version: tag,
         recipe: recipe.name,
         attempt: stamp.attempt,
+        rerunOf: rerunOfView(stamp.rerun_of),
         submit: executor === "runner" ? "waiting_for_runner" : "unavailable",
       };
     }
@@ -833,8 +1234,10 @@ export async function dispatchPipelineJob(
     return fail("create_failed", datasetId, { version: tag, stampId });
   }
   if (!created.ok) {
-    await finishStamp(db, stampId, "refused", created.code);
-    return fail(created.code, datasetId, {
+    // `no_compute_access` is a person's refusal (`requireActiveAccess`), which no pipeline job asks for.
+    const code = created.code === "no_compute_access" ? "create_failed" : created.code;
+    await finishStamp(db, stampId, "refused", code);
+    return fail(code, datasetId, {
       version: tag,
       stampId,
       ...(created.field === undefined ? {} : { field: created.field }),
@@ -854,6 +1257,7 @@ export async function dispatchPipelineJob(
       version: tag,
       recipe: recipe.name,
       attempt: stamp.attempt,
+      rerunOf: rerunOfView(stamp.rerun_of),
       submit: created.recordsWritten ? "waiting_for_runner" : "records_not_written",
       recordsWritten: created.recordsWritten,
     };
@@ -875,6 +1279,7 @@ export async function dispatchPipelineJob(
     version: tag,
     recipe: recipe.name,
     attempt: stamp.attempt,
+    rerunOf: rerunOfView(stamp.rerun_of),
     submit,
   };
 }
@@ -891,6 +1296,14 @@ export interface SyncResult {
   later: number;
   /** Stamps whose sync threw (a database fault, say): left as they were, and counted so the line is not blind to them. */
   errored: number;
+  /**
+   * Live progress reconciled after the stamps moved (ADR 0134 decision 4): ended runs given an outcome and
+   * `stored` rows resolved, runs left for a later call, and runs whose reconciliation threw. It never
+   * changes a stamp, and a fault in it never fails the sync.
+   */
+  reconciled: number;
+  reconcile_later: number;
+  reconcile_errored: number;
 }
 
 /** The open stamps, oldest update first: the partial index `compute_pipeline_stamps_open` serves it. */
@@ -1001,6 +1414,9 @@ export async function syncPipelineStamps(
     linked: 0,
     later: 0,
     errored: 0,
+    reconciled: 0,
+    reconcile_later: 0,
+    reconcile_errored: 0,
   };
   const open = (await db.prepare(OPEN_STAMPS_SQL).bind(limit).all<StampRow>()).results;
   for (const stamp of open) {
@@ -1090,8 +1506,13 @@ export async function syncPipelineStamps(
             stamp.input,
           )
           .run();
+        // Which of the two differs, by field name only: the values are the record's words and stay out of the log.
+        const differs = [
+          ...(read.version !== stamp.recipe_version ? ["version_differs"] : []),
+          ...(read.engine !== stamp.engine ? ["engine_differs"] : []),
+        ].join(" ");
         console.error(
-          `[compute-pipeline] tuple_mismatch stamp=${stamp.id} dataset=${stamp.dataset_id} job=${job.id}`,
+          `[compute-pipeline] tuple_mismatch stamp=${stamp.id} dataset=${stamp.dataset_id} job=${job.id} ${differs}`,
         );
       }
       // What the run read: each value is stored only in the shape of its column, and a value that is not (or
@@ -1143,6 +1564,19 @@ export async function syncPipelineStamps(
       );
       result.errored++;
     }
+  }
+  // Live progress rides the stamp sync (ADR 0134): every caller of the sync reconciles a bounded number of
+  // ended runs, and nothing it does can change a stamp or fail the sync.
+  try {
+    const reconciled = await reconcilePipelineProgress(env);
+    result.reconciled = reconciled.reconciled;
+    result.reconcile_later = reconciled.later;
+    result.reconcile_errored = reconciled.errored;
+  } catch (err) {
+    console.error(
+      `[compute-pipeline] reconcile_failed error=${err instanceof Error ? err.name : "unknown"}`,
+    );
+    result.reconcile_errored++;
   }
   return result;
 }
@@ -1247,7 +1681,9 @@ export function pipelineCandidatesSql(env: Pick<Bindings, "ENVIRONMENT">): strin
  * caught up with is not a candidate: its open stamp holds the tuple. A tuple whose stamp FAILED is not a
  * candidate for {@link RETRY_COOLDOWN_DAYS} days after the failure, nor once it has failed
  * {@link MAX_FAILED_ATTEMPTS} times (a refusal is not a failure: the pool's word is not the dataset's),
- * decided in the SQL so that failing datasets at the head of the order do not fill the page.
+ * decided in the SQL so that failing datasets at the head of the order do not fill the page. A dataset that is
+ * refused or deferred only at dispatch, when its tag's commit is read (ADR 0143), is still a candidate: the
+ * queue asks for {@link PIPELINE_RUN_EXTRA_TRIES} more than its room and passes over it.
  *
  * Which predicate is the environment's: the production one unless `env.ENVIRONMENT` is recognized as not
  * production, where the compute fixture is let through as well (plan S1); the statement and the re-check
@@ -1459,7 +1895,8 @@ export async function pipelineDryRun(env: Bindings, input: DryRunInput): Promise
   if (!recipeRunsOn(recipe, executor)) {
     return { ok: false, code: "invalid_spec", field: "executor" };
   }
-  if (recipe.placeholder === true) return { ok: false, code: "recipe_placeholder" };
+  const placeholder = placeholderRefusal(recipe);
+  if (placeholder !== null) return { ok: false, code: placeholder };
   const recipeInput = input.input ?? defaultInput(executor);
   if (!recipeRunsInput(recipe, recipeInput, executor)) {
     return { ok: false, code: "invalid_spec", field: "input" };
@@ -1747,7 +2184,6 @@ const STOPS_A_RUN: ReadonlySet<PipelineRefusal> = new Set<PipelineRefusal>([
   "pipelines_account_missing",
   // The same for every dataset: no Tapis job can be submitted from this Worker.
   "tapis_unconfigured",
-  "recipe_placeholder",
   "invalid_spec",
   "insufficient_balance",
   "platform_budget_exhausted",
@@ -1757,6 +2193,34 @@ const STOPS_A_RUN: ReadonlySet<PipelineRefusal> = new Set<PipelineRefusal>([
   "platform_busy",
   "create_failed",
 ]);
+
+/**
+ * The faults reading a tag's commit that every dataset meets alike, because they are the Worker's credentials and
+ * not a repository's (ADR 0143): a run over the queue stops at the first. `github_unreadable` can be one
+ * repository's (a renamed or empty one, an answer it alone gives), so the queue defers that dataset and moves on.
+ */
+export const SOURCE_COMMIT_CREDENTIAL_FAULTS: readonly string[] = Object.freeze([
+  "no_github_credentials",
+  "token_mint_failed",
+]);
+
+/** Whether a refusal would repeat for the next dataset, so a run over the queue stops at it. */
+function stopsTheRun(result: Extract<DispatchResult, { ok: false }>): boolean {
+  if (result.code === "source_commit_deferred") {
+    return SOURCE_COMMIT_CREDENTIAL_FAULTS.includes(result.reason ?? "");
+  }
+  return STOPS_A_RUN.has(result.code);
+}
+
+/**
+ * How many candidates beyond its room a run over the queue may try. A dataset refused or deferred at dispatch
+ * (a tag the repository lacks, `version_tag_absent`; one repository GitHub cannot answer, `source_commit_deferred`)
+ * stays a candidate (ADR 0143 decision 3) and sorts where it sorts, so a run passes over it and tries the next
+ * instead of counting it against its room; this bounds what one run spends on them (each costs a GitHub tag
+ * lookup and a few statements). More refused datasets than this at the head of the order would still hold a
+ * run, and each one is logged by name.
+ */
+export const PIPELINE_RUN_EXTRA_TRIES = 10;
 
 export interface EligibleRun {
   results: DispatchResult[];
@@ -1810,10 +2274,17 @@ export async function dispatchEligible(
 ): Promise<EligibleRun> {
   const run: EligibleRun = { results: [], dispatched: 0, stoppedBy: null, room: null };
   const recipe = findRecipe(input.recipe);
-  if (recipe === null || recipe.placeholder === true) {
-    const code = recipe === null ? "recipe_unknown" : "recipe_placeholder";
-    run.results.push(fail(code, ""));
-    run.stoppedBy = code;
+  // An unknown recipe or a placeholder is refused here, once, before any sync or read: the loop below never
+  // meets either, so neither is among the words that stop it (`STOPS_A_RUN`).
+  if (recipe === null) {
+    run.results.push(fail("recipe_unknown", ""));
+    run.stoppedBy = "recipe_unknown";
+    return run;
+  }
+  const placeholder = placeholderRefusal(recipe);
+  if (placeholder !== null) {
+    run.results.push(fail(placeholder, ""));
+    run.stoppedBy = placeholder;
     return run;
   }
   if (input.sync !== false) await syncPipelineStamps(env);
@@ -1834,10 +2305,12 @@ export async function dispatchEligible(
     return run;
   }
   try {
+    // The room's worth of candidates and a bounded number more, tried until the room is filled: a dataset
+    // refused or deferred at dispatch does not take a place of the room (ADR 0143).
     for (const candidate of await pipelineCandidates(
       env,
       recipe,
-      room.attempts,
+      room.attempts + PIPELINE_RUN_EXTRA_TRIES,
       input.after,
       recipeInput,
     )) {
@@ -1853,7 +2326,7 @@ export async function dispatchEligible(
       run.results.push(result);
       if (result.ok) {
         run.dispatched++;
-      } else if (STOPS_A_RUN.has(result.code)) {
+      } else if (stopsTheRun(result)) {
         run.stoppedBy = result.code;
         break;
       }

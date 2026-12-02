@@ -34,6 +34,7 @@ import {
   type PipelineActor,
   dispatchEligible,
   dispatchPipelineJob,
+  syncPipelineStamps,
 } from "../src/services/compute-pipeline";
 import { runComputePipelineDispatchCron } from "../src/services/compute-pipeline-dispatch";
 import type { Bindings } from "../src/types/bindings";
@@ -45,6 +46,8 @@ import {
 } from "./helpers/compute-app";
 import { type LifecycleFixture, startLifecycleFixture } from "./helpers/compute-lifecycle-fixture";
 import {
+  finishAtTapis,
+  floorOutputs,
   fundPipelines,
   seedEegDataset,
   seedPipelinesAccount,
@@ -54,7 +57,7 @@ let fx: LifecycleFixture;
 const handle = makeComputeApp();
 
 beforeAll(async () => {
-  fx = await startLifecycleFixture();
+  fx = await startLifecycleFixture({ githubTags: true });
 }, 120_000);
 
 beforeEach(async () => {
@@ -204,6 +207,40 @@ describe("(a) P1: one dataset, the pool funded, Tapis unset", () => {
   });
 });
 
+describe("(a2) an administrator's rerun, Tapis unset (ADR 0118, amendment of 2026-11-30)", () => {
+  test("a Tapis rerun of a succeeded tuple is 503 tapis_unconfigured and nothing changed, through the route and the service (MUTATION: let a rerun skip the Tapis check)", async () => {
+    const configured = fx.env();
+    await world(configured);
+    const made = await run({ recipe: "nemar-floor", dataset: FIRST }, configured);
+    expect(made.status).toBe(201);
+    await finishAtTapis(fx, configured, made.body.results[0].job_id, { outputs: floorOutputs() });
+    expect(await syncPipelineStamps(configured)).toMatchObject({ succeeded: 1 });
+
+    const env = fx.env(NO_TAPIS);
+    const before = await snapshot(env);
+    const res = await run({ recipe: "nemar-floor", dataset: FIRST, rerun: true }, env);
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ error: SENTENCE, code: "tapis_unconfigured" });
+    expect(
+      await dispatchPipelineJob(env, {
+        recipe: "nemar-floor",
+        datasetId: FIRST,
+        actor: { kind: "admin", userId: 1 },
+        rerun: true,
+      }),
+    ).toMatchObject({ ok: false, code: "tapis_unconfigured" });
+    expect(await snapshot(env)).toEqual(before);
+
+    // With Tapis configured the same rerun goes ahead: Tapis was the only refusal.
+    const again = await run({ recipe: "nemar-floor", dataset: FIRST, rerun: true }, configured);
+    expect(again.status).toBe(201);
+    expect(again.body.results[0]).toMatchObject({
+      attempt: 2,
+      rerun_of: made.body.results[0].stamp_id,
+    });
+  });
+});
+
 describe("(b) P2: the queue, the pool funded, Tapis unset", () => {
   test("is 503 tapis_unconfigured, and nothing changed (MUTATION: delete the route check)", async () => {
     const env = fx.env(NO_TAPIS);
@@ -320,7 +357,8 @@ describe("(e) the order of the refusals and the dry run", () => {
     expect(await asked(env, "nemar-floor", cron, "runner")).toMatchObject({
       code: "recipe_not_automatic",
     });
-    expect(await asked(env, "nemar-ica", admin)).toMatchObject({ code: "recipe_placeholder" });
+    // nemar-ica is no longer a placeholder: a Tapis-only recipe meets this Worker's missing Tapis.
+    expect(await asked(env, "nemar-ica", admin)).toMatchObject({ code: "tapis_unconfigured" });
     // The input the executor does not run, then the runners switch: a runner run never reaches the Tapis check.
     expect(await asked(env, "nemar-floor", admin, "runner", "bids")).toMatchObject({
       code: "invalid_spec",
