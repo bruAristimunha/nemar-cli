@@ -257,13 +257,23 @@ bucket_name = "nemar-mail"
 # Workers Observability (Workers Paid plan).
 # Captures invocation logs (inbound request shape, response status, duration,
 # subrequest count) and console.log output for searchable runtime telemetry.
-# 100% sampling is comfortable at NEMAR's volume (admin-heavy, low QPS) under
-# the 200k events/day Paid-plan cap. Drop head_sampling_rate to 0.1 if usage
-# grows past the cap. Required for #393 diagnostics; without it, runtime
-# subrequest counts are only readable via GraphQL Analytics API.
+# Required for #393 diagnostics; without it, runtime subrequest counts are only
+# readable via GraphQL Analytics API.
+# Volume, measured on 2026-12-02: data.nemar.org serves 1M to 9M requests a day
+# (53.5M on 2026-11-24), November wrote 155.6M log events ($81.60), and since
+# 2026-12-01 logs bill by volume (50 GB a cycle included, then $0.25 per GB, plus
+# storage). The old premise here, low QPS under the 200k events/day cap, no longer holds.
+# Production samples at 0.2, chosen by the owner on 2026-12-02 (#2633, #2634).
+# Sampling is per invocation: a kept request keeps all its lines, a dropped one keeps none.
+# Failures will be recorded unsampled in the Analytics Engine dataset nemar_api_errors once
+# step S1E of #2634 lands; until then sampling keeps only 20% of failure logs.
+# `wrangler deploy` overwrites a dashboard setting with this value, so the rate lives
+# here. Staging ([env.dev.observability]) keeps 1, so a deliberate test there is
+# always logged. The rate changes only in a reviewed change that edits
+# backend/test/observability-sampling.test.ts.
 [observability]
 enabled = true
-head_sampling_rate = 1
+head_sampling_rate = 0.2
 
 [observability.logs]
 enabled = true

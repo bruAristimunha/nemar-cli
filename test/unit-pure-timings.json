@@ -389,6 +389,7 @@
     "backend/test/notice-expiry.test.ts": 8,
     "backend/test/notice-levels.test.ts": 95,
     "backend/test/oauth-route-inventory.test.ts": 22,
+    "backend/test/observability-sampling.test.ts": 13,
     "backend/test/oidc-admin-routes.test.ts": 1093,
     "backend/test/oidc-authorize-inventory.test.ts": 10,
     "backend/test/oidc-authorize-migration.test.ts": 3738,
