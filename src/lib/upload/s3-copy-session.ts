@@ -61,6 +61,21 @@ export function renewRetryDelayMs(attempt: number): number {
   return Math.min(base * 2 ** (attempt - 1), RENEW_RETRY_MAX_DELAY_MS);
 }
 
+/** Called before each wait between renewal tries: `attempt` is the try that just failed (1-based). */
+export type RenewRetryHandler = (attempt: number, delayMs: number, error: unknown) => void;
+
+/**
+ * The one line a person sees while a renewal is being tried again, for example
+ * "Credential renewal failed (HTTP 500); retry 2/7 in 10 s". `attempt` is the try that just
+ * failed, so the retry it leads to is number `attempt` of the `RENEW_ATTEMPTS - 1` there are.
+ */
+export function renewRetryLine(attempt: number, delayMs: number, error: unknown): string {
+  const status = error instanceof ApiError ? error.statusCode : undefined;
+  const why = status === undefined ? "error" : status === 0 ? "no answer" : `HTTP ${status}`;
+  const seconds = Math.round(delayMs / 1000);
+  return `Credential renewal failed (${why}); retry ${attempt}/${RENEW_ATTEMPTS - 1} in ${seconds} s`;
+}
+
 /** Stop after repeated expired-credential retries without a smaller pending set. */
 export const MAX_FRUITLESS_REFRESHES = 2;
 /** Conservative lease when the server omits an expiration timestamp. */

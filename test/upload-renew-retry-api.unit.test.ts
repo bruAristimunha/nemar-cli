@@ -19,6 +19,7 @@ import {
   type CredentialLease,
   RENEW_ATTEMPTS,
   leaseFromResponse,
+  renewRetryLine,
 } from "../src/lib/upload/s3-copy-session";
 import { copyAnnexedToRemote, listAnnexedPaths, trackDataFiles } from "../src/lib/upload/transfer";
 import {
@@ -119,6 +120,7 @@ async function stepAgainst(answers: number[], name: string) {
   requests = [];
   const { dir, targets } = await datasetNeedingRenewal(name);
   const renewed: string[] = [];
+  const retries: Array<{ attempt: number; line: string }> = [];
   const outcome = await copyAnnexedToRemote({
     absolutePath: dir,
     remote: REMOTE,
@@ -129,16 +131,26 @@ async function stepAgainst(answers: number[], name: string) {
     lease: { credentials, expiresAtMs: Date.now() },
     renewLease: renewFromApi,
     onCredentialsRenewed: (count, reason) => renewed.push(`${count}:${reason}`),
+    onRenewRetry: (attempt, delayMs, error) =>
+      retries.push({ attempt, line: renewRetryLine(attempt, delayMs, error) }),
   });
-  return { dir, targets, outcome, renewed };
+  return { dir, targets, outcome, renewed, retries };
 }
 
 describe("copyAnnexedToRemote: renewing through the real API client", () => {
   test("a 500, a non-JSON 502, a 429 and a 408 are each tried again, then the upload completes", async () => {
-    const { dir, targets, outcome, renewed } = await stepAgainst(
+    const { dir, targets, outcome, renewed, retries } = await stepAgainst(
       [500, 502, 429, 408, 200],
       "api-transient-then-ok",
     );
+
+    // One line per retry, naming what failed and which retry of 7 comes next (0 ms waits here).
+    expect(retries.map((r) => r.line)).toEqual([
+      "Credential renewal failed (HTTP 500); retry 1/7 in 0 s",
+      "Credential renewal failed (HTTP 502); retry 2/7 in 0 s",
+      "Credential renewal failed (HTTP 429); retry 3/7 in 0 s",
+      "Credential renewal failed (HTTP 408); retry 4/7 in 0 s",
+    ]);
 
     expect(requests).toHaveLength(5);
     expect(requests.every((r) => r.method === "POST")).toBe(true);
@@ -148,9 +160,10 @@ describe("copyAnnexedToRemote: renewing through the real API client", () => {
   });
 
   test("a 403 from the API is final: one request, the unchanged message, nothing copied", async () => {
-    const { dir, outcome, renewed } = await stepAgainst([403], "api-403");
+    const { dir, outcome, renewed, retries } = await stepAgainst([403], "api-403");
 
     expect(requests).toHaveLength(1);
+    expect(retries).toHaveLength(0);
     expect(renewed).toHaveLength(0);
     expect(outcome.status).toBe("copy_failed");
     if (outcome.status !== "copy_failed") throw new Error("unreachable");
@@ -159,9 +172,10 @@ describe("copyAnnexedToRemote: renewing through the real API client", () => {
   });
 
   test("a server that keeps answering 500 gets RENEW_ATTEMPTS requests, then the step fails and says so", async () => {
-    const { dir, outcome } = await stepAgainst([500], "api-500-always");
+    const { dir, outcome, retries } = await stepAgainst([500], "api-500-always");
 
     expect(requests).toHaveLength(RENEW_ATTEMPTS);
+    expect(retries.map((r) => r.attempt)).toEqual([1, 2, 3, 4, 5, 6, 7]);
     expect(outcome.status).toBe("copy_failed");
     if (outcome.status !== "copy_failed") throw new Error("unreachable");
     expect(outcome.error).toBe(
@@ -178,9 +192,11 @@ describe("copyAnnexedToRemote: renewing through the real API client", () => {
     const live = process.env[API_URL_OVERRIDE_ENV];
     process.env[API_URL_OVERRIDE_ENV] = goneUrl;
     try {
-      const { dir, outcome, renewed } = await stepAgainst([200], "api-no-answer");
+      const { dir, outcome, renewed, retries } = await stepAgainst([200], "api-no-answer");
 
       expect(requests).toHaveLength(0);
+      expect(retries[0]?.line).toBe("Credential renewal failed (no answer); retry 1/7 in 0 s");
+      expect(retries).toHaveLength(RENEW_ATTEMPTS - 1);
       expect(renewed).toHaveLength(0);
       expect(outcome.status).toBe("copy_failed");
       if (outcome.status !== "copy_failed") throw new Error("unreachable");

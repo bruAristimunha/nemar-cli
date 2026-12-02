@@ -1089,6 +1089,7 @@
     "test/upload-preflight-recording.test.ts": 235,
     "test/upload-progress.test.ts": 38,
     "test/upload-recorded-check.unit.test.ts": 12307,
+    "test/upload-renew-delay.unit.test.ts": 20,
     "test/upload-renew-retry-api.unit.test.ts": 5800,
     "test/upload-renew-retry.unit.test.ts": 4300,
     "test/upload-retain-tracking.test.ts": 12310,

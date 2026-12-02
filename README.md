@@ -525,6 +525,7 @@ NEMAR_CREDENTIAL_HELPER        # Program git runs as the credential helper in a 
 NEMAR_DATA_HOST_TIMEOUT_MS     # Whole milliseconds a data host request may go without progress; it can only shorten the default 60000 (for tests)
 NEMAR_APPROVAL_DISPATCH_TOKEN  # Dispatch token of a web approval; set only by the web approval executor, never by a person
 NEMAR_APPROVE_RETRY_DELAY_MS   # Whole milliseconds to wait between retries of an approval; it can only shorten the default wait (for tests), never lengthen it
+NEMAR_RENEW_RETRY_DELAY_MS     # Whole milliseconds to wait before the first retry of an upload credential renewal (later waits double, up to 60 s); it can only shorten the default 5000 (for tests), never lengthen it
 ```
 
 ### Testing

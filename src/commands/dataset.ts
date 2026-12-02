@@ -331,7 +331,7 @@ import {
   validateBidsStep,
   verifyGhCli,
 } from "../lib/upload/preflight.js";
-import { leaseFromResponse } from "../lib/upload/s3-copy-session.js";
+import { leaseFromResponse, renewRetryLine } from "../lib/upload/s3-copy-session.js";
 import {
   DEFAULT_UPLOAD_ANNEX_JOBS,
   acceptRepoInvitation,
@@ -6086,6 +6086,10 @@ Examples:
               },
               onCredentialsRenewed: (count, reason) => {
                 spinner.info(`Renewed upload credentials (${reason}; renewal ${count})`);
+                spinner = ora(`Copying data to S3 (${remoteName})...`).start();
+              },
+              onRenewRetry: (attempt, delayMs, error) => {
+                spinner.info(renewRetryLine(attempt, delayMs, error));
                 spinner = ora(`Copying data to S3 (${remoteName})...`).start();
               },
               onPlan: (plan) => {

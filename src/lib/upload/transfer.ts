@@ -81,11 +81,13 @@ import {
   DEFAULT_REFRESH_MARGIN_MS,
   MAX_FRUITLESS_REFRESHES,
   RENEW_ATTEMPTS,
+  type RenewRetryHandler,
   isExpiredCredentialError,
   isTransientRenewError,
   leaseFromResponse,
   planCopyBatches,
   renewRetryDelayMs,
+  renewRetryLine,
 } from "./s3-copy-session.js";
 import { type DatasetInfo, FAIL, type Step, ok } from "./types.js";
 
@@ -945,6 +947,8 @@ interface UploadCredentialSession {
   refreshes: number;
   longestBatchMs: number;
   onCredentialsRenewed: ((count: number, reason: string) => void) | undefined;
+  /** Told before each wait between renewal tries, so a long wait is not silent. */
+  onRenewRetry?: RenewRetryHandler;
 }
 
 function currentUploadCredentials(session: UploadCredentialSession): S3Credentials | undefined {
@@ -981,7 +985,9 @@ async function renewUploadCredentials(
         const tries = attempt > 1 ? ` after ${attempt} tries` : "";
         return `Could not renew upload credentials (${reason})${tries}: ${errorDetail(error)}`;
       }
-      await new Promise((resolve) => setTimeout(resolve, renewRetryDelayMs(attempt)));
+      const delayMs = renewRetryDelayMs(attempt);
+      session.onRenewRetry?.(attempt, delayMs, error);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
   session.refreshes++;
@@ -1355,6 +1361,7 @@ export async function copyAnnexedToRemote(args: {
   /** Smaller byte cap used by the real-API integration test. */
   batchMaxBytes?: number;
   onCredentialsRenewed?: (count: number, reason: string) => void;
+  onRenewRetry?: RenewRetryHandler;
   /** Effective destination identity; absent for direct callers disables stamp reuse. */
   remoteIdentity?: string;
   /**
@@ -1473,6 +1480,7 @@ export async function copyAnnexedToRemote(args: {
     refreshes: 0,
     longestBatchMs: 0,
     onCredentialsRenewed: args.onCredentialsRenewed,
+    onRenewRetry: args.onRenewRetry,
   };
   const copy = await copyPendingInBatches({
     absolutePath,
@@ -1965,6 +1973,15 @@ export async function transferAnnexedData(args: {
           console.log(chalk.dim(`  ${line}`));
         }
       },
+      onRenewRetry: (attempt: number, delayMs: number, error: unknown) => {
+        const line = renewRetryLine(attempt, delayMs, error);
+        if (spinner) {
+          spinner.info(line);
+          spinner = ora("Uploading data files to S3...").start();
+        } else {
+          console.log(chalk.dim(`  ${line}`));
+        }
+      },
       skipRecordedCheck: (recordedCount: number, fingerprint: string) =>
         isRecordedCheckFresh(progress, recordedCount, fingerprint),
       onPlan: (plan: S3CopyPlan) => {
@@ -2422,6 +2439,7 @@ export async function copyAnnexedForPush(args: {
   lease: CredentialLease;
   renewLease: () => Promise<CredentialLease>;
   onCredentialsRenewed?: (count: number, reason: string) => void;
+  onRenewRetry?: RenewRetryHandler;
   onPlan?: (plan: S3CopyPlan) => void;
   /** Smaller batch cap, so a test can watch a renewal between two batches. */
   batchMaxFiles?: number;
@@ -2455,6 +2473,7 @@ export async function copyAnnexedForPush(args: {
         renewals = count;
         args.onCredentialsRenewed?.(count, reason);
       },
+      onRenewRetry: args.onRenewRetry,
       onPlan: args.onPlan,
     });
   } finally {
