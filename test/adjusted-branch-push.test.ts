@@ -5,26 +5,18 @@
  * git-annex against a local bare remote; no network, no NEMAR.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { spawn } from "bun";
 import {
   describeIntegrationFailure,
   integrateRemoteIntoAdjustedBranch,
   pushToGitHub,
 } from "../src/lib/git-annex/clone-push";
 import { integrateRemoteBeforeValidationStep } from "../src/lib/upload/integrate-remote";
+import { makeScratch, run, writeFile } from "./helpers/annex-repo";
+import { installGitShim } from "./helpers/git-shim";
 
-const TMP_DIR = join(tmpdir(), `nemar-2140-${process.pid}-${Date.now()}`);
+const scratch = makeScratch("nemar-adjusted-push");
 const ADJ = "adjusted/main(unlocked)";
 // A local .nemar/config.json of the shape the upload writes; never sent anywhere.
 const CONFIG_FIXTURE = JSON.stringify({
@@ -36,46 +28,22 @@ const CONFIG_FIXTURE = JSON.stringify({
   created_at: "2026-11-13T00:00:00.000Z",
 });
 
-async function run(cmd: string[], cwd?: string) {
-  const proc = spawn({ cmd, cwd, stdout: "pipe", stderr: "pipe" });
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  const exitCode = await proc.exited;
-  return { stdout, stderr, exitCode };
-}
-
 async function ok(cmd: string[], cwd?: string): Promise<string> {
   const r = await run(cmd, cwd);
   if (r.exitCode !== 0) throw new Error(`${cmd.join(" ")} failed: ${r.stderr}`);
   return r.stdout;
 }
 
-function writable(dir: string): void {
-  for (const name of readdirSync(dir)) {
-    const full = join(dir, name);
-    let st: ReturnType<typeof statSync>;
-    try {
-      st = statSync(full);
-    } catch {
-      continue;
-    }
-    try {
-      chmodSync(full, st.isDirectory() ? 0o755 : 0o644);
-    } catch {}
-    if (st.isDirectory()) writable(full);
-  }
-}
-
 let counter = 0;
 function fresh(name: string): string {
   counter++;
-  const dir = join(TMP_DIR, `${name}-${counter}`);
+  const dir = join(scratch.root, `${name}-${counter}`);
   mkdirSync(dir, { recursive: true });
   return dir;
 }
 
-function bytes(n: number, seed: number): Uint8Array {
-  const out = new Uint8Array(n);
+function bytes(n: number, seed: number): Buffer {
+  const out = Buffer.alloc(n);
   for (let i = 0; i < n; i++) out[i] = (i * 31 + seed * 7) % 251;
   return out;
 }
@@ -96,12 +64,12 @@ async function depositWithRemote(name: string) {
   await ok(["git", "config", "user.email", "t@example.invalid"], repo);
   await ok(["git", "config", "user.name", "Test"], repo);
   await ok(["git", "annex", "init", "-q", "nemar-deposit"], repo);
-  writeFileSync(join(repo, "README.md"), "readme\n");
-  writeFileSync(join(repo, "participants.tsv"), "participant_id\nsub-01\n");
+  writeFile(repo, "README.md", "readme\n");
+  writeFile(repo, "participants.tsv", "participant_id\nsub-01\n");
   await ok(["git", "add", "."], repo);
   await ok(["git", "commit", "-qm", "init"], repo);
   await ok(["git", "annex", "adjust", "--unlock"], repo);
-  writeFileSync(join(repo, "data1.edf"), bytes(20000, 1));
+  writeFile(repo, "data1.edf", bytes(20000, 1));
   await ok(["git", "annex", "add", "data1.edf"], repo);
   await ok(["git", "commit", "-qm", "data1"], repo);
   await ok(["git", "remote", "add", "origin", bare], repo);
@@ -117,12 +85,17 @@ async function depositWithRemote(name: string) {
 
 async function botCommit(bot: string, files: Record<string, string>, message: string) {
   for (const [path, content] of Object.entries(files)) {
-    mkdirSync(join(bot, path, ".."), { recursive: true });
-    writeFileSync(join(bot, path), content);
+    writeFile(bot, path, content);
     await ok(["git", "add", path], bot);
   }
   await ok(["git", "commit", "-qm", message], bot);
   await ok(["git", "push", "-q", "origin", "main"], bot);
+}
+
+/** The local record of a dataset that already exists (.nemar/ kept out of git, as the upload does). */
+function markExistingDataset(repo: string): void {
+  writeFile(repo, ".git/info/exclude", ".nemar/\n");
+  writeFile(repo, ".nemar/config.json", CONFIG_FIXTURE);
 }
 
 async function repoState(repo: string) {
@@ -143,15 +116,9 @@ beforeAll(async () => {
   if ((await run(["git", "annex", "version"])).exitCode !== 0) {
     throw new Error("git-annex is required for this test file");
   }
-  mkdirSync(TMP_DIR, { recursive: true });
 });
 
-afterAll(() => {
-  if (existsSync(TMP_DIR)) {
-    writable(TMP_DIR);
-    rmSync(TMP_DIR, { recursive: true, force: true });
-  }
-});
+afterAll(() => scratch.cleanup());
 
 describe("#2140 adjusted-branch push integrates a moved main", () => {
   test("(A) bot commit on main: push integrates with git annex merge and succeeds", async () => {
@@ -161,7 +128,7 @@ describe("#2140 adjusted-branch push integrates a moved main", () => {
       { ".nemar/metadata.json": '{"v":1}\n' },
       "Update NEMAR metadata (pipeline: validated) [skip ci]",
     );
-    writeFileSync(join(repo, "data2.edf"), bytes(20000, 2));
+    writeFile(repo, "data2.edf", bytes(20000, 2));
     await ok(["git", "annex", "add", "data2.edf"], repo);
     await ok(["git", "commit", "-qm", "data2"], repo);
 
@@ -195,7 +162,7 @@ describe("#2140 adjusted-branch push integrates a moved main", () => {
   test("(B) conflicting README: clean stop naming the path, nothing changed or pushed", async () => {
     const { repo, bare, bot } = await depositWithRemote("readme-conflict");
     await botCommit(bot, { "README.md": "readme from remote\n" }, "remote edit");
-    writeFileSync(join(repo, "README.md"), "readme from deposit\n");
+    writeFile(repo, "README.md", "readme from deposit\n");
     await ok(["git", "add", "README.md"], repo);
     await ok(["git", "commit", "-qm", "local edit"], repo);
     const before = await repoState(repo);
@@ -229,7 +196,7 @@ describe("#2140 adjusted-branch push integrates a moved main", () => {
       "remote data edit",
     );
     await ok(["git", "rm", "-q", "--cached", "data1.edf"], repo);
-    writeFileSync(join(repo, "data1.edf"), bytes(21000, 3));
+    writeFile(repo, "data1.edf", bytes(21000, 3));
     await ok(["git", "annex", "add", "data1.edf"], repo);
     await ok(["git", "commit", "-qm", "local data edit"], repo);
     const before = await repoState(repo);
@@ -259,7 +226,7 @@ describe("#2140 adjusted-branch push integrates a moved main", () => {
       "remote data edit",
     );
     await ok(["git", "rm", "-q", "--cached", "data1.edf"], repo);
-    writeFileSync(join(repo, "data1.edf"), bytes(21000, 4));
+    writeFile(repo, "data1.edf", bytes(21000, 4));
     await ok(["git", "annex", "add", "data1.edf"], repo);
     await ok(["git", "commit", "-qm", "local data edit"], repo);
     const before = await repoState(repo);
@@ -269,8 +236,9 @@ describe("#2140 adjusted-branch push integrates a moved main", () => {
     const realGit = (await ok(["bash", "-c", "command -v git"])).trim();
     const shimDir = join(root, "shim");
     mkdirSync(shimDir);
-    writeFileSync(
-      join(shimDir, "git"),
+    writeFile(
+      shimDir,
+      "git",
       `#!/usr/bin/env bash\nif [ "$1" = merge-tree ]; then echo "usage: shim" >&2; exit 129; fi\nexec ${realGit} "$@"\n`,
     );
     chmodSync(join(shimDir, "git"), 0o755);
@@ -310,10 +278,7 @@ describe("#2140 adjusted-branch push integrates a moved main", () => {
 describe("#2140 upload integrates origin/main before validation", () => {
   test("existing dataset (.nemar/config.json): integrated before the gates run", async () => {
     const { repo, bot } = await depositWithRemote("prevalidation");
-    mkdirSync(join(repo, ".nemar"), { recursive: true });
-    // .nemar/ is local state; keep it out of git like the upload does.
-    writeFileSync(join(repo, ".git", "info", "exclude"), ".nemar/\n");
-    writeFileSync(join(repo, ".nemar", "config.json"), CONFIG_FIXTURE);
+    markExistingDataset(repo);
     await botCommit(bot, { CHANGES: "1.0.0 bot\n" }, "bot");
     const step = await integrateRemoteBeforeValidationStep(repo, {});
     expect(step.status).toBe("ok");
@@ -328,9 +293,7 @@ describe("#2140 upload integrates origin/main before validation", () => {
     const before = (await repoState(repo)).head;
     const fresh = await integrateRemoteBeforeValidationStep(repo, {});
     expect(fresh).toEqual({ status: "ok", value: "skipped-new-dataset" });
-    mkdirSync(join(repo, ".nemar"), { recursive: true });
-    writeFileSync(join(repo, ".git", "info", "exclude"), ".nemar/\n");
-    writeFileSync(join(repo, ".nemar", "config.json"), CONFIG_FIXTURE);
+    markExistingDataset(repo);
     const dry = await integrateRemoteBeforeValidationStep(repo, { dryRun: true });
     expect(dry).toEqual({ status: "ok", value: "skipped-dry-run" });
     expect((await repoState(repo)).head).toBe(before);
@@ -338,11 +301,9 @@ describe("#2140 upload integrates origin/main before validation", () => {
 
   test("conflict before validation: the upload stops (FAIL), tree unchanged", async () => {
     const { repo, bot } = await depositWithRemote("prevalidation-conflict");
-    mkdirSync(join(repo, ".nemar"), { recursive: true });
-    writeFileSync(join(repo, ".git", "info", "exclude"), ".nemar/\n");
-    writeFileSync(join(repo, ".nemar", "config.json"), CONFIG_FIXTURE);
+    markExistingDataset(repo);
     await botCommit(bot, { "participants.tsv": "participant_id\nsub-02\n" }, "bot");
-    writeFileSync(join(repo, "participants.tsv"), "participant_id\nsub-03\n");
+    writeFile(repo, "participants.tsv", "participant_id\nsub-03\n");
     await ok(["git", "add", "participants.tsv"], repo);
     await ok(["git", "commit", "-qm", "local"], repo);
     const before = await repoState(repo);
@@ -353,5 +314,185 @@ describe("#2140 upload integrates origin/main before validation", () => {
     expect(after.markers).toBe(false);
     expect(after.mergeHead).toBe(false);
     expect(after.status).toBe("");
+  }, 120_000);
+});
+
+/**
+ * A server that refuses every push of main with git's "fetch first" wording, as when main moves
+ * again during the push. With `advance`, the hook also moves main itself (a new commit on the same
+ * tree, outside the receive quarantine), so each integration has something new to merge; `accept`
+ * lets the push through from that refusal on.
+ */
+function refuseMain(bare: string, options: { advance: boolean; acceptFrom?: number }): void {
+  const counter = join(bare, "refusals");
+  const lines = [
+    "#!/bin/sh",
+    `n=$(( $(cat '${counter}' 2>/dev/null || echo 0) + 1 )); echo "$n" > '${counter}'`,
+  ];
+  if (options.acceptFrom !== undefined) lines.push(`[ "$n" -ge ${options.acceptFrom} ] && exit 0`);
+  lines.push('echo "test hook: main moved again (fetch first)" >&2');
+  if (options.advance) {
+    lines.push(
+      "unset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES",
+      "export GIT_AUTHOR_NAME=bot GIT_AUTHOR_EMAIL=bot@example.invalid GIT_COMMITTER_NAME=bot GIT_COMMITTER_EMAIL=bot@example.invalid",
+      "tip=$(git rev-parse refs/heads/main)",
+      'next=$(git commit-tree "$tip^{tree}" -p "$tip" -m "bot $n")',
+      'git update-ref refs/heads/main "$next" "$tip"',
+    );
+  }
+  lines.push("exit 1", "");
+  writeFile(bare, "hooks/pre-receive", lines.join("\n"));
+  chmodSync(join(bare, "hooks", "pre-receive"), 0o755);
+}
+
+async function localCommit(repo: string, name: string): Promise<void> {
+  writeFile(repo, name, `${name}\n`);
+  await ok(["git", "add", name], repo);
+  await ok(["git", "commit", "-qm", name], repo);
+}
+
+describe("#2140 adjusted-branch push: the retry loop", () => {
+  test("a rejection integrating cannot cure (remote tip already in HEAD) is reported as it is", async () => {
+    const { repo, bare } = await depositWithRemote("loop-uncurable");
+    await localCommit(repo, "CHANGES");
+    refuseMain(bare, { advance: false });
+    const remoteBefore = (await ok(["git", "--git-dir", bare, "rev-parse", "main"])).trim();
+    const before = (await repoState(repo)).head;
+
+    const result = await pushToGitHub(repo, "origin");
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("test hook: main moved again");
+    expect(result.error).not.toContain("retry cycle");
+    expect((await ok(["git", "--git-dir", bare, "rev-parse", "main"])).trim()).toBe(remoteBefore);
+    expect((await repoState(repo)).head).toBe(before);
+  }, 120_000);
+
+  test("rejected again after each integration: bounded, and the error names the retries", async () => {
+    const { repo, bare } = await depositWithRemote("loop-bounded");
+    await localCommit(repo, "CHANGES");
+    refuseMain(bare, { advance: true });
+
+    const result = await pushToGitHub(repo, "origin");
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("still rejected after 3 fetch+git annex merge retry cycle(s)");
+    // Four pushes were refused (the first and one per retry), and nothing was forced.
+    expect((await ok(["cat", join(bare, "refusals")])).trim()).toBe("4");
+    const state = await repoState(repo);
+    expect(state.branch).toBe(ADJ);
+    expect(state.mergeHead).toBe(false);
+    expect(state.status).toBe("");
+  }, 180_000);
+
+  test("rejected a second time after one integration, then accepted: main carries both sides", async () => {
+    const { repo, bare } = await depositWithRemote("loop-second");
+    await localCommit(repo, "CHANGES");
+    refuseMain(bare, { advance: true, acceptFrom: 3 });
+
+    const result = await pushToGitHub(repo, "origin");
+    expect(result.error).toBeUndefined();
+    expect(result.success).toBe(true);
+    expect((await ok(["cat", join(bare, "refusals")])).trim()).toBe("3");
+    const head = (await repoState(repo)).head;
+    expect((await ok(["git", "--git-dir", bare, "rev-parse", "main"])).trim()).toBe(head);
+    expect((await repoState(repo)).files).toContain("CHANGES");
+  }, 180_000);
+
+  test("the git-annex check after an integration fails: stop before main is updated", async () => {
+    const { root, repo, bare, bot } = await depositWithRemote("loop-refreshed");
+    await botCommit(bot, { ".nemar/metadata.json": '{"v":1}\n' }, "bot");
+    await localCommit(repo, "CHANGES");
+    const remoteBefore = (await ok(["git", "--git-dir", bare, "rev-parse", "main"])).trim();
+    // The second look at the remote git-annex branch (the one after the integration) runs where
+    // git may not use the local transport, so it fails as an unreachable remote would.
+    const restore = installGitShim(root, [
+      { match: "ls-remote --heads", fromCall: 2, env: { GIT_ALLOW_PROTOCOL: "https" } },
+    ]);
+    let result: Awaited<ReturnType<typeof pushToGitHub>>;
+    try {
+      result = await pushToGitHub(repo, "origin");
+    } finally {
+      restore();
+    }
+    expect(result.success).toBe(false);
+    expect(result.error).toBe(
+      "Push stopped before the main branch was updated because the remote git-annex branch could not be checked.",
+    );
+    expect((await ok(["git", "--git-dir", bare, "rev-parse", "main"])).trim()).toBe(remoteBefore);
+    // The integration itself happened: the bot's commit is in the local branch.
+    expect((await repoState(repo)).files).toContain(".nemar/metadata.json");
+  }, 120_000);
+});
+
+describe("#2140 integrateRemoteIntoAdjustedBranch: the other outcomes", () => {
+  test("fetch failure: kind fetch, nothing changed", async () => {
+    const { root, repo } = await depositWithRemote("direct-fetch");
+    await ok(["git", "remote", "set-url", "origin", join(root, "no-such-remote.git")], repo);
+    const before = (await repoState(repo)).head;
+    const r = await integrateRemoteIntoAdjustedBranch(repo, "origin", ADJ, "main");
+    expect(r.success).toBe(false);
+    if (!r.success) expect(r.kind).toBe("fetch");
+    expect((await repoState(repo)).head).toBe(before);
+  }, 120_000);
+
+  test("the remote has no main: no-remote-branch", async () => {
+    const { root, repo } = await depositWithRemote("direct-empty");
+    const empty = join(root, "empty.git");
+    mkdirSync(empty);
+    await ok(["git", "init", "-q", "--bare", "-b", "main"], empty);
+    await ok(["git", "remote", "set-url", "origin", empty], repo);
+    await ok(["git", "update-ref", "-d", "refs/remotes/origin/main"], repo);
+    const r = await integrateRemoteIntoAdjustedBranch(repo, "origin", ADJ, "main");
+    expect(r).toEqual({ success: true, outcome: "no-remote-branch" });
+  }, 120_000);
+
+  test("HEAD is not on the named adjusted branch: kind state, nothing fetched or merged", async () => {
+    const { repo, bot } = await depositWithRemote("direct-state");
+    await botCommit(bot, { CHANGES: "bot\n" }, "bot");
+    const before = (await repoState(repo)).head;
+    const r = await integrateRemoteIntoAdjustedBranch(
+      repo,
+      "origin",
+      "adjusted/other(unlocked)",
+      "main",
+    );
+    expect(r.success).toBe(false);
+    if (!r.success) expect(r.kind).toBe("state");
+    expect((await repoState(repo)).head).toBe(before);
+    expect((await repoState(repo)).files).not.toContain("CHANGES");
+  }, 120_000);
+});
+
+describe("#2140 integrateRemoteBeforeValidationStep: the skips", () => {
+  test("fetch failure only warns: skipped-fetch-failed, the upload continues", async () => {
+    const { root, repo } = await depositWithRemote("step-fetch");
+    markExistingDataset(repo);
+    await ok(["git", "remote", "set-url", "origin", join(root, "no-such-remote.git")], repo);
+    expect(await integrateRemoteBeforeValidationStep(repo, {})).toEqual({
+      status: "ok",
+      value: "skipped-fetch-failed",
+    });
+  }, 120_000);
+
+  test("no origin remote: skipped-no-remote", async () => {
+    const { repo } = await depositWithRemote("step-no-remote");
+    markExistingDataset(repo);
+    await ok(["git", "remote", "remove", "origin"], repo);
+    expect(await integrateRemoteBeforeValidationStep(repo, {})).toEqual({
+      status: "ok",
+      value: "skipped-no-remote",
+    });
+  }, 120_000);
+
+  test("not on an adjusted branch: skipped-not-adjusted", async () => {
+    const repo = fresh("step-plain");
+    await ok(["git", "init", "-q", "-b", "main"], repo);
+    await ok(["git", "config", "user.email", "t@example.invalid"], repo);
+    await ok(["git", "config", "user.name", "Test"], repo);
+    await localCommit(repo, "README.md");
+    markExistingDataset(repo);
+    expect(await integrateRemoteBeforeValidationStep(repo, {})).toEqual({
+      status: "ok",
+      value: "skipped-not-adjusted",
+    });
   }, 120_000);
 });
