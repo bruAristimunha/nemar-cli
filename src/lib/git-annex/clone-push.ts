@@ -1289,6 +1289,19 @@ export async function integrateRemoteIntoAdjustedBranch(
   if ((await readRefOid(path, "HEAD")) !== head) {
     const keep = await runCommand(["git", "reset", "--keep", head], { cwd: path });
     if (keep.exitCode !== 0) notes.push(`git reset --keep ${head} failed: ${keep.stderr.trim()}`);
+    // The reset writes unlocked annexed files back as pointer files and leaves their content
+    // to git-annex (smudge.log), and `git reset` runs none of the hooks that would put it in.
+    // The next git command's filter process then does, after git has the index locked, so
+    // git-annex cannot record the new size and git lists the file as modified although its
+    // content is unchanged (seen on Linux, git-annex 10.20251029). Put the content back and
+    // restage now, as the post-checkout hook does, so the work tree is exactly as it was.
+    const populate = await runCommand(["git", "annex", "smudge", "--update"], { cwd: path });
+    const restage = await runCommand(["git", "annex", "restage"], { cwd: path });
+    if (populate.exitCode !== 0 || restage.exitCode !== 0) {
+      notes.push(
+        "git-annex could not put the annexed files' content back in place; run `git annex smudge --update` then `git annex restage`",
+      );
+    }
   }
   for (const [ref, saved] of [
     [baseRef, savedBase],

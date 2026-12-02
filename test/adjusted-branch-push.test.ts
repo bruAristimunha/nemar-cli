@@ -104,6 +104,10 @@ async function repoState(repo: string) {
   const mergeHead =
     (await run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], repo)).exitCode === 0;
   const unmerged = (await ok(["git", "ls-files", "-u"], repo)).trim();
+  // Read twice: an unlocked annexed file left as a pointer is filled in by the first git
+  // command's filter process, which then cannot update the index; only a later status shows
+  // that as " M" (git-annex 10.20251029 on Linux), so the first read alone can miss it.
+  await ok(["git", "status", "--porcelain"], repo);
   const status = (await ok(["git", "status", "--porcelain"], repo)).trim();
   const markers = await run(["git", "grep", "-n", "-I", "-E", "^(<<<<<<<|>>>>>>>) "], repo);
   const files = (await ok(["git", "ls-tree", "-r", "--name-only", "HEAD"], repo))
