@@ -189,7 +189,6 @@ describe("copyAnnexedToRemote: renewing through the real API client", () => {
     const gone = Bun.serve({ port: 0, fetch: () => new Response("") });
     const goneUrl = `http://localhost:${gone.port}`;
     gone.stop(true);
-    const live = process.env[API_URL_OVERRIDE_ENV];
     process.env[API_URL_OVERRIDE_ENV] = goneUrl;
     try {
       const { dir, outcome, renewed, retries } = await stepAgainst([200], "api-no-answer");
@@ -205,7 +204,7 @@ describe("copyAnnexedToRemote: renewing through the real API client", () => {
       );
       expect(await listAnnexedPaths(dir, REMOTE)).toEqual(new Set());
     } finally {
-      process.env[API_URL_OVERRIDE_ENV] = live;
+      process.env[API_URL_OVERRIDE_ENV] = `http://localhost:${server.port}`;
     }
   });
 });
