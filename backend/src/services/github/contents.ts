@@ -6,6 +6,7 @@
  * intentional changes are import paths.
  */
 
+import { withBidsignoreEntry } from "../../../../shared/standard-edits/bidsignore";
 import { HttpError } from "../retry";
 import { GITHUB_API, ORG_NAME, ghHeaders } from "./shared";
 import { githubFetchWithRetry } from "./transport";
@@ -874,12 +875,9 @@ export async function commitEnrichmentWithBidsignore(
       bidsignoreContent = await getBlobContent(repo, bidsignoreFile.sha, pat);
     }
     for (const entry of bidsignoreEntriesToIgnore) {
-      if (!bidsignoreContent.includes(entry)) {
-        bidsignoreContent = bidsignoreContent
-          ? `${bidsignoreContent.trimEnd()}\n${entry}\n`
-          : `${entry}\n`;
-        bidsignoreUpdated = true;
-      }
+      const step = withBidsignoreEntry(bidsignoreContent, entry);
+      bidsignoreContent = step.content;
+      bidsignoreUpdated ||= step.changed;
     }
   } catch (readErr) {
     bidsignoreReadError = readErr instanceof Error ? readErr.message : String(readErr);

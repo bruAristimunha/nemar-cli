@@ -27,6 +27,14 @@ export type SchemaState =
   | { kind: "ok"; schema_version: string }
   | { kind: "stale"; schema_version: string }
   | { kind: "missing" }
+  /**
+   * summary.json exists but is not parseable JSON (#631): a crashed or racing
+   * writer, or an S3 error page stored as the object. Distinct from `error`
+   * because a re-run of the generator does not clear it by itself, so the CLI's
+   * `--apply` does not dispatch it; the writer needs investigating. `preview` is
+   * the first CORRUPT_PREVIEW_CHARS characters of the raw body.
+   */
+  | { kind: "corrupt"; reason: string; preview: string }
   | { kind: "error"; status: number; message: string };
 
 export interface VersionRow {
@@ -48,6 +56,7 @@ export interface CoverageReport {
     ok: number;
     stale: number;
     missing: number;
+    corrupt: number;
     error: number;
   };
   versions: VersionCoverage[];
@@ -61,6 +70,15 @@ export interface CoverageReport {
  */
 const TARGET_SCHEMA = "1.1";
 const MAX_CONCURRENT = 8;
+
+/** How much of an unparseable summary.json the report keeps for the operator to eyeball. */
+const CORRUPT_PREVIEW_CHARS = 200;
+
+/**
+ * Stable tag on the log line written when a summary.json cannot be parsed, so a
+ * dashboard or a Workers-log search can match it exactly (#631).
+ */
+export const CORRUPT_SUMMARY_LOG_TAG = "MANIFEST_COVERAGE_CORRUPT_SUMMARY";
 
 /**
  * Per-probe wall-clock cap. loadSummary uses `await fetch(url)` twice (unsigned,
@@ -173,16 +191,28 @@ export async function probeSummary(
       ),
     ]);
     if (raw === null) return { kind: "missing" };
-    let body: { schema_version?: unknown };
+    const corrupt = (reason: string): SchemaState => {
+      console.error(
+        `[${CORRUPT_SUMMARY_LOG_TAG}] dataset=${datasetId} version=${version} bytes=${raw.length} reason=${JSON.stringify(reason)}`,
+      );
+      return { kind: "corrupt", reason, preview: raw.slice(0, CORRUPT_PREVIEW_CHARS) };
+    };
+    let parsed: unknown;
     try {
-      body = JSON.parse(raw) as { schema_version?: unknown };
+      parsed = JSON.parse(raw);
     } catch (parseErr) {
-      return {
-        kind: "error",
-        status: 200,
-        message: `invalid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
-      };
+      return corrupt(
+        `invalid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+      );
     }
+    // Valid JSON that is not an object (null, a number, a string, an array) is
+    // as unusable as unparseable bytes, and reading a property off `null` would
+    // otherwise throw into the generic error branch below.
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      const found = parsed === null ? "null" : Array.isArray(parsed) ? "array" : typeof parsed;
+      return corrupt(`not a JSON object (got ${found})`);
+    }
+    const body = parsed as { schema_version?: unknown };
     const schema = typeof body.schema_version === "string" ? body.schema_version : "";
     if (!schema) {
       return { kind: "error", status: 200, message: "missing schema_version" };
@@ -255,6 +285,7 @@ export async function buildCoverageReport(
     ok: versions.filter((v) => v.state.kind === "ok").length,
     stale: versions.filter((v) => v.state.kind === "stale").length,
     missing: versions.filter((v) => v.state.kind === "missing").length,
+    corrupt: versions.filter((v) => v.state.kind === "corrupt").length,
     error: versions.filter((v) => v.state.kind === "error").length,
   };
 

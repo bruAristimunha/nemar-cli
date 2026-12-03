@@ -63,6 +63,7 @@ jobs:
             echo "ok=0"
             echo "stale=0"
             echo "missing=0"
+            echo "corrupt=0"
             echo "error=0"
             echo "drift=-1"
             echo "fetch_error="
@@ -90,7 +91,12 @@ jobs:
               with open("/tmp/coverage.json") as f:
                   report = json.load(f)
               totals = report["totals"]
-              drift = totals["stale"] + totals["missing"] + totals["error"]
+              # `corrupt` (an unparseable summary.json) is absent from an older
+              # backend's totals, so it defaults to 0 rather than breaking the
+              # step. It counts as drift but is never backfilled: a re-run of
+              # generate-manifest does not clear a bad writer (#631).
+              corrupt = totals.get("corrupt", 0)
+              drift = totals["stale"] + totals["missing"] + totals["error"] + corrupt
               # majority_errored: when more than half the catalog's versions
               # report `kind=error`, the failure mode is almost certainly an
               # S3-route or IAM problem, NOT individual stale summaries.
@@ -105,6 +111,7 @@ jobs:
                   out.write(f"ok={totals['ok']}\n")
                   out.write(f"stale={totals['stale']}\n")
                   out.write(f"missing={totals['missing']}\n")
+                  out.write(f"corrupt={corrupt}\n")
                   out.write(f"error={totals['error']}\n")
                   out.write(f"drift={drift}\n")
                   out.write(f"majority_errored={'true' if majority_errored else 'false'}\n")
@@ -120,10 +127,20 @@ jobs:
         id: body
         run: |
           python3 << 'PYEOF'
-          import json, os
+          import html, json, os
           with open("/tmp/coverage.json") as f:
               report = json.load(f)
 
+          def cell(text):
+              # Bytes of an unparseable S3 object go into a markdown table:
+              # neutralize HTML, table pipes, backticks, newlines and @mentions
+              # (a mention in an issue body notifies that account).
+              out = html.escape(str(text), quote=False)
+              for ch, ent in (("|", "&#124;"), ("`", "&#96;"), ("@", "&#64;")):
+                  out = out.replace(ch, ent)
+              return " ".join(out.split())
+
+          corrupt_rows = [r for r in report["versions"] if r["state"]["kind"] == "corrupt"]
           lines = [
               f"## summary.json drift detected ({report['generated_at']})",
               "",
@@ -132,6 +149,7 @@ jobs:
               f"- ok: **{report['totals']['ok']}**",
               f"- stale: **{report['totals']['stale']}**",
               f"- missing: **{report['totals']['missing']}**",
+              f"- corrupt: **{report['totals'].get('corrupt', 0)}**",
               f"- error: **{report['totals']['error']}**",
               "",
               "### Drifted versions",
@@ -141,7 +159,7 @@ jobs:
           ]
           for r in report["versions"]:
               s = r["state"]
-              if s["kind"] == "ok":
+              if s["kind"] in ("ok", "corrupt"):
                   continue
               if s["kind"] == "stale":
                   detail = f"schema {s['schema_version']}"
@@ -151,22 +169,42 @@ jobs:
                   detail = f"HTTP {s.get('status', '?')}: {s.get('message', '')}"
               lines.append(f"| {r['dataset_id']} | {r['version']} | {s['kind']} | {detail} |")
 
-          lines += [
-              "",
-              "### Fix",
-              "",
-              "```",
-              "nemar admin fleet summary check --apply --yes",
-              "```",
-              "",
-              "Or scope to a single dataset:",
-              "",
-              "```",
-              "nemar admin fleet summary check --id <dataset_id> --apply --yes",
-              "```",
-              "",
-              "Dispatches re-run `generate-manifest` on `nemarDatasets/.github` for each drifted version. Re-run this workflow (or `nemar admin fleet summary check`) after they complete to confirm drift cleared.",
-          ]
+          if corrupt_rows:
+              lines += [
+                  "",
+                  "### Corrupt summary.json (not fixed by a backfill)",
+                  "",
+                  "These objects exist but are not parseable JSON. `--apply` does not dispatch them and a re-run will not clear them; find out what wrote them (a crashed generator, an S3 overwrite race, an error page stored as the object).",
+                  "",
+                  "| dataset_id | version | reason | first bytes |",
+                  "| --- | --- | --- | --- |",
+              ]
+              for r in corrupt_rows:
+                  s = r["state"]
+                  lines.append(
+                      f"| {r['dataset_id']} | {r['version']} | {cell(s.get('reason', ''))} | {cell(s.get('preview', ''))} |"
+                  )
+
+          t = report["totals"]
+          if t["stale"] + t["missing"] + t["error"] > 0:
+              # Only a backfillable row has a fix to run; a corrupt-only report must not
+              # point the operator at a command that dispatches nothing.
+              lines += [
+                  "",
+                  "### Fix",
+                  "",
+                  "```",
+                  "nemar admin fleet summary check --apply --yes",
+                  "```",
+                  "",
+                  "Or scope to a single dataset:",
+                  "",
+                  "```",
+                  "nemar admin fleet summary check --id <dataset_id> --apply --yes",
+                  "```",
+                  "",
+                  "Dispatches re-run `generate-manifest` on `nemarDatasets/.github` for each drifted version. Re-run this workflow (or `nemar admin fleet summary check`) after they complete to confirm drift cleared.",
+              ]
 
           body = "\n".join(lines)
           # Use heredoc-style multi-line GITHUB_OUTPUT.
@@ -264,7 +302,7 @@ jobs:
           # cannot drift apart. It must not be a prefix of the probe-broken or report-broken
           # prefixes below, nor they of it (test/workflow-gh-calls.test.ts checks).
           PREFIX="summary.json drift:"
-          TITLE="${PREFIX} ${DRIFT} version(s) need backfill"
+          TITLE="${PREFIX} ${DRIFT} version(s) need attention"
           # Reuse the most recent open drift issue if one exists; otherwise open a fresh one.
           # A FAILED lookup fails the step (set -e above), after three attempts. It used to end
           # in `|| echo ""`, which turned an error into "no issue exists" and would have opened

@@ -26,6 +26,7 @@ import {
   describeDatasetOutputSchema,
   searchDatasetsOutputSchema,
 } from "../../shared/contract/mcp";
+import { FACETS } from "../../shared/facets";
 import { MODALITY_VOCABULARY_NOTE } from "../../shared/modality-filter";
 import { __limits } from "../src/middleware/rateLimit";
 import { createMcpRoutes } from "../src/routes/mcp";
@@ -249,6 +250,47 @@ describe("MCP sub-app: full protocol + tool surface (epic #1065 phase 2)", () =>
     const description = tools.find((t) => t.name === "search_datasets")?.description ?? "";
     expect(description).toContain(MODALITY_VOCABULARY_NOTE);
     expect(description).not.toContain("call describe_dataset on a hit");
+  });
+
+  // #1436: `tools/list` is the model's actual view of the tool, and the suite
+  // asserted tool names only. The zod 4 mirror is what is advertised, and the
+  // input schema is `.passthrough()`, so an argument the advertised schema
+  // does not declare is accepted and silently dropped: the declared property
+  // set has to be pinned here, with a description on each, not inferred.
+  test("search_datasets advertises every filter, each with a description", async () => {
+    const { body } = await postModern(app, env(db), 2, "tools/list");
+    const tools = body.result?.tools as Array<{
+      name: string;
+      inputSchema: { properties: Record<string, { description?: string; type?: string }> };
+    }>;
+    const properties =
+      tools.find((t) => t.name === "search_datasets")?.inputSchema.properties ?? {};
+    const facets = FACETS.map((f) => f.queryParam);
+    expect(Object.keys(properties).sort()).toEqual(
+      [
+        "query",
+        "modality",
+        "task",
+        "has_hed",
+        "has_zarr",
+        "author",
+        "has_doi",
+        "has_zarr_verified",
+        "data_complete",
+        "recent",
+        "license",
+        "include_unknown",
+        ...facets,
+        "limit",
+      ].sort(),
+    );
+    for (const [name, property] of Object.entries(properties)) {
+      expect(property.description?.length ?? 0, `${name} has no description`).toBeGreaterThan(0);
+    }
+    // The type the model is shown for the two non-string kinds.
+    expect(properties.has_hed.type).toBe("boolean");
+    expect(properties.recent.type).toBe("integer");
+    expect(properties.subjects.type).toBe("string");
   });
 
   describe("search_datasets", () => {

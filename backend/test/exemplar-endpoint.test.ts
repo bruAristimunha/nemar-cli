@@ -19,6 +19,7 @@
 import type { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
+import { datasetSourceSchema } from "../../shared/contract/dataset.js";
 import { adminRoutes } from "../src/routes/admin";
 import { EXEMPLAR_ID_RE, exemplarSource } from "../src/routes/admin/exemplar";
 import { hashApiKey } from "../src/services/token";
@@ -166,11 +167,24 @@ describe("a mirror rehearsal fixture (mirror, ADR 0111)", () => {
       source: "openneuro",
       source_id: "ds004362",
     });
-    // An ordinary exemplar is unchanged.
+    // An ordinary exemplar records the NEMAR dataset it was cloned from.
     expect(exemplarSource({ source_id: "nm000132" })).toEqual({
-      source: "nemar-exemplar",
+      source: "nemar",
       source_id: "nm000132",
     });
+  });
+
+  test("every source an exemplar records is a declared source (#1441)", () => {
+    // The `source` facet's vocabulary is generated from datasetSourceSchema, so a value outside it
+    // is one no facet value can ever match.
+    for (const args of [
+      { source_id: "nm000132" },
+      { source_id: "on003805" },
+      { source_id: "on004362", mirror: "ds004362" },
+    ]) {
+      const recorded = exemplarSource(args);
+      expect([args, datasetSourceSchema.safeParse(recorded?.source).success]).toEqual([args, true]);
+    }
   });
 
   test("a pair that is not an on dataset and the ds it mirrors is refused", () => {
@@ -278,7 +292,7 @@ describe("a mirror rehearsal fixture (mirror, ADR 0111)", () => {
     });
   });
 
-  test("an ordinary exemplar's row records nemar-exemplar and the id it was cloned from", async () => {
+  test("an ordinary exemplar's row records nemar, a declared source, and the id it was cloned from", async () => {
     await withGitHub(async () => {
       const res = await post(
         "/admin/datasets/exemplar",
@@ -288,10 +302,11 @@ describe("a mirror rehearsal fixture (mirror, ADR 0111)", () => {
       expect(res.status).toBe(201);
     });
     expect(recordedRow()).toEqual({
-      source: "nemar-exemplar",
+      source: "nemar",
       source_id: "nm000132",
       is_exemplar: 1,
     });
+    expect(datasetSourceSchema.options).toContain(recordedRow()?.source as "nemar");
   });
 
   test("a mirror that is not an OpenNeuro id is refused by the schema", async () => {

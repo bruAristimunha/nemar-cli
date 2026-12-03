@@ -1,26 +1,31 @@
 /**
- * The `.bidsignore` edit at its shared home (`shared/standard-edits/bidsignore.ts`).
+ * The `.bidsignore` edit (`shared/standard-edits/bidsignore.ts`) and the two places that make it
+ * (#1918).
  *
- * The two places that make this edit keep their own copies for now (the backend's enrichment
- * commit and the upload's metadata step); #1918 owns folding them into the shared function. The
- * upstream re-pull's planner (ADR 0111) recognizes the edit by calling the shared function, so
- * this file holds that function to BOTH copies, byte for byte, for each starting `.bidsignore`:
+ * The rule used to exist in three copies: the shared function, the backend's enrichment commit and
+ * the upload's metadata step. Both callers now call the shared function and keep no copy, and this
+ * file drives each of them for real, from a starting `.bidsignore` to what they write, against an
+ * EXPECTED text written out here. The expected text is not computed with the shared function: if it
+ * were, a change to the rule would change the oracle with it and no caller test could fail. So a
+ * one-line change to `withBidsignoreEntry` fails the table below for the direct call, for the
+ * upload's step and for the backend's commit.
  *
  * - the upload's: the real `writeNemarMetadata` runs on a directory;
- * - the backend's: `commitEnrichmentWithBidsignore` reaches it only through GitHub, so its loop
- *   over the entries is taken from the parsed source of `backend/src/services/github/contents.ts`
- *   (comments dropped) and run as written, and the `.nemar/` entry its callers pass is read from
- *   their source too.
+ * - the backend's: the real `commitEnrichmentWithBidsignore` runs against a local `Bun.serve` fake
+ *   GitHub (through `NEMAR_GITHUB_API_URL`), and the `.bidsignore` it commits is read off the tree
+ *   it posts. When it has nothing to change it posts no `.bidsignore` at all.
  */
 
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ts from "typescript";
+import { commitEnrichmentWithBidsignore } from "../backend/src/services/github";
 import { NEMAR_BIDSIGNORE_ENTRY, withBidsignoreEntry } from "../shared/standard-edits/bidsignore";
 import { initUploadProgress } from "../src/lib/upload-progress";
 import { writeNemarMetadata } from "../src/lib/upload/finalize";
+import { type FakeGithubServer, json, startFakeGithub } from "./helpers/fetch-counter";
 
 const scratch: string[] = [];
 afterAll(() => {
@@ -28,6 +33,30 @@ afterAll(() => {
 });
 
 const ENRICHMENT = { version: "2.0" as const, authors: { "A. Author": {} } };
+
+/** A starting `.bidsignore` (null: the file is absent) and what the `.nemar/` edit leaves in it. */
+const CASES: Record<string, { before: string | null; after: string }> = {
+  absent: { before: null, after: ".nemar/\n" },
+  empty: { before: "", after: ".nemar/\n" },
+  "whitespace only": { before: "  \n\t", after: "\n.nemar/\n" },
+  "one line, no newline": { before: "derivatives/", after: "derivatives/\n.nemar/\n" },
+  "one line, newline": { before: "derivatives/\n", after: "derivatives/\n.nemar/\n" },
+  "trailing blank lines": { before: "derivatives/\n\n\n", after: "derivatives/\n.nemar/\n" },
+  "CRLF endings": {
+    before: "derivatives/\r\nsourcedata/\r\n",
+    after: "derivatives/\r\nsourcedata/\n.nemar/\n",
+  },
+  "already there": { before: "derivatives/\n.nemar/\n", after: "derivatives/\n.nemar/\n" },
+  "already there inside another line": {
+    before: "# keep .nemar/ out\n",
+    after: "# keep .nemar/ out\n",
+  },
+  "a similar entry only": {
+    before: "nemar_metadata.json\n.nemar\n",
+    after: "nemar_metadata.json\n.nemar\n.nemar/\n",
+  },
+  "non-ASCII": { before: "données/\n", after: "données/\n.nemar/\n" },
+};
 
 /** What the upload's metadata step leaves in `.bidsignore`, starting from `before` (null: absent). */
 function viaUpload(before: string | null): string {
@@ -41,53 +70,99 @@ function viaUpload(before: string | null): string {
   return readFileSync(path, "utf8");
 }
 
-const BACKEND = join(import.meta.dir, "../backend/src");
+const REPO = "nm099999";
+const BRANCH = "main";
+const PAT = "fake-pat-for-tests";
+const BASE_COMMIT = "base000000000000000000000000000000000001";
+const BASE_TREE = "base000000000000000000000000000000000002";
+const NEW_COMMIT = "new0000000000000000000000000000000000001";
+const NEW_TREE = "new0000000000000000000000000000000000002";
 
-function parse(relative: string): ts.SourceFile {
-  const path = join(BACKEND, relative);
-  return ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
-}
+let fake: FakeGithubServer;
+/** The `.bidsignore` the fake repository holds; null when it has none. */
+let repoBidsignore: string | null = null;
 
-function nodesOf(root: ts.Node): ts.Node[] {
-  const out: ts.Node[] = [];
-  const visit = (n: ts.Node) => {
-    out.push(n);
-    ts.forEachChild(n, visit);
-  };
-  visit(root);
-  return out;
-}
+beforeAll(() => {
+  fake = startFakeGithub({
+    [`GET /repos/nemarDatasets/${REPO}/commits/${BRANCH}`]: () =>
+      json(200, { sha: BASE_COMMIT, commit: { tree: { sha: BASE_TREE } } }),
+    [`GET /repos/nemarDatasets/${REPO}/git/trees/${BASE_TREE}`]: () =>
+      json(200, {
+        sha: BASE_TREE,
+        truncated: false,
+        tree:
+          repoBidsignore === null
+            ? []
+            : [{ path: ".bidsignore", mode: "100644", type: "blob", sha: "bidsblob01", size: 1 }],
+      }),
+    [`GET /repos/nemarDatasets/${REPO}/git/blobs/bidsblob01`]: () =>
+      json(200, {
+        sha: "bidsblob01",
+        encoding: "base64",
+        content: Buffer.from(repoBidsignore ?? "", "utf8").toString("base64"),
+      }),
+    // The batched path (commitFilesAsTree).
+    [`GET /repos/nemarDatasets/${REPO}/branches/${BRANCH}`]: () =>
+      json(200, {
+        name: BRANCH,
+        commit: { sha: BASE_COMMIT, commit: { tree: { sha: BASE_TREE } } },
+      }),
+    [`POST /repos/nemarDatasets/${REPO}/git/trees`]: () => json(201, { sha: NEW_TREE }),
+    [`POST /repos/nemarDatasets/${REPO}/git/commits`]: () => json(201, { sha: NEW_COMMIT }),
+    [`PATCH /repos/nemarDatasets/${REPO}/git/refs/heads/${BRANCH}`]: () =>
+      json(200, { ref: `refs/heads/${BRANCH}`, object: { sha: NEW_COMMIT } }),
+    // The single-file path, taken when .bidsignore needs no change.
+    [`GET /repos/nemarDatasets/${REPO}/contents/.nemar/metadata.json`]: () =>
+      json(404, { message: "Not Found" }),
+    [`PUT /repos/nemarDatasets/${REPO}/contents/.nemar/metadata.json`]: () =>
+      json(201, { content: { sha: "blob0002" }, commit: { sha: NEW_COMMIT } }),
+  });
+  (globalThis as { NEMAR_GITHUB_API_URL?: string }).NEMAR_GITHUB_API_URL = fake.url;
+});
+
+afterAll(() => {
+  fake.stop();
+  Reflect.deleteProperty(globalThis, "NEMAR_GITHUB_API_URL");
+});
+
+beforeEach(() => {
+  fake.reset();
+  repoBidsignore = null;
+});
 
 /**
- * The backend's copy of the rule, as it is written: the `for (const entry of
- * bidsignoreEntriesToIgnore)` loop inside `commitEnrichmentWithBidsignore`, printed without
- * comments, compiled, and run over the content and entries it is given.
+ * What the backend's enrichment commit leaves in `.bidsignore`, starting from `before` (null:
+ * absent) with `entries` to ignore: the text it committed, or `before` itself when it committed
+ * none. `updated` is its own report.
  */
-function backendRule(): (
-  content: string,
+async function viaBackend(
+  before: string | null,
   entries: string[],
-) => { content: string; changed: boolean } {
-  const file = parse("services/github/contents.ts");
-  const fn = nodesOf(file).find(
-    (n): n is ts.FunctionDeclaration =>
-      ts.isFunctionDeclaration(n) && n.name?.text === "commitEnrichmentWithBidsignore",
+): Promise<{ content: string | null; updated: boolean }> {
+  repoBidsignore = before;
+  const result = await commitEnrichmentWithBidsignore(
+    REPO,
+    BRANCH,
+    ".nemar/metadata.json",
+    JSON.stringify({ enriched: true }),
+    entries,
+    "Update NEMAR metadata enrichment",
+    PAT,
   );
-  if (!fn) throw new Error("commitEnrichmentWithBidsignore is not in contents.ts");
-  const loops = nodesOf(fn).filter(
-    (n): n is ts.ForOfStatement =>
-      ts.isForOfStatement(n) && n.expression.getText(file) === "bidsignoreEntriesToIgnore",
+  expect(result.bidsignoreReadError).toBeUndefined();
+  const posted = fake.calls.filter(
+    (c) => c.method === "POST" && c.path === `/repos/nemarDatasets/${REPO}/git/trees`,
   );
-  if (loops.length !== 1)
-    throw new Error(`expected one loop over the entries, found ${loops.length}`);
-  const printed = ts
-    .createPrinter({ removeComments: true })
-    .printNode(ts.EmitHint.Unspecified, loops[0] as ts.Node, file);
-  const js = ts.transpileModule(printed, { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
-  const body = `let bidsignoreUpdated = false;\n${js.outputText}\nreturn { content: bidsignoreContent, changed: bidsignoreUpdated };`;
-  return new Function("bidsignoreContent", "bidsignoreEntriesToIgnore", body) as (
-    content: string,
-    entries: string[],
-  ) => { content: string; changed: boolean };
+  if (posted.length === 0) {
+    expect(result.commitMode).toBe("single");
+    return { content: before, updated: result.bidsignoreUpdated };
+  }
+  expect(posted).toHaveLength(1);
+  const tree = (
+    JSON.parse(posted[0]?.body ?? "{}") as { tree: { path: string; content: string }[] }
+  ).tree;
+  const written = tree.find((t) => t.path === ".bidsignore");
+  return { content: written ? written.content : before, updated: result.bidsignoreUpdated };
 }
 
 describe("withBidsignoreEntry", () => {
@@ -95,67 +170,14 @@ describe("withBidsignoreEntry", () => {
     expect(NEMAR_BIDSIGNORE_ENTRY).toBe(".nemar/");
   });
 
-  const STARTS: Record<string, string | null> = {
-    absent: null,
-    empty: "",
-    "whitespace only": "  \n\t",
-    "one line, no newline": "derivatives/",
-    "one line, newline": "derivatives/\n",
-    "trailing blank lines": "derivatives/\n\n\n",
-    "CRLF endings": "derivatives/\r\nsourcedata/\r\n",
-    "already there": "derivatives/\n.nemar/\n",
-    "already there inside another line": "# keep .nemar/ out\n",
-    "a similar entry only": "nemar_metadata.json\n.nemar\n",
-    "non-ASCII": "données/\n",
-  };
-
-  for (const [name, before] of Object.entries(STARTS)) {
-    test(`matches the upload's copy byte for byte: ${name}`, () => {
-      const shared = withBidsignoreEntry(before ?? "", NEMAR_BIDSIGNORE_ENTRY);
-      expect(viaUpload(before)).toBe(shared.content);
-      expect(shared.changed).toBe(shared.content !== (before ?? ""));
+  for (const [name, { before, after }] of Object.entries(CASES)) {
+    test(`directly: ${name}`, () => {
+      expect(withBidsignoreEntry(before ?? "", NEMAR_BIDSIGNORE_ENTRY)).toEqual({
+        content: after,
+        changed: after !== (before ?? ""),
+      });
     });
   }
-
-  const backend = backendRule();
-  for (const [name, before] of Object.entries(STARTS)) {
-    test(`matches the backend's copy byte for byte: ${name}`, () => {
-      // The backend reads an absent .bidsignore as "", as the shared function is given here.
-      for (const entries of [[NEMAR_BIDSIGNORE_ENTRY], ["nemar_metadata.json", ".nemar/"]]) {
-        let content = before ?? "";
-        let changed = false;
-        for (const entry of entries) {
-          const step = withBidsignoreEntry(content, entry);
-          content = step.content;
-          changed ||= step.changed;
-        }
-        expect(backend(before ?? "", entries), entries.join(",")).toEqual({ content, changed });
-      }
-    });
-  }
-
-  test("the backend's callers pass the shared entry", () => {
-    // The enrichment pipeline's entry list, at its one call site.
-    const enrich = parse("services/enrich-dataset.ts");
-    const payloads = nodesOf(enrich).filter(
-      (n): n is ts.CallExpression =>
-        ts.isCallExpression(n) && n.expression.getText(enrich) === "buildEnrichmentCommitPayload",
-    );
-    expect(payloads.map((c) => (c.arguments[1] as ts.Node).getText(enrich))).toEqual([
-      JSON.stringify([NEMAR_BIDSIGNORE_ENTRY]),
-    ]);
-    // The admin route's v2 branch (`isV2 ? [".nemar/"] : ["nemar_metadata.json"]`).
-    const route = parse("routes/admin/doi.ts");
-    const lists = nodesOf(route)
-      .filter(ts.isVariableDeclaration)
-      .filter((d) => d.name.getText(route) === "entriesToIgnore")
-      .map((d) => d.initializer)
-      .filter(
-        (i): i is ts.ConditionalExpression => i !== undefined && ts.isConditionalExpression(i),
-      )
-      .map((i) => i.whenTrue.getText(route));
-    expect(lists).toEqual([JSON.stringify([NEMAR_BIDSIGNORE_ENTRY])]);
-  });
 
   test("an entry already present changes nothing and returns the same text", () => {
     const before = "derivatives/\n.nemar/\n";
@@ -173,12 +195,103 @@ describe("withBidsignoreEntry", () => {
       changed: false,
     });
   });
+});
 
-  test("several entries in turn, as the backend's enrichment commit applies its list", () => {
-    let content = "";
-    for (const entry of ["nemar_metadata.json", ".nemar/"]) {
-      content = withBidsignoreEntry(content, entry).content;
-    }
-    expect(content).toBe("nemar_metadata.json\n.nemar/\n");
-  });
+describe("the upload's metadata step makes the edit through the shared function", () => {
+  for (const [name, { before, after }] of Object.entries(CASES)) {
+    test(name, () => {
+      expect(viaUpload(before)).toBe(after);
+    });
+  }
+});
+
+describe("the backend's enrichment commit makes the edit through the shared function", () => {
+  for (const [name, { before, after }] of Object.entries(CASES)) {
+    test(`one entry (.nemar/): ${name}`, async () => {
+      const out = await viaBackend(before, [NEMAR_BIDSIGNORE_ENTRY]);
+      expect(out.content).toBe(after);
+      expect(out.updated).toBe(after !== (before ?? ""));
+    });
+  }
+
+  // The admin DOI route passes a list for a v1 record: each entry is the shared function applied
+  // in turn, and the commit's report is true when any entry changed the file.
+  const LISTS: Record<
+    string,
+    { before: string | null; after: string; updated: boolean; entries: string[] }
+  > = {
+    "both entries are new": {
+      before: "derivatives/\n",
+      entries: ["nemar_metadata.json", ".nemar/"],
+      after: "derivatives/\nnemar_metadata.json\n.nemar/\n",
+      updated: true,
+    },
+    "into an absent file": {
+      before: null,
+      entries: ["nemar_metadata.json", ".nemar/"],
+      after: "nemar_metadata.json\n.nemar/\n",
+      updated: true,
+    },
+    "the first is there, the second is new": {
+      before: "nemar_metadata.json\n",
+      entries: ["nemar_metadata.json", ".nemar/"],
+      after: "nemar_metadata.json\n.nemar/\n",
+      updated: true,
+    },
+    "the first is new, the second is there": {
+      before: ".nemar/\n",
+      entries: ["nemar_metadata.json", ".nemar/"],
+      after: ".nemar/\nnemar_metadata.json\n",
+      updated: true,
+    },
+    "both are there": {
+      before: "nemar_metadata.json\n.nemar/\n",
+      entries: ["nemar_metadata.json", ".nemar/"],
+      after: "nemar_metadata.json\n.nemar/\n",
+      updated: false,
+    },
+  };
+  for (const [name, { before, entries, after, updated }] of Object.entries(LISTS)) {
+    test(`a list of entries: ${name}`, async () => {
+      expect(await viaBackend(before, entries)).toEqual({ content: after, updated });
+    });
+  }
+});
+
+/** The calls made inside the named top-level function of a source file, as `callee` text. */
+function calleesIn(file: string, functionName: string): string[] {
+  const path = join(import.meta.dir, "..", file);
+  const source = ts.createSourceFile(
+    path,
+    readFileSync(path, "utf8"),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const fn = source.statements.find(
+    (n): n is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(n) && n.name?.text === functionName,
+  );
+  if (!fn) throw new Error(`${functionName} is not in ${file}`);
+  const callees: string[] = [];
+  const visit = (n: ts.Node) => {
+    if (ts.isCallExpression(n)) callees.push(n.expression.getText(source));
+    ts.forEachChild(n, visit);
+  };
+  visit(fn);
+  return callees;
+}
+
+describe("neither caller keeps a copy of the rule", () => {
+  // The behavior tests above are written against literal expected text, so a copy that behaves the
+  // same would pass them; this is the check that the shared function is the one that runs.
+  for (const [file, fn] of [
+    ["backend/src/services/github/contents.ts", "commitEnrichmentWithBidsignore"],
+    ["src/lib/upload/finalize.ts", "writeNemarMetadata"],
+  ] as const) {
+    test(`${fn} calls withBidsignoreEntry and does not trim and append itself`, () => {
+      const callees = calleesIn(file, fn);
+      expect(callees).toContain("withBidsignoreEntry");
+      expect(callees.filter((c) => c.endsWith(".trimEnd"))).toEqual([]);
+    });
+  }
 });

@@ -71,6 +71,33 @@ describe("shouldDispatchEnrichment", () => {
       expect(decision.dispatch).toBe(true);
     });
 
+    // The README forms enrichment reads (shared/readme-candidates.ts), not README.md alone (#1754).
+    for (const name of ["README", "README.rst", "README.txt", "readme.md"]) {
+      test(`dispatches when main-branch push touches ${name}`, () => {
+        const decision = shouldDispatchEnrichment(
+          pushEvent({
+            commits: [{ modified: [name] }],
+            head_commit: { modified: [name] },
+          }),
+        );
+        expect(decision.dispatch).toBe(true);
+      });
+    }
+
+    test("does NOT dispatch for a README below the repository root, a similar name or another casing", () => {
+      for (const path of [
+        "sub-01/README.md",
+        "derivatives/README.rst",
+        "README.md.bak",
+        "READMEs",
+      ]) {
+        const decision = shouldDispatchEnrichment(
+          pushEvent({ commits: [{ modified: [path] }], head_commit: { modified: [path] } }),
+        );
+        expect(decision.dispatch, path).toBe(false);
+      }
+    });
+
     test("does NOT dispatch when only .nemar/metadata.json changed (#643)", () => {
       // `.nemar/metadata.json` is the enrichment output, not an input.
       // Treating it as a trigger turned every enrichment commit into a

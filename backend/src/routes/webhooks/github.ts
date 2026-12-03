@@ -8,6 +8,7 @@
  * intentional changes are import paths and the register-function wrapper.
  */
 
+import { isReadmePath } from "../../../../shared/readme-candidates.js";
 import {
   isDevOwnedDatasetId,
   isDevRangeDatasetId,
@@ -66,10 +67,13 @@ import type { WebhookRouter } from "./shared.js";
  *  at a higher per-run cost, so the guard matters even more).
  *  Manual recovery / re-enrichment is still available via
  *  `workflow_dispatch` on `nemarDatasets/.github/run-enrichment.yml`. */
-const ENRICHMENT_TRIGGER_PATHS: ReadonlySet<string> = new Set([
-  "README.md",
-  "dataset_description.json",
-]);
+const ENRICHMENT_TRIGGER_PATHS: ReadonlySet<string> = new Set(["dataset_description.json"]);
+
+/** Whether a pushed path feeds enrichment: any README form (shared/readme-candidates.ts, the list
+ *  enrichment reads) or `dataset_description.json`. */
+function feedsEnrichment(path: string): boolean {
+  return isReadmePath(path) || ENRICHMENT_TRIGGER_PATHS.has(path);
+}
 
 interface PushEventCommit {
   added?: string[];
@@ -151,7 +155,7 @@ export function shouldDispatchEnrichment(
   }
   let matched = false;
   for (const p of touched) {
-    if (ENRICHMENT_TRIGGER_PATHS.has(p)) {
+    if (feedsEnrichment(p)) {
       matched = true;
       break;
     }

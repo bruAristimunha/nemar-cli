@@ -99,6 +99,8 @@ export interface RateLimitHarness {
   /** The current time, in epoch milliseconds, for the limiter and the cache alike. */
   clock: number;
   readonly log: ReturnType<typeof spyOn>;
+  /** `console.debug`: the limiter's healthy site-caller identity line (#1712) is logged at this level. */
+  readonly debug: ReturnType<typeof spyOn>;
   readonly warn: ReturnType<typeof spyOn>;
   readonly error: ReturnType<typeof spyOn>;
   /** Put a record under a bucket's key (`kind:key`), as the limiter itself would have. */
@@ -117,6 +119,7 @@ export function useRateLimitHarness(): RateLimitHarness {
   let originalCaches: unknown;
   let nowSpy: ReturnType<typeof spyOn>;
   let logSpy: ReturnType<typeof spyOn>;
+  let debugSpy: ReturnType<typeof spyOn>;
   let warnSpy: ReturnType<typeof spyOn>;
   let errorSpy: ReturnType<typeof spyOn>;
 
@@ -124,6 +127,7 @@ export function useRateLimitHarness(): RateLimitHarness {
     clock = T0;
     nowSpy = spyOn(Date, "now").mockImplementation(() => clock);
     logSpy = spyOn(console, "log").mockImplementation(() => {});
+    debugSpy = spyOn(console, "debug").mockImplementation(() => {});
     warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     errorSpy = spyOn(console, "error").mockImplementation(() => {});
     cache = new ControllableCache();
@@ -136,6 +140,7 @@ export function useRateLimitHarness(): RateLimitHarness {
   afterEach(() => {
     nowSpy.mockRestore();
     logSpy.mockRestore();
+    debugSpy.mockRestore();
     warnSpy.mockRestore();
     errorSpy.mockRestore();
     (globalThis as { caches?: unknown }).caches = originalCaches;
@@ -158,6 +163,9 @@ export function useRateLimitHarness(): RateLimitHarness {
     },
     get log() {
       return logSpy;
+    },
+    get debug() {
+      return debugSpy;
     },
     get warn() {
       return warnSpy;

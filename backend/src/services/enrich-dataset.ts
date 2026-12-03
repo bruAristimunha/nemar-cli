@@ -18,6 +18,7 @@
 import { formatFileSize } from "../../../shared/bytes.js";
 import { accountCopy } from "../../../shared/contract/account-copy.js";
 import { type NemarMetadataV2, datasetLandingUrl } from "../../../shared/datacite-constants.js";
+import { findReadmePath } from "../../../shared/readme-candidates.js";
 import type { Bindings } from "../types/bindings.js";
 import { ANONYMOUS_DEPOSIT_REASON, blindEnrichmentMetadata, isAnonymous } from "./anonymity.js";
 import { countSessionDirs } from "./bids-tree.js";
@@ -622,9 +623,10 @@ export async function enrichDataset(
   try {
     const tree = await getTreeAtRef(repoName, ref, pat, refreshGitHubToken);
 
-    const readmeFile = tree.find(
-      (f) => f.path === "README.md" || f.path === "README" || f.path === "readme.md",
-    );
+    // The one README name list (shared/readme-candidates.ts): a `.rst` or `.txt` README is a README,
+    // and a lowercase `readme.md` still is one for enrichment, as it always was.
+    const readmeName = findReadmePath(tree.map((f) => f.path));
+    const readmeFile = readmeName ? tree.find((f) => f.path === readmeName) : undefined;
     if (!readmeFile) {
       return {
         ok: true,

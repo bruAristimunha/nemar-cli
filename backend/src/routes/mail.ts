@@ -29,10 +29,12 @@
  *
  * Maintenance mode never blocks these routes (`middleware/maintenance.ts`, exact shapes, both mounts).
  *
- * LOGS. Nothing here logs a token or an address, and the Worker's own logs (the access log and the rate
- * limiter's lines) redact the token segment. App logs are redacted; Cloudflare invocation logs keep the
- * URL (observability samples every request and records it whole, and this code cannot change that); a
- * leaked token can only turn one category off for one person, who can turn it back on in settings.
+ * LOGS. Nothing here logs a token or an address, and the two lines the Worker itself prints with a request
+ * path (the maintenance middleware's refusal line and the rate limiter's logged path) pass through
+ * `redactSecretPaths`, which replaces the token segment. App logs are redacted; Cloudflare invocation logs
+ * keep the URL (observability samples requests at the rate in `wrangler-sccn.toml` and records each whole,
+ * and this code cannot change that); a leaked token can only turn one category off for one person, who can
+ * turn it back on in settings.
  */
 
 import { Hono } from "hono";

@@ -16,6 +16,7 @@
  *   so the filter matrix is unit-testable without a D1 harness.
  */
 
+import { findReadmePath } from "../../../shared/readme-candidates.js";
 import type { Bindings } from "../types/bindings.js";
 import { countSessionDirs } from "./bids-tree.js";
 import {
@@ -145,7 +146,10 @@ export async function refreshDatasetMetadata(
       );
     }
   }
-  const readmeFile = tree.find((f) => f.path === "README" || f.path === "README.md");
+  // The same README lookup as enrichment (shared/readme-candidates.ts), so the catalog `readme`
+  // the reindex writes is the one enrichment wrote.
+  const readmePath = findReadmePath(tree.map((f) => f.path));
+  const readmeFile = readmePath ? tree.find((f) => f.path === readmePath) : undefined;
   let readme = "";
   if (readmeFile) {
     try {

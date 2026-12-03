@@ -73,7 +73,7 @@ describe("refuseMirrorMajor", () => {
     expect(ask("on004362", null, "2.0.0", "2.1.0")).toBeNull();
     expect(ask("on004362", null, "2.0.0", "1.9.0")).toBeNull();
     expect(ask("nm000200", null, "1.0.0", "2.0.0")).toBeNull();
-    expect(ask("xx090123", "nemar-exemplar", "1.0.0", "2.0.0")).toBeNull();
+    expect(ask("xx090123", "nemar", "1.0.0", "2.0.0")).toBeNull();
   });
 
   test("on a mirror, a version either side cannot read is refused: unknown is never a pass", () => {

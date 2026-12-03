@@ -39,6 +39,7 @@ import {
   searchDatasetsOutputSchema,
 } from "../../shared/contract/mcp.js";
 import { zarrIndexSchema } from "../../shared/contract/zarr-index.js";
+import { FACETS } from "../../shared/facets.js";
 import v3Fixture from "../../test/fixtures/zarr-index-v3.json";
 import {
   describeDatasetInputSchema4,
@@ -107,6 +108,89 @@ describe("searchDatasetsInputSchema parity", () => {
     ["unknown top-level key -- passthrough keeps it", { query: "eeg", future_field: "x" }],
     ["wrong type for has_hed -- rejected", { has_hed: "yes" }],
   ];
+  for (const [label, input] of cases) {
+    test(label, () =>
+      assertParity(searchDatasetsInputSchema, searchDatasetsInputSchema4, input, label));
+  }
+});
+
+// The table above predates #1429, which took search_datasets from six
+// parameters to thirty-three, and its "every optional filter" case still named
+// five. The zod 4 mirror is what `registerTool` advertises, so it is what the
+// model is shown: a type that drifts there (say `recent` becoming a string)
+// leaves every test green while the wire starts rejecting what the contract
+// accepts. So every parameter gets a valid case and a wrong-type case, and the
+// declared key sets are compared directly, because `.passthrough()` makes an
+// absent key invisible to an accept/reject case (an undeclared `author` would
+// still parse, as an unknown key).
+describe("searchDatasetsInputSchema parity: every filter", () => {
+  /** The bespoke filters, written out: they have no declared table to derive
+   *  from, so this list is the reminder to extend the table below. */
+  const BOOLEAN_PARAMS = [
+    "has_hed",
+    "has_zarr",
+    "has_doi",
+    "has_zarr_verified",
+    "data_complete",
+    "include_unknown",
+  ];
+  const STRING_PARAMS = [
+    "query",
+    "modality",
+    "task",
+    "author",
+    "license",
+    ...FACETS.map((f) => f.queryParam),
+  ];
+  const NUMBER_PARAMS = ["recent", "limit"];
+
+  test("the two schemas declare the same keys, and exactly the written-out set", () => {
+    const keys3 = Object.keys(searchDatasetsInputSchema.shape).sort();
+    const keys4 = Object.keys(searchDatasetsInputSchema4.shape).sort();
+    expect(keys4).toEqual(keys3);
+    expect(keys3).toEqual([...BOOLEAN_PARAMS, ...STRING_PARAMS, ...NUMBER_PARAMS].sort());
+  });
+
+  const cases: Array<[string, unknown]> = [];
+  for (const name of BOOLEAN_PARAMS) {
+    cases.push([`${name}: true`, { [name]: true }]);
+    cases.push([`${name}: false`, { [name]: false }]);
+    cases.push([`${name}: "yes" -- rejected`, { [name]: "yes" }]);
+    cases.push([`${name}: 1 -- rejected`, { [name]: 1 }]);
+  }
+  for (const name of STRING_PARAMS) {
+    cases.push([`${name}: a string`, { [name]: "x" }]);
+    cases.push([`${name}: a range string`, { [name]: "10..20" }]);
+    cases.push([`${name}: a number -- rejected`, { [name]: 5 }]);
+    cases.push([`${name}: true -- rejected`, { [name]: true }]);
+  }
+  cases.push(
+    ["recent: 7", { recent: 7 }],
+    ["recent: a numeric string -- rejected", { recent: "7" }],
+    ["recent: 0 -- rejected (must be positive)", { recent: 0 }],
+    ["recent: -1 -- rejected", { recent: -1 }],
+    ["recent: 1.5 -- rejected", { recent: 1.5 }],
+    ["limit: a numeric string -- rejected", { limit: "5" }],
+    [
+      "every filter at once, each with a valid value",
+      {
+        query: "eeg",
+        modality: "eeg",
+        task: "rest",
+        author: "Lovelace",
+        license: "public,attribution",
+        recent: 30,
+        has_hed: true,
+        has_zarr: true,
+        has_doi: true,
+        has_zarr_verified: true,
+        data_complete: true,
+        include_unknown: true,
+        ...Object.fromEntries(FACETS.map((f) => [f.queryParam, "1..5"])),
+        limit: 50,
+      },
+    ],
+  );
   for (const [label, input] of cases) {
     test(label, () =>
       assertParity(searchDatasetsInputSchema, searchDatasetsInputSchema4, input, label));

@@ -1720,6 +1720,7 @@ export type SummarySchemaState =
   | { kind: "ok"; schema_version: string }
   | { kind: "stale"; schema_version: string }
   | { kind: "missing" }
+  | { kind: "corrupt"; reason: string; preview: string }
   | { kind: "error"; status: number; message: string };
 
 export interface SummaryVersionCoverage {
@@ -1738,6 +1739,8 @@ export interface SummaryCoverageReport {
     ok: number;
     stale: number;
     missing: number;
+    /** Absent from a backend that predates the corrupt state (#631). */
+    corrupt?: number;
     error: number;
   };
   versions: SummaryVersionCoverage[];

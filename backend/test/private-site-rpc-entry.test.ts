@@ -18,8 +18,9 @@
  * and why).
  *
  * The bundle is given to Miniflare as an explicit module rather than a
- * script: Hono's logger contains a dynamic `import()` of a computed specifier,
- * which Miniflare's module walker refuses and workerd itself resolves fine.
+ * script: the Worker's bundle can contain a dynamic `import()` of a computed
+ * specifier, which Miniflare's module walker refuses and workerd itself
+ * resolves fine (Hono's logger was one such source; it is no longer bundled).
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";

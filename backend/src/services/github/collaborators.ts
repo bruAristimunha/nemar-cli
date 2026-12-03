@@ -7,9 +7,16 @@
  */
 
 import { HttpError } from "../retry";
-import { listOrgRepos } from "./repos";
+import { GITHUB_LOGIN_CHARS_RE, listOrgRepos } from "./repos";
 import { GITHUB_API, ORG_NAME, errText, ghHeaders } from "./shared";
 import { githubFetchWithRetry } from "./transport";
+
+/** Refuse a handle that cannot be a GitHub login before any request is built from it. */
+function assertGitHubLogin(username: string): void {
+  if (!GITHUB_LOGIN_CHARS_RE.test(username)) {
+    throw new Error("Invalid GitHub username");
+  }
+}
 
 /**
  * Add a user as collaborator to a repository
@@ -20,8 +27,9 @@ export async function addCollaborator(
   permission: "pull" | "push" | "maintain" | "admin",
   pat: string,
 ): Promise<boolean> {
+  assertGitHubLogin(username);
   const response = await fetch(
-    `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/collaborators/${username}`,
+    `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/collaborators/${encodeURIComponent(username)}`,
     {
       method: "PUT",
       headers: {
@@ -57,8 +65,9 @@ export async function removeCollaborator(
   username: string,
   pat: string,
 ): Promise<boolean> {
+  assertGitHubLogin(username);
   const response = await fetch(
-    `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/collaborators/${username}`,
+    `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/collaborators/${encodeURIComponent(username)}`,
     {
       method: "DELETE",
       headers: {
@@ -79,6 +88,7 @@ export async function addCollaboratorToAllRepos(
   username: string,
   pat: string,
 ): Promise<{ count: number; errors: string[] }> {
+  assertGitHubLogin(username);
   const repos = await listOrgRepos(pat);
   const errors: string[] = [];
   let count = 0;
@@ -105,6 +115,7 @@ export async function removeCollaboratorFromAllRepos(
   username: string,
   pat: string,
 ): Promise<{ count: number; errors: string[] }> {
+  assertGitHubLogin(username);
   const repos = await listOrgRepos(pat);
   const errors: string[] = [];
   let count = 0;

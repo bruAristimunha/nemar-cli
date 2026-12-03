@@ -33,13 +33,14 @@
  * message is never sent without the link that lets its reader stop receiving it, and never with a link the
  * routes could not honor.
  *
- * WHAT IS AND IS NOT KEPT OUT OF LOGS. Nothing here logs a token or an address, and the Worker's own logs
- * (`middleware/access-log.ts`, the rate limiter's lines) replace the token segment of the URL. That is the
- * whole claim: Cloudflare's own invocation logs (`wrangler-sccn.toml` observability, 100% sampling) record
- * the full request URL, token included, and this code cannot change that. App logs are redacted;
- * Cloudflare invocation logs keep the URL; a leaked token can only turn one category off (or, from the
- * page's second button, the three community categories) for one person, who can turn it back on in
- * settings. A recall has no link, so nothing in a log can silence one.
+ * WHAT IS AND IS NOT KEPT OUT OF LOGS. Nothing here logs a token or an address, and the lines the Worker
+ * itself prints with a request path (the maintenance middleware's refusal line and the rate limiter's
+ * logged path) pass through `redactSecretPaths`, which replaces the token segment of the URL. That is the
+ * whole claim: Cloudflare's own invocation logs (`wrangler-sccn.toml` observability, sampled at the rate
+ * set there) record the full request URL, token included, and this code cannot change that. App logs are
+ * redacted; Cloudflare invocation logs keep the URL; a leaked token can only turn one category off (or,
+ * from the page's second button, the three community categories) for one person, who can turn it back on
+ * in settings. A recall has no link, so nothing in a log can silence one.
  */
 
 import {

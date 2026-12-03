@@ -466,7 +466,7 @@ describe("create", () => {
   });
 
   test("a dataset that is not a mirror of that ds is refused", async () => {
-    seedMirror("xx090123", { source: "nemar-exemplar", sourceId: null });
+    seedMirror("xx090123", { source: "nemar", sourceId: null });
     expect((await call("POST", "/repulls", plan())).body.code).toBe("not-a-mirror");
     db.run("DELETE FROM dataset_versions");
     db.run("DELETE FROM datasets");

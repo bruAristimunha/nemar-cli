@@ -99,7 +99,11 @@ export async function saveAndPush(
   return { ok: true, ...(pushed.warning ? { warning: pushed.warning } : {}) };
 }
 
-async function sandboxAction(options: { verbose?: boolean } = {}): Promise<void> {
+async function sandboxAction(): Promise<void> {
+  // optsWithGlobals: `nemar sandbox -v` sets this command's own --verbose, and
+  // `nemar --verbose sandbox` sets the root's (the root reads its options only
+  // before the subcommand name, #1220); either one turns verbose on.
+  const options = sandboxCommand.optsWithGlobals() as { verbose?: boolean };
   if (options.verbose) {
     setVerbose(true);
   }

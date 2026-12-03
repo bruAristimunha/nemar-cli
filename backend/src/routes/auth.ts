@@ -28,8 +28,9 @@ import {
 } from "../services/email";
 import { validateGitHubUsername } from "../services/github";
 import { getDatasetsToken } from "../services/github-auth";
-import { emailFieldSchema } from "../services/identity";
+import { emailFieldSchema, normalizeGithubHandle } from "../services/identity";
 import { fetchOrcidName, orcidPubBase } from "../services/orcid-auth";
+import { GITHUB_HANDLE_RE } from "../services/profile";
 import {
   generateApiKey,
   generateExpirationTimestamp,
@@ -108,10 +109,13 @@ authRoutes.get("/check-username", async (c) => {
  * GET /auth/check-github - Check if GitHub username exists
  */
 authRoutes.get("/check-github", async (c) => {
-  const username = c.req.query("username")?.trim();
+  const username = normalizeGithubHandle(c.req.query("username") ?? "");
 
   if (!username) {
     return c.json({ error: "GitHub username required" }, 400);
+  }
+  if (!GITHUB_HANDLE_RE.test(username)) {
+    return c.json({ error: "Invalid GitHub username" }, 400);
   }
 
   // #1052: a lookup has three answers, and only a 404 is evidence about the

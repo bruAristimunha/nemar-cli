@@ -11,6 +11,7 @@
 
 import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
+import type { DatasetSource } from "../../../../shared/contract/dataset.js";
 import { auditLogStatement } from "../../db/audit-log";
 import { isAnonymous } from "../../services/anonymity";
 import type { DataCiteEnrichment } from "../../services/datacite";
@@ -34,9 +35,11 @@ const SOURCE_ID_RE = /^(nm|on)\d{6}$/;
 const MIRROR_RE = /^ds\d{6}$/;
 
 /**
- * What an exemplar's row records as its source. An ordinary exemplar records the NEMAR dataset it
- * was cloned from (`nemar-exemplar`, `source_id` the nm/on id). A mirror rehearsal fixture
- * (`mirror`, ADR 0111's Phase 6 amendment) records what a re-pull reads: `openneuro`, and the `ds`
+ * What an exemplar's row records as its source, always a member of `datasetSourceSchema` so the
+ * `source` facet can match it (#1441). An ordinary exemplar records the NEMAR dataset it was cloned
+ * from (`nemar`, `source_id` the nm/on id); `is_exemplar = 1` is what marks the row as a copy.
+ * Rows written before that carried `nemar-exemplar`, outside the enum; migration 0173 rewrote them.
+ * A mirror rehearsal fixture (`mirror`, ADR 0111's Phase 6 amendment) records what a re-pull reads: `openneuro`, and the `ds`
  * it mirrors, which must be the one its `on` source mirrors (`on004362` mirrors `ds004362`); the id
  * it was cloned from then lives in the audit row. Null when the pair is not one: an `nm` source
  * mirrors nothing.
@@ -44,8 +47,8 @@ const MIRROR_RE = /^ds\d{6}$/;
 export function exemplarSource(args: {
   source_id: string;
   mirror?: string;
-}): { source: "nemar-exemplar" | "openneuro"; source_id: string } | null {
-  if (args.mirror === undefined) return { source: "nemar-exemplar", source_id: args.source_id };
+}): { source: Extract<DatasetSource, "nemar" | "openneuro">; source_id: string } | null {
+  if (args.mirror === undefined) return { source: "nemar", source_id: args.source_id };
   if (!MIRROR_RE.test(args.mirror) || args.source_id !== `on${args.mirror.slice(2)}`) return null;
   return { source: "openneuro", source_id: args.mirror };
 }

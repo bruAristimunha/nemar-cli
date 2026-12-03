@@ -12,8 +12,7 @@
  *   the CLI: lib/update-check.ts (npm registry), lib/openneuro.ts, and
  *   lib/import-openneuro.ts call fetch() directly against OpenNeuro/npm, not
  *   the NEMAR API, and are not captured here (review finding, PR #1257;
- *   tracked in the follow-up issue referenced from recordStep's docstring
- *   below).
+ *   tracked in issue #1259).
  * - The debug log must never contain a credential. Headers and bodies are
  *   redacted at record time (before they are ever held in memory here), not
  *   at write time, so there is no path that skips it.
@@ -28,6 +27,7 @@
 
 import { mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import ora, { type Ora } from "ora";
 import { errorDetail } from "./api/errors.js";
 import { getConfig, getConfigDir } from "./config.js";
 import { checkAllTools } from "./prerequisites.js";
@@ -49,6 +49,7 @@ const httpEntries: HttpLogEntry[] = [];
 
 export function enableDebug(): void {
   debugEnabled = true;
+  installSpinnerFailRecorder();
 }
 
 export function isDebugEnabled(): boolean {
@@ -61,24 +62,71 @@ export function shouldEnableDebug(argv: string[], env: NodeJS.ProcessEnv = proce
 }
 
 /**
- * Records the TITLE string passed to `printStepFailure` (lib/cli-output.ts)
- * -- not a spinner's running/in-progress text, which this module never reads.
+ * Records the failing step's label: the TITLE string passed to
+ * `printStepFailure` (lib/cli-output.ts), or the text of any other
+ * `spinner.fail(...)` once {@link installSpinnerFailRecorder} has run (it runs
+ * from {@link enableDebug}, issue #1259). Never a spinner's running text.
  *
- * Coverage is narrow (review finding, PR #1257): `printStepFailure` has 8
- * call sites, all in the dataset-upload flow (lib/upload/{preflight,
- * transfer,finalize}.ts). Roughly 220 other `spinner.fail(...)` call sites
- * elsewhere in the CLI (admin, sandbox, auth, and non-upload dataset
- * commands) do not route through it and so never call this function -- a
- * failure there leaves the debug log's "Failing step" line at its default,
- * `(none recorded)`, rather than a fabricated guess. Widening this is
- * tracked in https://github.com/nemarOrg/nemar-cli/issues/1259.
+ * The label can carry an error message a caller interpolated, and the log is
+ * the file users attach to public issues, so it is scrubbed of terminal color
+ * codes and of the secret patterns {@link scrubSecretPatterns} masks (tokens,
+ * emails, home-directory paths) before it is kept.
  *
- * Cheap enough to call unconditionally; it is a no-op string assignment
- * when debug mode is off.
+ * Does nothing unless debug mode is on: the bundle is only written then.
  */
 export function recordStep(label: string): void {
-  lastStep = label;
-  dlog(`Step: ${label}`);
+  if (!debugEnabled) return;
+  const clean = scrubSecretPatterns(label.replace(ANSI_RE, ""));
+  // Dedup compares with the LAST label only. printStepFailure fails the spinner (recorded by
+  // the hook below) and then records its title again, so the same label arrives twice in a
+  // row. Nothing is lost: "Failing step" shows only the last label, and a repeat of it leaves
+  // that line as it was; a different label in between is kept in the usual way.
+  if (clean === lastStep) return;
+  lastStep = clean;
+  dlog(`Step: ${clean}`);
+}
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matches the ESC byte of an ANSI color sequence
+const ANSI_RE = /\u001b\[[0-9;]*m/g;
+
+let spinnerFailRecorderInstalled = false;
+
+/**
+ * Makes every `spinner.fail(...)` in the CLI feed {@link recordStep} (issue #1259).
+ *
+ * `printStepFailure` only covers the dataset-upload flow; some 280 other `spinner.fail(...)`
+ * sites (admin, sandbox, auth, the rest of the dataset commands, imports) would leave the
+ * debug log's "Failing step" line at `(none recorded)`. Wrapping `fail` once on the `ora`
+ * prototype covers all of them, and any added later, without touching a call site.
+ *
+ * The prototype is reached through a real instance (`ora` exports the factory, not the
+ * class), which depends on `ora` keeping `fail` as a prototype method: if it stops being one
+ * this logs under `--debug` and leaves the log as it was, and
+ * test/debug-log-cli.test.ts fails against the installed `ora`.
+ * Installed only when debug mode is on, so a normal run is untouched. Idempotent.
+ *
+ * Own-property case: the assignment below puts `fail` on the prototype object itself, so it
+ * also shadows a `fail` that `ora` one day inherits from a base class. An INSTANCE that
+ * defines its own `fail` (ora does not today) would bypass the wrapper; the test in
+ * test/debug-log-cli.test.ts asserts the wrapper is what a fresh spinner's `fail` resolves
+ * to, so that change fails a test instead of silently emptying the log.
+ */
+export function installSpinnerFailRecorder(): void {
+  if (spinnerFailRecorderInstalled) return;
+  const proto = Object.getPrototypeOf(ora({ isSilent: true })) as {
+    fail?: (this: Ora, text?: string) => Ora;
+  };
+  const original = proto.fail;
+  if (typeof original !== "function") {
+    dlog("ora no longer has a prototype fail(); failing steps outside printStepFailure unrecorded");
+    return;
+  }
+  proto.fail = function recordingFail(this: Ora, text?: string): Ora {
+    const label = typeof text === "string" ? text : this.text;
+    if (typeof label === "string" && label.length > 0) recordStep(label);
+    return original.call(this, text);
+  };
+  spinnerFailRecorderInstalled = true;
 }
 
 /** Marks that the process is exiting through Commander's own `_exit` (help,
@@ -257,6 +305,18 @@ const AWS_SECRET_ASSIGN_RE =
 const PRESIGNED_PARAM_RE =
   /([?&])(X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|Signature|AWSAccessKeyId)=[^&\s"']+/gi;
 
+// Tokens by their shape, for text that names no field (a failing step's label, an error message
+// a caller interpolated): NEMAR's own API key (`nm_` + 43 base64url characters, the format of
+// `generateApiKey` in the Worker; see lib/compute/secret-scan.ts), the OIDC access and refresh
+// tokens (`nmo_at_`, `nmo_rt_`), and `sk_`/`sk-` and GitHub (`ghp_`, `gho_`, `ghs_`,
+// `github_pat_`) prefixed tokens.
+const TOKEN_SHAPE_RE =
+  /(?<![A-Za-z0-9_-])(?:nm_[A-Za-z0-9_-]{43}|nmo_(?:at|rt)_[A-Za-z0-9_-]{16,}|(?:sk|ghp|gho|ghs|github_pat)[_-][A-Za-z0-9_-]{16,})/g;
+// The account name inside a home-directory path: it is a person's login, and the log is attached
+// to public issues.
+const HOME_PATH_RE = /(\/(?:Users|home)\/)[^/\s]+/g;
+const WINDOWS_HOME_PATH_RE = /([A-Za-z]:\\Users\\)[^\\\s]+/g;
+
 /** Regex-only secret scrubbing, usable on JSON, a URL, or arbitrary text. */
 function scrubSecretPatterns(text: string): string {
   return text
@@ -264,6 +324,9 @@ function scrubSecretPatterns(text: string): string {
     .replace(AWS_ACCESS_KEY_RE, "[REDACTED_AWS_KEY]")
     .replace(AWS_SECRET_ASSIGN_RE, "$1[REDACTED]")
     .replace(PRESIGNED_PARAM_RE, "$1$2=[REDACTED]")
+    .replace(TOKEN_SHAPE_RE, "[redacted]")
+    .replace(HOME_PATH_RE, "$1[user]")
+    .replace(WINDOWS_HOME_PATH_RE, "$1[user]")
     .replace(EMAIL_RE, maskEmail);
 }
 

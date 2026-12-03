@@ -360,6 +360,64 @@ export function settled<T>(result: PromiseSettledResult<T>, label: string): Page
 }
 
 /**
+ * summary.json was read but is not valid JSON. A class of its own so the
+ * backfill signal below can leave it out: that failure already has its own
+ * log line (`settled`), and its cause is a bad writer, not a missing artifact.
+ */
+export class SummaryParseError extends Error {}
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/**
+ * A V8 `JSON.parse` message quotes the bytes it choked on, and this message is logged and served
+ * in the bundle's `summary.error`: replace C0, DEL and C1 controls so an ESC cannot reach a
+ * terminal tailing the logs.
+ */
+function printableMessage(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).replace(CONTROL_CHARS, "\uFFFD");
+}
+
+/**
+ * Why an incomplete bundle needs its summary.json (re)generated (#627), or
+ * null when the summary is not what made it incomplete.
+ *
+ *   - `summary_unreadable`: the S3 read failed (a transient blip or an IAM
+ *     fault), so the summary may well exist.
+ *   - `summary_missing`: S3 answered 404 for a published version, so the
+ *     generator never wrote it.
+ *
+ * Both are cured by `POST /admin/manifest/dispatch` for that version. Not
+ * reported: no version resolved (no summary expected) and an unparseable body
+ * (`SummaryParseError`, logged on its own).
+ */
+export type BackfillReason = "summary_unreadable" | "summary_missing";
+
+export function summaryBackfillReason(
+  summaryResult: PromiseSettledResult<unknown>,
+  resolvedVersion: string | null,
+): BackfillReason | null {
+  if (resolvedVersion === null) return null;
+  if (summaryResult.status === "rejected") {
+    return summaryResult.reason instanceof SummaryParseError ? null : "summary_unreadable";
+  }
+  return summaryResult.value === null ? "summary_missing" : null;
+}
+
+/**
+ * The one line a Cloudflare Logpush filter or a Workers-log scraper matches to
+ * trigger a same-day backfill (#627). The shape is a contract with that
+ * consumer: change it only together with the filter.
+ */
+export function backfillNeededLine(
+  datasetId: string,
+  version: string,
+  reason: BackfillReason,
+): string {
+  return `[page-bundle] backfill-needed dataset=${datasetId} version=${version} reason=${reason}`;
+}
+
+/**
  * Pure predicate driving the cache-header decision in `pageBundleHandler`.
  * Exported so the truth table can be pinned by unit tests without
  * stubbing D1 or S3.
@@ -462,13 +520,21 @@ export async function buildPageBundle(
       ? Promise.resolve(null) // no published version yet
       : loadSummary(s3OptionsFromEnv(env), datasetId, versionForSummary).then((raw) => {
           if (raw === null) return null;
+          const where = `dataset=${datasetId} version=${versionForSummary} s3_key=${datasetId}/version/v${versionForSummary.replace(/^v/, "")}-summary.json`;
+          let parsed: unknown;
           try {
-            return JSON.parse(raw);
+            parsed = JSON.parse(raw);
           } catch (err) {
-            throw new Error(
-              `summary.json is not valid JSON (dataset=${datasetId} version=${versionForSummary} s3_key=${datasetId}/version/v${versionForSummary.replace(/^v/, "")}-summary.json): ${err instanceof Error ? err.message : String(err)}`,
+            throw new SummaryParseError(
+              `summary.json is not valid JSON (${where}): ${printableMessage(err)}`,
             );
           }
+          // Valid JSON that is not an object (null, a number, an array) is as unusable as
+          // unparseable bytes, and `null` must not read as "never written" (summary_missing).
+          if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new SummaryParseError(`summary.json is not a JSON object (${where})`);
+          }
+          return parsed;
         });
 
   const [metadataResult, summaryResult, catalogResult] = await Promise.allSettled([
@@ -482,6 +548,12 @@ export async function buildPageBundle(
     summaryResult,
     `summary dataset=${datasetId} version=${resolvedVersion ?? "n/a"}`,
   );
+  const backfillReason = summaryBackfillReason(summaryResult, resolvedVersion);
+  if (backfillReason !== null && resolvedVersion !== null) {
+    // The bundle ships complete=false (no-store) until the summary exists, and
+    // the weekly drift cron is the only other thing that would notice.
+    console.error(backfillNeededLine(datasetId, resolvedVersion, backfillReason));
+  }
   const catalogRow = settled(catalogResult, `catalog dataset=${datasetId}`);
 
   // Unwrap the {metadata, enrichment_degraded} envelope. When metadataResult

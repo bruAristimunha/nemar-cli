@@ -13,6 +13,10 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { join, resolve } from "node:path";
 import chalk from "chalk";
 import ora from "ora";
+import {
+  NEMAR_BIDSIGNORE_ENTRY,
+  withBidsignoreEntry,
+} from "../../../shared/standard-edits/bidsignore.js";
 import { addCi } from "../api/admin.js";
 import type { NemarMetadataPayload } from "../api/datasets.js";
 import { ApiError, errorDetail } from "../api/errors.js";
@@ -59,12 +63,8 @@ export function writeNemarMetadata(
         if (existsSync(bidsignorePath)) {
           bidsignoreContent = readFileSync(bidsignorePath, "utf-8");
         }
-        if (!bidsignoreContent.includes(".nemar/")) {
-          const newContent = bidsignoreContent
-            ? `${bidsignoreContent.trimEnd()}\n.nemar/\n`
-            : ".nemar/\n";
-          writeFileSync(bidsignorePath, newContent);
-        }
+        const bidsignore = withBidsignoreEntry(bidsignoreContent, NEMAR_BIDSIGNORE_ENTRY);
+        if (bidsignore.changed) writeFileSync(bidsignorePath, bidsignore.content);
         console.log(chalk.dim("  Updated .bidsignore for NEMAR metadata"));
       } catch (writeErr) {
         console.log(

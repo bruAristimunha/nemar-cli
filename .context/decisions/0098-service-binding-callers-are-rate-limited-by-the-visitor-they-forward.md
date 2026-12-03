@@ -319,3 +319,18 @@ The construction is the convention for any further purpose-specific key taken fr
 
 Receipts: `backend/test/rate-limit-log-pseudonym.test.ts` checks the logged value against values computed independently in Python's `hmac` and `hashlib`,
 and fails when the value is an unkeyed SHA-256, an HMAC under the bare secret, derived without the label, the raw key, present without a secret, or when a failed derivation is kept for the isolate's life.
+
+## Amendment, 2026-12-02 (#1712): the gate passed, and the healthy site-caller line is a debug line
+
+The verification gate in "How to verify after the first deploy" was run on production and passed, as recorded on #1709: the `site-ip` bucket, a first remaining of 1999 for each visitor, the count falling on repeated calls, and no `request with neither` warning.
+The hypothesis the decision rests on holds: a service-binding call carries no `CF-Connecting-IP`, and the counter persists for one.
+The sentence above under "Open follow-ups, and where the verification gate stands (2026-10-12)", "The verification gate has not been run", is therefore out of date and is left as written, as the record of that day.
+
+The line `counting a request without CF-Connecting-IP by its forwarded visitor` has waited for that confirmation, and #1712 closes it:
+it is now written with `console.debug` instead of `console.log`, still once per isolate per window for each bucket, with the same text and fields.
+Nothing else about it changed, and the warning `request with neither CF-Connecting-IP nor a usable X-Forwarded-For` is still a warning, because it signals a broken forward.
+
+To find the line: in Workers Logs, filter on the debug log level (check the exact field name in the Cloudflare Workers Logs documentation; it was not confirmed offline when this was written), and search for the text above.
+`wrangler tail --search "forwarded visitor"` still matches it.
+The Miniflare canary in `backend/test/site-binding-identity.test.ts` reads the line from the runtime's stdout and so shows that workerd forwards debug-level output there.
+Local workerd is not the Cloudflare edge: that Workers Logs keeps a debug line was not checked.

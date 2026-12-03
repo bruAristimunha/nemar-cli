@@ -20,7 +20,6 @@
 import type { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Hono } from "hono";
-import { logger } from "hono/logger";
 import { DOCS_SESSION_HEADER } from "../../shared/contract/docs-auth.js";
 import {
   type AccountDescription,
@@ -1660,9 +1659,7 @@ describe("no log line carries the state, the code or the session value", () => {
     // searched for the three values that must never be written down. The
     // grant goes through `worker.fetch` in a non-development environment, so
     // the rate limiters run (and, with no Cache API under bun, log their fault
-    // line: the dedupe is reset so that line is printed here). Hono's request
-    // logger holds its own reference to `console.log`, taken when the app was
-    // built, so it is captured separately below.
+    // line: the dedupe is reset so that line is printed here).
     const methods = ["log", "info", "warn", "error", "debug"] as const;
     const lines: string[] = [];
     const spies = methods.map((method) =>
@@ -1717,38 +1714,6 @@ describe("no log line carries the state, the code or the session value", () => {
     for (const secret of [STATE, code, session]) {
       expect(secret.length).toBeGreaterThan(20);
       expect(lines.filter((line) => line.includes(secret))).toEqual([]);
-    }
-  });
-
-  test("the request logger the app mounts first prints neither the state nor the code", async () => {
-    // Hono's `logger()` is the first middleware in `index.ts`; built here with
-    // a capturing print function in front of the same grant route.
-    const printed: string[] = [];
-    const logged = new Hono<{ Bindings: Bindings; Variables: Variables }>();
-    logged.use(
-      "*",
-      logger((line: string) => printed.push(line)),
-    );
-    logged.route("/auth", authPrivateRoutes);
-    const userId = seedUser("no-logs-logger@nemar.test");
-    const res = await logged.request(
-      "/auth/private/grant",
-      {
-        method: "POST",
-        headers: {
-          Cookie: `nemar_session=${await appSession(userId)}`,
-          Origin: APP,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ state: STATE }),
-      },
-      env(),
-    );
-    expect(res.status).toBe(200);
-    const { code } = (await res.json()) as { code: string };
-    expect(printed.some((line) => line.includes("/auth/private/grant"))).toBe(true);
-    for (const secret of [STATE, code]) {
-      expect(printed.filter((line) => line.includes(secret))).toEqual([]);
     }
   });
 });

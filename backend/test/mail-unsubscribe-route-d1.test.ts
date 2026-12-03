@@ -637,10 +637,20 @@ describe("logs", () => {
       await call("/nemar", "GET", token, { suffix: "/info" });
       await post("", token);
       await post("/nemar", bad);
+      // The Worker prints no per-request line any more (#2634), so the positive control is the one
+      // path-bearing line that remains: the maintenance middleware's refusal under mode "full", which
+      // `POST .../info` meets (the allowance is the exact opt-out shapes, and this is not one of them).
+      const refused = await call("/nemar", "POST", token, {
+        suffix: "/info",
+        body: ONE_CLICK,
+        headers: FORM,
+        env: env({ MAINTENANCE_MODE: "full" }),
+      });
+      expect(refused.status).toBe(503);
     });
     expect(lines.length).toBeGreaterThan(0);
     const text = lines.join("\n");
-    expect(text).toContain("/mail/unsubscribe/");
+    expect(text).toContain("/mail/unsubscribe/[redacted]");
     expect(text).not.toContain(token);
     expect(text).not.toContain(bad);
     expect(text).not.toContain(token.split(".").at(-1) as string);

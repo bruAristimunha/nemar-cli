@@ -13,6 +13,7 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  CORRUPT_SUMMARY_LOG_TAG,
   type SummaryFetcher,
   buildCoverageReport,
   probeSummary,
@@ -96,16 +97,58 @@ describe("probeSummary schema classification", () => {
     }
   });
 
-  test("malformed JSON → error (not collapsed to missing)", async () => {
-    // SummaryFetcher returning a string that isn't valid JSON: report as
-    // error so the operator sees there's a corrupted artifact, not just
-    // "no summary found".
+  test("malformed JSON → corrupt, with a preview of the raw body (#631)", async () => {
+    // A summary.json that exists but cannot be parsed is its own state: a re-run
+    // of the generator does not clear it, so it must not read like a soft
+    // "missing schema_version" error.
     const stub: SummaryFetcher = async () => "{not: valid json}";
     const state = await probeSummary(stub, "nm000999", "1.0.0");
-    expect(state.kind).toBe("error");
-    if (state.kind === "error") {
-      expect(state.message).toContain("invalid JSON");
+    expect(state.kind).toBe("corrupt");
+    if (state.kind === "corrupt") {
+      expect(state.reason).toContain("invalid JSON");
+      expect(state.preview).toBe("{not: valid json}");
     }
+  });
+
+  test("corrupt preview is capped at 200 characters of the raw body (#631)", async () => {
+    const raw = `<html>${"x".repeat(500)}`;
+    const state = await probeSummary(async () => raw, "nm000999", "1.0.0");
+    expect(state.kind).toBe("corrupt");
+    if (state.kind === "corrupt") {
+      expect(state.preview).toBe(raw.slice(0, 200));
+      expect(state.preview.length).toBe(200);
+    }
+  });
+
+  test.each([
+    ["null", "null"],
+    ["a number", "42"],
+    ["a string", '"1.1"'],
+    ["an array", "[1, 2]"],
+  ])("valid JSON that is not an object (%s) → corrupt, not error (#631)", async (kind, raw) => {
+    const state = await probeSummary(async () => raw, "nm000999", "1.0.0");
+    expect(state.kind).toBe("corrupt");
+    if (state.kind === "corrupt") {
+      expect(state.reason).toContain("not a JSON object");
+      expect(state.preview).toBe(raw);
+    }
+  });
+
+  test("corrupt logs one line with the stable tag, dataset and version (#631)", async () => {
+    const lines: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    try {
+      await probeSummary(async () => "<html>half-written", "nm000999", "1.0.0");
+    } finally {
+      console.error = original;
+    }
+    const tagged = lines.filter((l) => l.includes(CORRUPT_SUMMARY_LOG_TAG));
+    expect(tagged).toHaveLength(1);
+    expect(tagged[0]).toContain("dataset=nm000999");
+    expect(tagged[0]).toContain("version=1.0.0");
   });
 
   test("empty schema_version string is classified as error, NOT stale", async () => {
@@ -218,6 +261,7 @@ describe("buildCoverageReport", () => {
       { dataset_id: "nm000102", version: "1.0.0", doi: "d", concept_doi: "c" },
       { dataset_id: "nm000103", version: "1.0.0", doi: "d", concept_doi: "c" },
       { dataset_id: "nm000104", version: "1.0.0", doi: "d", concept_doi: "c" },
+      { dataset_id: "nm000105", version: "1.0.0", doi: "d", concept_doi: "c" },
     ]);
     const scripted: Record<string, () => Promise<string | null>> = {
       nm000100: async () => JSON.stringify({ schema_version: "1.1" }), // ok
@@ -227,16 +271,18 @@ describe("buildCoverageReport", () => {
         throw new Error("S3 503");
       }, // error
       nm000104: async () => JSON.stringify({ schema_version: "1.1" }), // ok
+      nm000105: async () => "<html>not json", // corrupt
     };
     const fetcher: SummaryFetcher = (id) => scripted[id]?.() ?? Promise.resolve(null);
 
     const report = await buildCoverageReport(env, fetcher);
 
     expect(report.totals).toEqual({
-      versions: 5,
+      versions: 6,
       ok: 2,
       stale: 1,
       missing: 1,
+      corrupt: 1,
       error: 1,
     });
     expect(report.target_schema).toBe("1.1");

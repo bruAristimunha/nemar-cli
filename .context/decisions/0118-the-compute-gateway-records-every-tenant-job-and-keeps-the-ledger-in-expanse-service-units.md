@@ -1282,3 +1282,13 @@ That rule stays the default, because it is what keeps the daily dispatcher and t
    The holder is recorded with the skip (`compute_derivative_skips.held_by`, migration 0169), never matched from the stamp: two derivatives of one tuple and input digest can differ in the serving index a run of the archive was handed, so the tuple can name more than one.
    A skip written before migration 0169 has no recorded holder (its key was not stored, so the holder cannot be derived exactly) and reads as not keyed.
    The drill-down of a stamp still describes that stamp.
+
+## Amendment 2026-12-02 (#2634): the per-request access logger is removed
+
+Decision 12's verdict stands: the webhook token stays out of every line this Worker prints.
+What changed is that the Worker no longer prints a line per request.
+The per-request logger (`accessLogger()`, Hono's `logger()` behind `redactSecretPaths`) is gone from `backend/src/index.ts` and from `backend/src/middleware/access-log.ts`, because the platform's invocation log already records each kept request's method, URL, status, wall and CPU time, and the two extra lines repeated it at a cost in log volume.
+That invocation log records the full URL, token included, before any of this code runs; this is the residual decision 12 already names, and removing the logger does not widen it.
+`redactSecretPaths` stays, and it still redacts the path in the maintenance middleware's refusal line and in the rate limiter's logged path, so the token is still absent from every line the Worker itself prints.
+`backend/test/access-log.test.ts` now pins that no per-request logger is mounted, in place of pinning that the Worker's own logger is.
+No switch, no wrangler file and no route changes.

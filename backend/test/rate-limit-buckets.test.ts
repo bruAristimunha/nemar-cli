@@ -746,7 +746,12 @@ describe("the unsubscribe routes have their own IP-keyed bucket (epic #2260 phas
     const token = `v1.7.news.42.${"Q".repeat(43)}`;
     // Through a service binding (no CF-Connecting-IP) the limiter logs the path it counted.
     await hit(app, { "X-Forwarded-For": "198.51.100.7" }, `/mail/unsubscribe/${token}`, env);
-    const lines = [...h.log.mock.calls, ...h.warn.mock.calls, ...h.error.mock.calls]
+    const lines = [
+      ...h.debug.mock.calls,
+      ...h.log.mock.calls,
+      ...h.warn.mock.calls,
+      ...h.error.mock.calls,
+    ]
       .map((call: unknown[]) => JSON.stringify(call))
       .join("\n");
     expect(lines).toContain("[rate-limit]");

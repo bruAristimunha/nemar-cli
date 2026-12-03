@@ -354,14 +354,18 @@ describe("the persistence canary in workerd (#1716)", () => {
     await world?.dispose();
   }, 30_000);
 
-  test("the first site call reads its record back and finds it, so the canary stays quiet", async () => {
+  test("the first site call reads its record back and finds it, so the canary stays quiet (the identity line is a console.debug line, and workerd forwards it to stdout)", async () => {
     output = "";
     const seen = await overBinding("API", "/health", { "X-Forwarded-For": "203.0.113.40" }, world);
     expect(seen.bucket).toBe("site-ip");
     expect(seen.remaining).toBe(String(__limits.SITE_IP_MAX_REQUESTS - 1));
     // The identity line is logged by this same request (the first site call in a
     // fresh isolate), so the output read here is this request's: the canary's
-    // silence is not an unread stream or another request's window.
+    // silence is not an unread stream or another request's window. The line is
+    // logged with `console.debug` (#1712): this wait depends on workerd forwarding
+    // debug-level output to the stdout Miniflare hands `handleRuntimeStdio`, which
+    // this test shows it does. If a workerd upgrade stopped, the wait below would
+    // time out here, on the line, rather than pass on an empty stream.
     const deadline = Date.now() + 2_000;
     while (!output.includes("by its forwarded visitor") && Date.now() < deadline) {
       await Bun.sleep(25);

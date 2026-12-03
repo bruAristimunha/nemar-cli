@@ -9,18 +9,13 @@
  * `--verbose` flag actually reaches it.
  *
  * That distinction is load-bearing, not decorative (.rules/testing.md "test
- * the entry point, not the piece"): this repo's root command binds `-v` to
- * `--version` (`.version(version, "-v, --version", ...)`, src/index.ts), and
- * Commander resolves every token in the full argv against the
- * currently-parsing command's OWN options top-down, before subcommand
- * dispatch -- so root's `--verbose` (also one of its four global options)
- * silently consumes a same-named subcommand-local option's value no matter
- * where in argv it appears. A unit test against `renderSearchResultLines`
- * alone cannot see this: it would have stayed green even when
- * `nemar dataset search --verbose` did nothing at all, which is exactly what
- * happened during implementation until `searchVerboseRequested()`
- * (src/commands/dataset.ts) was written to read the value via
- * `searchCommand.optsWithGlobals()` instead of `options.verbose`.
+ * the entry point, not the piece"): before #1220 the root's own `--verbose`
+ * consumed the token wherever it appeared, and `nemar dataset search
+ * --verbose` did nothing until `searchVerboseRequested()`
+ * (src/commands/dataset.ts) read the value through `optsWithGlobals()`. The
+ * root's `-v` is still the version here, because `search` declares no `-v`
+ * (hoistRootOptions in src/lib/argv-shadowing.ts). The form with `--verbose` before the
+ * subcommand is in test/subcommand-verbose-flag.test.ts.
  */
 
 import { describe, expect, test } from "bun:test";

@@ -106,14 +106,12 @@ export const dataRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>
 /**
  * Resolve a dataset id to its public-readable D1 row. Collapses every
  * reject reason into the same `null` return so the route cannot leak
- * whether a private dataset exists, but emits one structured log line
- * per branch so operators can tell scraping from honest 404s.
+ * whether a private dataset exists. The invocation log records each kept
+ * 404 (logs are sampled); the reason is deliberately not logged per request
+ * (#2634).
  */
 async function loadPublishedDataset(env: Bindings, datasetId: string) {
-  if (!isValidDatasetId(datasetId)) {
-    console.log(`[data] reject: invalid id format datasetId=${datasetId}`);
-    return null;
-  }
+  if (!isValidDatasetId(datasetId)) return null;
   const row = await env.DB.prepare(
     // archive_checked_at (#1514) is when the archive was last confirmed
     // ready/skipped (sweep_stamps.archive_checked_at); buildLandingPayload
@@ -132,14 +130,7 @@ async function loadPublishedDataset(env: Bindings, datasetId: string) {
       archive_skip_reason: string | null;
       archive_checked_at: string | null;
     }>();
-  if (!row) {
-    console.log(`[data] reject: not in catalog datasetId=${datasetId}`);
-    return null;
-  }
-  if (row.visibility !== "public") {
-    console.log(`[data] reject: visibility=${row.visibility ?? "null"} datasetId=${datasetId}`);
-    return null;
-  }
+  if (!row || row.visibility !== "public") return null;
   return row;
 }
 

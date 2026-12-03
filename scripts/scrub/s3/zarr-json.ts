@@ -79,10 +79,9 @@ export const EDF_MIRROR_MEMBERS: ReadonlySet<string> = new Set([
  * wrote for nm000186 and nm000348 (census of 2026-10-05, names only): `startdate` (an
  * acquisition date does not gate, ADR 0085), `filetype`, `number_of_signals`, `file_duration`,
  * `datarecord_duration`, `source_file`, `source_format`, `streamed`, and `channels_tsv_units`
- * with whatever it holds (a units report). The converter's own notes name five more technical
- * flags a store can carry (`channel_labels_deduplicated`, `brainvision_header_recovered`,
- * `brainvision_dropped_bytes`, `eeglab_fdt_recovered`, `edf_tolerant_read`); they are NOT listed
- * here, so a store that has one is refused until `--allow-member` names it after a look.
+ * with whatever it holds (a units report). The converter writes five technical flags a store can
+ * carry, named by ADR 0085 (`ADR_0085_TECHNICAL_FLAGS`, #1838); they are NOT listed here, so a
+ * store that has one is refused until `--allow-member` names it after a look.
  */
 export const KNOWN_BENIGN: ReadonlySet<string> = new Set([
   "startdate",
@@ -95,6 +94,27 @@ export const KNOWN_BENIGN: ReadonlySet<string> = new Set([
   "streamed",
   "channelstsvunits",
 ]);
+
+/**
+ * The five technical flags ADR 0085 names (its amendment of 2026-10-18 added the fifth,
+ * `brainvision_dropped_bytes`, from the partial-frame opt-in, #1837, #1838). biosigio writes each
+ * only when it applies. None is in `KNOWN_BENIGN`, so a store that carries one is refused until
+ * `--allow-member` names it. This is not every member the converter can write: it also writes
+ * companion members (`edf_tolerant_read_reason`, and `edf_discontinuous_verified_contiguous` from
+ * biosigio 1.2.14), which are not listed here either and which the scrub refuses the same way,
+ * because `unknownRecordingMembers` fails closed on any name outside the removal set and the
+ * allow-list. Since biosigio 1.2.11 (release 0.10.15) the converter removes
+ * `brainvision_header_recovered` and `eeglab_fdt_recovered` itself (`SUBJECT_INFO_KEYS`), so only a
+ * store converted before it carries those two. The scrub runbook names the same five, and the
+ * tests check that it does.
+ */
+export const ADR_0085_TECHNICAL_FLAGS: readonly string[] = [
+  "channel_labels_deduplicated",
+  "brainvision_header_recovered",
+  "eeglab_fdt_recovered",
+  "edf_tolerant_read",
+  "brainvision_dropped_bytes",
+];
 
 /** Where a store keeps the recording's header fields: the converter's name, and biosigio's. */
 export const RECORDING_OBJECTS: readonly string[] = ["recording_metadata", "recording_info"];

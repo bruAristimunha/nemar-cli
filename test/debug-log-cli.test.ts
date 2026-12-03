@@ -15,7 +15,15 @@
  */
 
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "bun";
@@ -546,6 +554,237 @@ describe("a failed login exits non-zero (#1257 item 23)", () => {
     expect(content).toContain("Failing step: Invalid API key");
 
     rmSync(configDir, { recursive: true, force: true });
+  });
+});
+
+describe("--debug records a failing step outside the upload flow (#1259)", () => {
+  // `printStepFailure` only feeds the log from the dataset-upload flow. These commands fail
+  // through a bare `spinner.fail(...)`, which left the bundle at `Failing step: (none recorded)`.
+  // Each family below is a different call site: a command in the auth, dataset and admin groups.
+  // The stand-in answers every request with a 500 so the failure is the command's own.
+  function makeFailingServer() {
+    return Bun.serve({
+      port: 0,
+      fetch() {
+        return new Response(JSON.stringify({ error: "stand-in failure" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+  }
+
+  async function failingStepOf(args: string[]): Promise<{ result: RunResult; log: string }> {
+    const configDir = makeConfigDir();
+    const server = makeFailingServer();
+    try {
+      writeConfig(configDir, {
+        activeAccount: "alice",
+        accounts: {
+          alice: {
+            apiKey: "sk-fake-failing-step-key-0000000000",
+            apiUrl: `http://localhost:${server.port}`,
+            username: "alice",
+            role: "admin",
+          },
+        },
+      });
+      const result = await runCli(
+        ["--debug", ...args],
+        configDir,
+        `http://localhost:${server.port}`,
+      );
+      const logsDir = join(configDir, "logs");
+      const logFiles = readdirSync(logsDir);
+      expect(logFiles.length).toBe(1);
+      return { result, log: readFileSync(join(logsDir, logFiles[0]), "utf8") };
+    } finally {
+      server.stop(true);
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  }
+
+  test("auth family: a profile fetch that fails names its step", async () => {
+    const { result, log } = await failingStepOf(["auth", "profile"]);
+    expect(result.exitCode).toBe(1);
+    expect(log).toMatch(/Failing step: Could not fetch your profile: .+/);
+    expect(log).not.toContain("(none recorded)");
+  });
+
+  test("dataset family: a dataset list that fails names its step", async () => {
+    const { result, log } = await failingStepOf(["dataset", "list"]);
+    expect(result.exitCode).toBe(1);
+    expect(log).toContain("Failing step: Failed to fetch datasets");
+  });
+
+  test("admin family: a users listing that fails names its step", async () => {
+    // A plain `admin users` listing keeps exit code 0 on failure (admin.ts), so only the step is asserted.
+    const { log } = await failingStepOf(["admin", "users"]);
+    expect(log).toContain("Failing step: stand-in failure\n");
+    expect(log).not.toContain("(none recorded)");
+  });
+
+  test("a label that carries a secret is scrubbed before it reaches the log", async () => {
+    const configDir = makeConfigDir();
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return new Response(
+          JSON.stringify({
+            error: "denied for dev.person@example.org with Bearer abcdef0123456789",
+          }),
+          { status: 500, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    try {
+      writeConfig(configDir, {
+        activeAccount: "alice",
+        accounts: {
+          alice: {
+            apiKey: "sk-fake-failing-step-key-0000000000",
+            apiUrl: `http://localhost:${server.port}`,
+            username: "alice",
+          },
+        },
+      });
+      const result = await runCli(
+        ["--debug", "auth", "profile"],
+        configDir,
+        `http://localhost:${server.port}`,
+      );
+      expect(result.exitCode).toBe(1);
+      const logsDir = join(configDir, "logs");
+      const log = readFileSync(join(logsDir, readdirSync(logsDir)[0]), "utf8");
+      const step = log.split("\n").find((l) => l.startsWith("Failing step:")) ?? "";
+      expect(step).toContain("Could not fetch your profile");
+      expect(step).not.toContain("dev.person@example.org");
+      expect(step).not.toContain("abcdef0123456789");
+    } finally {
+      server.stop(true);
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("failing-step hook on ora (#1259)", () => {
+  const DEBUG_LOG_MODULE = JSON.stringify(join(REPO_ROOT, "src/lib/debug-log"));
+  const CLI_OUTPUT_MODULE = JSON.stringify(join(REPO_ROOT, "src/lib/cli-output"));
+
+  /** Runs `body` in a fresh Bun process (the hook is process-wide state on ora's prototype). */
+  async function runScript(body: string, debug = true): Promise<RunResult & { logs: string[] }> {
+    const configDir = makeConfigDir();
+    const script = `
+      const dbg = await import(${DEBUG_LOG_MODULE});
+      const out = await import(${CLI_OUTPUT_MODULE});
+      const { default: ora } = await import("ora");
+      ${debug ? "dbg.enableDebug();" : ""}
+      ${body}
+    `;
+    try {
+      const proc = spawn({
+        cmd: ["bun", "-e", script],
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+          NEMAR_CONFIG_DIR: configDir,
+          TEST_API_URL: UNREACHABLE,
+          NEMAR_NO_UPDATE_CHECK: "1",
+          NO_COLOR: "1",
+        },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stdout = await new Response(proc.stdout).text();
+      const stderr = await new Response(proc.stderr).text();
+      const exitCode = await proc.exited;
+      const logsDir = join(configDir, "logs");
+      const logs = existsSync(logsDir)
+        ? readdirSync(logsDir).map((f) => readFileSync(join(logsDir, f), "utf8"))
+        : [];
+      return { stdout, stderr, exitCode, logs };
+    } finally {
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  }
+
+  const stepLines = (stderr: string) =>
+    stderr.split("\n").filter((l) => l.startsWith("[debug] Step:"));
+
+  test("a label with a home path and API keys is scrubbed in the log", async () => {
+    const result = await runScript(
+      `
+      ora({ isSilent: true }).fail(
+        "cannot read /Users/jdoe/data/x and /home/jdoe/y and C:\\\\Users\\\\jdoe\\\\z with nm_" + "A".repeat(43) +
+          " ghp_" + "b".repeat(30) + " sk-live-" + "c".repeat(20) + " nmo_at_" + "d".repeat(20),
+      );
+      dbg.writeDebugLogSync(["x"], 1);
+      `,
+    );
+    expect(result.exitCode).toBe(0);
+    const step = result.logs[0].split("\n").find((l) => l.startsWith("Failing step:")) ?? "";
+    expect(step).toContain("/Users/[user]/data/x");
+    expect(step).toContain("/home/[user]/y");
+    expect(step).toContain("C:\\Users\\[user]\\z");
+    expect(step).not.toContain("jdoe");
+    expect(step).not.toMatch(/nm_A|ghp_b|sk-live|nmo_at_d/);
+    expect(step).toContain("[redacted]");
+  });
+
+  test("after enableDebug(), a fresh spinner's fail is the wrapper (fails if the patch stops applying)", async () => {
+    const result = await runScript(
+      "console.log(JSON.stringify(Object.getPrototypeOf(ora({ isSilent: true })).fail.name));",
+    );
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toBe("recordingFail");
+  });
+
+  test("a run without --debug leaves ora's prototype fail untouched and records nothing", async () => {
+    const result = await runScript(
+      `
+      const before = Object.getPrototypeOf(ora({ isSilent: true })).fail;
+      ora({ isSilent: true }).fail("quiet failure");
+      dbg.recordStep("direct");
+      console.log(JSON.stringify({ name: before.name, same: before === Object.getPrototypeOf(ora({ isSilent: true })).fail }));
+      console.log(JSON.stringify(dbg.writeDebugLogSync([], 1)));
+      `,
+      false,
+    );
+    expect(result.exitCode).toBe(0);
+    const [first, second] = result.stdout.trim().split("\n");
+    expect(JSON.parse(first)).toEqual({ name: "fail", same: true });
+    expect(second).toBe("null");
+    expect(result.stderr).not.toContain("Step:");
+    expect(result.logs).toEqual([]);
+  });
+
+  test("enableDebug() twice, then one spinner.fail, records exactly one step line", async () => {
+    const result = await runScript(`dbg.enableDebug(); ora({ isSilent: true }).fail("only once");`);
+    expect(result.exitCode).toBe(0);
+    expect(stepLines(result.stderr)).toEqual(["[debug] Step: only once"]);
+  });
+
+  test("printStepFailure records exactly one step line", async () => {
+    const result = await runScript(
+      `out.printStepFailure(ora({ isSilent: true }), "Failed to do it", new Error("because"));`,
+    );
+    expect(result.exitCode).toBe(0);
+    expect(stepLines(result.stderr)).toEqual(["[debug] Step: Failed to do it"]);
+  });
+
+  test("a color-coded label is stored without the escape codes", async () => {
+    const result = await runScript(
+      `
+      ora({ isSilent: true }).fail("\u001b[31mboom\u001b[39m happened");
+      dbg.writeDebugLogSync(["x"], 1);
+      `,
+    );
+    expect(result.exitCode).toBe(0);
+    expect(stepLines(result.stderr)).toEqual(["[debug] Step: boom happened"]);
+    expect(result.logs.length).toBe(1);
+    expect(result.logs[0]).toContain("Failing step: boom happened\n");
+    expect(result.logs[0]).not.toContain("\u001b");
   });
 });
 

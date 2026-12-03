@@ -1383,7 +1383,7 @@ function logIdentityOnce(
     `identity:${caller.source}:${keyKind}:${caller.detail?.reason ?? ""}`,
     (suppressed, sinceMs) => {
       if (caller.source === "site") {
-        console.log(
+        console.debug(
           "[rate-limit] counting a request without CF-Connecting-IP by its forwarded visitor",
           { keyKind, maxRequests, path, suppressed, sinceMs },
         );
@@ -1397,6 +1397,10 @@ function logIdentityOnce(
     // The `site` line is the healthy case, the evidence that the website's calls
     // arrive as expected, and it would otherwise repeat on the 11th, 101st and 1001st
     // call at the website's rate. An unattributed line is a symptom and keeps them.
+    // It is logged at debug level, not log level (#1712): production keying was
+    // confirmed on 2026-10 (#1709), so it is no longer a line an operator needs in
+    // the default view, yet it stays one filter away to re-check after a change to
+    // how the website calls the API. The unattributed warning stays a warning.
     { milestones: caller.source !== "site" },
   );
 }

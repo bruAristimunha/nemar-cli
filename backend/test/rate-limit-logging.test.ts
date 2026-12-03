@@ -535,7 +535,7 @@ describe("a fault line says where the work failed", () => {
 
 describe("the identity lines", () => {
   const siteLines = () =>
-    h.log.mock.calls.filter((c) => String(c[0]).includes("counting a request without"));
+    h.debug.mock.calls.filter((c) => String(c[0]).includes("counting a request without"));
   const unattributedLines = () =>
     h.warn.mock.calls.filter((c) => String(c[0]).includes("request with neither"));
 
@@ -595,7 +595,8 @@ describe("the once-per-window machinery", () => {
     const app = buildApp();
     await hit(app, viaBinding("203.0.113.151"), "/auth/login");
     await hit(app, {}, "/auth/login");
-    expect(h.log.mock.calls.length).toBe(1);
+    expect(h.debug.mock.calls.length).toBe(1);
+    expect(h.log.mock.calls.length).toBe(0);
     expect(h.warn.mock.calls.filter((c) => String(c[0]).startsWith("[rate-limit]")).length).toBe(1);
     expect(h.warn.mock.calls[0]?.[1]).toMatchObject({ keyKind: "auth-ip", reason: "absent" });
   });
@@ -604,7 +605,7 @@ describe("the once-per-window machinery", () => {
     const app = buildApp();
     await hit(app, viaBinding("203.0.113.152"));
     await hit(app, {});
-    expect(h.log.mock.calls[0]?.[0]).toBe(
+    expect(h.debug.mock.calls[0]?.[0]).toBe(
       "[rate-limit] counting a request without CF-Connecting-IP by its forwarded visitor",
     );
     expect(h.warn.mock.calls[0]?.[0]).toBe(

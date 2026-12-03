@@ -43,6 +43,29 @@ export type GitHubUserLookup =
   | { status: "unavailable"; detail: string };
 
 /**
+ * What a GitHub login may be made of: 1-39 letters, digits and hyphens. This is
+ * the guard in front of every request that puts a handle in a URL path. It is
+ * deliberately looser than `GITHUB_HANDLE_RE`, which also refuses a leading,
+ * trailing or doubled hyphen but gates new writes only: a handle stored before
+ * that rule must still resolve, and a hyphen is not what makes a path unsafe.
+ */
+export const GITHUB_LOGIN_CHARS_RE = /^[A-Za-z0-9-]{1,39}$/;
+
+/**
+ * A person is waiting on this lookup, so its worst case is bounded three ways:
+ * two attempts (one sleep between them), that sleep capped at
+ * LOOKUP_MAX_WAIT_MS however large a Retry-After is, and one abort signal of
+ * LOOKUP_TIMEOUT_MS over the whole lookup. The transport reuses one init for
+ * every attempt, so the signal is a single deadline across attempts rather
+ * than a fresh one for each; the longest wait is therefore about the timeout
+ * plus one capped sleep.
+ */
+const LOOKUP_MAX_ATTEMPTS = 2;
+const LOOKUP_RETRY_DELAY_MS = 500;
+const LOOKUP_MAX_WAIT_MS = 2_000;
+const LOOKUP_TIMEOUT_MS = 4_000;
+
+/**
  * Look up a GitHub account. Never throws: a transport failure is reported as
  * `unavailable`, which is what it is.
  *
@@ -55,15 +78,37 @@ export async function validateGitHubUsername(
   username: string,
   pat: string,
 ): Promise<GitHubUserLookup> {
+  // Validate the handle before it becomes part of a URL path: anything that
+  // cannot be a GitHub login is not_found, and nothing is sent.
+  if (!GITHUB_LOGIN_CHARS_RE.test(username)) return { status: "not_found" };
+
   let response: Response;
   try {
-    response = await fetch(`${GITHUB_API()}/users/${username}`, {
-      headers: {
-        Authorization: `Bearer ${pat}`,
-        Accept: "application/vnd.github.v3+json",
-        "User-Agent": "NEMAR-API",
+    // The shared transport, as every other GitHub call uses (#1052): a blip
+    // (5xx, 429, a secondary rate limit, a thrown network error) is retried,
+    // and the rate-limit snapshot this response carries is fed back to the
+    // bucket the repo, collaborator and dispatch calls read. `interactive`
+    // because a person is waiting on a signup or a save: a nearly-spent
+    // bucket throws instead of sleeping until the reset, which lands in the
+    // catch below as `unavailable`; and `maxThrottleMs` keeps a large
+    // Retry-After from holding the request open (see the bounds above).
+    response = await githubFetchWithRetry(
+      `${GITHUB_API()}/users/${encodeURIComponent(username)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${pat}`,
+          Accept: "application/vnd.github.v3+json",
+          "User-Agent": "NEMAR-API",
+        },
+        signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
       },
-    });
+      {
+        kind: "interactive",
+        maxAttempts: LOOKUP_MAX_ATTEMPTS,
+        delayMs: LOOKUP_RETRY_DELAY_MS,
+        maxThrottleMs: LOOKUP_MAX_WAIT_MS,
+      },
+    );
   } catch (err) {
     return {
       status: "unavailable",

@@ -317,7 +317,7 @@ export async function searchDatasetsTool(
     if (!(err instanceof RangeParseError || err instanceof FacetEnumParseError)) throw err;
     const detail = err.message;
     return badFilterOutcome(
-      `That filter value was not accepted: ${detail}. Ranges take \`10..20\`, \`64..\`, or \`..128\`; enum and version facets take a declared token.`,
+      `That filter value was not accepted: ${detail}. Ranges take \`10..20\`, \`64..\`, or \`..128\`; enum facets take a declared token.`,
     );
   }
 

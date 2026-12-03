@@ -434,7 +434,7 @@ datasetCommand
     $ nemar dataset validate ./ds --ignoreNiftiHeaders  # Pass-through flag
     $ nemar dataset validate ./ds --max-rows 0           # Headers only`,
   )
-  .action(async (datasetPath, options) => {
+  .action(async (datasetPath, options, command: Command) => {
     // Handle --update: force-refresh the validator cache
     if (options.update) {
       const deno = await checkDenoInstalled();
@@ -556,7 +556,8 @@ datasetCommand
         ignoreWarnings: options.ignoreWarnings,
         recursive: options.recursive,
         prune: options.prune,
-        verbose: options.verbose,
+        // Either `validate -v` (its own) or `nemar --verbose dataset validate` (the root's, #1220).
+        verbose: command.optsWithGlobals().verbose === true,
         json: options.json,
         extraArgs,
         forceReload,
@@ -2861,44 +2862,20 @@ const searchCommand = datasetCommand
     "--include-unknown",
     "Include datasets with an unknown value for the active facet filter(s)",
   )
-  // No `-v` alias (#1174-class review finding, discovered implementing this
-  // flag): the root program binds `-v` to `--version` (`src/index.ts`,
-  // `.version(version, "-v, --version", ...)`, a deliberate deviation from
-  // Commander's own `-V` default), so `-v` ANYWHERE in argv unconditionally
-  // prints the version and exits before this subcommand ever runs -- proven
-  // by running `nemar dataset search foo -v`. That already silently breaks
-  // every OTHER `-v, --verbose` in this file (`validate` above, `sandbox`,
-  // `admin`); this flag does not repeat it. See `searchVerboseRequested`
-  // below for why `--verbose` (long form only) also can't be read the normal
-  // way here.
+  // No `-v` alias: the root program binds `-v` to `--version` (`src/index.ts`), and a root flag
+  // typed after a subcommand that does not declare it still reaches the root (#1220,
+  // hoistRootOptions in lib/argv-shadowing.ts), so `nemar dataset search foo -v` prints the version.
   .option("--verbose", "Show a README snippet under each result (off by default)")
   .option("--json", "Output as JSON for scripting")
   .option("--limit <n>", "Limit results (default: 20)", "20");
 
 /**
- * Whether `--verbose` was passed to `nemar dataset search`, read the ONLY way
- * that actually works for this command.
+ * Whether `--verbose` was passed to `nemar dataset search`, in either place it can be typed.
  *
- * `searchCommand`'s own `--verbose` above exists purely so `dataset search
- * --help` documents it -- the resulting value is never usable as
- * `options.verbose` inside the action below. Commander's root command
- * (`src/index.ts`) already declares a program-wide `--verbose` (one of its
- * four documented global options), and `Command.parseOptions` resolves EVERY
- * token in the full argv against the CURRENTLY-PARSING command's own options
- * top-down, before any subcommand dispatch happens at all -- so root's
- * `_findOption("--verbose")` always matches and consumes the token first,
- * regardless of where in argv it appears (before or after `search`).
- * `searchCommand`'s local option therefore never receives a value through
- * the normal per-command `options` object; it stays `undefined` even when
- * `--verbose` was typed (confirmed by tracing `options` inside this action
- * with `--verbose` passed: `Object.keys(options)` never contains `verbose`).
- * The value IS captured correctly, just one level up, on the root command.
- * `optsWithGlobals()` walks `searchCommand -> datasetCommand -> program` and
- * merges with ancestor (root) values winning on a key collision, which is
- * exactly root's own documented behaviour for `optsWithGlobals()` ("globals
- * overwrite locals") -- so this is the supported Commander mechanism for
- * reading a value an ancestor command captured, not a workaround bolted on
- * top of it.
+ * After `search` it is this command's own option (the root reads its options only before the
+ * subcommand name, #1220). Before `search` (`nemar --verbose dataset search foo`) it is the root's
+ * global `--verbose`, which `options.verbose` never sees. `optsWithGlobals()` merges
+ * `searchCommand -> datasetCommand -> program`, so it reads both.
  */
 function searchVerboseRequested(): boolean {
   return !!searchCommand.optsWithGlobals().verbose;

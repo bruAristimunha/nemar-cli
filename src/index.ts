@@ -39,6 +39,7 @@ import {
   MisplacedShadowedOptionError,
   MissingShadowedValueError,
   bindShadowedOptionValues,
+  hoistRootOptions,
 } from "./lib/argv-shadowing.js";
 import { runComplete } from "./lib/completion/run.js";
 import { ConfigCorruptError } from "./lib/config.js";
@@ -191,6 +192,11 @@ NEMAR is a curated repository for neurophysiology data in BIDS format.
 This CLI provides tools for uploading, downloading, and managing datasets.`,
   )
   .version(version, "-v, --version", "Output the current version")
+  // The root's options are read only before the subcommand name, so a subcommand's own
+  // `-v, --verbose` (sandbox, dataset validate) is its own and not the root's -v (#1220).
+  // A root flag typed after the subcommand still works: see hoistRootOptions
+  // (lib/argv-shadowing.ts).
+  .enablePositionalOptions()
   .option("--no-color", "Disable colored output")
   .option("--verbose", "Enable verbose output")
   .option("--help-all", "Show detailed help with examples and descriptions")
@@ -425,7 +431,7 @@ async function main() {
     // arguments: say so, instead of letting it read as a command failure.
     throw new Error(`argv pre-pass failed: ${errorDetail(err)}`, { cause: err });
   }
-  await program.parseAsync(argv, { from: "user" });
+  await program.parseAsync(hoistRootOptions(program, argv), { from: "user" });
 }
 
 main().catch((err) => {

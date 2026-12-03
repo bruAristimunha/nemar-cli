@@ -36,7 +36,7 @@ const ctx = {
 
 const WINDOW_END = T0 + __limits.WINDOW_SIZE * 1000;
 const identityLines = () =>
-  [...h.log.mock.calls, ...h.warn.mock.calls].filter((c) =>
+  [...h.debug.mock.calls, ...h.log.mock.calls, ...h.warn.mock.calls].filter((c) =>
     String(c[0]).startsWith("[rate-limit]"),
   );
 

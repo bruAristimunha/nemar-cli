@@ -2,15 +2,19 @@
  * Keep a subcommand's value-taking option from being claimed by an ancestor
  * option of the same name (#1493).
  *
- * The hazard: Commander recognizes an ancestor's options anywhere on the
- * command line unless positional options are enabled, and enabling them would
- * break every global flag typed after the subcommand (`nemar dataset upload
- * ./x --verbose`). The root declares `-v, --version` as a boolean, so in
+ * The hazard: before #1220 Commander recognized an ancestor's options anywhere
+ * on the command line. The root declares `-v, --version` as a boolean, so in
  * `nemar dataset release nm000104 --version 2.0.0`, the form the release help
- * documents, the root claims `--version`, prints the CLI version and exits 0,
- * and a scripted release (`-y`) silently does nothing. The equals spelling
- * (`--version=2.0.0`) reaches the subcommand, because a boolean does not match
- * `--flag=value`.
+ * documents, the root claimed `--version`, printed the CLI version and exited
+ * 0, and a scripted release (`-y`) silently did nothing. The root now uses
+ * positional options and reads its own options only before the subcommand
+ * name, and {@link hoistRootOptions} moves a root flag typed later in front of
+ * the subcommand only when no command on the way declares it, so `release`'s
+ * `--version` already reaches `release`. This pre-pass stays as a second guard:
+ * it still rejects a missing value and a flag typed before its command, and a
+ * group below the root (which is not positional) still claims its own options
+ * anywhere after its name. The equals spelling (`--version=2.0.0`) reaches the
+ * subcommand either way, because a boolean does not match `--flag=value`.
  *
  * The rewrite: for the command the line addresses, every option that takes a
  * value and whose long flag an ancestor declares as a BOOLEAN is joined to its
@@ -41,7 +45,8 @@
  * the literal, so an upgrade that changes the wording is noticed.
  *
  * Left alone: anything after `--`, a flag already spelled `--flag=value`, and
- * boolean collisions (#1220, `-v` vs `-v, --verbose`). Not handled:
+ * boolean collisions (`-v` vs `-v, --verbose`), which positional options and
+ * {@link hoistRootOptions} handle (#1220). Not handled:
  * - Short flags. Rewriting cannot rescue one: Commander's combined-short-flag
  *   rule makes the root claim `-vVALUE`. None exists today.
  * - An OPTIONAL-value option (`--flag [value]`) is joined when it has a
@@ -222,4 +227,116 @@ export function bindShadowedOptionValues(root: Command, argv: string[]): string[
   }
   out.push(...argv.slice(end));
   return out;
+}
+
+/**
+ * Move a root flag typed after the subcommand (`nemar dataset upload ./x --verbose`) in front of
+ * the subcommand, unless a command on the way to the subcommand declares that flag itself (#1220).
+ *
+ * The root uses positional options: it reads its own options only before the subcommand name, so
+ * a subcommand's own `-v, --verbose` (sandbox, dataset validate) is its own. Without this step a
+ * root flag typed later would reach a command that does not know it and fail as an unknown option.
+ * Before #1220 the root claimed its flags anywhere on the line, including a subcommand's own `-v`
+ * (which printed the version) and `--verbose` (which never reached the subcommand). This keeps the
+ * first behavior for every command that does not declare the flag and ends the second for every
+ * command that does: `nemar sandbox -v` is sandbox's verbose, `nemar dataset list -v` is still
+ * the version.
+ *
+ * What moves and what stays:
+ * - Only an exact root flag token moves; `--version=2.0.0` stays.
+ * - The token after a value-taking option of a command on the way is that option's value and
+ *   stays where it is, as Commander reads it: a required value is always the next token (so
+ *   `--name -v` names the dataset "-v"), an optional value only when the next token does not read
+ *   as a flag. `--flag=value` carries its own value and skips nothing.
+ * - A short-flag cluster holding a root short flag (`-vy`) is split (`-v -y`) when no command on
+ *   the way declares any of its letters, so the root's letter moves as it would alone; Commander
+ *   reads `-vy` the same way. When the chain declares one of its letters, the leading root letters
+ *   the chain does not declare are peeled off and moved (`upload x -vy` moves `-v` and leaves `-y`),
+ *   as the root's combined short-flag rule took them before #1220; the rest stays a cluster
+ *   (`-yv` stays whole).
+ * - Tokens after `--` are left alone. `--help-all` never reaches here: lib/help.ts rewrites it to
+ *   `--help` at import time.
+ *
+ * The walk to the subcommand is the one {@link bindShadowedOptionValues} makes: descend while a
+ * token that is not a flag names a subcommand, skipping flags. It assumes no option value comes
+ * before a subcommand name (`admin rework recover --recover-file X status` is the one place it
+ * does; there the value ends the walk at `recover`, and the hoist then treats the remaining tokens
+ * as `recover`'s, which is what Commander does too).
+ */
+export function hoistRootOptions(root: Command, argv: string[]): string[] {
+  const dashDash = argv.indexOf("--");
+  const end = dashDash < 0 ? argv.length : dashDash;
+
+  const chain: Command[] = [];
+  let first = -1;
+  let current = root;
+  for (let i = 0; i < end; i++) {
+    const token = argv[i];
+    if (token.startsWith("-")) continue;
+    const sub = findSubcommand(current, token);
+    if (!sub) break;
+    if (first < 0) first = i;
+    chain.push(sub);
+    current = sub;
+  }
+  if (first < 0) return argv;
+
+  const findIn = (cmd: Command, token: string): Option | undefined =>
+    cmd.options.find((o) => o.short === token || o.long === token);
+  const chainOption = (token: string): Option | undefined => {
+    for (const cmd of chain) {
+      const o = findIn(cmd, token);
+      if (o) return o;
+    }
+    return undefined;
+  };
+  const rootShorts = new Set(root.options.flatMap((o) => (o.short ? [o.short] : [])));
+
+  const hoisted: string[] = [];
+  const rest: string[] = [];
+  for (let i = first; i < end; i++) {
+    const token = argv[i];
+    const own = chainOption(token);
+    if (own) {
+      rest.push(token);
+      const next = argv[i + 1];
+      const takesNext =
+        i + 1 < end &&
+        (own.required || (own.optional && !(next.length > 1 && next.startsWith("-"))));
+      if (takesNext) {
+        rest.push(next);
+        i++;
+      }
+      continue;
+    }
+    if (findIn(root, token)) {
+      hoisted.push(token);
+      continue;
+    }
+    if (/^-[A-Za-z]{2,}$/.test(token)) {
+      const letters = [...token.slice(1)].map((c) => `-${c}`);
+      if (letters.some((l) => rootShorts.has(l)) && !letters.some((l) => chainOption(l))) {
+        for (const l of letters) (rootShorts.has(l) ? hoisted : rest).push(l);
+        continue;
+      }
+      // Mixed: peel the leading root letters the chain does not declare, as the root's combined
+      // short-flag rule took them before #1220, and leave the rest a cluster for the chain.
+      let peel = 0;
+      while (
+        peel < letters.length &&
+        rootShorts.has(letters[peel]) &&
+        !chainOption(letters[peel])
+      ) {
+        peel++;
+      }
+      if (peel > 0) {
+        hoisted.push(...letters.slice(0, peel));
+        rest.push(`-${token.slice(1 + peel)}`);
+        continue;
+      }
+    }
+    rest.push(token);
+  }
+  if (hoisted.length === 0) return argv;
+  return [...argv.slice(0, first), ...hoisted, ...rest, ...argv.slice(end)];
 }
