@@ -135,7 +135,7 @@ function lineage(outcome: LineageResult["outcome"], sources: LineageSource[]): L
     target_license: "cc-by",
     target_license_raw: "CC-BY-4.0",
     sources,
-    resolver_version: "license-lineage/7",
+    resolver_version: "license-lineage/8",
     fetched_at: "2026-11-28T00:00:00.000Z",
   } as LineageResult;
 }

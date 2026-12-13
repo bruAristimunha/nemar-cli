@@ -181,7 +181,7 @@ describe("the ticket's twelve datasets", () => {
     const [, license, sources, outcome, extra] = row;
     const r = await run(inputs(license, sources, extra));
     expect(r.outcome).toBe(outcome);
-    expect(r.resolver_version).toBe("license-lineage/7");
+    expect(r.resolver_version).toBe("license-lineage/8");
     expect(standIn.misses).toEqual([]);
   });
 });

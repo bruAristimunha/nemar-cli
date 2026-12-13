@@ -77,7 +77,7 @@ const count = (part: string) => standIn.requests.filter((k) => k.includes(part))
 
 describe("resolver version", () => {
   test("is 7, since outcomes change", () => {
-    expect(RESOLVER_VERSION).toBe("license-lineage/7");
+    expect(RESOLVER_VERSION).toBe("license-lineage/8");
   });
 });
 
