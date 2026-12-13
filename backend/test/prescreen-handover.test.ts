@@ -15,6 +15,8 @@
 
 import type { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import type { Server } from "bun";
 import { Hono } from "hono";
 import { datasetRoutes } from "../src/routes/datasets";
@@ -36,6 +38,8 @@ interface Dispatch {
 
 let server: Server;
 let dispatches: Dispatch[] = [];
+let head: string;
+let descriptionRefs: (string | null)[] = [];
 
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
@@ -47,6 +51,12 @@ function b64(text: string): string {
 }
 
 beforeAll(() => {
+  // The submission gate now pins its content reads to the resolved Git head.
+  // Use this checkout's real commit rather than letting the ref lookup retry a 404.
+  head = execFileSync("git", ["rev-parse", "HEAD"], {
+    cwd: join(import.meta.dir, "../.."),
+    encoding: "utf8",
+  }).trim();
   server = Bun.serve({
     port: 0,
     async fetch(req) {
@@ -64,7 +74,11 @@ beforeAll(() => {
           workflow_runs: [{ status: "completed", conclusion: "success", html_url: "x" }],
         });
       }
+      if (/\/git\/ref\/heads\/main$/.test(p)) {
+        return Response.json({ object: { sha: head } });
+      }
       if (/\/contents\/dataset_description\.json$/.test(p)) {
+        descriptionRefs.push(url.searchParams.get("ref"));
         return Response.json({
           encoding: "base64",
           content: b64(
@@ -93,6 +107,7 @@ afterAll(() => {
 
 afterEach(() => {
   dispatches = [];
+  descriptionRefs = [];
   envOverrides = {};
 });
 
@@ -179,6 +194,7 @@ describe("the request route and the pre-screen", () => {
     const res = await requestPublication();
     expect(res.status).toBe(200);
     expect(events()).toEqual(["run-identifier-screen", "run-prescreen"]);
+    expect(descriptionRefs).toEqual([head]);
     expect(prescreenState()).toMatchObject({ prescreen_status: "pending" });
     expect(prescreenState().prescreen_nonce).not.toBeNull();
   });
