@@ -999,7 +999,12 @@ describe("recoverQuarantinedImports: every quarantine retried, reclassified as r
     expect(none).toEqual({ toVerify: 0, toRetry: 0, notFoundUpstream: 0, upstreamRefused: 0 });
     const r = await recoverQuarantinedImports(realD1(db), {
       now: NOW,
-      discovered: new Set(["ds000006"]),
+      discovered: {
+        listed: new Set(["ds000006"]),
+        unsettled: new Set(),
+        countsExact: true,
+        unresolvedErrors: 0,
+      },
     });
     expect(r).toEqual({ toVerify: 0, toRetry: 1, notFoundUpstream: 1, upstreamRefused: 0 });
     expect(row(db, "on000006").status).toBe("failed");

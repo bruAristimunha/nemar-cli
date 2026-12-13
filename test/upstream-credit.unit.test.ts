@@ -31,6 +31,7 @@ import {
   ACK_DATE_READERS,
   ACK_ELIGIBLE_KINDS,
   CREDIT_ORIGINS,
+  NOT_ELIGIBLE_REASONS,
   type ScreenFacts,
   buildAckReason,
   lineageEligibility,
@@ -51,6 +52,7 @@ function report(o: {
 }): ScreenReport {
   const reasons = o.reasons ?? [];
   const v2 = o.short !== undefined;
+  const edf = o.short?.edf;
   return parseScreenReport({
     version: v2 ? 2 : 1,
     scanner: "identifier-scan@68bf651",
@@ -63,7 +65,12 @@ function report(o: {
       status: o.status ?? "review",
       incomplete: reasons.length > 0,
       incomplete_reasons: reasons,
-      files: { total: 229, edf_bdf: 0, header_read: 0, header_read_failed: 0 },
+      files: {
+        total: 229,
+        edf_bdf: edf?.files ?? 0,
+        header_read: edf ? (edf.read ?? edf.files - edf.partial - (edf.failed ?? 0)) : 0,
+        header_read_failed: edf?.failed ?? 0,
+      },
       findings_by_kind: o.kinds,
       unscreened_formats: o.unscreened ?? { "zip:.set": 31 },
       ...(o.byFile
@@ -241,6 +248,30 @@ describe("the closed table of recording dates", () => {
     }
   });
 
+  test("an exhausted annotations budget is refused even beside a credited limit", () => {
+    expect(NOT_ELIGIBLE_REASONS).toContain("annotations_budget");
+    for (const reasons of [["annotations-budget"], ["limit", "annotations-budget"]]) {
+      const r = report({
+        kinds: { "edf-startdate": 1 },
+        reasons,
+        short: { edf: { files: 1, partial: 1 } },
+      });
+      expect(screenEligibility(facts(r))).toEqual({
+        eligible: false,
+        reason: "annotations_budget",
+      });
+    }
+    const r = report({
+      kinds: { "edf-startdate": 1 },
+      reasons: ["annotations-budget", "person-field-unread"],
+      short: { edf: { files: 1, partial: 1 } },
+    });
+    expect(screenEligibility(facts(r))).toEqual({
+      eligible: false,
+      reason: "person_field_unread",
+    });
+  });
+
   test("a flagged EDF/BDF file is covered only by its date kinds", () => {
     const dates = report({ kinds: { "edf-startdate": 6 }, byFile: { "edf-startdate": 6 } });
     expect(screenEligibility(facts(dates)).eligible).toBe(true);
@@ -388,6 +419,7 @@ describe("partial reads: date readers only (review round 1)", () => {
       "edf-headers-unread",
       "edf-headers-sampled",
       "edf-headers-oversize",
+      "annotations-budget",
       // A time shortfall or an unread recording can hide a person field of any reader (ADR 0157,
       // lead ruling 2026-12-03).
       "time",
@@ -395,17 +427,19 @@ describe("partial reads: date readers only (review round 1)", () => {
     ]) {
       expect(others).toContain(must);
     }
+    const named: Record<string, string> = {
+      "person-field-unread": "person_field_unread",
+      "annotations-budget": "annotations_budget",
+    };
     for (const reason of others) {
       const r = report({
         kinds: { "image-or-document-file": 3 },
         reasons: [reason],
         short: { snirf: { files: 5, partial: 1 } },
       });
-      // A person field unread is named on its own (ADR 0157); every other is screen_incomplete.
-      const word = reason === "person-field-unread" ? "person_field_unread" : "screen_incomplete";
       expect({ reason, e: screenEligibility(facts(r)) }).toEqual({
         reason,
-        e: { eligible: false, reason: word },
+        e: { eligible: false, reason: named[reason] ?? "screen_incomplete" },
       });
     }
   });

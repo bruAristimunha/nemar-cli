@@ -82,12 +82,24 @@ export interface PageBundle {
 }
 
 /**
+ * The dataset row is private or gone although the gate answered public: the gate's cached answer
+ * (ADR 0173) has not been purged yet. The page bundle route answers 404 for it.
+ */
+export class DatasetNotPublicError extends Error {
+  constructor(datasetId: string) {
+    super(`dataset is not public: ${datasetId}`);
+    this.name = "DatasetNotPublicError";
+  }
+}
+
+/**
  * Internal fetcher for the catalog row. Reads the same shape that the
  * neuroschema metadata builder uses, plus a few presentation-side fields
  * (license, modalities, tasks, authors) that the website's right-rail
- * surfaces. Returns null if the dataset row doesn't exist; the caller
- * gates the whole bundle on `loadPublishedDataset` so a null here would
- * indicate a row that disappeared mid-request (rare, infra-level).
+ * surfaces. Returns null if the dataset row doesn't exist or is not public;
+ * the caller gates the whole bundle on `loadPublicGate`, whose public answer
+ * may be cached (ADR 0173), so a null here is a row made private or deleted
+ * since, and `buildPageBundle` refuses the bundle for it.
  */
 async function loadCatalogRow(env: Bindings, datasetId: string): Promise<CatalogRow | null> {
   // #646: license/authors come from the `datasets` source of truth.
@@ -105,7 +117,7 @@ async function loadCatalogRow(env: Bindings, datasetId: string): Promise<Catalog
     `SELECT d.dataset_id, d.name, d.description, d.concept_doi, d.github_repo,
             d.modalities, d.tasks, d.license, d.authors, d.anonymous
        FROM datasets d
-       WHERE d.dataset_id = ?
+       WHERE d.dataset_id = ? AND d.visibility = 'public'
        LIMIT 1`,
   )
     .bind(datasetId)
@@ -175,7 +187,7 @@ async function loadEnrichedMetadata(
             sampling_frequency, power_line_frequency, eeg_reference,
             placement_scheme, electrode_system, data_papers
        FROM datasets
-       WHERE dataset_id = ?`,
+       WHERE dataset_id = ? AND visibility = 'public'`,
   )
     .bind(datasetId)
     .first<{
@@ -212,8 +224,9 @@ async function loadEnrichedMetadata(
     }>();
 
   if (!row) {
-    // loadPublishedDataset gates upstream, so a null here is a real anomaly.
-    throw new Error(`dataset row vanished mid-request: ${datasetId}`);
+    // loadPublicGate gates upstream, possibly from its cached answer (ADR 0173): a null here is a
+    // row made private or deleted whose purge has not landed. Refused, never served.
+    throw new DatasetNotPublicError(datasetId);
   }
 
   let parsedEnrichment = null;
@@ -456,7 +469,7 @@ export function isBundleComplete(input: {
 }
 
 /**
- * Build the bundle. Caller MUST gate visibility (loadPublishedDataset) before
+ * Build the bundle. Caller MUST gate visibility (loadPublicGate) before
  * invoking — this function trusts the dataset exists and is publicly served.
  *
  * `versionParam` is the raw `?v=` value the consumer requested; it may be
@@ -555,6 +568,13 @@ export async function buildPageBundle(
     // The bundle ships complete=false (no-store) until the summary exists, and
     // the weekly drift cron is the only other thing that would notice.
     console.error(backfillNeededLine(datasetId, resolvedVersion, backfillReason));
+  }
+  // A row that is no longer public refuses the whole bundle, whichever read saw it first.
+  if (
+    (catalogResult.status === "fulfilled" && catalogResult.value === null) ||
+    (metadataResult.status === "rejected" && metadataResult.reason instanceof DatasetNotPublicError)
+  ) {
+    throw new DatasetNotPublicError(datasetId);
   }
   const catalogRow = settled(catalogResult, `catalog dataset=${datasetId}`);
 

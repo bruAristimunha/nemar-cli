@@ -25,6 +25,7 @@ import {
   sendImportQuarantineEmail,
 } from "./email.js";
 import { isGenericImportError, lastErrorAssignmentSql } from "./import-error.js";
+import type { GateDefer } from "./public-gate.js";
 
 export type ImportStatus =
   | "preparing"
@@ -467,6 +468,8 @@ export async function runImportRecovery(
   db: D1Database,
   env: Bindings,
   datasetId: string,
+  /** `defer`: the caller's `waitUntil`, for the gate purge's delayed second attempt (ADR 0173). */
+  opts: { defer?: GateDefer } = {},
 ): Promise<"rolled_back" | "quarantined" | "awaiting_publication" | "failed"> {
   const job = await db
     .prepare(
@@ -604,7 +607,7 @@ export async function runImportRecovery(
 
   if (decision.action === "rollback" && isAutoRollbackEnabled(env)) {
     try {
-      const result = await deleteDatasetCascade(db, env, datasetId, {});
+      const result = await deleteDatasetCascade(db, env, datasetId, { defer: opts.defer });
       if (!result.deleted) {
         // Partial cascade (a D1/GitHub/S3 step failed): the orphan may still
         // exist, so do NOT mark rolled_back (that would hide it). Quarantine so

@@ -168,9 +168,11 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "restoreSuspendedFilterProcess",
   ],
   transfer: [
+    "COPY_CHUNK_MAX_CONTENT_BYTES",
     "MAX_UNAVAILABLE_SAMPLE",
     "batchSetKeysAbsent",
     "batchSetKeysPresent",
+    "chunkPathsByContentBytes",
     "classifyGetOutcome",
     "collectFileManifest",
     "copyPathsToAnnexRemote",
@@ -275,6 +277,10 @@ const INTERNAL_WIRING = [
   "copyPathsToAnnexRemote",
   "getAnnexKeysForPaths",
   "listAnnexedKeys",
+  // The content-byte bound of copyPathsToAnnexRemote's chunks under a refreshing credential
+  // source (#3069), pure and exported for its unit test.
+  "COPY_CHUNK_MAX_CONTENT_BYTES",
+  "chunkPathsByContentBytes",
   // The upload S3 step's JSON copy accounting, the credential redaction of what it
   // prints, and its save-step helper: unit tested, consumed by sibling modules only.
   "parseCopyJson",

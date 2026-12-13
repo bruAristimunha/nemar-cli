@@ -568,7 +568,7 @@ export interface Bindings {
   // objects (index.json, a store's zarr.json) on re-conversion. All optional:
   // unset => the trigger/callback still work, the purge degrades to TTL-only.
   ZARR_CACHE_BASE_URL?: string; // e.g. "https://zarr.nemar.org" (cache host, no trailing slash needed)
-  CLOUDFLARE_API_TOKEN?: string; // Workers secret; scoped token with Zone.Cache Purge on the SCCN zone
+  CLOUDFLARE_CACHE_PURGE_TOKEN?: string; // Workers secret; scoped token with Zone.Cache Purge on the SCCN zone
   CLOUDFLARE_ZONE_ID?: string; // SCCN zone id for the cache host
 }
 

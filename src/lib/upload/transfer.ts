@@ -611,6 +611,29 @@ export async function listAnnexedPathKeys(absolutePath: string): Promise<Map<str
 }
 
 /**
+ * The keys of the current tree that the location log records at `remote` (a name or a uuid),
+ * read from the git-annex branch without contacting the remote. Keys are asked for directly,
+ * NUL-separated as in {@link listAnnexedPathKeys}: no path is involved, so a file name with a
+ * newline cannot drop its key. Throws when git-annex cannot be read, so no caller decides
+ * from an empty set.
+ */
+export async function listImportedKeysAtRemote(
+  absolutePath: string,
+  remote: string,
+): Promise<Set<string>> {
+  const { stdout, stderr, exitCode } = await runCommand(
+    ["git", "annex", "find", "--in", remote, "--format=${key}\\000"],
+    { cwd: absolutePath },
+  );
+  if (exitCode !== 0) {
+    throw new Error(
+      `Could not read the NEMAR location log: ${commandFailure("git annex find", stderr, exitCode)}`,
+    );
+  }
+  return new Set(stdout.split("\0").filter(Boolean));
+}
+
+/**
  * `key NUL path NUL` pairs, as {@link listAnnexedPathKeys} asks git-annex for them, to `path ->
  * key`. Throws on anything that does not pair up exactly (no final NUL, an odd number of fields,
  * an empty key or path): a listing that lost a file must not read as a shorter dataset. Pure;

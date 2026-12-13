@@ -298,6 +298,10 @@ const standIn = {
   openNeuroStatus: 200,
   /** What OpenNeuro counts beyond what it lists: above 0, the scan is not exact. */
   uncounted: 0,
+  fieldErrorPath: null as Array<string | number> | null,
+  unusableSnapshots: [] as string[],
+  outOfScopeId: null as string | null,
+  unresolvedEdges: [] as (null | { node: Record<string, never> })[],
   /** The org copy of the workflow: the per-dataset group, the old one, or no file. */
   orgWorkflow: "per-dataset" as "per-dataset" | "old" | "missing",
   orgReads: 0,
@@ -317,6 +321,10 @@ function resetStandIn(listed: string[]): void {
   standIn.dispatchStatuses = [];
   standIn.openNeuroStatus = 200;
   standIn.uncounted = 0;
+  standIn.fieldErrorPath = null;
+  standIn.unusableSnapshots = [];
+  standIn.outOfScopeId = null;
+  standIn.unresolvedEdges = [];
   standIn.orgWorkflow = "per-dataset";
   standIn.orgReads = 0;
   standIn.queuedAnswer = null;
@@ -358,24 +366,33 @@ beforeAll(() => {
         if (standIn.openNeuroStatus !== 200) {
           return new Response("busy", { status: standIn.openNeuroStatus });
         }
+        const edges = [
+          ...standIn.unresolvedEdges,
+          ...standIn.listed.map((id) => ({
+            node: {
+              id,
+              latestSnapshot: standIn.unusableSnapshots.includes(id)
+                ? null
+                : {
+                    tag: "1.0.0",
+                    created: id === standIn.outOfScopeId ? null : "2026-12-01T00:00:00.000Z",
+                    summary: { modalities: [id === standIn.outOfScopeId ? "MRI" : "EEG"] },
+                  },
+            },
+          })),
+        ];
         return Response.json({
+          errors: standIn.fieldErrorPath
+            ? [{ message: "Not Found", path: standIn.fieldErrorPath }]
+            : undefined,
           data: {
             datasets: {
               pageInfo: {
-                count: standIn.listed.length + standIn.uncounted,
+                count: edges.length + standIn.uncounted,
                 hasNextPage: false,
                 endCursor: null,
               },
-              edges: standIn.listed.map((id) => ({
-                node: {
-                  id,
-                  latestSnapshot: {
-                    tag: "1.0.0",
-                    created: "2026-12-01T00:00:00.000Z",
-                    summary: { modalities: ["EEG"] },
-                  },
-                },
-              })),
+              edges,
             },
           },
         });
@@ -832,35 +849,133 @@ describe("autoImportTick reads a GitHub 403 as a rate signal only with evidence"
   });
 });
 
-describe("autoImportTick decides not_found_dataset only from an exact scan", () => {
-  test("a scan short of OpenNeuro's count neither retries nor notes", async () => {
-    resetStandIn(["ds000009"]);
-    // OpenNeuro counts 21 and the scan sees 20: inside the truncation guard's 90%, so the scan
-    // stands, but it is not exact, so it may not say ds000010 is gone or ds000009 is back.
-    standIn.uncounted = 1;
-    standIn.listed = Array.from({ length: 19 }, (_, i) => `ds2000${String(i).padStart(2, "0")}`);
-    standIn.listed.push("ds000009");
+describe("autoImportTick recovers not_found_dataset from completed scans", () => {
+  const now = Date.parse("2026-12-12T12:00:00Z");
+  const reason = "quarantined: not_found_dataset";
+
+  function quarantinedPair(): Database {
     const db = freshDb();
-    const now = Date.now();
     const old = sqliteAt(now - 2 * 24 * 60 * MIN);
     for (const id of ["000009", "000010"]) {
       db.run(
         `INSERT INTO import_jobs (dataset_id, source, source_id, stage, status, last_error,
                                   updated_at, completed_at)
-         VALUES (?, 'openneuro', ?, 'prepare', 'quarantined', 'quarantined: not_found_dataset', ?, ?)`,
-        [`on${id}`, `ds${id}`, old, old],
+         VALUES (?, 'openneuro', ?, 'prepare', 'quarantined', ?, ?, ?)`,
+        [`on${id}`, `ds${id}`, reason, old, old],
       );
     }
-    await autoImportTick(tickEnv(db), { openNeuroFetch, now });
-    const rows = db
+    return db;
+  }
+
+  const decisions = (db: Database) =>
+    db
       .query(
-        "SELECT status, last_error FROM import_jobs WHERE dataset_id IN ('on000009','on000010')",
+        `SELECT resource_id, json_extract(details, '$.action') AS decision
+         FROM audit_log WHERE action = 'import_quarantine_recovered' ORDER BY resource_id`,
       )
-      .all() as { status: string; last_error: string }[];
-    expect(rows).toEqual([
-      { status: "quarantined", last_error: "quarantined: not_found_dataset" },
-      { status: "quarantined", last_error: "quarantined: not_found_dataset" },
+      .all();
+  const jobs = (db: Database) =>
+    db
+      .query(
+        `SELECT dataset_id, status, last_error FROM import_jobs
+        WHERE dataset_id IN ('on000009', 'on000010') ORDER BY dataset_id`,
+      )
+      .all();
+
+  test("matching a listed id re-admits it despite a count mismatch; the missing id waits", async () => {
+    const others = Array.from({ length: 19 }, (_, i) => `ds2000${String(i).padStart(2, "0")}`);
+    resetStandIn([...others, "ds000009"]);
+    // OpenNeuro counts 21 and the scan sees 20, inside the truncation guard's tolerance.
+    standIn.uncounted = 1;
+    const db = quarantinedPair();
+    await autoImportTick(tickEnv(db), { openNeuroFetch, now });
+    expect(jobs(db)).toEqual([
+      { dataset_id: "on000009", status: "failed", last_error: reason },
+      { dataset_id: "on000010", status: "quarantined", last_error: reason },
     ]);
+    expect(decisions(db)).toEqual([{ resource_id: "on000009", decision: "toRetry" }]);
+  });
+
+  test.each([
+    {
+      label: "a field error on another node allows the note",
+      brokenId: "ds000011",
+      pathIndex: 1,
+      note: true,
+    },
+    {
+      label: "a field error on its own node defers the note",
+      brokenId: "ds000010",
+      pathIndex: 1,
+      errorOnCreated: true,
+      note: false,
+    },
+    {
+      label: "an unresolved field error defers every note",
+      brokenId: "ds000011",
+      pathIndex: null,
+      note: false,
+    },
+    {
+      label: "a null snapshot without a GraphQL error defers the note",
+      brokenId: "ds000010",
+      pathIndex: undefined,
+      note: false,
+    },
+  ])("$label", async ({ brokenId, pathIndex, errorOnCreated, note }) => {
+    resetStandIn(["ds000009", brokenId]);
+    if (errorOnCreated) standIn.outOfScopeId = brokenId;
+    else standIn.unusableSnapshots = [brokenId];
+    if (pathIndex !== undefined) {
+      standIn.fieldErrorPath =
+        pathIndex === null
+          ? ["datasets", "pageInfo", "count"]
+          : ["datasets", "edges", pathIndex, "node", "latestSnapshot"];
+      if (errorOnCreated) standIn.fieldErrorPath.push("created");
+    }
+    const db = quarantinedPair();
+    await autoImportTick(tickEnv(db), { openNeuroFetch, now });
+    expect(jobs(db)).toEqual([
+      { dataset_id: "on000009", status: "failed", last_error: reason },
+      {
+        dataset_id: "on000010",
+        status: "quarantined",
+        last_error: note
+          ? `${reason} (not listed by OpenNeuro's in-scope discovery on 2026-12-12)`
+          : reason,
+      },
+    ]);
+    expect(decisions(db)).toEqual([
+      { resource_id: "on000009", decision: "toRetry" },
+      ...(note ? [{ resource_id: "on000010", decision: "notFoundUpstream" }] : []),
+    ]);
+  });
+
+  test.each([
+    { label: "a null edge", edge: null },
+    { label: "a node without an id", edge: { node: {} } },
+  ])("$label defers the note without a GraphQL error", async ({ edge }) => {
+    resetStandIn(["ds000009"]);
+    standIn.unresolvedEdges = [edge];
+    const db = quarantinedPair();
+    await autoImportTick(tickEnv(db), { openNeuroFetch, now });
+    expect(jobs(db)).toEqual([
+      { dataset_id: "on000009", status: "failed", last_error: reason },
+      { dataset_id: "on000010", status: "quarantined", last_error: reason },
+    ]);
+    expect(decisions(db)).toEqual([{ resource_id: "on000009", decision: "toRetry" }]);
+  });
+
+  test("a truncated scan makes no quarantine decision", async () => {
+    resetStandIn(["ds000009"]);
+    standIn.uncounted = 99;
+    const db = quarantinedPair();
+    await expect(autoImportTick(tickEnv(db), { openNeuroFetch, now })).rejects.toThrow(/truncated/);
+    expect(jobs(db)).toEqual([
+      { dataset_id: "on000009", status: "quarantined", last_error: reason },
+      { dataset_id: "on000010", status: "quarantined", last_error: reason },
+    ]);
+    expect(decisions(db)).toEqual([]);
   });
 });
 

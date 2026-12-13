@@ -34,6 +34,7 @@ import {
   leasedSourceIdsSql,
   recoverRow,
 } from "../../services/import-retry";
+import { deferFromContext } from "../../services/public-gate";
 import { backfillSnapshotTimes, computePublishMetrics } from "../../services/publish-metrics";
 import { isS3ReadRefusal } from "../../services/s3";
 import { hasRole } from "../../types/bindings";
@@ -482,7 +483,10 @@ export function registerImportRoutes(admin: AdminRouter): void {
 
     let result: Awaited<ReturnType<typeof deleteDatasetCascade>>;
     try {
-      result = await deleteDatasetCascade(db, c.env, datasetId, { bypassGovernance: true });
+      result = await deleteDatasetCascade(db, c.env, datasetId, {
+        bypassGovernance: true,
+        defer: deferFromContext(c),
+      });
     } catch (err) {
       return c.json(
         { error: `Rollback cascade failed: ${err instanceof Error ? err.message : String(err)}` },

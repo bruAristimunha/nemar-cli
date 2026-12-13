@@ -143,6 +143,7 @@ import {
 import { getActiveNotices } from "./services/notices";
 import { logoutTickLogLine, runOidcLogoutRetryTick } from "./services/oidc-logout";
 import { sweepStalePrReviews } from "./services/pr-review";
+import type { GateDefer } from "./services/public-gate";
 import { resumeCappedDenials, sendAutoDenyDigest } from "./services/publication-auto-deny";
 import { sweepPublicationReviews } from "./services/publication-review";
 import { sweepBlockedBidsValidationRequests } from "./services/publication-sweep";
@@ -543,8 +544,17 @@ setWorkerRouteSource(() => app.routes);
  *   warning runway (30/14/7/2/1 days) and, at the deadline, asks admins to
  *   delete manually via `nemar admin dataset delete`. Real archive data is only
  *   ever removed by a deliberate human action.
+ *
+ * Every cascade delete and import rollback here is handed `defer`, which collects the gate purge's
+ * delayed second attempt (ADR 0173); the run awaits them all before it returns, so they finish
+ * inside this job's own `beat` instead of a second `ctx.waitUntil`, which `scheduled()` does not
+ * allow (test/scheduled-heartbeat-wiring.unit.test.ts). Each is bounded by `WAIT_UNTIL_CEILING_MS`.
  */
 async function scheduledCleanup(env: Bindings): Promise<void> {
+  const deferred: Promise<unknown>[] = [];
+  const defer: GateDefer = (work) => {
+    deferred.push(work);
+  };
   const db = env.DB;
   const now = new Date();
   const results: Array<{
@@ -608,7 +618,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   async function deleteRows(rows: Array<{ dataset_id: string }>): Promise<void> {
     for (const row of rows) {
       try {
-        const result = await deleteDatasetCascade(db, env, row.dataset_id, {});
+        const result = await deleteDatasetCascade(db, env, row.dataset_id, { defer });
         results.push({
           dataset_id: row.dataset_id,
           success: result.deleted,
@@ -928,7 +938,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
             .bind(row.dataset_id)
             .run();
           if (upd.meta.changes > 0) {
-            await runImportRecovery(db, env, row.dataset_id);
+            await runImportRecovery(db, env, row.dataset_id, { defer });
             importsSwept++;
           }
         } catch (err) {
@@ -944,7 +954,9 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   //    request blocked while CI was pending/running never re-checked itself when
   //    CI later went green, so requests sat in 'blocked' indefinitely. Re-read
   //    the latest run for each and transition: green -> 'requested', failing ->
-  //    'bids_validation_failed'. Defense-in-depth; never throws.
+  //    'bids_validation_failed'. An OpenNeuro mirror skips BIDS validation (ADR 0179):
+  //    its request is released without its run being read, never re-blocked.
+  //    Defense-in-depth; never throws.
   //
   //    Outside production this self-narrows to the dev range (xx09NNNN) inside
   //    the service, because its unrestricted candidate query would otherwise
@@ -1016,6 +1028,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   } catch (err) {
     console.error("Scheduled cleanup: failed to write audit log:", err);
   }
+  await Promise.allSettled(deferred);
   console.log(
     `Scheduled cleanup: ${deleted} deleted, ${failed} failed; staleness warned=${staleness.warned} adminNotified=${staleness.adminNotified} reset=${staleness.reset}; importsSwept=${importsSwept}; blockedSweep unblocked=${blockedSweep.unblocked} reblocked=${blockedSweep.reblocked} errors=${blockedSweep.errors} deferred=${blockedSweep.deferred} skipped=${blockedSweep.skipped}; testAccountSweep ran=${testAccountSweep.ran} tombstoned=${testAccountSweep.tombstoned} skipped=${testAccountSweep.skipped} errors=${testAccountSweep.errors}`,
   );
@@ -1067,10 +1080,10 @@ const workerHandlers = recordHandlerFailures({
     }
     // ADR 0156: held OpenNeuro mirror imports, on their own invocation (production's
     // "15,45 * * * *", HELD_IMPORT_SWEEP_CRON), off the auto-import tick so the sweep's releases
-    // (up to RELEASE_SWEEP_LIMIT, each with an automatic acknowledgment's reads), CI re-checks
-    // (CI_RECHECK_LIMIT) and re-dispatches (REDISPATCH_SWEEP_LIMIT) do not share the tick's
-    // subrequest and D1 allowances. It re-checks a mirror request blocked while BIDS validation was
-    // pending, publishes held imports whose gates are now clear through the approve-dispatch path,
+    // (up to RELEASE_SWEEP_LIMIT, each with an automatic acknowledgment's reads), BIDS releases
+    // (BIDS_RELEASE_LIMIT) and re-dispatches (REDISPATCH_SWEEP_LIMIT) do not share the tick's
+    // subrequest and D1 allowances. It releases a mirror request blocked on BIDS validation (a
+    // mirror skips it, ADR 0179), publishes held imports whose gates are now clear through the approve-dispatch path,
     // and re-dispatches a server run whose lease lapsed on an error. It returns here, before the
     // daily section. PRODUCTION-ONLY, by AGENTS.md's default for a new cron job: it dispatches
     // approvals against the shared nemarDatasets org, whose dev id pattern accepts `on` ids; so it
@@ -1081,9 +1094,9 @@ const workerHandlers = recordHandlerFailures({
         ctx.waitUntil(
           beat("import-release-sweep", () => sweepHeldImports(env))
             .then((r) => {
-              const line = `[import-release-sweep] ciChecked=${r.ci.checked} ciUnblocked=${r.ci.unblocked} ciFailed=${r.ci.failed} tried=${r.tried} released=${r.released} redispatched=${r.redispatched} errors=${r.errors + r.ci.errors}`;
-              if (r.errors + r.ci.errors > 0) console.error(line);
-              else if (r.released + r.redispatched + r.ci.unblocked + r.ci.failed > 0) {
+              const line = `[import-release-sweep] bidsChecked=${r.bids.checked} bidsReleased=${r.bids.unblocked} tried=${r.tried} released=${r.released} redispatched=${r.redispatched} errors=${r.errors + r.bids.errors}`;
+              if (r.errors + r.bids.errors > 0) console.error(line);
+              else if (r.released + r.redispatched + r.bids.unblocked > 0) {
                 console.log(line);
               }
             })

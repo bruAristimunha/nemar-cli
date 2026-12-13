@@ -200,6 +200,7 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "postMeshSyncStep",
     "publishVersionDoi",
     "publishZarrCatalog",
+    "purgeDatasetGate",
     "putMailAvailability",
     "putMailQueue",
     "readRevokeFailure",
@@ -361,6 +362,7 @@ const INTERNAL_WIRING = ["request", "setTransientRetrySleepForTests"];
  * protection every other symbol has.
  */
 const POST_SPLIT_ADDITIONS = [
+  "purgeDatasetGate", // #2975, ADR 0173: POST /admin/datasets/:id/purge-gate (`admin dataset doctor purge-gate`)
   "reconcileCollaborators", // #2196: POST /admin/collaborators/reconcile (`admin users collaborations`)
   "listIamCleanup", // #1267: GET /admin/users/iam-cleanup (`admin users iam-cleanup`)
   "resolveIamCleanup", // #1267: POST /admin/users/iam-cleanup/:id/resolve (owner only)

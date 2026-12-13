@@ -721,6 +721,43 @@ describe("recording dates on a credited upstream", () => {
     expect(printed).not.toContain(UPSTREAM_ACK_COPY["not_eligible:screen_incomplete"].statement);
   });
 
+  test("an exhausted annotations budget calls for a manual check of the remaining annotations", async () => {
+    const r = parseScreenReport({
+      version: 2,
+      scanner: "identifier-scan@abcdef1",
+      head: HEAD,
+      scan: {
+        id: NM807,
+        version: null,
+        scanned_at: "2026-12-12T12:00:00.000Z",
+        manifest_source: "clone",
+        status: "unchecked",
+        incomplete: true,
+        incomplete_reasons: ["annotations-budget"],
+        files: { total: 1, edf_bdf: 1, header_read: 0, header_read_failed: 0 },
+        findings_by_kind: { "edf-startdate": 1 },
+        unscreened_formats: {},
+        read_by_format: { edf: { files: 1, read: 0, partial: 1, failed: 0 } },
+        companion_missing: 0,
+        readers: {},
+      },
+    });
+    seed(NM807, r, {
+      "dataset_description.json": credit("nm000807-dataset_description-88fd47fc.json"),
+    });
+    const { body } = await post({ dataset_ids: [NM807] });
+    expect(byId(body.results)).toEqual({ [NM807]: "not_eligible:annotations_budget" });
+    const printed = resultLines("Dry run", body.results).join("\n");
+    const copy = UPSTREAM_ACK_COPY["not_eligible:annotations_budget"];
+    expect(printed).toContain(`${NM807}  not_eligible:annotations_budget  ${copy.statement}`);
+    expect(copy.statement).toContain("EDF+/BDF+ annotation");
+    expect(copy.statement).toContain("stops at the same limit");
+    expect(copy.remedy).toContain("Read the remaining annotations of that recording by hand");
+    expect(copy.remedy).toContain("mne.read_annotations");
+    expect(`${copy.statement}\n${copy.remedy}`).not.toContain("Run the screen again");
+    expect(printed).not.toContain(UPSTREAM_ACK_COPY["not_eligible:screen_incomplete"].statement);
+  });
+
   test("the same upstream named only in the README is not a credit", async () => {
     const desc = JSON.parse(credit("nm000807-dataset_description-88fd47fc.json")) as Record<
       string,

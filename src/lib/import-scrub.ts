@@ -117,6 +117,7 @@ import { listAnnexedKeys } from "./git-annex/transfer.js";
 import { IMPORT_SCRUB_MARKER, OPENNEURO_UPSTREAM_MARKER } from "./import-markers.js";
 import {
   NORMALIZE_MAX_BYTES,
+  type NemarLocationLog,
   type NormalizeImportResult,
   UploadFailed,
   type UploadStrategy,
@@ -1963,6 +1964,7 @@ export async function prepareImportedTreeForCopy(args: {
   unannexedData: Array<{ path: string; size: number }>;
   reimport: boolean;
   skipData: boolean;
+  nemarLocationLog?: NemarLocationLog;
   maxBytes?: number;
   reader: UpstreamReader;
   upload: UploadStrategy;
@@ -1995,6 +1997,7 @@ export async function prepareImportedTreeForCopy(args: {
     unannexedData: args.unannexedData.filter((f) => !scrub.handledPaths.has(f.path)),
     upstreamKeys: new Set(args.keyUrlMap.keys()),
     carryOverUnaccountedKeys: args.reimport && !args.skipData,
+    nemarLocationLog: args.nemarLocationLog,
     upload: args.upload,
     maxBytes: args.maxBytes,
   });

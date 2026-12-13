@@ -24,7 +24,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import chalk from "chalk";
 import ora from "ora";
-import type { ContentRecoveryReport, MissingKeySet } from "../../shared/content-recovery-report.js";
+import {
+  type ContentRecoveryReport,
+  type MissingKeySet,
+  isOpenNeuroMirrorId,
+} from "../../shared/content-recovery-report.js";
 import {
   isOpenNeuroTag,
   normalizeUpstreamTag,
@@ -39,6 +43,11 @@ import { ApiError, errorDetail } from "./api/errors.js";
 import { requestPublication } from "./api/publish.js";
 
 import { LEDGER_REPO_PATH } from "../../scripts/scrub/ledger.js";
+import {
+  type S3CredentialSource,
+  importS3CredentialSource,
+  resolveS3CredentialSource,
+} from "./aws-credential-source.js";
 import { fetchRecoveryReport } from "./content-recovery-report.js";
 import { cloneDataset, pushToGitHub } from "./git-annex/clone-push.js";
 import { configureGitHubRemote } from "./git-annex/github.js";
@@ -79,7 +88,7 @@ import {
   OPENNEURO_UPSTREAM_MOVED_MARKER,
   UPSTREAM_REFUSAL_PHRASE,
 } from "./import-markers.js";
-import { annexCopyUpload } from "./import-normalize.js";
+import { annexCopyUpload, carryOverLines, locationLogFor } from "./import-normalize.js";
 import {
   type PublicationDecision,
   describePublicationDecision,
@@ -103,7 +112,7 @@ import {
   selectShardCopyItems,
   writeManifestToS3,
 } from "./s3-server-copy.js";
-import { listAnnexedPaths, listTrackedPaths } from "./upload/transfer.js";
+import { listAnnexedPaths, listImportedKeysAtRemote, listTrackedPaths } from "./upload/transfer.js";
 
 const OPENNEURO_ORG = "OpenNeuroDatasets";
 const S3_BUCKET = "nemar";
@@ -133,11 +142,12 @@ interface ImportOptions {
   workDir?: string;
   skipData?: boolean;
   /**
-   * If the bounded workflow-run poll times out without seeing a registered
-   * BIDS validation run, fall back to skip_ci_check=true at publication time.
-   * Off by default: missing validation should fail the import. The OpenNeuro
+   * For an id that is not an OpenNeuro mirror: if the bounded workflow-run poll
+   * times out without seeing a registered BIDS validation run, go on to the
+   * publication request instead of aborting. Off by default. The OpenNeuro
    * onboarding workflow opts in because OpenNeuro pre-validates BIDS upstream
-   * (see nemarOrg/nemar-cli#431).
+   * (see nemarOrg/nemar-cli#431). An `on` mirror is never polled, so the flag
+   * changes nothing for it (ADR 0179).
    */
   trustUpstream?: boolean;
   /**
@@ -180,16 +190,16 @@ export const FINALIZE_ENRICHMENT_TIMEOUT_MS = 5 * 60_000;
 /**
  * Outcome of `waitForBidsValidationRun`. Distinguishes three states an
  * operator (and the `--trust-upstream` fallback) must reason about:
- *   - found: a workflow_run registered before the deadline. ci_check at
- *     approval time will evaluate it normally; skipCiCheck must be false.
+ *   - found: a workflow_run registered before the deadline.
  *   - timeout: every poll succeeded but no run ever registered. This is
  *     the case `--trust-upstream` is designed to bypass — the deployed
  *     workflow files never produced a run within the budget, likely a
  *     webhook-delivery edge case on a freshly populated repo.
  *   - error: every poll attempt threw (auth, 5xx, network). We never
  *     actually checked validation state, so `--trust-upstream` must NOT
- *     silently approve under this condition — that would reintroduce the
+ *     silently go on under this condition — that would reintroduce the
  *     trust-assumption pathology #431 is meant to remove.
+ * An OpenNeuro mirror (`on` id) is never polled (ADR 0179).
  */
 export type PollOutcome =
   | { kind: "found" }
@@ -240,47 +250,64 @@ export async function waitForBidsValidationRun(
 }
 
 /**
- * Pure decision over the (CI deployed, poll outcome, --trust-upstream)
- * matrix. Centralised so it is unit-testable and so the rules stay legible
- * after this function has been re-read in the next post-mortem.
- *
- * Hard rule: if `addCi()` failed we never proceed to publication, regardless
- * of `--trust-upstream`. The flag bypasses validation lookup, not the
- * presence of validation, enrichment, and archive workflows themselves
- * (reviewer note for nemarOrg/nemar-cli#451).
- *
- * Hard rule: if every poll attempt threw we treat the bounded wait as a hard
- * error even under `--trust-upstream` — we never actually observed validation
- * state, which is the same trust hole #431 was meant to close.
+ * Does finalize wait on this import's BIDS validation run? Never for an OpenNeuro mirror (an `on`
+ * id): a mirror skips NEMAR's own BIDS validation (ADR 0179), because OpenNeuro validated the
+ * snapshot upstream, so its run is neither polled nor a reason to abort. Any other id keeps the
+ * bounded wait and the `--trust-upstream` matrix of #431.
  */
-export function decideSkipCiCheck(args: {
+export function finalizeWaitsForBidsValidation(nemarId: string): boolean {
+  return !isOpenNeuroMirrorId(nemarId);
+}
+
+/**
+ * Pure decision over the (dataset, CI deployed, poll outcome, --trust-upstream)
+ * matrix: does finalize abort before requesting publication? Centralised so it
+ * is unit-testable and so the rules stay legible after this function has been
+ * re-read in the next post-mortem.
+ *
+ * Hard rule: if `addCi()` failed we never proceed to publication, mirror or
+ * not, regardless of `--trust-upstream` (reviewer note for
+ * nemarOrg/nemar-cli#451). The repository needs the three shims
+ * `deployWorkflows` writes whatever their validation result: once published,
+ * its branch ruleset requires the `Run BIDS Validation` and `version-check`
+ * checks that `bids-validation.yml` and `version-check.yml` dispatch, and
+ * every change goes through a pull request (ADR 0001), so without them no
+ * pull request can merge; an upstream re-pull's merge (ADR 0111) reads the
+ * same two checks; and `pr-merge.yml` dispatches the release on a merge. For
+ * a mirror, the request route and the approval's `ci_check` no longer deploy
+ * missing workflows (ADR 0179), so this is the one deploy whose failure stops
+ * a mirror.
+ *
+ * An OpenNeuro mirror goes on whatever its validation run did or did not do
+ * (ADR 0179); its poll is never made, and one passed in is ignored.
+ *
+ * For any other id: if every poll attempt threw we treat the bounded wait as a
+ * hard error even under `--trust-upstream` — we never actually observed
+ * validation state, which is the same trust hole #431 was meant to close.
+ */
+export function decideFinalizeCiGate(args: {
+  nemarId: string;
   ciDeployed: boolean;
   poll: PollOutcome | null;
   trustUpstream: boolean;
-}): { skipCiCheck: boolean; abortReason?: string } {
+}): { abortReason?: string } {
   if (!args.ciDeployed) {
     return {
-      skipCiCheck: false,
       abortReason:
-        "CI workflows did not deploy. Aborting before approval: --trust-upstream bypasses validation lookup, not workflow deployment. Re-run after fixing the deploy failure, or run `nemar admin dataset ci add <id>` manually before approving.",
+        "CI workflows did not deploy. Aborting before the publication request: --trust-upstream bypasses validation lookup, not workflow deployment. Re-run after fixing the deploy failure, or run `nemar admin dataset ci add <id>` manually before requesting publication.",
     };
   }
+  if (!finalizeWaitsForBidsValidation(args.nemarId)) return {};
   const poll = args.poll;
-  if (poll === null || poll.kind === "found") {
-    return { skipCiCheck: false };
-  }
+  if (poll === null || poll.kind === "found") return {};
   if (poll.kind === "error") {
     const msg = poll.lastError instanceof Error ? poll.lastError.message : String(poll.lastError);
     return {
-      skipCiCheck: false,
       abortReason: `Every BIDS validation poll attempt failed (last error: ${msg}). Refusing to bypass under --trust-upstream because validation state was never actually observed. Investigate API/auth health and re-run.`,
     };
   }
-  if (args.trustUpstream) {
-    return { skipCiCheck: true };
-  }
+  if (args.trustUpstream) return {};
   return {
-    skipCiCheck: false,
     abortReason:
       "BIDS validation run did not register within the bounded poll window. Re-run with --trust-upstream to bypass (OpenNeuro datasets are pre-validated upstream), or investigate why the deployed CI did not trigger.",
   };
@@ -870,22 +897,13 @@ function readBidsDescription(datasetPath: string): Record<string, unknown> {
 }
 
 /**
- * Resolve S3 credentials from environment variables.
- * In CI, these come from GitHub secrets. Locally, from env.
+ * The AWS credential environment a git-annex call against nemar-s3 runs with, resolved from
+ * `source` now: a refreshing source (the aws CLI's login session on an operator's machine, #3069)
+ * hands out the session valid at this moment, so each call resolves it again rather than reusing
+ * one taken at the start of the prepare.
  */
-function resolveS3Credentials(): S3Credentials {
-  const accessKeyId = process.env.AWS_ACCESS_KEY_ID;
-  const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
-  if (!accessKeyId || !secretAccessKey) {
-    throw new Error(
-      "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set in environment for S3 operations",
-    );
-  }
-  return {
-    accessKeyId,
-    secretAccessKey,
-    sessionToken: process.env.AWS_SESSION_TOKEN,
-  };
+async function s3EnvNow(source: S3CredentialSource): Promise<Record<string, string> | undefined> {
+  return awsCredentialEnv(await resolveS3CredentialSource(source));
 }
 
 /**
@@ -1810,16 +1828,19 @@ async function prepareImportSteps(
   // SAME uuid. No data is copied here — that's the copy phase.
   let nemarUuid = "";
   let items: ImportManifestItem[] = [];
-  let s3Creds: S3Credentials | null = null;
+  let s3Creds: S3CredentialSource | null = null;
   // What the push may vouch for: the nemar-s3 configured below, when it is.
   let expectedRemotes: ExpectedRemotes = {};
+  // That remote's configuration, so the push's marker read can take credentials valid then (#3069).
+  let configuredNemarS3: S3RemoteConfig | null = null;
   // The remote is needed whenever bytes have to reach S3, which is no longer only
   // when upstream keys exist: a dataset whose only data is un-annexed (every
   // `_motion.tsv` under upstream's 1 MB bar) has an empty keyUrlMap and still
   // needs somewhere to upload (#1159).
   if (!options.skipData && (keyUrlMap.size > 0 || unannexedData.length > 0)) {
     const s3Spinner = ora("Setting up NEMAR S3 remote...").start();
-    s3Creds = resolveS3Credentials();
+    // CI's exported keys, or else the aws CLI's login session, refreshed as it nears expiry (#3069).
+    s3Creds = importS3CredentialSource();
     // #1320: an annex-uuid at the prefix that the git-annex branch (merged in Step 4b) does not
     // record as nemar-s3 makes initremote/enableremote fail on this attempt and on every retry.
     // Refused here, before the remote is touched, naming both uuids and the recovery that fits.
@@ -1829,7 +1850,7 @@ async function prepareImportSteps(
         prefix: `${nemarId}/objects`,
         region: S3_REGION,
         originAnnex: originAnnex.state,
-        env: awsCredentialEnv(s3Creds),
+        env: await s3EnvNow(s3Creds),
       }),
     );
     if ("refuse" in preflight) {
@@ -1838,14 +1859,19 @@ async function prepareImportSteps(
     }
     if ("warn" in preflight) console.log(chalk.yellow(`  ${preflight.warn}`));
     const nemarS3 = nemarS3RemoteConfig(nemarId);
-    const s3Result = await configureS3Remote(datasetPath, nemarS3, s3Creds);
+    const s3Result = await configureS3Remote(
+      datasetPath,
+      nemarS3,
+      await resolveS3CredentialSource(s3Creds),
+    );
     if (!s3Result.success) {
       s3Spinner.fail(`Failed to configure S3 remote: ${s3Result.error}`);
       process.exit(1);
     }
     // A retry enabled the nemar-s3 an earlier attempt recorded: vouched for (#2675) only as the
     // remote NEMAR configures, before the upload below and the push need it.
-    expectedRemotes = { [nemarS3.name]: expectedS3Remote(nemarS3, awsCredentialEnv(s3Creds)) };
+    configuredNemarS3 = nemarS3;
+    expectedRemotes = { [nemarS3.name]: expectedS3Remote(nemarS3, await s3EnvNow(s3Creds)) };
     const vouched = await verifyExpectedRemotes(datasetPath, expectedRemotes);
     if (!vouched.ok) {
       s3Spinner.fail(vouched.error);
@@ -1891,8 +1917,8 @@ async function prepareImportSteps(
   //     installing ours is worse still, because git-annex with no policy set
   //     annexes everything, metadata included.
   //
-  // On a re-import it also carries keys this tree already holds into the manifest,
-  // so finalize verifies and registers the ones a previous prepare uploaded.
+  // On a re-import it also carries keys NEMAR already holds into the manifest,
+  // so finalize verifies and registers the ones a previous run uploaded or copied.
   //
   // The manifest is then cut to the keys the committed tree names, minus any the
   // git-annex branch records as dead. Built from upstream's whereis, it describes
@@ -1915,6 +1941,7 @@ async function prepareImportSteps(
         `${unannexedData.length} file(s) need moving into the annex but no S3 credentials were resolved for ${nemarId}. Refusing to continue: the upload would be attempted with whatever credentials git-annex had cached.`,
       );
     }
+    const nemarLocationLog = locationLogFor(originAnnex.state);
     const prepared = await prepareImportedTreeForCopy({
       datasetPath,
       nemarId,
@@ -1925,6 +1952,7 @@ async function prepareImportSteps(
       unannexedData,
       // Set by step 4c only when it really reset onto origin/main.
       reimport: isReimportOntoExistingMain,
+      nemarLocationLog,
       skipData: options.skipData ?? false,
       maxBytes: options.normalizeMaxBytes,
       reader: httpUpstreamReader(),
@@ -1986,12 +2014,11 @@ async function prepareImportSteps(
     } else {
       policySpinner.succeed(`Applied NEMAR annex policy: ${normalized.notes.join("; ")}`);
     }
-    if (normalized.carriedOver.length > 0) {
-      console.log(
-        chalk.dim(
-          `  Carried ${normalized.carriedOver.length} key(s) already in this tree into the manifest so finalize verifies them`,
-        ),
-      );
+    if (normalized.locationLogWarning) {
+      console.log(chalk.yellow(`  ${normalized.locationLogWarning}`));
+    }
+    for (const line of carryOverLines(normalized, nemarLocationLog)) {
+      console.log(chalk.dim(`  ${line}`));
     }
     if (cut.droppedNotInTree > 0 || cut.droppedDead > 0) {
       console.log(
@@ -2074,6 +2101,17 @@ async function prepareImportSteps(
   // git-annex branch once keys are registered. A `warning` (main landed but the
   // git-annex branch did not) is a hard fail — the dataset would be uncloneable.
   const pushSpinner = ora("Pushing to nemarDatasets...").start();
+  if (s3Creds && configuredNemarS3) {
+    // The marker is read with the session valid now, not the one step 5 began with (#3069).
+    try {
+      expectedRemotes = {
+        [configuredNemarS3.name]: expectedS3Remote(configuredNemarS3, await s3EnvNow(s3Creds)),
+      };
+    } catch (err) {
+      pushSpinner.fail(`Failed to push: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  }
   const pushResult = await pushToGitHub(datasetPath, "origin", undefined, { expectedRemotes });
   if (!pushResult.success) {
     pushSpinner.fail(`Failed to push: ${pushResult.error}`);
@@ -2452,13 +2490,89 @@ export async function finalizeImport(
     dataVerified = { commit: await headCommit(datasetPath), keys: 0 };
   }
   if (hasData) {
+    const cloneForRegistration = async () => {
+      // Re-clone, enable nemar-s3 (reuses the prepare uuid), register keys, push.
+      // useGitHubToken: this runs on a CI runner that has GH_TOKEN (HTTPS App
+      // token) but no SSH key, so a raw `git@github.com:` clone of the private
+      // NEMAR repo fails with "Permission denied (publickey)" (#768).
+      const cloneSpinner = ora("Re-cloning for git-annex finalize...").start();
+      const cloneResult = await cloneDataset(
+        `git@github.com:nemarDatasets/${nemarId}.git`,
+        datasetPath,
+        { useGitHubToken: true, autoenable: false },
+      );
+      if (!cloneResult.success) {
+        cloneSpinner.fail(`Failed to clone ${nemarId}: ${cloneResult.error}`);
+        process.exit(1);
+      }
+      cloneSpinner.succeed(`Cloned ${nemarId}`);
+
+      // CI's exported keys, or else the aws CLI's login session, refreshed as it nears expiry (#3069).
+      const s3Creds = importS3CredentialSource();
+      const nemarS3 = nemarS3RemoteConfig(nemarId, options.s3TestEndpoint);
+      const s3Result = await configureS3Remote(
+        datasetPath,
+        nemarS3,
+        await resolveS3CredentialSource(s3Creds),
+      );
+      if (!s3Result.success) {
+        console.error(chalk.red(`Failed to enable S3 remote: ${s3Result.error}`));
+        process.exit(1);
+      }
+      // Enabled from the branch prepare pushed: vouched for (#2675) only as the remote NEMAR
+      // configures, under the uuid prepare recorded, before the push below.
+      const expectedRemotes: ExpectedRemotes = {
+        [nemarS3.name]: {
+          ...expectedS3Remote(nemarS3, await s3EnvNow(s3Creds)),
+          ...(manifest.nemarUuid ? { uuid: manifest.nemarUuid } : {}),
+        },
+      };
+      const vouched = await verifyExpectedRemotes(datasetPath, expectedRemotes);
+      if (!vouched.ok) {
+        console.error(chalk.red(vouched.error));
+        process.exit(1);
+      }
+      const nemarUuid = await getRemoteUuid(datasetPath, "nemar-s3");
+      if (!nemarUuid) {
+        console.error(chalk.red("Failed to get NEMAR S3 remote UUID on finalize clone"));
+        process.exit(1);
+      }
+      // The finalize re-clone must resolve the SAME nemar-s3 uuid prepare created
+      // (enableremote reuses it from the pushed git-annex branch). A mismatch would
+      // register keys against a remote clones can't discover -> blobs unfindable.
+      if (manifest.nemarUuid && nemarUuid !== manifest.nemarUuid) {
+        console.error(
+          chalk.red(
+            `nemar-s3 uuid mismatch (prepare=${manifest.nemarUuid} finalize=${nemarUuid}). Aborting to avoid registering keys against the wrong remote.`,
+          ),
+        );
+        process.exit(1);
+      }
+      return { nemarUuid, nemarS3, s3Creds };
+    };
+
+    // A local claim needs the clone's location log to explain a missing object.
+    const localRegistration = manifest.items.some(isLocallyUploaded)
+      ? await cloneForRegistration()
+      : undefined;
+
     // Verify all data landed at its correct size by re-listing the destination
-    // against the manifest. This is the publish gate: a key that merely exists
-    // but is 0 bytes or truncated (a corrupt leftover from a failed copy, #967)
-    // counts as missing, same as a key that's absent entirely.
+    // against the manifest. A zero-length or truncated object counts as missing.
     const verifySpinner = ora("Verifying copied data...").start();
+    let heldByNemar: Set<string> | undefined;
+    if (localRegistration) {
+      try {
+        heldByNemar = await listImportedKeysAtRemote(datasetPath, localRegistration.nemarUuid);
+      } catch {
+        // A fixed line: git-annex's message can name a path, and this log is public.
+        verifySpinner.fail(
+          "Could not read the NEMAR location log of the finalize clone: refusing to verify the items the manifest claims as NEMAR's without it",
+        );
+        process.exit(1);
+      }
+    }
     const existing = await listExistingObjects(S3_BUCKET, `${nemarId}/objects/`, S3_REGION);
-    const verified = verifyManifestObjects(manifest.items, existing);
+    const verified = verifyManifestObjects(manifest.items, existing, heldByNemar);
     // The dataset's recorded content-recovery report (ADR 0164), read only when something is
     // missing. With one on record, a manifest gap is not decided here: the tree gate below says
     // whether the missing keys are exactly the ones recovery reported unrecoverable, and
@@ -2481,58 +2595,7 @@ export async function finalizeImport(
       verifySpinner.succeed(`Verified ${manifest.items.length} objects present`);
     }
 
-    // Re-clone, enable nemar-s3 (reuses the prepare uuid), register keys, push.
-    // useGitHubToken: this runs on a CI runner that has GH_TOKEN (HTTPS App
-    // token) but no SSH key, so a raw `git@github.com:` clone of the private
-    // NEMAR repo fails with "Permission denied (publickey)" (#768).
-    const cloneSpinner = ora("Re-cloning for git-annex finalize...").start();
-    const cloneResult = await cloneDataset(
-      `git@github.com:nemarDatasets/${nemarId}.git`,
-      datasetPath,
-      { useGitHubToken: true, autoenable: false },
-    );
-    if (!cloneResult.success) {
-      cloneSpinner.fail(`Failed to clone ${nemarId}: ${cloneResult.error}`);
-      process.exit(1);
-    }
-    cloneSpinner.succeed(`Cloned ${nemarId}`);
-
-    const s3Creds = resolveS3Credentials();
-    const nemarS3 = nemarS3RemoteConfig(nemarId, options.s3TestEndpoint);
-    const s3Result = await configureS3Remote(datasetPath, nemarS3, s3Creds);
-    if (!s3Result.success) {
-      console.error(chalk.red(`Failed to enable S3 remote: ${s3Result.error}`));
-      process.exit(1);
-    }
-    // Enabled from the branch prepare pushed: vouched for (#2675) only as the remote NEMAR
-    // configures, under the uuid prepare recorded, before the push below.
-    const expectedRemotes: ExpectedRemotes = {
-      [nemarS3.name]: {
-        ...expectedS3Remote(nemarS3, awsCredentialEnv(s3Creds)),
-        ...(manifest.nemarUuid ? { uuid: manifest.nemarUuid } : {}),
-      },
-    };
-    const vouched = await verifyExpectedRemotes(datasetPath, expectedRemotes);
-    if (!vouched.ok) {
-      console.error(chalk.red(vouched.error));
-      process.exit(1);
-    }
-    const nemarUuid = await getRemoteUuid(datasetPath, "nemar-s3");
-    if (!nemarUuid) {
-      console.error(chalk.red("Failed to get NEMAR S3 remote UUID on finalize clone"));
-      process.exit(1);
-    }
-    // The finalize re-clone must resolve the SAME nemar-s3 uuid prepare created
-    // (enableremote reuses it from the pushed git-annex branch). A mismatch would
-    // register keys against a remote clones can't discover -> blobs unfindable.
-    if (manifest.nemarUuid && nemarUuid !== manifest.nemarUuid) {
-      console.error(
-        chalk.red(
-          `nemar-s3 uuid mismatch (prepare=${manifest.nemarUuid} finalize=${nemarUuid}). Aborting to avoid registering keys against the wrong remote.`,
-        ),
-      );
-      process.exit(1);
-    }
+    const { nemarUuid, nemarS3, s3Creds } = localRegistration ?? (await cloneForRegistration());
 
     // The gate is the TREE against the bucket, not the manifest against the
     // bucket (#1396; `treeGate` says why). `existing` is the listing from the
@@ -2577,7 +2640,24 @@ export async function finalizeImport(
     registerSpinner.succeed(registered.message);
 
     const pushSpinner = ora("Pushing git-annex branch...").start();
-    const pushResult = await pushToGitHub(datasetPath, "origin", undefined, { expectedRemotes });
+    // The marker is read with the session valid now, not the one taken before the gates (#3069).
+    let pushExpected: ExpectedRemotes;
+    try {
+      pushExpected = {
+        [nemarS3.name]: {
+          ...expectedS3Remote(nemarS3, await s3EnvNow(s3Creds)),
+          ...(manifest.nemarUuid ? { uuid: manifest.nemarUuid } : {}),
+        },
+      };
+    } catch (err) {
+      pushSpinner.fail(
+        `Failed to push git-annex branch: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      process.exit(1);
+    }
+    const pushResult = await pushToGitHub(datasetPath, "origin", undefined, {
+      expectedRemotes: pushExpected,
+    });
     if (!pushResult.success) {
       pushSpinner.fail(`Failed to push git-annex branch: ${pushResult.error}`);
       process.exit(1);
@@ -2605,16 +2685,14 @@ export async function finalizeImport(
   }
 
   // Step 8: Deploy CI workflows now that remote main exists.
-  // addCi failure is fatal: --trust-upstream bypasses validation lookup,
-  // not the deployment of validation/enrichment/archive workflows. Missing
-  // workflows mean no future safety net (reviewer note for #451).
+  // addCi failure is fatal (reviewer note for #451): the repository needs the
+  // BIDS validation, version check and pull-request merge shims whatever their
+  // validation result; see decideFinalizeCiGate for why.
   let ciDeployedSuccessfully = false;
   const ciSpinner = ora("Deploying CI workflows...").start();
   try {
     await addCi(nemarId);
-    ciSpinner.succeed(
-      "CI workflows deployed (BIDS validation, LLM enrichment, archive generation)",
-    );
+    ciSpinner.succeed("CI workflows deployed (BIDS validation, version check, pull-request merge)");
     ciDeployedSuccessfully = true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -2627,11 +2705,12 @@ export async function finalizeImport(
   }
 
   // Step 9: Bounded wait for the BIDS validation workflow run to register
-  // (replaces unconditional skip_ci_check=true; see #431). Only run when CI
-  // actually deployed; the decision matrix is centralised in decideSkipCiCheck
-  // so the post-mortem reading is legible.
+  // (#431), for an id that is not an OpenNeuro mirror. A mirror skips NEMAR's
+  // own BIDS validation (ADR 0179): its run is not polled and never aborts the
+  // import. Only run when CI actually deployed; the decision matrix is
+  // centralised in decideFinalizeCiGate so the post-mortem reading is legible.
   let poll: PollOutcome | null = null;
-  if (ciDeployedSuccessfully) {
+  if (ciDeployedSuccessfully && finalizeWaitsForBidsValidation(nemarId)) {
     const waitSpinner = ora("Waiting for BIDS validation run to register...").start();
     poll = await waitForBidsValidationRun(nemarId, waitSpinner);
     if (poll.kind === "found") {
@@ -2645,8 +2724,15 @@ export async function finalizeImport(
       const msg = poll.lastError instanceof Error ? poll.lastError.message : String(poll.lastError);
       waitSpinner.fail(`All BIDS validation polls failed (last error: ${msg})`);
     }
+  } else if (ciDeployedSuccessfully) {
+    console.log(
+      chalk.dim(
+        "  OpenNeuro mirror: BIDS validation is not waited on (validated upstream, ADR 0179)",
+      ),
+    );
   }
-  const decision = decideSkipCiCheck({
+  const decision = decideFinalizeCiGate({
+    nemarId,
     ciDeployed: ciDeployedSuccessfully,
     poll,
     trustUpstream: options.trustUpstream ?? false,
@@ -2656,8 +2742,9 @@ export async function finalizeImport(
     process.exit(1);
   }
   // Step 10: Request publication (ADR 0156). Finalize never approves a mirror: the server
-  // publishes it when its data is verified (reported below), BIDS validation is green and the
-  // identifier screen is clear or acknowledged.
+  // publishes it when its data is verified (reported below) and the identifier screen is clear or
+  // acknowledged. A mirror skips NEMAR's own BIDS validation (ADR 0179): its result never holds
+  // the request.
   //
   // Idempotency (#985, epic #967 recover): finalize also runs as the last
   // leg of the recover workflow, which re-runs prepare -> copy -> finalize

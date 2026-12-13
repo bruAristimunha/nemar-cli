@@ -72,7 +72,9 @@ describe("finalize reports its data check last", () => {
           case `POST /admin/datasets/${ID}/ci`:
             return Response.json({ message: "deployed", dataset_id: ID });
           case `GET /datasets/${ID}/ci/status`:
-            return Response.json({ bids_validation: { present: true, status: "success" } });
+            // Never asked for a mirror (ADR 0179); answered red so a regression that polls it
+            // shows in the routes, not as a pass.
+            return Response.json({ bids_validation: { present: true, status: "failure" } });
           case "POST /webhooks/import-state":
             return Response.json({ ok: importStateStatus === 200 }, { status: importStateStatus });
           case `POST /datasets/${ID}/publish/request`:
@@ -230,6 +232,9 @@ describe("finalize reports its data check last", () => {
       routes().indexOf("POST /webhooks/import-state"),
     );
     expect(routes().filter((r) => r.includes("/approve"))).toEqual([]);
+    // A mirror skips BIDS validation (ADR 0179): finalize never polls its run.
+    expect(routes()).not.toContain(`GET /datasets/${ID}/ci/status`);
+    expect(all).toContain("BIDS validation is not waited on");
   }, 180_000);
 
   test("enrichment commits before the request, so the screen starts on the final head", async () => {

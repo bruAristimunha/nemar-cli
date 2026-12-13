@@ -148,6 +148,9 @@ const kept = keepMiniflareForFile({
               ...worker,
               name: "d1-fault-api",
               bindings,
+              // A cold request: the other workers warm the shared cache, and a warm public gate
+              // reads no D1 (ADR 0173), so the guard would never see the faulted statement.
+              cache: false,
               script: undefined,
               modules: [
                 { type: "ESModule", path: "d1-fault.js", contents: d1Fault },
