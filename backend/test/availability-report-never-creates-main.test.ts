@@ -1054,3 +1054,24 @@ test("a version arriving during the report remains a candidate after the old rep
   expect((await sweep()).written).toBe(1);
   expect((await sweep()).processed).toBe(0);
 });
+
+test("a timestamp change cannot reselect the same judged version", async () => {
+  seedDataset("nm000360");
+  refState.set("nm000360", "present");
+  expect((await sweep()).written).toBe(1);
+  // Keep the version stamp but age its timestamp. The real update trigger sets
+  // updated_at to now, proving that updated_at is strictly after the report.
+  db.run(
+    "UPDATE datasets SET sweep_stamps = json_set(sweep_stamps, '$.availability_report_at', '2000-01-01 00:00:00') WHERE dataset_id = 'nm000360'",
+  );
+  expect(
+    db
+      .query<{ newer: number }, []>(
+        "SELECT datetime(updated_at) > datetime(json_extract(sweep_stamps, '$.availability_report_at')) AS newer FROM datasets WHERE dataset_id = 'nm000360'",
+      )
+      .get()?.newer,
+  ).toBe(1);
+  events = [];
+  expect((await sweep()).processed).toBe(0);
+  expect(puts()).toHaveLength(0);
+});
