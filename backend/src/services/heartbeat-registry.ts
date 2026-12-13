@@ -221,6 +221,7 @@ const ENTRIES: HeartbeatEntry[] = [
 
   // `scheduled()`, the 30-minute trigger, in call order.
   worker("auto-import", "30m"),
+  worker("publication-pending-sweep", "30m", "production", HALF_HOUR),
   worker("identifier-screen-sweep", "30m"),
   worker("pr-review-sweep", "30m"),
   worker("publication-review-sweep", "30m"),

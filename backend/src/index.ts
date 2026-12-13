@@ -1126,6 +1126,18 @@ const workerHandlers = recordHandlerFailures({
       // own, and staging recovers a stuck screen with the admin re-run route.
       // D1 and the admin mail only: no GitHub call, so no infrastructure verdict.
       if (!isNonProductionEnv(env)) {
+        // Retry only CI-pending requests with the existing cap, budget and mirror rule.
+        ctx.waitUntil(
+          beat("publication-pending-sweep", () =>
+            sweepBlockedBidsValidationRequests(env, undefined, undefined, { ciPendingOnly: true }),
+          )
+            .then((r) => {
+              const line = `[publication-pending-sweep] scanned=${r.scanned} unblocked=${r.unblocked} errors=${r.errors} deferred=${r.deferred}`;
+              if (r.errors > 0) console.error(line);
+              else if (r.scanned > 0) console.log(line);
+            })
+            .catch((err) => console.error("[publication-pending-sweep] failed:", err)),
+        );
         ctx.waitUntil(
           beat("identifier-screen-sweep", () => sweepIdentifierScreens(env))
             .then((r) => {

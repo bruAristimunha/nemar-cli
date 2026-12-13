@@ -183,9 +183,11 @@ export function blockedSweepScope(nonProduction: boolean): { clause: string; ids
 export function blockedCandidateQuery(
   nonProduction: boolean,
   limit: number,
+  ciPendingOnly = false,
 ): { sql: string; binds: (string | number)[] } {
   const { clause, ids } = blockedSweepScope(nonProduction);
-  const placeholders = SWEEPABLE_BLOCK_REASONS.map(() => "?").join(", ");
+  const reasons = ciPendingOnly ? CI_PENDING_BLOCK_REASONS : SWEEPABLE_BLOCK_REASONS;
+  const placeholders = reasons.map(() => "?").join(", ");
   return {
     sql: `SELECT pr.id, pr.dataset_id, pr.block_reason, pr.anonymous, pr.updated_at, pr.min_requirements_head, d.github_repo,
                  d.source, d.is_exemplar
@@ -197,7 +199,7 @@ export function blockedCandidateQuery(
             ${clause}
           ORDER BY pr.updated_at ASC
           LIMIT ?`,
-    binds: [...SWEEPABLE_BLOCK_REASONS, ...ids, limit],
+    binds: [...reasons, ...ids, limit],
   };
 }
 
@@ -223,6 +225,7 @@ export async function sweepBlockedBidsValidationRequests(
   env: Bindings,
   limit = 50,
   gateReadBudget = MAX_GATE_READS_PER_SWEEP,
+  options: { ciPendingOnly?: boolean } = {},
 ): Promise<BlockedSweepResult> {
   const db = env.DB;
   const result: BlockedSweepResult = {
@@ -276,7 +279,7 @@ export async function sweepBlockedBidsValidationRequests(
   // The declared ids are BOUND, not interpolated, and come from the same
   // exported declaration the predicates use, so this clause cannot disagree
   // with `isDevOwnedDatasetId`.
-  const candidate = blockedCandidateQuery(isNonProductionEnv(env), limit);
+  const candidate = blockedCandidateQuery(isNonProductionEnv(env), limit, options.ciPendingOnly);
 
   // Guard the initial query so a D1 outage / schema drift surfaces as errors>0
   // in the cron tally rather than an all-zero result indistinguishable from

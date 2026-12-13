@@ -964,10 +964,13 @@ describe("the bodies the CLI tests are answered with are the route's", () => {
     expect(body.identifier_screen).toEqual(statusBody().identifier_screen);
   });
 
-  test("publish status auto-advances blocked -> requested once BIDS validation passes (#2947)", async () => {
+  test("publish status stays read-only when BIDS validation passes (#2947)", async () => {
     runs = "none";
     await requestPublication();
     runs = "success";
+    const before = row();
+    contentReads = [];
+    const beforeDispatches = dispatches;
     const res = await app.request(
       `/datasets/${DATASET}/publish/status`,
       { headers: { Authorization: `Bearer ${OWNER_KEY}` } },
@@ -975,9 +978,11 @@ describe("the bodies the CLI tests are answered with are the route's", () => {
     );
     expect(res.status).toBe(200);
     const body = (await res.json()) as Record<string, unknown>;
-    expect(body.status).toBe("requested");
-    expect(body.block_reason ?? null).toBeNull();
-    expect(row().status).toBe("requested");
+    expect(body.status).toBe("blocked");
+    expect(body.block_reason).toBe("bids_validation_pending");
+    expect(row()).toEqual(before);
+    expect(contentReads).toEqual([]);
+    expect(dispatches).toBe(beforeDispatches);
   });
 
   test("a request that is already open: error, status and message", async () => {

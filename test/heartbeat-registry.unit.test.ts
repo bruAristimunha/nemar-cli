@@ -115,14 +115,14 @@ describe("the registry's entries", () => {
     }
   });
 
-  test("49 Worker jobs: 18 on auto-import, 29 on daily, 1 on MeSH and 1 on held-import release", () => {
-    expect(workerJobIds("30m")).toHaveLength(18);
+  test("50 Worker jobs: 19 on auto-import, 29 on daily, 1 on MeSH and 1 on held-import release", () => {
+    expect(workerJobIds("30m")).toHaveLength(19);
     expect(workerJobIds("daily")).toHaveLength(29);
     expect(workerJobIds("mesh")).toEqual(["mesh-sync"]);
     expect(workerJobIds("import-release")).toEqual(["import-release-sweep"]);
     const workers = HEARTBEAT_REGISTRY.filter((e) => e.source === "worker");
-    // The 49 jobs and four triggers.
-    expect(workers).toHaveLength(53);
+    // The 50 jobs and four triggers.
+    expect(workers).toHaveLength(54);
     expect(workers.filter((e) => e.crons).map((e) => e.id)).toEqual([
       "tick-30m",
       "tick-daily",

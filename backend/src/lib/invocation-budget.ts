@@ -34,6 +34,7 @@
  *
  *   job                                    stated D1 bound, and where it comes from
  *   auto-import (`autoImportTick`)          unstated
+ *   pending publication sweep              unstated (50 rows, at most 10 screens and 100 gate reads)
  *   identifier-screen watchdog              unstated ("a few D1 statements" a row, two passes of 10 rows)
  *   pull-request review watchdog            unstated
  *   publication-review watchdog             unstated
@@ -58,7 +59,7 @@
  *   back-channel logout retry               unstated
  *
  * Sum of the stated bounds (computed, not measured): 20 + 181 + 800 + 100 = 1,101, against
- * D1_QUERIES_PER_INVOCATION (1,000), with 13 of the 17 jobs unstated. The 800 is a subrequest figure and so
+ * D1_QUERIES_PER_INVOCATION (1,000), with 14 of the 18 jobs unstated. The 800 is a subrequest figure and so
  * an upper bound on that job's D1 share, not its D1 count, and statements sent in one batch count as one
  * query. So the sum says only that the stated bounds do not, on their own, show the tick inside the D1
  * allowance (#2776). The observer's settle pass (about 900 D1 queries stated in compute-observer.ts, #2775)
