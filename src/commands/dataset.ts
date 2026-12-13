@@ -6682,7 +6682,7 @@ Examples:
 
     if (!gitResult.success) {
       const err = gitResult.error || "";
-      if (err.includes("protected branch") || err.includes("GH006")) {
+      if (err.includes("protected branch") || err.includes("GH006") || err.includes("GH013")) {
         spinner.fail("Push rejected: branch protection is enabled");
         console.log();
         console.log("  Public datasets require changes via pull request.");
