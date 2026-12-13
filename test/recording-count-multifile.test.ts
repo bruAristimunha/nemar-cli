@@ -1,7 +1,7 @@
 /**
  * Regression test for #2877: multi-file recording formats (BrainVision .vhdr/.vmrk,
  * NIRx .hdr/.inf) must be counted once per primary anchor file, not once per
- * companion header file, in both structuralSummary and formatCoverage.
+ * companion header file, in structuralSummary, while formatCoverage counts every screened header.
  */
 
 import { afterAll, describe, expect, test } from "bun:test";
@@ -54,8 +54,8 @@ function createMultifileFixture(): { dir: string; head: string; rawPaths: string
   const nirxDir = "sub-03/nirs";
   const nirxBase = "sub-03_task-rest_nirs";
   mkdirSync(join(dir, nirxDir), { recursive: true });
-  writeFileSync(join(dir, nirxDir, `${nirxBase}.hdr`), "[GeneralInfo]\nFileName=\"sub-03\"\n");
-  writeFileSync(join(dir, nirxDir, `${nirxBase}.inf`), "[SubjectInfo]\nName=\"\"\n");
+  writeFileSync(join(dir, nirxDir, `${nirxBase}.hdr`), '[GeneralInfo]\nFileName="sub-03"\n');
+  writeFileSync(join(dir, nirxDir, `${nirxBase}.inf`), '[SubjectInfo]\nName=""\n');
   writeFileSync(join(dir, nirxDir, `${nirxBase}.wl1`), "0 0\n");
   writeFileSync(join(dir, nirxDir, `${nirxBase}.wl2`), "0 0\n");
   writeFileSync(join(dir, nirxDir, `${nirxBase}.evt`), "0\t1\n");
@@ -77,14 +77,40 @@ function createMultifileFixture(): { dir: string; head: string; rawPaths: string
 }
 
 describe("multi-file recording counts (#2877)", () => {
-  test("structuralSummary and formatCoverage count each BrainVision and NIRx recording once", async () => {
+  test("groups companion files without changing identifier-screen file coverage", async () => {
     const { dir, head, rawPaths } = createMultifileFixture();
     const coverage = formatCoverage(rawPaths);
-    expect(coverage.byReader.brainvision).toBe(2);
-    expect(coverage.byReader.nirx).toBe(1);
+    expect(coverage.byReader.brainvision).toBe(4);
+    expect(coverage.byReader.nirx).toBe(2);
 
     const summary = structuralSummary(dir, await readTree(dir, head));
     expect(summary.recordings).toBe(3);
     expect(summary.formats).toEqual({ ".vhdr": 2, ".hdr": 1 });
+  });
+  test("counts BDF, compressed FIF and split FIF without losing orphan headers", async () => {
+    const { dir } = createMultifileFixture();
+    const paths = [
+      "sub-01_task-rest_run-1_eeg.bdf",
+      "sub-01_task-rest_run-2_eeg.vmrk",
+      "sub-01_task-rest_run-3_meg.fif.gz",
+      "sub-01_task-rest_run-4_split-01_meg.fif",
+      "sub-01_task-rest_run-4_split-02_meg.fif",
+      "sub-01_task-rest_run-5_split-01_meg.fif.gz",
+      "sub-01_task-rest_run-5_split-02_meg.fif.gz",
+    ].map((name) => `sub-01/eeg/${name}`);
+    for (const path of paths) writeFileSync(join(dir, path), "header");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "formats");
+    const summary = structuralSummary(dir, await readTree(dir, git(dir, "rev-parse", "HEAD")));
+    expect(summary.recordings).toBe(8);
+    expect(summary.formats).toEqual({
+      ".vhdr": 2,
+      ".hdr": 1,
+      ".bdf": 1,
+      ".vmrk": 1,
+      ".fif": 1,
+      ".fif.gz": 2,
+    });
+    expect(formatCoverage(paths).byReader).toEqual({ edf: 1, brainvision: 1, fif: 5 });
   });
 });

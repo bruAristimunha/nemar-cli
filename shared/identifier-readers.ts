@@ -644,13 +644,9 @@ export function formatCoverage(
     unscreened[key] = (unscreened[key] ?? 0) + 1;
   };
   for (const raw of paths) {
-    const match = readerMatch(raw, readers);
-    if (match) {
-      // Count only the primary anchor extension (extensions[0], e.g. .vhdr, .hdr, .set)
-      // so multi-file formats are not counted once per companion header (#2877).
-      if (match.extension === match.reader.extensions[0]) {
-        byReader[match.reader.id] = (byReader[match.reader.id] ?? 0) + 1;
-      }
+    const reader = readerFor(raw, readers);
+    if (reader) {
+      byReader[reader.id] = (byReader[reader.id] ?? 0) + 1;
       continue;
     }
     if (claimed.has(raw)) continue;
