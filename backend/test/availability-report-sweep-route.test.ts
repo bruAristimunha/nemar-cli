@@ -138,7 +138,16 @@ function seedDataset(
     opts.githubRepo === undefined ? `nemarDatasets/${id}` : opts.githubRepo,
     opts.isSandbox ?? 0,
     opts.isExemplar ?? 0,
-    opts.stamped ? '{"availability_report_at":"2099-07-01 00:00:00"}' : null,
+    opts.stamped
+      ? JSON.stringify({
+          availability_report_at: "2026-07-01 00:00:00",
+          availability_report_version: "1.0.0",
+          availability_report_version_source: JSON.stringify([
+            version === "doi" ? `10.82901/nemar.${id}.v1.0.0` : null,
+            version === "row" ? "1.0.0" : null,
+          ]),
+        })
+      : null,
     opts.dataComplete ?? null,
     version === "doi" ? `10.82901/nemar.${id}.v1.0.0` : null,
   );
@@ -355,7 +364,11 @@ describe("availability-report-sweep candidate SQL (pinned, no route dispatch)", 
     // sweep_stamps is NULL -- the shape on which a missing COALESCE makes
     // json_set return NULL and silently drop the stamp (#1183).
     seedDataset("nm000306");
-    db.prepare(AVAILABILITY_REPORT_STAMP_SQL).run("nm000306");
+    db.prepare(AVAILABILITY_REPORT_STAMP_SQL).run(
+      "1.0.0",
+      JSON.stringify(["10.82901/nemar.nm000306.v1.0.0", null]),
+      "nm000306",
+    );
     const row = db
       .query(
         "SELECT json_extract(sweep_stamps, '$.availability_report_at') AS at FROM datasets WHERE dataset_id = 'nm000306'",
@@ -370,29 +383,27 @@ describe("availability-report-sweep candidate SQL (pinned, no route dispatch)", 
     seedDataset("on000301");
     expect(remainingCount()).toBe(2);
 
-    db.prepare(
-      "UPDATE datasets SET sweep_stamps = json_set(COALESCE(sweep_stamps, '{}'), '$.availability_report_at', datetime('now')) WHERE dataset_id = ?",
-    ).run("nm000300");
+    db.prepare(AVAILABILITY_REPORT_STAMP_SQL).run(
+      "1.0.0",
+      JSON.stringify(["10.82901/nemar.nm000300.v1.0.0", null]),
+      "nm000300",
+    );
     expect(remainingCount()).toBe(1);
     expect(candidates(false)).toEqual(["on000301"]);
   });
 
-  test("re-selects a stamped dataset when updated_at is newer than availability_report_at (#2138)", () => {
+  test("a legacy timestamp without version identity is selected once", () => {
     seedDataset("nm000337");
     db.prepare(
-      `UPDATE datasets
-          SET sweep_stamps = json_object('availability_report_at', '2026-10-06 03:00:28'),
-              updated_at = '2026-11-10 04:18:00'
-        WHERE dataset_id = ?`,
+      "UPDATE datasets SET sweep_stamps = json_object('availability_report_at', '2026-10-06 03:00:28') WHERE dataset_id = ?",
     ).run("nm000337");
     expect(candidates(false)).toEqual(["nm000337"]);
     expect(remainingCount()).toBe(1);
-
-    db.prepare(
-      `UPDATE datasets
-          SET sweep_stamps = json_object('availability_report_at', '2026-11-10 05:00:00')
-        WHERE dataset_id = ?`,
-    ).run("nm000337");
+    db.prepare(AVAILABILITY_REPORT_STAMP_SQL).run(
+      "1.0.0",
+      JSON.stringify(["10.82901/nemar.nm000337.v1.0.0", null]),
+      "nm000337",
+    );
     expect(candidates(false)).toEqual([]);
     expect(remainingCount()).toBe(0);
   });

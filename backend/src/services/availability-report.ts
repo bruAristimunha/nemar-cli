@@ -12,7 +12,7 @@
 
 import { D1_QUERIES_PER_INVOCATION } from "../lib/invocation-budget.js";
 import type { Bindings } from "../types/bindings.js";
-import { datasetHasVersionSql } from "./archive-retry.js";
+import { datasetHasVersionSql, resolveCurrentVersion } from "./archive-retry.js";
 import { isNonProductionEnv } from "./environment.js";
 import { exemplarOrFragment } from "./exemplar.js";
 import { getDatasetsToken } from "./github-auth.js";
@@ -273,13 +273,23 @@ export async function writeAvailabilityReportDetailed(
   env: Bindings,
   datasetId: string,
   opts?: WriteAvailabilityReportOptions,
-): Promise<{ report: AvailabilityReport; summaryError: string | null }> {
+): Promise<{ report: AvailabilityReport; summaryError: string | null; versionSource: string }> {
   const db = env.DB;
 
   const dataset = await db
-    .prepare("SELECT dataset_id, github_repo FROM datasets WHERE dataset_id = ?")
+    .prepare(`SELECT dataset_id, github_repo, latest_version_doi,
+       (SELECT version FROM dataset_versions dv WHERE dv.dataset_id = datasets.dataset_id
+        ORDER BY created_at DESC LIMIT 1) AS recorded_version,
+       ${AVAILABILITY_VERSION_SOURCE_SQL} AS version_source
+       FROM datasets WHERE dataset_id = ?`)
     .bind(datasetId)
-    .first<{ dataset_id: string; github_repo: string | null }>();
+    .first<{
+      dataset_id: string;
+      github_repo: string | null;
+      latest_version_doi: string | null;
+      recorded_version: string | null;
+      version_source: string;
+    }>();
   if (!dataset) {
     throw new AvailabilityReportError(`Dataset not found: ${datasetId}`, 404);
   }
@@ -296,7 +306,12 @@ export async function writeAvailabilityReportDetailed(
     .bind(datasetId)
     .first<{ source: string; source_id: string; blocklist_reason: string | null }>();
 
-  const integrity = await verifyDatasetVersionS3(env, datasetId);
+  const versionSource = dataset.version_source;
+  const integrity = await verifyDatasetVersionS3(
+    env,
+    datasetId,
+    resolveCurrentVersion(dataset) ?? undefined,
+  );
 
   // Re-fetch + re-parse the same manifest verifyDatasetVersionS3 already
   // resolved (integrity.version) so the path <-> key mapping is available for
@@ -338,11 +353,11 @@ export async function writeAvailabilityReportDetailed(
         .run();
     } catch (err) {
       console.error(`[availability-report] summary for ${datasetId} not stored:`, err);
-      return { report, summaryError: errorMessage(err) };
+      return { report, versionSource, summaryError: errorMessage(err) };
     }
   }
 
-  return { report, summaryError: null };
+  return { report, versionSource, summaryError: null };
 }
 
 /**
@@ -409,11 +424,17 @@ export function datasetAvailabilityParams(
  *  because candidates are ordered by dataset_id it starves the valid rows behind
  *  it. The version rule is `datasetHasVersionSql`, which that query also builds
  *  from. */
+// Compare version identity, never updated_at: writing a stamp advances that timestamp.
+// Capture both version sources so anonymous releases (which have no DOI) are covered too.
+const AVAILABILITY_VERSION_SOURCE_SQL = `json_array(latest_version_doi,
+  (SELECT version FROM dataset_versions dv WHERE dv.dataset_id = datasets.dataset_id
+   ORDER BY created_at DESC LIMIT 1))`;
+
 const AVAILABILITY_REPORT_SWEEP_BASE_WHERE = `github_repo IS NOT NULL
      AND (is_sandbox = 0 OR is_sandbox IS NULL OR ${exemplarOrFragment("")})
      AND (
        json_extract(sweep_stamps, '$.availability_report_at') IS NULL
-       OR datetime(updated_at) > datetime(json_extract(sweep_stamps, '$.availability_report_at'))
+       OR json_extract(sweep_stamps, '$.availability_report_version_source') IS NOT ${AVAILABILITY_VERSION_SOURCE_SQL}
      )
      AND ${datasetHasVersionSql("datasets")}`;
 
@@ -447,7 +468,7 @@ export function availabilityReportSweepCandidateQuery(missingOnly: boolean): str
  * re-sweep candidate.
  */
 export const AVAILABILITY_REPORT_STAMP_SQL =
-  "UPDATE datasets SET sweep_stamps = json_set(COALESCE(sweep_stamps, '{}'), '$.availability_report_at', datetime('now')) WHERE dataset_id = ?";
+  "UPDATE datasets SET sweep_stamps = json_set(COALESCE(sweep_stamps, '{}'), '$.availability_report_at', datetime('now'), '$.availability_report_version', ?, '$.availability_report_version_source', ?) WHERE dataset_id = ?";
 
 /** `remaining` COUNT for the sweep -- identical scoping to the candidate query. */
 export function availabilityReportSweepRemainingQuery(missingOnly: boolean): string {
@@ -533,8 +554,13 @@ export async function runAvailabilityReportSweep(
   const errors: AvailabilityReportSweepError[] = [];
   for (const { dataset_id } of candidates) {
     try {
-      const { summaryError } = await writeAvailabilityReportDetailed(env, dataset_id);
-      await env.DB.prepare(AVAILABILITY_REPORT_STAMP_SQL).bind(dataset_id).run();
+      const { summaryError, report, versionSource } = await writeAvailabilityReportDetailed(
+        env,
+        dataset_id,
+      );
+      await env.DB.prepare(AVAILABILITY_REPORT_STAMP_SQL)
+        .bind(report.version, versionSource, dataset_id)
+        .run();
       written++;
       if (summaryError !== null) {
         errors.push({
