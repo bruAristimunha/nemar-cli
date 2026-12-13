@@ -898,6 +898,7 @@
     "test/data-summary-route.test.ts": 39,
     "test/datacite.test.ts": 27,
     "test/dataset-access-decide-cli.test.ts": 4740,
+    "test/dataset-attestation-cli.test.ts": 1000,
     "test/dataset-collaborators-cli.test.ts": 11631,
     "test/dataset-invitations-cli.test.ts": 9268,
     "test/dataset-landing-url.test.ts": 4,

@@ -109,6 +109,7 @@ import {
   listCollaborators,
   listDatasets,
   listManifestVersions,
+  recordDepositAttestation,
   removeCollaborator,
   requestDatasetAccess,
   resolveSourceId,
@@ -5689,6 +5690,45 @@ function withdrawErrorCode(error: ApiError): string | undefined {
   }
   return undefined;
 }
+
+datasetCommand
+  .command("attestation")
+  .description("Update the deposit attestation on an unpublished private dataset")
+  .argument("<dataset-id>", "Dataset ID (e.g., nm001189)")
+  .option("--deposit-type <type>", "Deposit type: owner or redistribution")
+  .option("--key-status <status>", "Attestation: re-identification key 'destroyed' or 'retained'")
+  .option("--confirm-deidentified", "Confirm dataset has been de-identified")
+  .option("--affirm-no-duplicate", "Affirm redistribution is not a duplicate")
+  .option("--upstream-source <source>", "Upstream DOI or URL for redistribution deposits")
+  .option("--json", "Output result as JSON")
+  .action(
+    async (
+      datasetId: string,
+      options: {
+        depositType?: string;
+        keyStatus?: string;
+        confirmDeidentified?: boolean;
+        affirmNoDuplicate?: boolean;
+        upstreamSource?: string;
+        json?: boolean;
+      },
+    ) => {
+      requireAuth();
+      let attestation: DepositAttestation;
+      try {
+        attestation = await resolveAttestation(options);
+      } catch (err) {
+        console.error(chalk.red(err instanceof Error ? err.message : String(err)));
+        process.exit(1);
+      }
+      const res = await recordDepositAttestation(datasetId, { attestation });
+      if (options.json) {
+        console.log(JSON.stringify({ dataset_id: datasetId, ...res, attestation }, null, 2));
+        return;
+      }
+      console.log(chalk.green(`✓ Updated deposit attestation for ${datasetId}`));
+    },
+  );
 
 publishCommand
   .command("withdraw")
