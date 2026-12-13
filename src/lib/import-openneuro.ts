@@ -88,7 +88,7 @@ import {
   OPENNEURO_UPSTREAM_MOVED_MARKER,
   UPSTREAM_REFUSAL_PHRASE,
 } from "./import-markers.js";
-import { annexCopyUpload } from "./import-normalize.js";
+import { annexCopyUpload, carryOverLines, locationLogFor } from "./import-normalize.js";
 import {
   type PublicationDecision,
   describePublicationDecision,
@@ -112,7 +112,7 @@ import {
   selectShardCopyItems,
   writeManifestToS3,
 } from "./s3-server-copy.js";
-import { listAnnexedPaths, listTrackedPaths } from "./upload/transfer.js";
+import { listAnnexedPaths, listImportedKeysAtRemote, listTrackedPaths } from "./upload/transfer.js";
 
 const OPENNEURO_ORG = "OpenNeuroDatasets";
 const S3_BUCKET = "nemar";
@@ -1917,8 +1917,8 @@ async function prepareImportSteps(
   //     installing ours is worse still, because git-annex with no policy set
   //     annexes everything, metadata included.
   //
-  // On a re-import it also carries keys this tree already holds into the manifest,
-  // so finalize verifies and registers the ones a previous prepare uploaded.
+  // On a re-import it also carries keys NEMAR already holds into the manifest,
+  // so finalize verifies and registers the ones a previous run uploaded or copied.
   //
   // The manifest is then cut to the keys the committed tree names, minus any the
   // git-annex branch records as dead. Built from upstream's whereis, it describes
@@ -1941,6 +1941,7 @@ async function prepareImportSteps(
         `${unannexedData.length} file(s) need moving into the annex but no S3 credentials were resolved for ${nemarId}. Refusing to continue: the upload would be attempted with whatever credentials git-annex had cached.`,
       );
     }
+    const nemarLocationLog = locationLogFor(originAnnex.state);
     const prepared = await prepareImportedTreeForCopy({
       datasetPath,
       nemarId,
@@ -1951,6 +1952,7 @@ async function prepareImportSteps(
       unannexedData,
       // Set by step 4c only when it really reset onto origin/main.
       reimport: isReimportOntoExistingMain,
+      nemarLocationLog,
       skipData: options.skipData ?? false,
       maxBytes: options.normalizeMaxBytes,
       reader: httpUpstreamReader(),
@@ -2012,12 +2014,11 @@ async function prepareImportSteps(
     } else {
       policySpinner.succeed(`Applied NEMAR annex policy: ${normalized.notes.join("; ")}`);
     }
-    if (normalized.carriedOver.length > 0) {
-      console.log(
-        chalk.dim(
-          `  Carried ${normalized.carriedOver.length} key(s) already in this tree into the manifest so finalize verifies them`,
-        ),
-      );
+    if (normalized.locationLogWarning) {
+      console.log(chalk.yellow(`  ${normalized.locationLogWarning}`));
+    }
+    for (const line of carryOverLines(normalized, nemarLocationLog)) {
+      console.log(chalk.dim(`  ${line}`));
     }
     if (cut.droppedNotInTree > 0 || cut.droppedDead > 0) {
       console.log(
@@ -2489,13 +2490,89 @@ export async function finalizeImport(
     dataVerified = { commit: await headCommit(datasetPath), keys: 0 };
   }
   if (hasData) {
+    const cloneForRegistration = async () => {
+      // Re-clone, enable nemar-s3 (reuses the prepare uuid), register keys, push.
+      // useGitHubToken: this runs on a CI runner that has GH_TOKEN (HTTPS App
+      // token) but no SSH key, so a raw `git@github.com:` clone of the private
+      // NEMAR repo fails with "Permission denied (publickey)" (#768).
+      const cloneSpinner = ora("Re-cloning for git-annex finalize...").start();
+      const cloneResult = await cloneDataset(
+        `git@github.com:nemarDatasets/${nemarId}.git`,
+        datasetPath,
+        { useGitHubToken: true, autoenable: false },
+      );
+      if (!cloneResult.success) {
+        cloneSpinner.fail(`Failed to clone ${nemarId}: ${cloneResult.error}`);
+        process.exit(1);
+      }
+      cloneSpinner.succeed(`Cloned ${nemarId}`);
+
+      // CI's exported keys, or else the aws CLI's login session, refreshed as it nears expiry (#3069).
+      const s3Creds = importS3CredentialSource();
+      const nemarS3 = nemarS3RemoteConfig(nemarId, options.s3TestEndpoint);
+      const s3Result = await configureS3Remote(
+        datasetPath,
+        nemarS3,
+        await resolveS3CredentialSource(s3Creds),
+      );
+      if (!s3Result.success) {
+        console.error(chalk.red(`Failed to enable S3 remote: ${s3Result.error}`));
+        process.exit(1);
+      }
+      // Enabled from the branch prepare pushed: vouched for (#2675) only as the remote NEMAR
+      // configures, under the uuid prepare recorded, before the push below.
+      const expectedRemotes: ExpectedRemotes = {
+        [nemarS3.name]: {
+          ...expectedS3Remote(nemarS3, await s3EnvNow(s3Creds)),
+          ...(manifest.nemarUuid ? { uuid: manifest.nemarUuid } : {}),
+        },
+      };
+      const vouched = await verifyExpectedRemotes(datasetPath, expectedRemotes);
+      if (!vouched.ok) {
+        console.error(chalk.red(vouched.error));
+        process.exit(1);
+      }
+      const nemarUuid = await getRemoteUuid(datasetPath, "nemar-s3");
+      if (!nemarUuid) {
+        console.error(chalk.red("Failed to get NEMAR S3 remote UUID on finalize clone"));
+        process.exit(1);
+      }
+      // The finalize re-clone must resolve the SAME nemar-s3 uuid prepare created
+      // (enableremote reuses it from the pushed git-annex branch). A mismatch would
+      // register keys against a remote clones can't discover -> blobs unfindable.
+      if (manifest.nemarUuid && nemarUuid !== manifest.nemarUuid) {
+        console.error(
+          chalk.red(
+            `nemar-s3 uuid mismatch (prepare=${manifest.nemarUuid} finalize=${nemarUuid}). Aborting to avoid registering keys against the wrong remote.`,
+          ),
+        );
+        process.exit(1);
+      }
+      return { nemarUuid, nemarS3, s3Creds };
+    };
+
+    // A local claim needs the clone's location log to explain a missing object.
+    const localRegistration = manifest.items.some(isLocallyUploaded)
+      ? await cloneForRegistration()
+      : undefined;
+
     // Verify all data landed at its correct size by re-listing the destination
-    // against the manifest. This is the publish gate: a key that merely exists
-    // but is 0 bytes or truncated (a corrupt leftover from a failed copy, #967)
-    // counts as missing, same as a key that's absent entirely.
+    // against the manifest. A zero-length or truncated object counts as missing.
     const verifySpinner = ora("Verifying copied data...").start();
+    let heldByNemar: Set<string> | undefined;
+    if (localRegistration) {
+      try {
+        heldByNemar = await listImportedKeysAtRemote(datasetPath, localRegistration.nemarUuid);
+      } catch {
+        // A fixed line: git-annex's message can name a path, and this log is public.
+        verifySpinner.fail(
+          "Could not read the NEMAR location log of the finalize clone: refusing to verify the items the manifest claims as NEMAR's without it",
+        );
+        process.exit(1);
+      }
+    }
     const existing = await listExistingObjects(S3_BUCKET, `${nemarId}/objects/`, S3_REGION);
-    const verified = verifyManifestObjects(manifest.items, existing);
+    const verified = verifyManifestObjects(manifest.items, existing, heldByNemar);
     // The dataset's recorded content-recovery report (ADR 0164), read only when something is
     // missing. With one on record, a manifest gap is not decided here: the tree gate below says
     // whether the missing keys are exactly the ones recovery reported unrecoverable, and
@@ -2518,63 +2595,7 @@ export async function finalizeImport(
       verifySpinner.succeed(`Verified ${manifest.items.length} objects present`);
     }
 
-    // Re-clone, enable nemar-s3 (reuses the prepare uuid), register keys, push.
-    // useGitHubToken: this runs on a CI runner that has GH_TOKEN (HTTPS App
-    // token) but no SSH key, so a raw `git@github.com:` clone of the private
-    // NEMAR repo fails with "Permission denied (publickey)" (#768).
-    const cloneSpinner = ora("Re-cloning for git-annex finalize...").start();
-    const cloneResult = await cloneDataset(
-      `git@github.com:nemarDatasets/${nemarId}.git`,
-      datasetPath,
-      { useGitHubToken: true, autoenable: false },
-    );
-    if (!cloneResult.success) {
-      cloneSpinner.fail(`Failed to clone ${nemarId}: ${cloneResult.error}`);
-      process.exit(1);
-    }
-    cloneSpinner.succeed(`Cloned ${nemarId}`);
-
-    // CI's exported keys, or else the aws CLI's login session, refreshed as it nears expiry (#3069).
-    const s3Creds = importS3CredentialSource();
-    const nemarS3 = nemarS3RemoteConfig(nemarId, options.s3TestEndpoint);
-    const s3Result = await configureS3Remote(
-      datasetPath,
-      nemarS3,
-      await resolveS3CredentialSource(s3Creds),
-    );
-    if (!s3Result.success) {
-      console.error(chalk.red(`Failed to enable S3 remote: ${s3Result.error}`));
-      process.exit(1);
-    }
-    // Enabled from the branch prepare pushed: vouched for (#2675) only as the remote NEMAR
-    // configures, under the uuid prepare recorded, before the push below.
-    const expectedRemotes: ExpectedRemotes = {
-      [nemarS3.name]: {
-        ...expectedS3Remote(nemarS3, await s3EnvNow(s3Creds)),
-        ...(manifest.nemarUuid ? { uuid: manifest.nemarUuid } : {}),
-      },
-    };
-    const vouched = await verifyExpectedRemotes(datasetPath, expectedRemotes);
-    if (!vouched.ok) {
-      console.error(chalk.red(vouched.error));
-      process.exit(1);
-    }
-    const nemarUuid = await getRemoteUuid(datasetPath, "nemar-s3");
-    if (!nemarUuid) {
-      console.error(chalk.red("Failed to get NEMAR S3 remote UUID on finalize clone"));
-      process.exit(1);
-    }
-    // The finalize re-clone must resolve the SAME nemar-s3 uuid prepare created
-    // (enableremote reuses it from the pushed git-annex branch). A mismatch would
-    // register keys against a remote clones can't discover -> blobs unfindable.
-    if (manifest.nemarUuid && nemarUuid !== manifest.nemarUuid) {
-      console.error(
-        chalk.red(
-          `nemar-s3 uuid mismatch (prepare=${manifest.nemarUuid} finalize=${nemarUuid}). Aborting to avoid registering keys against the wrong remote.`,
-        ),
-      );
-      process.exit(1);
-    }
+    const { nemarUuid, nemarS3, s3Creds } = localRegistration ?? (await cloneForRegistration());
 
     // The gate is the TREE against the bucket, not the manifest against the
     // bucket (#1396; `treeGate` says why). `existing` is the listing from the
