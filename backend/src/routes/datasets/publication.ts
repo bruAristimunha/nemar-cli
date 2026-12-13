@@ -133,7 +133,7 @@ const BLOCK_MESSAGES: Record<PublicationBlockReason, string> = {
   // No policy URL in the message: the response carries policy_url separately
   // and the CLI renders it once, alongside the itemized reasons.
   min_requirements_failed:
-    "The dataset does not meet the minimum submission requirements. Fix the stated items and re-request publication.",
+    "The dataset does not meet the minimum submission requirements. Push a new commit fixing the stated items; your request is then re-evaluated automatically. You can also re-request publication.",
   // #1255: DOIs cite the uploader by real name, so an owner with no
   // given_name/family_name cannot be attributed at all. The message is the
   // one place a user is told how to supply it, so it lives with the reason.
@@ -531,6 +531,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     // at once and the verdict is re-recorded on every request.
     const ciOnlyPending = blocked && !ciCheckFailed && isCiPendingReason(blockReason);
     let minReasons: string[] | null = null;
+    let minHead: string | null = null;
     if (!blocked || ciOnlyPending) {
       const gate = await checkSubmissionGate({
         datasetId,
@@ -549,6 +550,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         blocked = true;
         blockReason = "min_requirements_failed";
         minReasons = gate.reasons;
+        minHead = gate.kind === "blocked" ? gate.head : null;
       }
     }
 
@@ -570,11 +572,12 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
             // `resubmission_note` is re-stated only when this request carries one: a re-request
             // that sends none keeps the words the depositor already gave, and a new one replaces
             // them.
-            `UPDATE publication_requests SET status = 'blocked', block_reason = ?, min_requirements_reasons = ?, anonymous = ?, resubmission_note = COALESCE(?, resubmission_note), ${RESET_SCREEN_COLUMNS_SQL}, updated_at = datetime('now') WHERE id = ?`,
+            `UPDATE publication_requests SET status = 'blocked', block_reason = ?, min_requirements_reasons = ?, min_requirements_head = ?, anonymous = ?, resubmission_note = COALESCE(?, resubmission_note), ${RESET_SCREEN_COLUMNS_SQL}, updated_at = datetime('now') WHERE id = ?`,
           )
           .bind(
             blockReason,
             minReasons ? JSON.stringify(minReasons) : null,
+            minHead,
             anonymousRequested ? 1 : 0,
             resubmissionNote,
             requestId,
@@ -595,7 +598,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
             // re-requests WITHOUT the flag is asking for a normal publication,
             // and a stale 1 here would silently give them an anonymous release
             // instead -- the one mistake this flow must not make quietly.
-            `UPDATE publication_requests SET status = 'requested', block_reason = NULL, min_requirements_reasons = NULL, prescreen_status = NULL, prescreen_nonce = NULL, prescreen_issue_url = NULL, prescreen_reasons = NULL, ${RESET_SCREEN_COLUMNS_SQL}, anonymous = ?, resubmission_note = COALESCE(?, resubmission_note), updated_at = datetime('now') WHERE id = ?`,
+            `UPDATE publication_requests SET status = 'requested', block_reason = NULL, min_requirements_reasons = NULL, min_requirements_head = NULL, prescreen_status = NULL, prescreen_nonce = NULL, prescreen_issue_url = NULL, prescreen_reasons = NULL, ${RESET_SCREEN_COLUMNS_SQL}, anonymous = ?, resubmission_note = COALESCE(?, resubmission_note), updated_at = datetime('now') WHERE id = ?`,
           )
           .bind(anonymousRequested ? 1 : 0, resubmissionNote, requestId)
           .run();
@@ -627,7 +630,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
           : null;
       const inserted = await db
         .prepare(
-          "INSERT INTO publication_requests (dataset_id, requested_by, status, block_reason, min_requirements_reasons, anonymous, resubmission_note, previous_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+          "INSERT INTO publication_requests (dataset_id, requested_by, status, block_reason, min_requirements_reasons, min_requirements_head, anonymous, resubmission_note, previous_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(
           datasetId,
@@ -635,6 +638,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
           blocked ? "blocked" : "requested",
           blockReason,
           minReasons ? JSON.stringify(minReasons) : null,
+          minHead,
           anonymousRequested ? 1 : 0,
           resubmissionNote,
           previousRequestId,
