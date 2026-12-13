@@ -1315,7 +1315,8 @@
     "backend/test/public-gate-write-paths.test.ts": 71,
     "backend/test/purge-gate-route.test.ts": 2660,
     "backend/test/zarr-ready-purge.test.ts": 260,
-    "test/admin-purge-gate-cli.test.ts": 2400
+    "test/admin-purge-gate-cli.test.ts": 2400,
+    "test/reader-versions.test.ts": 602
   },
   "version": 1
 }

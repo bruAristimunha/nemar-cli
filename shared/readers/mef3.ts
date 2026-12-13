@@ -526,7 +526,7 @@ export const MEF3_READER: FormatReader = {
   id: "mef3",
   extensions: [TMET],
   limits: MEF3_READER_LIMITS,
-  version: "1",
+  version: "2",
   companions(path, siblings) {
     // The signal and its index beside the metadata, under its base name: the recording's, and
     // never opened. Neither is required: a segment without them holds nothing more to screen.
