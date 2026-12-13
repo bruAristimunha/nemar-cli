@@ -26,6 +26,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { type S3CredentialSource, isRefreshingCredentialSource } from "./aws-credential-source.js";
 import { configureLargefiles, gitAnnexAdd, unstageTrackedPaths } from "./git-annex/init.js";
 import { buildLargefilesExpression } from "./git-annex/policy.js";
 import { runCommand } from "./git-annex/run-command.js";
@@ -109,9 +110,10 @@ export class UploadFailed extends Error {
  * `"inherit"` means the subprocess gets no credentials from us and uses whatever
  * its environment (or git-annex's own cached credentials) carries -- right for a
  * `type=directory` remote and for a host configured with long-lived keys, wrong
- * for anything holding STS credentials.
+ * for anything holding STS credentials. A function is a refreshing source (#3069):
+ * it is called before each `git annex copy` starts.
  */
-export type TransferCredentials = S3Credentials | "inherit";
+export type TransferCredentials = S3CredentialSource | "inherit";
 
 /**
  * True for an access key id STS issued. Temporary keys start `ASIA`, long-lived
@@ -132,8 +134,17 @@ export function isTemporaryAccessKeyId(accessKeyId: string): boolean {
  */
 export function resolveTransferCredentials(
   credentials: TransferCredentials,
-): S3Credentials | undefined {
+): S3CredentialSource | undefined {
   if (credentials === "inherit") return undefined;
+  if (isRefreshingCredentialSource(credentials)) {
+    // Checked each time it is resolved: a refreshed session is checked like the first.
+    const source = credentials;
+    return async () => refuseTokenlessTemporary(await source());
+  }
+  return refuseTokenlessTemporary(credentials);
+}
+
+function refuseTokenlessTemporary(credentials: S3Credentials): S3Credentials {
   if (isTemporaryAccessKeyId(credentials.accessKeyId) && !credentials.sessionToken) {
     throw new Error(
       'Refusing to transfer with temporary AWS credentials that carry no session token: S3 rejects every such request with a bare 403. Pass the session token the credential response returned, or say "inherit" to use the environment\'s own credentials.',

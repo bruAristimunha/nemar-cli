@@ -4,6 +4,7 @@
 **Date:** 2026-12-03
 **Owner:** Seyed Yahya Shirazi
 **Supersedes:** ADR 0089 in part (finalize's wait for the identifier screen)
+**Superseded in part by:** ADR 0179 (a mirror skips NEMAR's BIDS validation: the release sweep releases a mirror blocked on it, and `ci_check` does not gate a mirror's approval)
 
 Epic #2713, issue #2714.
 Supersedes the part of ADR 0089 that has finalize wait for the identifier screen and approve a clear verdict ("Finalize requests publication and waits for the verdict", and the outcome words that come with it).

@@ -73,6 +73,7 @@ import {
 } from "../../services/identifier-screen";
 import { licenseEvidenceGate } from "../../services/license-evidence";
 import { licenseNoticeLines, permissionFactOf } from "../../services/license-permission";
+import { bidsValidationGatesPublication } from "../../services/mirror-bids-validation";
 import { readReviewIntent } from "../../services/pr-review-eligibility";
 import { ownedHere } from "../../services/pr-review-queue";
 import { errorWords } from "../../services/publication-review-log";
@@ -455,7 +456,20 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     // The two share a block reason, and only the second has a GitHub that
     // answered, which the submission-minimums check below needs.
     let ciCheckFailed = false;
-    if (repoName && !blocked) {
+    if (repoName && !blocked && !bidsValidationGatesPublication(dataset)) {
+      // An OpenNeuro mirror skips BIDS validation (ADR 0179): nothing about its run is read, and a
+      // check that could not run does not block it. The token is still resolved, best effort, for
+      // the gates below that read the repository (the anonymity blind check, the pre-screen); one
+      // that cannot be had leaves them exactly as a dataset without a repository would.
+      try {
+        pat = await getDatasetsToken(c.env);
+      } catch (err) {
+        console.warn(
+          `[publish-request] no GitHub token for mirror ${datasetId}; BIDS validation is not read for a mirror:`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    } else if (repoName && !blocked) {
       try {
         pat = await getDatasetsToken(c.env);
         // Deploy CI workflows if missing

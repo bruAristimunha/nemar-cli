@@ -29,7 +29,8 @@ export type MissCause = (typeof MISS_CAUSES)[number];
  * - `image-or-document`: image, document or tooling files.
  * - `dates`: recording dates the server cannot acknowledge (the dataset does not credit its
  *   upstream, the upstream is not known to be open, or a date slot holds text).
- * - `bids-pending`, `bids-failed`: BIDS validation is running, or failed.
+ * - `bids-pending`, `bids-failed`: BIDS validation is running, or failed. A mirror skips it
+ *   (ADR 0179), so a mirror carries either only until the release sweep releases it.
  * - `scrub-needed`: a finding the import scrub fixes (an EDF/BDF person field, a value under an
  *   identifier key) on an import already pushed, or an import the importer held: the ADR 0085
  *   correction tooling, run by an administrator.
