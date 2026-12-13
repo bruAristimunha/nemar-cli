@@ -3,6 +3,7 @@
 **Status:** accepted
 **Date:** 2026-12-03
 **Owner:** Seyed Yahya Shirazi
+**Superseded in part by:** [An OpenNeuro mirror's license is its upstream's](0181-an-openneuro-mirrors-license-is-its-upstreams.md) (the `license-unknown` hold when neither mirror record supplies a tag)
 **Amends:** ADR 0086 (the batch acknowledgment is an administrator's act; and, by the lead ruling of 2026-12-03, its credited partial reads, which no longer include `time` or `recordings-unread`) and ADR 0089 (a held import is published only by a person), for OpenNeuro mirrors (`on` ids) only
 
 Epic #2713, issue #2715.

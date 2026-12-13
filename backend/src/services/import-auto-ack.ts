@@ -22,10 +22,11 @@
  *     history holds a file the server cannot name). Nothing is assumed about a file nobody listed.
  *   - The lineage gains the mirror's own snapshot: `10.18112/openneuro.<ds>.v<tag>`, from the
  *     dataset's `source_id` and the tag its own `SourceDatasets` entry names at the screened
- *     commit, or else the recorded upstream tag of the version whose git tag is that commit, resolved
- *     by the existing OpenNeuro resolver as origin `mirror` (a license lookup, never a credit). The
- *     source the reason names must be that snapshot; any other answer, or none, is
- *     `license-unknown`, never acknowledged.
+ *     commit, the recorded upstream tag of the version whose git tag is that commit, or else the
+ *     recorded OpenNeuro snapshots newest first (one no registry holds gives way to the next
+ *     older one). The existing OpenNeuro resolver reads the DOI with origin
+ *     `mirror`, which supplies a license lookup only. The reason must name that snapshot or the
+ *     mirror is held as `license-unknown`.
  *   - The recorder is the import's administrator account (the request's `requested_by`, the account
  *     the release attributes a clear release to), checked as an active administrator here and in
  *     the record's own guard.
@@ -61,7 +62,7 @@ import {
   type ScreenState,
   screenGate,
 } from "../../../shared/identifier-screen-report.js";
-import { sourceSnapshotOf } from "../../../shared/source-snapshot.js";
+import { isSourceTag, sourceSnapshotOf } from "../../../shared/source-snapshot.js";
 import { UPSTREAM_ACK_EXCLUSIONS } from "../../../shared/upstream-ack-excluded.js";
 import {
   ACK_CREDITED_KINDS,
@@ -113,6 +114,14 @@ export const ACK_AUDIT_ACTION = "identifier_screen_acknowledged";
 
 /** A held detail that starts with this is a read that failed: the tick tries the request again. */
 export const RETRY_DETAIL_PREFIX = "retry:";
+
+/**
+ * The final `license-unknown` detail stamped before the recorded OpenNeuro snapshots were read
+ * ("An OpenNeuro mirror's license is its upstream's"). The release sweep evaluates a hold with this
+ * detail again, so a mirror held then is healed without a data edit; no detail written now starts
+ * with it.
+ */
+export const LEGACY_NO_SNAPSHOT_DETAIL_PREFIX = "no snapshot tag:";
 
 /**
  * The finding kinds the import scrub changes (ADR 0089, `src/lib/import-scrub.ts`): the person
@@ -558,18 +567,35 @@ async function commitOfRef(
   return /^[0-9a-f]{40}$/.test(sha) ? { kind: "ok", sha } : { kind: "failed" };
 }
 
-/** The mirror's own snapshot DOI, or why there is none. */
+/** The OpenNeuro snapshot DOI used for the license lookup, or why it could not be selected. */
 type UpstreamDoi =
-  | { kind: "ok"; doi: string }
+  | {
+      kind: "ok";
+      /**
+       * The snapshot DOIs to read, in order: one for a pinned tag, every recorded snapshot with a
+       * usable tag (newest first) otherwise.
+       */
+      dois: string[];
+      basis: "own-entry" | "version" | "openneuro-snapshot";
+      /** Why no tag was pinned, for the hold when no recorded snapshot resolves. */
+      unpinned: string | null;
+    }
   | { kind: "none"; detail: string }
   | { kind: "retry"; detail: string };
 
 /**
- * The DOI of the snapshot a mirror was imported from: the tag its own `SourceDatasets` entry names
- * at the screened commit (the import writes it, ADR 0111, and it describes the bytes this commit
- * holds), else the recorded upstream tag (`dataset_versions.source_version`) of its latest version,
- * but only when that version's git tag is the screened commit: a version of other content says
- * nothing about this one.
+ * The recorded snapshots one evaluation reads at most: each candidate re-reads the repository and
+ * registries, and the release sweep evaluates up to RELEASE_SWEEP_LIMIT rows per tick within the
+ * Worker's subrequest budget.
+ */
+const MAX_SNAPSHOT_CANDIDATES = 5;
+
+const snapshotDoi = (sourceId: string, tag: string) => `10.18112/openneuro.${sourceId}.v${tag}`;
+
+/**
+ * Prefer the tag in `SourceDatasets` at the screened commit, then the recorded `source_version`
+ * of the latest version if its git tag resolves to the screened commit. Without either pin,
+ * use the newest recorded snapshot as described in “An OpenNeuro mirror's license is its upstream's”.
  */
 async function mirrorUpstreamDoi(
   env: Bindings,
@@ -587,7 +613,44 @@ async function mirrorUpstreamDoi(
     desc = null;
   }
   const own = sourceSnapshotOf(desc, sourceId).source_version;
-  if (own !== null) return { kind: "ok", doi: `10.18112/openneuro.${sourceId}.v${own}` };
+  if (own !== null) {
+    return { kind: "ok", dois: [snapshotDoi(sourceId, own)], basis: "own-entry", unpinned: null };
+  }
+  const version = await versionUpstreamDoi(env, datasetId, sourceId, head, token);
+  if (version.kind !== "none") return version;
+
+  const snapshots = await env.DB.prepare(
+    `SELECT tag FROM openneuro_snapshot_times WHERE source_id = ?
+      ORDER BY created_at IS NULL, created_at DESC, first_seen_at DESC`,
+  )
+    .bind(sourceId)
+    .all<{ tag: string }>();
+  const rows = snapshots.results ?? [];
+  if (rows.length === 0) {
+    return { kind: "none", detail: `no OpenNeuro snapshot is recorded; ${version.detail}` };
+  }
+  const usable = rows.map((r) => r.tag).filter((tag) => isSourceTag(tag));
+  if (usable.length === 0) {
+    return {
+      kind: "none",
+      detail: `no recorded OpenNeuro snapshot has a usable tag; ${version.detail}`,
+    };
+  }
+  return {
+    kind: "ok",
+    dois: usable.map((tag) => snapshotDoi(sourceId, tag)),
+    basis: "openneuro-snapshot",
+    unpinned: version.detail,
+  };
+}
+
+async function versionUpstreamDoi(
+  env: Bindings,
+  datasetId: string,
+  sourceId: string,
+  head: string,
+  token: string,
+): Promise<UpstreamDoi> {
   const version = await env.DB.prepare(
     `SELECT version, source_version FROM dataset_versions
       WHERE dataset_id = ? AND source_version IS NOT NULL
@@ -596,10 +659,7 @@ async function mirrorUpstreamDoi(
     .bind(datasetId)
     .first<{ version: string; source_version: string }>();
   if (!version) {
-    return {
-      kind: "none",
-      detail: "no snapshot tag: SourceDatasets names none, no version records one",
-    };
+    return { kind: "none", detail: "SourceDatasets names none, no version records one" };
   }
   const tag = toVersionTag(version.version);
   let commit: Awaited<ReturnType<typeof commitOfRef>>;
@@ -614,16 +674,21 @@ async function mirrorUpstreamDoi(
   if (commit.kind === "missing") {
     return {
       kind: "none",
-      detail: `no snapshot tag: SourceDatasets names none, and version tag ${tag} does not exist`,
+      detail: `SourceDatasets names none, and version tag ${tag} does not exist`,
     };
   }
   if (commit.sha !== head) {
     return {
       kind: "none",
-      detail: `no snapshot tag: SourceDatasets names none, and version ${tag} is not the screened commit`,
+      detail: `SourceDatasets names none, and version ${tag} is not the screened commit`,
     };
   }
-  return { kind: "ok", doi: `10.18112/openneuro.${sourceId}.v${version.source_version}` };
+  return {
+    kind: "ok",
+    dois: [snapshotDoi(sourceId, version.source_version)],
+    basis: "version",
+    unpinned: null,
+  };
 }
 
 // ============================================================================
@@ -770,23 +835,45 @@ export async function evaluateMirrorAck(
     return { kind: "retry", cause: "license-unknown", detail: upstream.detail };
   if (upstream.kind === "none")
     return { kind: "held", cause: "license-unknown", detail: upstream.detail };
-  const read = await readDatasetLineage(env, {
-    datasetId,
-    repo,
-    attestation: ds.attestation,
-    ref: report.head,
-    mirrorUpstream: upstream.doi,
-  });
-  if (!read.ok) return retry("license-unknown", "repository files unread");
-  // A registry that did not answer is not a verdict about the license: asked again later.
-  if (read.result.sources.some((s) => s.status === "fetch_failed")) {
-    return retry("license-unknown", "a registry did not answer");
+  // An unpinned mirror reads its recorded snapshots newest first: one no registry holds
+  // (`not_found`) gives way to the next older one, and a registry that did not answer is asked
+  // again later, never a verdict about the license (ADR 0053). A pinned tag is read alone.
+  let doi: string | null = null;
+  let read: Awaited<ReturnType<typeof readDatasetLineage>> = { ok: false };
+  for (const candidate of upstream.dois.slice(0, MAX_SNAPSHOT_CANDIDATES)) {
+    read = await readDatasetLineage(env, {
+      datasetId,
+      repo,
+      attestation: ds.attestation,
+      ref: report.head,
+      mirrorUpstream: candidate,
+    });
+    if (!read.ok) return retry("license-unknown", "repository files unread");
+    if (read.result.sources.some((s) => s.status === "fetch_failed")) {
+      return retry("license-unknown", "a registry did not answer");
+    }
+    const absent = read.result.sources.some(
+      (s) => s.id.toLowerCase() === candidate.toLowerCase() && s.status === "not_found",
+    );
+    if (upstream.basis === "openneuro-snapshot" && absent) continue;
+    doi = candidate;
+    break;
+  }
+  if (doi === null || !read.ok) {
+    return {
+      kind: "held",
+      cause: "license-unknown",
+      detail:
+        upstream.dois.length > MAX_SNAPSHOT_CANDIDATES
+          ? `the first ${MAX_SNAPSHOT_CANDIDATES} recorded OpenNeuro snapshots do not resolve; ${upstream.unpinned}`
+          : `no recorded OpenNeuro snapshot resolves; ${upstream.unpinned}`,
+    };
   }
   const lineage = lineageEligibility(read.result, credited);
   if (!lineage.eligible) return held(lineage.reason, credited);
   // The reason names the mirror's own snapshot, or nothing is acknowledged. Final, not retried:
   // the dataset's own declaration names another source first.
-  if (lineage.source.id.toLowerCase() !== upstream.doi.toLowerCase()) {
+  if (lineage.source.id.toLowerCase() !== doi.toLowerCase()) {
     return { kind: "held", cause: "license-unknown", detail: "not_own_upstream" };
   }
   if (needsCredit(credited)) {
@@ -814,7 +901,8 @@ export async function evaluateMirrorAck(
     via: "import-auto-ack",
     automated: true,
     policy: `${UPSTREAM_ACK_DOCS_URL}#${UPSTREAM_ACK_ANCHOR}`,
-    upstream: upstream.doi,
+    upstream: doi,
+    upstream_basis: upstream.basis,
     lineage: read.result,
     request_id: row.id,
     screen_state: row.identifier_screen_status,
