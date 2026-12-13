@@ -349,7 +349,7 @@ export function mef3StartDate(metadata: Mef3Metadata): string | null {
 }
 
 /** The BIDS entity keys (BIDS 1.10, Appendix "Entities"): a `key-value` part with one is no name. */
-const BIDS_ENTITY_KEYS: ReadonlySet<string> = new Set([
+export const BIDS_ENTITY_KEYS: ReadonlySet<string> = new Set([
   "sub",
   "ses",
   "sample",
