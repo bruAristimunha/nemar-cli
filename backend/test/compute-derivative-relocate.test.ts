@@ -60,6 +60,9 @@ import { retryInfrastructure } from "./helpers/neurobagel-harness";
 
 const PUBLIC_BUCKET = "nemar-dev";
 const DERIVATIVES_BUCKET = "nemar-compute-derivatives";
+// Multi-window cases seed and transfer 150+ real R2 objects. Give their I/O
+// time to finish before teardown; production request and lease bounds stay intact.
+const MULTI_WINDOW_TEST_TIMEOUT_MS = 30_000;
 const FLOOR_B5 = "1.0.0-b5";
 /** A floor version a case lists as `checked` (the global `NEMAR_SEPARATED_RECIPES`). */
 const CHECKED_VERSION = "1.0.0-b7";
@@ -557,36 +560,40 @@ describe("a stored legacy row moves into its folder", () => {
     }
   });
 
-  test("a row of more than 150 files takes several calls and never switches early (MUTATION: switch when the window ends)", async () => {
-    const d = await legacy({ recordings: 60 });
-    const total = d.files.size;
-    expect(total).toBeGreaterThan(RELOCATE_FILES_PER_CALL);
-    const env = d.env;
-    const first = await relocate(env, d.key);
-    expect(first.body).toMatchObject({
-      step: "copying",
-      files: total,
-      at_target: RELOCATE_FILES_PER_CALL,
-      copied: RELOCATE_FILES_PER_CALL,
-    });
-    expect(first.body.derivative).toMatchObject({ layout: "legacy", location: `d/${d.key}/` });
-    expect((await rowOf(env, d.key))?.location).toBe(`d/${d.key}/`);
-    expect(await bytesOf(pub(), `${d.publicPrefix}derivative.json`)).toBeNull();
-    const second = await relocate(env, d.key);
-    expect(second.body).toMatchObject({
-      step: "switched",
-      at_target: total,
-      copied: total - RELOCATE_FILES_PER_CALL,
-      skipped: 0,
-    });
-    expect(await keysUnder(pub(), d.publicPrefix)).toHaveLength(total + 1);
-    expect((await relocate(env, d.key)).body).toMatchObject({ step: "done", deleted: total + 1 });
-    expect((await audits(env, d.key)).map((a) => JSON.parse(a.details).step)).toEqual([
-      "copying",
-      "switched",
-      "done",
-    ]);
-  });
+  test(
+    "a row of more than 150 files takes several calls and never switches early (MUTATION: switch when the window ends)",
+    async () => {
+      const d = await legacy({ recordings: 60 });
+      const total = d.files.size;
+      expect(total).toBeGreaterThan(RELOCATE_FILES_PER_CALL);
+      const env = d.env;
+      const first = await relocate(env, d.key);
+      expect(first.body).toMatchObject({
+        step: "copying",
+        files: total,
+        at_target: RELOCATE_FILES_PER_CALL,
+        copied: RELOCATE_FILES_PER_CALL,
+      });
+      expect(first.body.derivative).toMatchObject({ layout: "legacy", location: `d/${d.key}/` });
+      expect((await rowOf(env, d.key))?.location).toBe(`d/${d.key}/`);
+      expect(await bytesOf(pub(), `${d.publicPrefix}derivative.json`)).toBeNull();
+      const second = await relocate(env, d.key);
+      expect(second.body).toMatchObject({
+        step: "switched",
+        at_target: total,
+        copied: total - RELOCATE_FILES_PER_CALL,
+        skipped: 0,
+      });
+      expect(await keysUnder(pub(), d.publicPrefix)).toHaveLength(total + 1);
+      expect((await relocate(env, d.key)).body).toMatchObject({ step: "done", deleted: total + 1 });
+      expect((await audits(env, d.key)).map((a) => JSON.parse(a.details).step)).toEqual([
+        "copying",
+        "switched",
+        "done",
+      ]);
+    },
+    MULTI_WINDOW_TEST_TIMEOUT_MS,
+  );
 
   test("a file already at its target with the right digest is skipped, one with another digest is written again (MUTATION: trust the listing's size alone)", async () => {
     const d = await legacy({ recordings: 2 });
@@ -767,29 +774,41 @@ describe("the guarded switch and the promotion guard", () => {
 });
 
 describe("no public copy is stranded, and steps belong to the row's life", () => {
-  test("a refusal on the second call of a row of more than 150 files deletes every version the first call wrote (MUTATION: refuse without deleting the folder)", async () => {
-    const d = await legacy({ recordings: 60 });
-    expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying", copied: 150 });
-    expect(versionsUnder(d)).toHaveLength(150);
-    await sql(d.env, "UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?1", d.dataset);
-    const refused = await relocate(d.env, d.key);
-    expect([refused.status, refused.body.code]).toEqual([409, "not_eligible"]);
-    expect(refused.body).toMatchObject({ deleted: 150, done: true });
-    expect(versionsUnder(d)).toEqual([]);
-    expect(await rowOf(d.env, d.key)).toMatchObject({ location: `d/${d.key}/` });
-  });
+  test(
+    "a refusal on the second call of a row of more than 150 files deletes every version the first call wrote (MUTATION: refuse without deleting the folder)",
+    async () => {
+      const d = await legacy({ recordings: 60 });
+      expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying", copied: 150 });
+      expect(versionsUnder(d)).toHaveLength(150);
+      await sql(
+        d.env,
+        "UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?1",
+        d.dataset,
+      );
+      const refused = await relocate(d.env, d.key);
+      expect([refused.status, refused.body.code]).toEqual([409, "not_eligible"]);
+      expect(refused.body).toMatchObject({ deleted: 150, done: true });
+      expect(versionsUnder(d)).toEqual([]);
+      expect(await rowOf(d.env, d.key)).toMatchObject({ location: `d/${d.key}/` });
+    },
+    MULTI_WINDOW_TEST_TIMEOUT_MS,
+  );
 
-  test("a row taken down after one call is cleaned by the next pass: d/{key}/ and every version of its would-be folder (MUTATION: drop the folder from cleanRow)", async () => {
-    const d = await legacy({ recordings: 60 });
-    expect(d.files.size).toBe(182);
-    expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying" });
-    expect(versionsUnder(d).length).toBeGreaterThan(0);
-    expect(await takedown(d.env, d.key)).toBe(200);
-    const pass = await syncDerivatives(d.env);
-    expect(pass).toMatchObject({ expired: 1 });
-    expect(await keysUnder(derivatives(), `d/${d.key}/`)).toEqual([]);
-    expect(versionsUnder(d)).toEqual([]);
-  });
+  test(
+    "a row taken down after one call is cleaned by the next pass: d/{key}/ and every version of its would-be folder (MUTATION: drop the folder from cleanRow)",
+    async () => {
+      const d = await legacy({ recordings: 60 });
+      expect(d.files.size).toBe(182);
+      expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying" });
+      expect(versionsUnder(d).length).toBeGreaterThan(0);
+      expect(await takedown(d.env, d.key)).toBe(200);
+      const pass = await syncDerivatives(d.env);
+      expect(pass).toMatchObject({ expired: 1 });
+      expect(await keysUnder(derivatives(), `d/${d.key}/`)).toEqual([]);
+      expect(versionsUnder(d)).toEqual([]);
+    },
+    MULTI_WINDOW_TEST_TIMEOUT_MS,
+  );
 
   test("a row that moves between the copy and the switch keeps d/{key}/, and what was written is deleted (MUTATION: leave the folder on a lost switch)", async () => {
     const d = await legacy({ recordings: 2 });
@@ -993,21 +1012,25 @@ describe("one call at a time on a row (review round 2)", () => {
     expect((await relocate(r.env, r.key)).body.code).toBe("runner_facts_unseparated");
   });
 
-  test("a bucket policy that cannot be read is relocate_unavailable: the copies stay, nothing is deleted, no fault (MUTATION: abandon on relocate_unavailable)", async () => {
-    const d = await legacy({ recordings: 60, tier: "unknown" });
-    standin.setBucketPolicy(
-      PUBLIC_BUCKET,
-      withExactDerivativeCarveOuts(buildPublicAccessPolicy(PUBLIC_BUCKET, []), PUBLIC_BUCKET, [
-        d.dataset,
-      ]),
-    );
-    expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying", copied: 150 });
-    standin.failWith({ op: "GetBucketPolicy", status: 500, code: "InternalError" });
-    const answer = await relocate(d.env, d.key);
-    expect([answer.status, answer.body.code]).toEqual([503, "relocate_unavailable"]);
-    expect(versionsUnder(d)).toHaveLength(150);
-    expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "switched" });
-  });
+  test(
+    "a bucket policy that cannot be read is relocate_unavailable: the copies stay, nothing is deleted, no fault (MUTATION: abandon on relocate_unavailable)",
+    async () => {
+      const d = await legacy({ recordings: 60, tier: "unknown" });
+      standin.setBucketPolicy(
+        PUBLIC_BUCKET,
+        withExactDerivativeCarveOuts(buildPublicAccessPolicy(PUBLIC_BUCKET, []), PUBLIC_BUCKET, [
+          d.dataset,
+        ]),
+      );
+      expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying", copied: 150 });
+      standin.failWith({ op: "GetBucketPolicy", status: 500, code: "InternalError" });
+      const answer = await relocate(d.env, d.key);
+      expect([answer.status, answer.body.code]).toEqual([503, "relocate_unavailable"]);
+      expect(versionsUnder(d)).toHaveLength(150);
+      expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "switched" });
+    },
+    MULTI_WINDOW_TEST_TIMEOUT_MS,
+  );
 
   test("a call whose lease was taken over deletes nothing, even when its switch is lost (MUTATION: drop the lease from mayClearFolder)", async () => {
     const d = await legacy({ recordings: 2 });
@@ -1058,88 +1081,96 @@ describe("a call that outlives its lease loses nothing (advisor ruling)", () => 
   /** The rows of a legacy row's folder, as a stored row must hold them: every file and the public description. */
   const whole = (d: Legacy) => d.files.size + 1;
 
-  test("a delete batch still in flight when the lease passes is abandoned, so the call that took over keeps its whole folder (MUTATION: drop the request bound)", async () => {
-    // The advisor's repro: A's fence passed and A listed the versions; its DeleteObjects is slow, its lease passes, B
-    // takes the row over and switches. A request into a folder is abandoned after its bound (shortened here).
-    seams.NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS = 1_000;
-    const d = await legacy({ recordings: 50 });
-    expect(d.files.size).toBe(152);
-    expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying", copied: 150 });
-    const raw = d.env.DB;
-    let flipped = false;
-    // A reads the row as due (a refusal B will not see), and the date goes away again once A has audited it.
-    const DB = wrapD1(raw, async (statement) => {
-      if (!flipped && statement.startsWith("SELECT key, dataset_id")) {
-        await raw
-          .prepare(
-            "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 minutes') WHERE key = ?1",
-          )
-          .bind(d.key)
-          .run();
-        flipped = true;
-      } else if (flipped && statement.includes("INSERT INTO audit_log")) {
-        await raw
-          .prepare("UPDATE compute_derivatives SET expires_at = NULL WHERE key = ?1")
-          .bind(d.key)
-          .run();
-      }
-    });
-    const realFetch = globalThis.fetch;
-    let b: Answer | null = null;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const req = input instanceof Request ? input : new Request(input, init);
-      if (b === null && req.method === "POST" && req.url.includes("?delete")) {
+  test(
+    "a delete batch still in flight when the lease passes is abandoned, so the call that took over keeps its whole folder (MUTATION: drop the request bound)",
+    async () => {
+      // The advisor's repro: A's fence passed and A listed the versions; its DeleteObjects is slow, its lease passes, B
+      // takes the row over and switches. A request into a folder is abandoned after its bound (shortened here).
+      seams.NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS = 1_000;
+      const d = await legacy({ recordings: 50 });
+      expect(d.files.size).toBe(152);
+      expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying", copied: 150 });
+      const raw = d.env.DB;
+      let flipped = false;
+      // A reads the row as due (a refusal B will not see), and the date goes away again once A has audited it.
+      const DB = wrapD1(raw, async (statement) => {
+        if (!flipped && statement.startsWith("SELECT key, dataset_id")) {
+          await raw
+            .prepare(
+              "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 minutes') WHERE key = ?1",
+            )
+            .bind(d.key)
+            .run();
+          flipped = true;
+        } else if (flipped && statement.includes("INSERT INTO audit_log")) {
+          await raw
+            .prepare("UPDATE compute_derivatives SET expires_at = NULL WHERE key = ?1")
+            .bind(d.key)
+            .run();
+        }
+      });
+      const realFetch = globalThis.fetch;
+      let b: Answer | null = null;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        if (b === null && req.method === "POST" && req.url.includes("?delete")) {
+          globalThis.fetch = realFetch;
+          // The request is slow: it outlives its bound before it reaches S3.
+          await new Promise((resolve) => setTimeout(resolve, 1_300));
+          await raw
+            .prepare(
+              "UPDATE compute_derivatives SET relocating_until = datetime('now', '-1 seconds') WHERE key = ?1",
+            )
+            .bind(d.key)
+            .run();
+          b = await relocate(d.env, d.key);
+        }
+        return realFetch(req);
+      }) as typeof fetch;
+      let failed: unknown = null;
+      try {
+        await relocateDerivative({ ...d.env, DB }, { key: d.key, userId: 1 });
+      } catch (err) {
+        failed = err;
+      } finally {
         globalThis.fetch = realFetch;
-        // The request is slow: it outlives its bound before it reaches S3.
-        await new Promise((resolve) => setTimeout(resolve, 1_300));
-        await raw
-          .prepare(
-            "UPDATE compute_derivatives SET relocating_until = datetime('now', '-1 seconds') WHERE key = ?1",
-          )
-          .bind(d.key)
-          .run();
-        b = await relocate(d.env, d.key);
       }
-      return realFetch(req);
-    }) as typeof fetch;
-    let failed: unknown = null;
-    try {
-      await relocateDerivative({ ...d.env, DB }, { key: d.key, userId: 1 });
-    } catch (err) {
-      failed = err;
-    } finally {
-      globalThis.fetch = realFetch;
-    }
-    expect(failed).not.toBeNull();
-    expect((b as Answer | null)?.body).toMatchObject({ step: "switched" });
-    expect(await rowOf(d.env, d.key)).toMatchObject({ location: null, state: "stored" });
-    expect(await keysUnder(pub(), d.publicPrefix)).toHaveLength(whole(d));
-    expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "done" });
-    expect(await keysUnder(pub(), d.publicPrefix)).toHaveLength(whole(d));
-  });
+      expect(failed).not.toBeNull();
+      expect((b as Answer | null)?.body).toMatchObject({ step: "switched" });
+      expect(await rowOf(d.env, d.key)).toMatchObject({ location: null, state: "stored" });
+      expect(await keysUnder(pub(), d.publicPrefix)).toHaveLength(whole(d));
+      expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "done" });
+      expect(await keysUnder(pub(), d.publicPrefix)).toHaveLength(whole(d));
+    },
+    MULTI_WINDOW_TEST_TIMEOUT_MS,
+  );
 
-  test("a refusing call with under 90 seconds left on its lease deletes nothing (MUTATION: fence the delete on the lease value alone)", async () => {
-    const d = await legacy({ recordings: 50 });
-    expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying", copied: 150 });
-    const raw = d.env.DB;
-    let flipped = false;
-    // A reads the row as due, and its lease (the value it wrote, unchanged) has less than the headroom left.
-    const DB = wrapD1(raw, async (statement) => {
-      if (!flipped && statement.startsWith("SELECT key, dataset_id")) {
-        await raw
-          .prepare(
-            "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 minutes') WHERE key = ?1",
-          )
-          .bind(d.key)
-          .run();
-        flipped = true;
-      }
-    });
-    seams.NEMAR_RELOCATE_LEASE_SECONDS = 60;
-    const a = await relocateDerivative({ ...d.env, DB }, { key: d.key, userId: 1 });
-    expect(a).toMatchObject({ ok: false, code: "not_relocatable", deleted: 0, done: false });
-    expect(versionsUnder(d)).toHaveLength(150);
-  });
+  test(
+    "a refusing call with under 90 seconds left on its lease deletes nothing (MUTATION: fence the delete on the lease value alone)",
+    async () => {
+      const d = await legacy({ recordings: 50 });
+      expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying", copied: 150 });
+      const raw = d.env.DB;
+      let flipped = false;
+      // A reads the row as due, and its lease (the value it wrote, unchanged) has less than the headroom left.
+      const DB = wrapD1(raw, async (statement) => {
+        if (!flipped && statement.startsWith("SELECT key, dataset_id")) {
+          await raw
+            .prepare(
+              "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 minutes') WHERE key = ?1",
+            )
+            .bind(d.key)
+            .run();
+          flipped = true;
+        }
+      });
+      seams.NEMAR_RELOCATE_LEASE_SECONDS = 60;
+      const a = await relocateDerivative({ ...d.env, DB }, { key: d.key, userId: 1 });
+      expect(a).toMatchObject({ ok: false, code: "not_relocatable", deleted: 0, done: false });
+      expect(versionsUnder(d)).toHaveLength(150);
+    },
+    MULTI_WINDOW_TEST_TIMEOUT_MS,
+  );
 
   test("a call too near its lease's end to switch answers relocate_busy, writes no description and keeps its copies (MUTATION: drop the check before the switch)", async () => {
     const d = await legacy({ recordings: 2 });
