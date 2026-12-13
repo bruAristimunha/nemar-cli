@@ -1112,6 +1112,7 @@
     "test/publish-resubmission-note-cli.test.ts": 14900,
     "test/publish-retry-classifier.test.ts": 46,
     "test/publish-status-pending-cli.test.ts": 4003,
+    "test/publish-status-reasons.test.ts": 4000,
     "test/push-copy-renewal.test.ts": 2371,
     "test/push-upload-unverified-remote.test.ts": 20066,
     "test/push-warning-is-read.unit.test.ts": 55,

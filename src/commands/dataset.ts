@@ -66,6 +66,7 @@ import {
   MODALITY_FILTER_CLI_HELP,
   MODALITY_VOCABULARY_NOTE,
 } from "../../shared/modality-filter.js";
+import { REASONS } from "../../shared/publication-review";
 import { stepsForRelease } from "../../shared/publication-steps.js";
 import { RangeParseError } from "../../shared/range.js";
 import { README_CANDIDATES } from "../../shared/readme-candidates.js";
@@ -5499,7 +5500,15 @@ Examples:
         // what to send is printed under "License evidence" below, in the server's words.
         console.log(`\n  ${chalk.yellow(`The request is ${LICENSE_EVIDENCE_CLOSED_LINE}.`)}`);
       } else if (result.status === "denied" && result.denied_reason) {
-        console.log(`\n  ${chalk.red("Reason:")} ${result.denied_reason}`);
+        const formatted = result.denied_reason
+          .split(",")
+          .map((part) => {
+            const code = part.trim();
+            const rule = REASONS[code as keyof typeof REASONS];
+            return rule?.sentence ? `${code} (${rule.sentence})` : code;
+          })
+          .join("; ");
+        console.log(`\n  ${chalk.red("Reason:")} ${formatted}`);
       }
 
       // A request waiting on validation has had no screen yet, because the
