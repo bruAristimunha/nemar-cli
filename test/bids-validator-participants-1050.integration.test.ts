@@ -10,7 +10,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateBidsDataset } from "../src/lib/bids-validator";
+import { runBidsValidatorDirect, validateBidsDataset } from "../src/lib/bids-validator";
 
 const tempDirs: string[] = [];
 
@@ -53,4 +53,12 @@ describe("bids-validator >1,000 participants.tsv rows (#2952)", () => {
     );
     expect(mismatchIssues).toEqual([]);
   }, 120_000);
+  for (const extraArgs of [["--max-rows", "0"], ["--max-rows=0"]]) {
+    test(`explicit ${extraArgs.join(" ")} avoids duplicate flags`, async () => {
+      const datasetDir = createMinimalBidsTree(1050);
+      const result = await runBidsValidatorDirect(datasetDir, { json: true, extraArgs });
+      expect(result.exitCode).not.toBe(2);
+      expect(result.stdout).toContain("PARTICIPANT_ID_MISMATCH");
+    }, 120_000);
+  }
 });
