@@ -164,7 +164,7 @@ async function world(sourceDatasets: unknown[] | undefined): Promise<{
 async function prepare(
   root: string,
   tag: string,
-  options: { workDir?: boolean; skipData?: boolean } = {},
+  options: { workDir?: boolean; skipData?: boolean; pathPrefix?: string } = {},
 ): Promise<{ code: number; log: string; lastFailure: string }> {
   const home = join(root, "home");
   mkdirSync(home, { recursive: true });
@@ -198,7 +198,7 @@ async function prepare(
   );
   const child = Bun.spawn(["bun", script], {
     env: {
-      PATH: process.env.PATH ?? "",
+      PATH: [options.pathPrefix, process.env.PATH ?? ""].filter(Boolean).join(":"),
       HOME: home,
       NEMAR_CONFIG_DIR: home,
       // configureGitHubRemote takes the HTTPS form with a token; this one is not a token, and
@@ -295,6 +295,39 @@ describe("prepareImport at a tag against a dataset that already exists", () => {
   }, 120_000);
 });
 
+/**
+ * OpenNeuro's mirror of DS at tag 1.0.0, whose git-annex branch records `s3-PUBLIC` (autoenable, as
+ * OpenNeuro's does) but that annexes nothing, so prepare's data path runs (`skipData` off:
+ * s3-PUBLIC enabled, whereis) and then has no key to copy and no `nemar-s3` to configure, and
+ * reaches no bucket. The remote is an `rsync` one on a local path, which git-annex enables without
+ * a network.
+ */
+async function s3PublicUpstream(root: string): Promise<string> {
+  const upstream = join(root, "openneuro", `${DS}.git`);
+  mkdirSync(upstream, { recursive: true });
+  await git(upstream, "init", "-q", "-b", "main");
+  await git(upstream, "annex", "init", "-q", "upstream");
+  await git(
+    upstream,
+    "annex",
+    "initremote",
+    "s3-PUBLIC",
+    "type=rsync",
+    `rsyncurl=${join(root, "rsync-store")}`,
+    "encryption=none",
+    "autoenable=true",
+  );
+  writeFileSync(
+    join(upstream, "dataset_description.json"),
+    `${JSON.stringify({ Name: "A tagged upstream", BIDSVersion: "1.8.0", License: "CC0", Authors: ["Ada Lovelace"] })}\n`,
+  );
+  writeFileSync(join(upstream, "README"), "README at 1.0.0\n");
+  await git(upstream, "add", "dataset_description.json", "README");
+  await git(upstream, "commit", "-q", "-m", "snapshot 1.0.0");
+  await git(upstream, "tag", "1.0.0");
+  return upstream;
+}
+
 /** Whether this git-annex has the unverified-remote gate (#2675): it knows `verifyremote`. */
 const GATED = Bun.spawnSync(["git", "annex", "verifyremote", "--help"], {
   stdout: "ignore",
@@ -302,37 +335,11 @@ const GATED = Bun.spawnSync(["git", "annex", "verifyremote", "--help"], {
 }).success;
 
 describe("prepareImport's data path and OpenNeuro's s3-PUBLIC (#2675)", () => {
-  /**
-   * A mirror whose git-annex branch records `s3-PUBLIC` (autoenable, as OpenNeuro's does) but that
-   * annexes nothing, so prepare's data path runs (`skipData` off: s3-PUBLIC enabled, whereis) and
-   * then has no key to copy and no `nemar-s3` to configure, and reaches no bucket. The remote is an
-   * `rsync` one on a local path, which git-annex enables without a network.
-   */
+  /** {@link s3PublicUpstream}, and an empty origin: a first import. */
   async function worldWithS3Public(): Promise<{ root: string; bare: string }> {
     n += 1;
     const root = join(scratch.root, `world-${n}`);
-    const upstream = join(root, "openneuro", `${DS}.git`);
-    mkdirSync(upstream, { recursive: true });
-    await git(upstream, "init", "-q", "-b", "main");
-    await git(upstream, "annex", "init", "-q", "upstream");
-    await git(
-      upstream,
-      "annex",
-      "initremote",
-      "s3-PUBLIC",
-      "type=rsync",
-      `rsyncurl=${join(root, "rsync-store")}`,
-      "encryption=none",
-      "autoenable=true",
-    );
-    writeFileSync(
-      join(upstream, "dataset_description.json"),
-      `${JSON.stringify({ Name: "A tagged upstream", BIDSVersion: "1.8.0", License: "CC0", Authors: ["Ada Lovelace"] })}\n`,
-    );
-    writeFileSync(join(upstream, "README"), "README at 1.0.0\n");
-    await git(upstream, "add", "dataset_description.json", "README");
-    await git(upstream, "commit", "-q", "-m", "snapshot 1.0.0");
-    await git(upstream, "tag", "1.0.0");
+    await s3PublicUpstream(root);
     const bare = join(root, "datasets", `${NEMAR_ID}.git`);
     mkdirSync(bare, { recursive: true });
     await git(bare, "init", "-q", "--bare", "-b", "main");
@@ -443,4 +450,99 @@ describe("whereis reads OpenNeuro's URLs from an unverified s3-PUBLIC (#2675)", 
       standin.stop();
     }
   }, 120_000);
+});
+
+describe("prepareImport's re-import when origin's git-annex branch will not merge (#3094)", () => {
+  /**
+   * The wiring from step 4b's merge to step 5b's carry-over: a failed merge must never be read as a
+   * read location log, or a key NEMAR uploaded would be cut from the manifest as unsourced.
+   *
+   * Origin is a first import at 1.0.0 that annexed `extra.bin` (upstream has no such key) and
+   * registered a `nemar-s3` (a directory remote here, so nothing reaches a bucket) without ever
+   * recording the key there: read, the log would call it unsourced. Released at the tag imported,
+   * so step 4c hard-resets onto origin/main and the key is in the re-import's tree. The only
+   * failure injected is the first `git annex merge`, which a PATH wrapper makes exit non-zero
+   * before the real git-annex runs; every later git-annex call is the real one.
+   */
+  test("the merge fails: the unsourced key is carried into the manifest, with the warning", async () => {
+    setReleased(true);
+    n += 1;
+    const root = join(scratch.root, `world-${n}`);
+    const upstream = await s3PublicUpstream(root);
+    const first = join(root, "first");
+    await cloneOpenNeuroAtTag(DS, first, {
+      tag: "1.0.0",
+      repoUrl: upstream,
+      lookup: { graphqlUrl: "http://127.0.0.1:9/crn/graphql", attempts: 1, retryDelayMs: 1 },
+    });
+    await git(first, "config", "user.email", "test@test.com");
+    await git(first, "config", "user.name", "Test");
+    await git(first, "annex", "init", "-q", "first");
+    const store = join(root, "nemar-s3-store");
+    mkdirSync(store, { recursive: true });
+    await git(
+      first,
+      "annex",
+      "initremote",
+      "nemar-s3",
+      "type=directory",
+      `directory=${store}`,
+      "encryption=none",
+    );
+    writeFileSync(join(first, "extra.bin"), "bytes NEMAR holds and upstream never had\n");
+    await git(first, "annex", "add", "extra.bin");
+    const descPath = join(first, "dataset_description.json");
+    const desc = JSON.parse(readFileSync(descPath, "utf8"));
+    desc.Version = "1.0.0";
+    desc.SourceDatasets = RECORDED_1_0_0;
+    writeFileSync(descPath, `${JSON.stringify(desc, null, 2)}\n`);
+    mkdirSync(join(first, ".nemar"), { recursive: true });
+    writeFileSync(join(first, ".nemar", "metadata.json"), '{"version":"2.0"}\n');
+    await git(first, "add", "dataset_description.json", ".nemar/metadata.json");
+    await git(first, "commit", "-q", "-m", `Add NEMAR metadata (imported from OpenNeuro ${DS})`);
+    // The location log names nemar-s3 and does not place the key there.
+    expect(await git(first, "annex", "find", "--in", "nemar-s3")).toBe("");
+    const bare = join(root, "datasets", `${NEMAR_ID}.git`);
+    mkdirSync(bare, { recursive: true });
+    await git(bare, "init", "-q", "--bare", "-b", "main");
+    await git(first, "remote", "remove", "origin");
+    await git(first, "remote", "add", "origin", bare);
+    await git(first, "push", "-q", "origin", "main", "git-annex");
+
+    const bin = join(root, "bin");
+    const tripped = join(root, "merge-tripped");
+    mkdirSync(bin, { recursive: true });
+    const realAnnex = Bun.which("git-annex");
+    if (!realAnnex) throw new Error("git-annex is not on PATH");
+    writeFileSync(
+      join(bin, "git-annex"),
+      [
+        "#!/bin/sh",
+        `if [ "$1" = merge ] && [ ! -e ${JSON.stringify(tripped)} ]; then`,
+        `  : > ${JSON.stringify(tripped)}`,
+        '  echo "injected merge failure" >&2',
+        "  exit 1",
+        "fi",
+        `exec ${JSON.stringify(realAnnex)} "$@"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const r = await prepare(root, "1.0.0", { skipData: false, pathPrefix: bin });
+    expect({ code: r.code, lastFailure: r.lastFailure }, r.log).toEqual({
+      code: 0,
+      lastFailure: "",
+    });
+    expect(existsSync(tripped)).toBe(true);
+    expect(r.log).toContain("could not fetch or merge");
+    expect(r.log).toContain("injected merge failure");
+    expect(r.log).toContain("Re-import: based main on origin/main");
+    // Carried, not cut: the key is in the manifest as one NEMAR already uploaded, and said so.
+    expect(r.log).toContain("Warning: the NEMAR location log was not read.");
+    expect(r.log).toContain("Carried 1 key(s) already in this tree into the manifest");
+    expect(r.log).not.toContain("no upstream URL and no NEMAR copy");
+    expect(r.log).toContain(`[prepare] done: ${NEMAR_ID} (0 files to copy, 1 already uploaded)`);
+    expect(await git(bare, "ls-tree", "--name-only", "main", "extra.bin")).toBe("extra.bin");
+  }, 180_000);
 });

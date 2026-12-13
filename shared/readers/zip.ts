@@ -768,7 +768,7 @@ export function createZipReader(kit: ZipKit): FormatReader {
     id: "zip",
     extensions: [".zip"],
     limits: ZIP_LIMITS,
-    version: "1",
+    version: "2",
     scan: (src, path, limits) => scanZip(src, path, limits, kit),
   };
 }

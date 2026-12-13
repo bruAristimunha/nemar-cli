@@ -106,6 +106,7 @@ import {
   importDataUnverified,
 } from "./import-release";
 import { generateManifest } from "./manifest";
+import { bidsValidationGatesPublication } from "./mirror-bids-validation";
 import { scheduleNeurobagelSync } from "./neurobagel-hooks.js";
 import { readReviewIntent } from "./pr-review-eligibility.js";
 import { addPublicationLicense } from "./publication-license";
@@ -560,6 +561,14 @@ async function stepCiCheck(c: ApproveStepContext): Promise<RespondOutcome | unde
           `[publish] audit write for the skipped CI check on ${datasetId} failed: ${errorMessage(auditError)}`,
         );
       }
+      await updateProgress("ci_check");
+    } else if (!bidsValidationGatesPublication(c.dataset)) {
+      // An OpenNeuro mirror skips BIDS validation (ADR 0179): OpenNeuro validated the snapshot
+      // upstream, so the step passes without reading the run or touching the repository's
+      // workflows, and a GitHub that cannot answer does not stop the approval. Not an
+      // administrator's skip, so no `publication_ci_check_skipped` row: it is the rule.
+      await startStep("ci_check");
+      console.log(`[publish] ci_check for ${datasetId}: OpenNeuro mirror, BIDS validation skipped`);
       await updateProgress("ci_check");
     } else {
       try {

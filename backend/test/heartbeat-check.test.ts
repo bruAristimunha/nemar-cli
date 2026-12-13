@@ -7,7 +7,10 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { generateKeyPairSync, verify } from "node:crypto";
+import { Hono } from "hono";
 import worker from "../src/index";
+import { registerHeartbeatAdminRoutes } from "../src/routes/admin/heartbeats";
+import type { AdminRouter } from "../src/routes/admin/shared";
 import { UPSERT_CREDENTIAL_STATE_SQL } from "../src/routes/callbacks/heartbeat";
 import { invalidateInstallationToken } from "../src/services/github-auth";
 import {
@@ -35,6 +38,9 @@ const TRACKING_ISSUES = "/repos/nemarDatasets/.github/issues";
 const NIGHTLY = "/repos/nemarOrg/nemar-cli/actions/workflows/nightly-tests.yml";
 const RFC = "/repos/nemarOrg/rfcs/actions/workflows/rfc-clock.yml";
 const DISCOVERY = "/repos/nemarOrg/nemar-cli/actions/runs";
+const MONITOR_REPO = "nemarOrg/nemar-observability";
+const MONITOR_RUNS = `/repos/${MONITOR_REPO}/actions/workflows/health-monitor.yml/runs`;
+const MONITOR_ID = "observability-health-monitor";
 const PAT = "loopback-fixture-token";
 const INSTALLATION_TOKEN = "loopback-installation-token";
 const BACKUP_REPO = "nemarOrg/nemar-db-backup";
@@ -283,6 +289,119 @@ async function publicLastCheck(bindings = env()) {
   return response.json();
 }
 
+const betweenPulls = new Date("2026-12-04T22:00:00Z");
+const pulledRow = {
+  first_seen_at: "2026-12-04 12:00:00",
+  last_finished_at: "2026-12-04 11:50:00",
+  last_ok_at: "2026-12-04 11:50:00",
+  last_outcome: "ok",
+  updated_at: "2026-12-04 12:00:00",
+} as const;
+const PULL = { clock: "pull" } as const;
+const CURRENT = { clock: "current" } as const;
+
+async function listStatus(id: string, at: Date) {
+  setSystemTime(at);
+  const router: AdminRouter = new Hono();
+  registerHeartbeatAdminRoutes(router);
+  const response = await router.request("/heartbeats", {}, env());
+  expect(response.status).toBe(200);
+  const { jobs } = (await response.json()) as { jobs: { id: string; status: string }[] };
+  return jobs.find((job) => job.id === id)?.status;
+}
+
+describe("heartbeat reads", () => {
+  const monitor = HEARTBEAT_REGISTRY.find(({ id }) => id === MONITOR_ID);
+  const workerTick = HEARTBEAT_REGISTRY.find(({ id }) => id === "tick-30m");
+  if (!monitor || !workerTick) throw new Error("Missing heartbeat registry fixtures");
+
+  test("a fresh GitHub row uses pull time while a Worker row uses read time", () => {
+    expect(evaluateJob(monitor, pulledRow, betweenPulls, PULL)).toBe("on_time");
+    expect(evaluateJob(monitor, pulledRow, betweenPulls, CURRENT)).toBe("late");
+    expect(
+      evaluateJob(
+        workerTick,
+        { ...pulledRow, last_ok_at: pulledRow.updated_at },
+        betweenPulls,
+        PULL,
+      ),
+    ).toBe("late");
+  });
+
+  test("a stale GitHub pull uses read time", () => {
+    const readAt = new Date("2026-12-05T19:00:00Z");
+    expect(evaluateJob(monitor, pulledRow, readAt, PULL)).toBe("late");
+  });
+
+  test("a GitHub run that was late at a fresh pull stays late", () => {
+    expect(
+      evaluateJob(monitor, { ...pulledRow, last_ok_at: "2026-12-04 09:44:00" }, betweenPulls, PULL),
+    ).toBe("late");
+  });
+
+  test("a seed-only GitHub row is judged at read time, not at its seeding", async () => {
+    const seeded = {
+      first_seen_at: "2026-12-04 12:00:00",
+      last_finished_at: null,
+      last_ok_at: null,
+      last_outcome: null,
+      updated_at: "2026-12-04 12:00:00",
+    };
+    expect(evaluateJob(monitor, seeded, betweenPulls, PULL)).toBe("late");
+    db.run(
+      `INSERT INTO job_heartbeats (job_id, source, first_seen_at, updated_at)
+        VALUES (?, 'github', ?, ?)`,
+      [MONITOR_ID, seeded.first_seen_at, seeded.updated_at],
+    );
+    expect(await listStatus(MONITOR_ID, betweenPulls)).toBe("late");
+  });
+
+  test("a pull that finds no runs after one that did is judged at its own time", async () => {
+    overrides.set(
+      MONITOR_RUNS,
+      Response.json({
+        workflow_runs: [workflowRun(MONITOR_REPO, "success", "2026-12-04T11:50:00Z")],
+      }),
+    );
+    await checkPublic();
+    seedWorkers(NEXT_NOON);
+    overrides.set(MONITOR_RUNS, Response.json({ workflow_runs: [] }));
+    await checkPublic(NEXT_NOON);
+    expect(heartbeat(MONITOR_ID)).toMatchObject({
+      last_ok_at: "2026-12-04 11:50:00",
+      updated_at: "2026-12-05 12:00:00",
+    });
+    expect(await listStatus(MONITOR_ID, new Date("2026-12-05T13:00:00Z"))).toBe("late");
+  });
+
+  test("the admin list shows the GitHub job on time between pulls", async () => {
+    overrides.set(
+      MONITOR_RUNS,
+      Response.json({
+        workflow_runs: [workflowRun(MONITOR_REPO, "success", "2026-12-04T11:50:00Z")],
+      }),
+    );
+    await checkPublic();
+    seedOutcome("tick-30m", NOON);
+    setSystemTime(betweenPulls);
+    const router: AdminRouter = new Hono();
+    registerHeartbeatAdminRoutes(router);
+
+    const response = await router.request("/heartbeats", {}, env());
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      jobs: expect.arrayContaining([
+        expect.objectContaining({
+          id: MONITOR_ID,
+          row: expect.objectContaining(pulledRow),
+          status: "on_time",
+        }),
+        expect.objectContaining({ id: "tick-30m", status: "late" }),
+      ]),
+    });
+  });
+});
+
 describe("daily heartbeat check", () => {
   test("lateness is strictly past cadence plus grace, including a first observation", () => {
     const entry: HeartbeatEntry = {
@@ -294,7 +413,13 @@ describe("daily heartbeat check", () => {
       everyMinutes: 30,
       graceMinutes: 90,
     };
-    const first = { first_seen_at: "2026-12-04 10:00:00", last_ok_at: null, last_outcome: null };
+    const first = {
+      first_seen_at: "2026-12-04 10:00:00",
+      last_finished_at: null,
+      last_ok_at: null,
+      last_outcome: null,
+      updated_at: "2026-12-04 10:00:00",
+    };
     const seen = {
       ...first,
       first_seen_at: "2026-12-03 10:00:00",
@@ -304,11 +429,30 @@ describe("daily heartbeat check", () => {
     const atBoundary = new Date(NOON);
     const afterBoundary = new Date("2026-12-04T12:01:00Z");
     for (const row of [first, seen]) {
-      expect(evaluateJob(entry, row, atBoundary)).toBe("on_time");
-      expect(evaluateJob(entry, row, afterBoundary)).toBe("late");
+      expect(evaluateJob(entry, row, atBoundary, PULL)).toBe("on_time");
+      expect(evaluateJob(entry, row, afterBoundary, PULL)).toBe("late");
     }
-    expect(evaluateJob(entry, { ...first, last_outcome: "failed" }, atBoundary)).toBe("failing");
-    expect(evaluateJob({ ...entry, wired: false }, first, afterBoundary)).toBe("not_wired");
+    expect(evaluateJob(entry, { ...first, last_outcome: "failed" }, atBoundary, PULL)).toBe(
+      "failing",
+    );
+    expect(evaluateJob({ ...entry, wired: false }, first, afterBoundary, PULL)).toBe("not_wired");
+  });
+
+  test("keeps the issue open when a pull finds no completed runs and the last run is late", async () => {
+    await checkPublic();
+    seedWorkers(NEXT_NOON);
+    tracker = trackingIssue(`<!-- heartbeat-problems: job:${MONITOR_ID} -->`);
+    overrides.set(MONITOR_RUNS, Response.json({ workflow_runs: [] }));
+
+    const result = await checkPublic(NEXT_NOON);
+    expect(heartbeat(MONITOR_ID)).toMatchObject({
+      last_ok_at: "2026-12-04 12:00:00",
+      updated_at: "2026-12-05 12:00:00",
+    });
+    expect(result.issue).toBe("refreshed");
+    expect(tracker?.state).toBe("open");
+    expect(tracker?.body).toContain(`| ${MONITOR_ID} | github | late |`);
+    expect(comments).toEqual([]);
   });
 
   test("pulls cancelled and timed out runs, keeps the newest success, and detects disabled workflows", async () => {

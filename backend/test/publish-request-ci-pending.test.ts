@@ -86,6 +86,8 @@ let contentReads: string[] = [];
 // moment a concurrent request lands in the races below.
 let onDescriptionRead: (() => void) | null = null;
 let dispatches = 0;
+// Every repository whose BIDS validation runs were asked for, in order.
+let runReads: string[] = [];
 
 let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
@@ -104,6 +106,7 @@ beforeAll(() => {
         return Response.json({ name: "bids-validation.yml" });
       }
       if (/\/actions\/workflows\/bids-validation\.yml\/runs$/.test(p)) {
+        runReads.push(/\/repos\/nemarDatasets\/([^/]+)\//.exec(p)?.[1] ?? "");
         const hook = onRunsRead;
         onRunsRead = null;
         await hook?.();
@@ -171,6 +174,7 @@ afterEach(() => {
   contentReads = [];
   onDescriptionRead = null;
   dispatches = 0;
+  runReads = [];
 });
 
 function env(overrides: Partial<Bindings> = {}): Bindings {
@@ -1344,5 +1348,105 @@ describe("rows the sweep looks at and leaves are queued behind the rest", () => 
       )
       .get("nm000531")?.age;
     expect(age).toBeGreaterThanOrEqual(2 * 3600 - 5);
+  });
+});
+
+describe("an OpenNeuro mirror skips BIDS validation (ADR 0179)", () => {
+  const MIRROR = "on000490";
+  const STATES: Runs[] = ["failure", "none", "running"];
+
+  function seedMirrorBlocked(reason: string, id = MIRROR): void {
+    db.run(
+      `INSERT INTO publication_requests (dataset_id, requested_by, status, block_reason)
+       VALUES (?, ?, 'blocked', ?)`,
+      [id, ownerId, reason],
+    );
+  }
+
+  test("the request route: a red, a missing and a running validation do not block a mirror", async () => {
+    for (const state of STATES) {
+      db.run("DELETE FROM publication_requests");
+      db.run("DELETE FROM datasets WHERE dataset_id = ?", [MIRROR]);
+      seedDataset(MIRROR, { source: "openneuro" });
+      runs = state;
+      await withFakeResend(async () => {
+        const { status, body } = await requestPublication({ id: MIRROR });
+        expect(status, state).toBe(200);
+        expect(body.block_reason, state).toBeUndefined();
+      });
+      const r = row(MIRROR);
+      expect(r.status, state).toBe("requested");
+      expect(r.block_reason, state).toBeNull();
+    }
+    // Its run was never asked for.
+    expect(runReads).not.toContain(MIRROR);
+  });
+
+  test("the request route: a readiness check that cannot run does not block a mirror", async () => {
+    seedDataset(MIRROR, { source: "openneuro" });
+    runsStatus = 403;
+    await withFakeResend(async () => {
+      expect((await requestPublication({ id: MIRROR })).status).toBe(200);
+    });
+    expect(row(MIRROR).status).toBe("requested");
+    db.run("DELETE FROM publication_requests");
+    await withFakeResend(async () => {
+      const { status } = await requestPublication({
+        id: MIRROR,
+        bindings: env({ GITHUB_ADMIN_PAT: undefined } as Partial<Bindings>),
+      });
+      expect(status).toBe(200);
+    });
+    expect(row(MIRROR).status).toBe("requested");
+  });
+
+  test("control: a depositor's dataset with the same red validation is still blocked", async () => {
+    runs = "failure";
+    const { status, body } = await requestPublication();
+    expect(status).toBe(422);
+    expect(body.block_reason).toBe("bids_validation_failed");
+    expect(runReads).toContain(DATASET);
+  });
+
+  test("control: an `on` id whose row is not an OpenNeuro import keeps the gate", async () => {
+    seedDataset(MIRROR, { source: null });
+    runs = "failure";
+    const { body } = await requestPublication({ id: MIRROR });
+    expect(body.block_reason).toBe("bids_validation_failed");
+  });
+
+  test("the sweep releases a mirror blocked as bids_validation_failed and re-blocks a depositor's", async () => {
+    seedDataset(MIRROR, { source: "openneuro" });
+    seedMirrorBlocked("bids_validation_failed");
+    runs = "none";
+    expect((await requestPublication()).body.block_reason).toBe("bids_validation_pending");
+    runs = "failure";
+    runReads = [];
+    await withFakeResend(async () => {
+      const result = await sweepBlockedBidsValidationRequests(env());
+      expect(result.unblocked).toBe(1);
+      expect(result.reblocked).toBe(1);
+    });
+    expect(row(MIRROR).status).toBe("requested");
+    expect(row(MIRROR).block_reason).toBeNull();
+    // Released as an unblock always is: its identifier screen was started.
+    expect(dispatches).toBe(1);
+    expect(row(DATASET).status).toBe("blocked");
+    expect(row(DATASET).block_reason).toBe("bids_validation_failed");
+    expect(runReads).toEqual([DATASET]);
+  });
+
+  test("the sweep never re-blocks a mirror whose validation is still pending or running", async () => {
+    for (const reason of ["bids_validation_pending", "bids_validation_in_progress"]) {
+      db.run("DELETE FROM publication_requests");
+      db.run("DELETE FROM datasets WHERE dataset_id = ?", [MIRROR]);
+      seedDataset(MIRROR, { source: "openneuro" });
+      seedMirrorBlocked(reason);
+      runs = "running";
+      await withFakeResend(async () => {
+        expect((await sweepBlockedBidsValidationRequests(env())).unblocked, reason).toBe(1);
+      });
+      expect(row(MIRROR).status, reason).toBe("requested");
+    }
   });
 });

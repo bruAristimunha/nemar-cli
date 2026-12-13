@@ -1,0 +1,26 @@
+[
+ {
+  "path": "/EEG/comments",
+  "value": [
+   "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  ]
+ },
+ {
+  "path": "/EEG/datfile",
+  "value": [
+   "eeglab_data.fdt"
+  ]
+ },
+ {
+  "path": "/EEG/history",
+  "value": [
+   "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"
+  ]
+ },
+ {
+  "path": "/EEG/setname",
+  "value": [
+   "ssssssssssssssssssssssssssssssssssssssssssssssss"
+  ]
+ }
+]

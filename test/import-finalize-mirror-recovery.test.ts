@@ -175,6 +175,7 @@ describe.skipIf(!awsInstalled)("finalizeImport and a mirror's gap after content 
       NEMAR_TEST_S3_ENDPOINT: stand.url,
       AWS_PROFILE: "finalize-mirror",
       GH_TOKEN: "dummy-token-for-a-local-origin",
+      GIT_ALLOW_PROTOCOL: "file",
       GIT_CONFIG_GLOBAL: gitconfig,
       GIT_CONFIG_NOSYSTEM: "1",
       NEMAR_CONFIG_DIR: configDir,
@@ -194,7 +195,11 @@ describe.skipIf(!awsInstalled)("finalizeImport and a mirror's gap after content 
    * A mirror as prepare and a copy left it: two annexed keys in the tree, `nemar-s3` recorded in
    * the branch, the dataset and its import job in D1, and in the bucket only the keys of `present`.
    */
-  async function mirror(id: string, present: Array<"first" | "second">): Promise<Fixture> {
+  async function mirror(
+    id: string,
+    present: Array<"first" | "second">,
+    secondWasUploaded = false,
+  ): Promise<Fixture> {
     const prefix = `${id}/objects/`;
     const work = join(root.root, `work-${id}`);
     mkdirSync(join(work, "sub-01", "eeg"), { recursive: true });
@@ -236,6 +241,10 @@ describe.skipIf(!awsInstalled)("finalizeImport and a mirror's gap after content 
       "nemar-s3",
     ]);
     await ok(["git", "update-ref", "refs/heads/git-annex", commit], work);
+    if (secondWasUploaded) {
+      await ok(["git", "annex", "setpresentkey", second, remoteUuid, "1"], work);
+      await ok(["git", "annex", "merge"], work);
+    }
     const origin = join(origins, `${id}.git`);
     await ok(["git", "init", "-q", "--bare", "-b", "main", origin], root.root);
     await ok(["git", "push", "-q", origin, "main", "git-annex"], work);
@@ -317,7 +326,7 @@ describe.skipIf(!awsInstalled)("finalizeImport and a mirror's gap after content 
     ...(origin ? { origin } : {}),
   });
 
-  async function finalize(fx: Fixture, items: ImportManifestItem[]) {
+  async function finalize(fx: Fixture, items: ImportManifestItem[], path = process.env.PATH ?? "") {
     const manifest: ImportManifest = {
       openneuroId: fx.source,
       nemarId: fx.id,
@@ -338,7 +347,8 @@ describe.skipIf(!awsInstalled)("finalizeImport and a mirror's gap after content 
     );
     const child = Bun.spawn(["bun", "run", script], {
       env: {
-        ...process.env,
+        PATH: path,
+        TMPDIR: root.root,
         ...childEnv,
         FINALIZE_WORKDIR: mkdtempSync(join(root.root, "finalize-work-")),
         FINALIZE_MANIFEST: JSON.stringify(manifest),
@@ -401,13 +411,18 @@ describe.skipIf(!awsInstalled)("finalizeImport and a mirror's gap after content 
   const annexHead = async (fx: Fixture) =>
     (await ok(["git", "rev-parse", "refs/heads/git-annex"], fx.origin)).trim();
 
-  test("a mirror with a key missing after recovery registers what it has, and its availability is recorded", async () => {
+  test("a mirror's unsourced key is recorded as a gap after removing the stale local claim", async () => {
     const fx = await mirror("on099981", ["first"]);
     expect(
       await recordReport(outcomeOf(fx, [{ key: fx.second, size: 250, action: "unrecoverable" }])),
     ).toBe(200);
-    // The copy phase could not bring `second`: the manifest names both, the bucket holds one.
-    const run = await finalize(fx, [item(fx, fx.first), item(fx, fx.second)]);
+    const before = await annexHead(fx);
+    const legacy = await finalize(fx, [item(fx, fx.first), item(fx, fx.second, "local")]);
+    await expectRefused(fx, legacy, before, "no source ever served it");
+    expect(legacy.all).not.toContain("re-run PREPARE");
+
+    // A fresh prepare leaves the unsourced key to the tree check.
+    const run = await finalize(fx, [item(fx, fx.first)]);
     expect(run.code, run.all).toBe(0);
     expect(run.all).toContain(
       'FINALIZE-RETURNED {"outcome":"requested","requestStatus":"requested"}',
@@ -527,16 +542,47 @@ describe.skipIf(!awsInstalled)("finalizeImport and a mirror's gap after content 
   }, 240_000);
 
   test("a missing object prepare uploaded from its clone is refused even with a covering report", async () => {
-    const fx = await mirror("on099985", ["first"]);
+    const fx = await mirror("on099985", ["first"], true);
     const before = await annexHead(fx);
+    expect(await registeredAtOrigin(fx)).toEqual([fx.second]);
     expect(
       await recordReport(outcomeOf(fx, [{ key: fx.second, size: 250, action: "unrecoverable" }])),
     ).toBe(200);
     const run = await finalize(fx, [item(fx, fx.first), item(fx, fx.second, "local")]);
     expect(run.code, run.all).toBe(1);
-    expect(run.all).toContain("1 uploaded by prepare from the clone: re-run PREPARE, not copy");
+    expect(run.all).toContain(
+      "1 recorded at nemar-s3: NEMAR uploaded or copied it and the bucket no longer holds it: re-run PREPARE, not copy",
+    );
     expect(await annexHead(fx)).toBe(before);
     expect(job(fx.id).data_verified_commit).toBeNull();
+  }, 240_000);
+
+  test("a location log finalize cannot read refuses before anything is verified or registered", async () => {
+    const fx = await mirror("on099988", ["first"], true);
+    const before = await annexHead(fx);
+    // git-annex itself, except that the location-log read fails as a broken git-annex branch would.
+    const realAnnex = which("git-annex");
+    if (!realAnnex) throw new Error("git-annex is not on PATH");
+    const bin = join(root.root, "failing-location-log-bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "git-annex"),
+      `#!/bin/sh\nif [ "$1" = find ]; then for a in "$@"; do if [ "$a" = --in ]; then echo "git-annex: location log unreadable" >&2; exit 1; fi; done; fi\nexec ${JSON.stringify(realAnnex)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const run = await finalize(
+      fx,
+      [item(fx, fx.first), item(fx, fx.second, "local")],
+      `${bin}:${process.env.PATH ?? ""}`,
+    );
+    await expectRefused(
+      fx,
+      run,
+      before,
+      "Could not read the NEMAR location log of the finalize clone: refusing to verify the items the manifest claims as NEMAR's without it",
+    );
+    expect(run.all).not.toContain("location log unreadable");
+    expect(run.all).not.toContain("objects missing or wrong size");
   }, 240_000);
 
   test("a mirror with no data present registers at 0% and is marked as holding no data", async () => {

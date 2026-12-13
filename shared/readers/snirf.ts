@@ -170,7 +170,7 @@ export const SNIRF_READER: FormatReader = {
   id: "snirf",
   extensions: [".snirf"],
   limits: HDF5_READER_LIMITS,
-  version: "1",
+  version: "2",
   async scan(src, path, limits) {
     const { walk, incomplete } = await walkForReader(src, limits);
     return readerResult(scanSnirfEntries(walk.entries, path), snirfIncomplete(incomplete));

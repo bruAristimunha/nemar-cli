@@ -513,6 +513,27 @@ describe("the entry point records every 5xx (#2634)", () => {
     expect(res.status).toBe(404);
     expect(rec.points).toEqual([]);
   });
+
+  test("an oversized git file answers 410 without a server-failure point", async () => {
+    const gitKey = `git:${"ab".repeat(20)}`;
+    s3.put(
+      MANIFEST_PATH,
+      JSON.stringify({
+        ...JSON.parse(MANIFEST),
+        files: { [FILE]: { key: gitKey, size: 32 * 1024 * 1024 + 1, checksum: gitKey } },
+      }),
+    );
+
+    const res = await quietFetch(
+      platformRequest(FILE_URL),
+      env({ GITHUB_ADMIN_PAT: "test-pat", GITHUB_RAW_BASE: s3.url }),
+    );
+    expect({
+      status: res.status,
+      points: rec.points.map((point) => ({ status: point.doubles?.[0], reason: point.blobs?.[6] })),
+    }).toEqual({ status: 410, points: [] });
+    expect(await res.json()).toMatchObject({ reason: "too_large_in_git" });
+  });
 });
 
 describe("each annex reason, through the entry point", () => {

@@ -33,12 +33,18 @@ import {
   buildPublicAccessPolicy,
   isDatasetPrivate,
 } from "../src/services/bucket-policy";
+import { PURGE_TIMEOUT_MS } from "../src/services/cloudflare";
 import {
   BRANCH_RULESET_NAME,
   REVIEW_RULESET_NAME,
   buildReviewRulesetPayload,
   ensureReviewRuleset,
 } from "../src/services/github";
+import {
+  GATE_PURGE_ATTEMPTS,
+  GATE_PURGE_BACKOFF_MS,
+  publicGateKey,
+} from "../src/services/public-gate";
 import { applyDatasetVisibility } from "../src/services/visibility";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
@@ -220,6 +226,7 @@ function env(): Bindings {
   return {
     DB: realD1(db),
     ENVIRONMENT: "production",
+    DATA_HOSTNAME: "data.nemar.org",
     GITHUB_ADMIN_PAT: PAT,
     // The App this Worker posts the review check as, which is the one the ruleset requires it
     // from, with the key and installation it signs in with.
@@ -455,50 +462,81 @@ describe("the visibility service (public and private)", () => {
     beforeEach(() => {
       purges.length = 0;
       purgeStatus = 200;
-      envOverrides = { CLOUDFLARE_API_TOKEN: "test-token", CLOUDFLARE_ZONE_ID: "zone123" };
+      envOverrides = { CLOUDFLARE_CACHE_PURGE_TOKEN: "test-token", CLOUDFLARE_ZONE_ID: "zone123" };
     });
 
-    test("making a dataset private (an unpublish, a withdrawal) purges nemar-dq-<id> after the row is private (MUTATION: drop the purge)", async () => {
+    test("making a dataset private (an unpublish, a withdrawal) purges nemar-dq-<id> and the public gate key after the row is private (MUTATION: drop either purge)", async () => {
       seedPublished();
       const r = await flip("private");
       expect(r.status).toBe(200);
-      expect(purges).toEqual([{ body: { tags: [`nemar-dq-${ID}`] }, rowAtPurge: "private" }]);
+      expect(purges).toEqual([
+        // ADR 0173: the data plane's cached public answer first, by URL, on the data host: it is what
+        // still serves files (review of #3035).
+        { body: { files: [publicGateKey(env(), ID)] }, rowAtPurge: "private" },
+        { body: { tags: [`nemar-dq-${ID}`] }, rowAtPurge: "private" },
+      ]);
     });
 
-    test("a refused purge neither fails nor undoes the flip", async () => {
+    test("a refused purge neither fails nor undoes the flip; the gate purge is retried and reported", async () => {
       purgeStatus = 500;
       seedPublished();
-      const r = await flip("private");
-      expect(r.status).toBe(200);
+      const lines = await logged(async () => {
+        const result = await applyDatasetVisibility(env(), ID, "private");
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.gatePurge).toMatchObject({
+            status: "failed",
+            attempts: GATE_PURGE_ATTEMPTS,
+            key: publicGateKey(env(), ID),
+          });
+        }
+      });
       expect(rowOf(ID)).toMatchObject({ visibility: "private" });
-      expect(purges).toHaveLength(1);
+      // Every attempt of the gate purge, then one quality-tag purge.
+      expect(purges).toHaveLength(GATE_PURGE_ATTEMPTS + 1);
+      expect(
+        lines.some((l) => l.startsWith(`[gate] purge_failed dataset=${ID} cause=private`)),
+      ).toBe(true);
     });
 
-    test("a purge API that never answers does not stall the flip: it is abandoned and logged (review of #2383)", async () => {
-      const silent = Bun.serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        fetch: () => new Promise<Response>(() => {}),
-      });
-      (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL =
-        `http://127.0.0.1:${silent.port}`;
-      try {
-        seedPublished();
-        const started = Date.now();
-        let status = 0;
-        const lines = await logged(async () => {
-          status = (await flip("private")).status;
+    // Bounded, not instant: the quality purge's one timeout, then every attempt of the gate purge
+    // (ADR 0173) with its backoff. Each request is abandoned at PURGE_TIMEOUT_MS.
+    const silentBoundMs =
+      PURGE_TIMEOUT_MS * (1 + GATE_PURGE_ATTEMPTS) +
+      GATE_PURGE_BACKOFF_MS * (2 ** (GATE_PURGE_ATTEMPTS - 1) - 1) +
+      5_000;
+    test(
+      "a purge API that never answers does not stall the flip: it is abandoned and logged (review of #2383)",
+      async () => {
+        const silent = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          fetch: () => new Promise<Response>(() => {}),
         });
-        expect(status).toBe(200);
-        expect(rowOf(ID)).toMatchObject({ visibility: "private" });
-        expect(Date.now() - started).toBeLessThan(10_000);
-        expect(lines).toContain(`[quality] cache_purge_failed dataset=${ID} cause=private`);
-      } finally {
         (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL =
-          `http://127.0.0.1:${purge.port}`;
-        silent.stop(true);
-      }
-    }, 20_000);
+          `http://127.0.0.1:${silent.port}`;
+        try {
+          seedPublished();
+          const started = Date.now();
+          let status = 0;
+          const lines = await logged(async () => {
+            status = (await flip("private")).status;
+          });
+          expect(status).toBe(200);
+          expect(rowOf(ID)).toMatchObject({ visibility: "private" });
+          expect(Date.now() - started).toBeLessThan(silentBoundMs);
+          expect(lines).toContain(`[quality] cache_purge_failed dataset=${ID} cause=private`);
+          expect(
+            lines.some((l) => l.startsWith(`[gate] purge_failed dataset=${ID} cause=private`)),
+          ).toBe(true);
+        } finally {
+          (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL =
+            `http://127.0.0.1:${purge.port}`;
+          silent.stop(true);
+        }
+      },
+      silentBoundMs + 10_000,
+    );
 
     test("making a dataset public purges nothing", async () => {
       seedPrivate();

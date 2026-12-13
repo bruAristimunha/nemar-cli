@@ -17,6 +17,11 @@
  * check (`checkSubmissionGate`, the function the request route calls), because
  * a request made while CI was still running is nearly always released HERE and
  * would otherwise skip both.
+ *
+ * An OpenNeuro mirror skips BIDS validation (ADR 0179): a mirror request blocked
+ * on any validation reason is released without its run being read, and is never
+ * re-blocked as failing. The release sweep (`import-release.ts`) does the same
+ * every 30 minutes; both writes are guarded on the row as read, so one wins.
  */
 
 import { CI_PENDING_BLOCK_REASONS } from "../../../shared/contract/publication.js";
@@ -26,6 +31,7 @@ import { isNonProductionEnv } from "./environment.js";
 import { getDatasetsToken } from "./github-auth.js";
 import { getWorkflowRuns } from "./github.js";
 import { RESET_SCREEN_COLUMNS_SQL, startScreenAndNotify } from "./identifier-screen.js";
+import { bidsValidationGatesPublication } from "./mirror-bids-validation.js";
 import { type GateReadBudget, checkSubmissionGate } from "./submission-gate.js";
 
 /**
@@ -79,6 +85,15 @@ export function evaluateBlockedBidsValidation(args: {
   if (args.latestConclusion === "failure")
     return { kind: "reblock", blockReason: "bids_validation_failed" };
   return { kind: "keep" };
+}
+
+/** The latest run of the repository's BIDS validation, decided by {@link evaluateBlockedBidsValidation}. */
+async function readBlockedBidsAction(repoName: string, pat: string): Promise<BlockedBidsAction> {
+  const runs = await getWorkflowRuns(repoName, "bids-validation.yml", pat);
+  return evaluateBlockedBidsValidation({
+    hasRuns: runs.length > 0,
+    latestConclusion: runs[0]?.conclusion ?? null,
+  });
 }
 
 /** A blocked request as the candidate query returns it. */
@@ -297,11 +312,12 @@ export async function sweepBlockedBidsValidationRequests(
 
     let action: BlockedBidsAction;
     try {
-      const runs = await getWorkflowRuns(repoName, "bids-validation.yml", pat);
-      action = evaluateBlockedBidsValidation({
-        hasRuns: runs.length > 0,
-        latestConclusion: runs[0]?.conclusion ?? null,
-      });
+      // An OpenNeuro mirror skips BIDS validation (ADR 0179): its run is not read, and a request
+      // blocked on any validation reason, failed included, is released through the same gate and
+      // screen as a green one. A mirror is never re-blocked here.
+      action = bidsValidationGatesPublication(row)
+        ? await readBlockedBidsAction(repoName, pat)
+        : { kind: "unblock" };
     } catch (err) {
       result.errors++;
       console.error(`[publish-sweep] CI lookup failed for ${row.dataset_id}: ${errMsg(err)}`);
@@ -391,7 +407,7 @@ export async function sweepBlockedBidsValidationRequests(
           unblocks++;
           result.unblocked++;
           console.log(
-            `[publish-sweep] ${row.dataset_id}: BIDS validation now green; request ${row.id} unblocked -> requested`,
+            `[publish-sweep] ${row.dataset_id}: ${bidsValidationGatesPublication(row) ? "BIDS validation now green" : "OpenNeuro mirror, BIDS validation skipped"}; request ${row.id} unblocked -> requested`,
           );
           // Its own failure is its own: startScreenAndNotify never throws, and
           // mails the admins itself when the screen cannot start.
