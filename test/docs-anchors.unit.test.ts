@@ -148,7 +148,14 @@ describe("the walk of the copy module", () => {
     expect(entries("NOTE_COPY")?.sort()).toEqual(Object.keys(copy.NOTE_COPY).sort());
     // A group, one level down, with its function member probed.
     expect(entries("LOCAL_COPY")?.sort()).toEqual(
-      ["committed", "noHistory", "server", "supersededAbsent", "workingTree"].sort(),
+      [
+        "committed",
+        "noHistory",
+        "partialCloneHistory",
+        "server",
+        "supersededAbsent",
+        "workingTree",
+      ].sort(),
     );
   });
 
