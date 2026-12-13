@@ -133,7 +133,7 @@ const BLOCK_MESSAGES: Record<PublicationBlockReason, string> = {
   // No policy URL in the message: the response carries policy_url separately
   // and the CLI renders it once, alongside the itemized reasons.
   min_requirements_failed:
-    "The dataset does not meet the minimum submission requirements. Push a new commit fixing the stated items; your request is then re-evaluated automatically. You can also re-request publication.",
+    "The dataset does not meet the minimum submission requirements. Fix the stated items and push a new commit. Requests with a recorded minimums verdict are re-evaluated automatically; older requests need one re-request. You can also re-request publication.",
   // #1255: DOIs cite the uploader by real name, so an owner with no
   // given_name/family_name cannot be attributed at all. The message is the
   // one place a user is told how to supply it, so it lives with the reason.

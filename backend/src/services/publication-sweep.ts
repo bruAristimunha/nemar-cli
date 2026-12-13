@@ -49,8 +49,8 @@ export const MAX_SCREENED_UNBLOCKS_PER_SWEEP = 10;
  * row costs two reads when its description lists an ethics approval and up to
  * six when it does not (the head, description and four README candidates), and the
  * sweep also makes one CI lookup per row; unbounded, 50 rows with no README is
- * about 350 requests in a single scheduled invocation, which is over the
- * platform's per-invocation subrequest limit. When it is spent the rows not yet
+ * about 350 requests before dispatches and other jobs sharing the invocation.
+ * When this budget is spent the rows not yet
  * evaluated are left for the next run (`deferred`), which starts where this one
  * stopped because they are not touched.
  */
