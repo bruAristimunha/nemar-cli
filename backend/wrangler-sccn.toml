@@ -300,6 +300,8 @@ invocation_logs = true
 # Environment variables
 [vars]
 ENVIRONMENT = "production"
+# Owner's switch. Flip only in a reviewed PR that updates its flag test.
+CENTRAL_CHECK_DISPATCH = "0"
 # The compute buckets' names (epic #2005 phase A3): a binding hides its bucket's name and the S3
 # interface needs it, so each name is a plain variable here and in [env.dev.vars] (variables do not
 # inherit). They are the same names as the bindings' `bucket_name` above, and a test holds the two to

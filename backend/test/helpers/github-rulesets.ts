@@ -350,6 +350,9 @@ export function startRulesetStandIn(): RulesetStandIn {
       // Every workflow the Worker would deploy is already there.
       return Response.json(getWorkflowTemplates().map((w) => ({ path: w.path, type: "file" })));
     }
+    if (rest === "/actions/permissions" && method === "PUT" && typeof body?.enabled === "boolean") {
+      return new Response(null, { status: 204 });
+    }
     if (/^\/commits\/[^/]+\/check-runs$/.test(rest) && method === "GET") {
       return Response.json({
         check_runs: [

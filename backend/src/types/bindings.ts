@@ -486,6 +486,7 @@ export interface Bindings {
   // deploy and does not show in the file, so the review-ruleset routes report what the Worker
   // reads as `auto_require`.
   PR_REVIEW_AUTO_REQUIRE?: string; // "1" lets the automatic paths put the review ruleset on
+  CENTRAL_CHECK_DISPATCH?: string;
 
   // Publication review (ADR 0102). When PUBLICATION_REVIEW_ENABLED is exactly "1", a stored
   // identifier-screen result whose gate is clear or acknowledge starts a model review of the

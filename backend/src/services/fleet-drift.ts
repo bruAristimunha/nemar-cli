@@ -147,6 +147,7 @@ export async function gatherRepoDriftState(
   repo: string,
   visibility: "public" | "private",
   pat: string,
+  centralChecks: boolean,
   reviewIntent?: ReviewIntent,
 ): Promise<RepoDriftState> {
   const expected = deriveContexts(repo);
@@ -176,7 +177,7 @@ export async function gatherRepoDriftState(
     hasBranchRuleset: ruleset.present,
     rulesetContexts: ruleset.contexts,
     expectedContexts: expected.map((c) => c.context),
-    hasRequiredWorkflows: REQUIRED_WORKFLOWS.every((w) => workflows.includes(w)),
+    hasRequiredWorkflows: centralChecks || REQUIRED_WORKFLOWS.every((w) => workflows.includes(w)),
     directReadGrants: collaborators.filter((c) => c.role_name === "read" || c.role_name === "pull")
       .length,
     requiredCheckGreen,

@@ -30,6 +30,7 @@
 
 import type { Bindings } from "../types/bindings.js";
 import { FIRST_PUBLICATION_STAMP_SQL, expectedRepoVisibility } from "./anonymity.js";
+import { centralCheckDispatchOn } from "./central-check-dispatch";
 import { purgeQualityCache } from "./cloudflare.js";
 import { getDatasetsToken } from "./github-auth.js";
 import { ensureRepoToSpec, getRepoPrivate, setRepoVisibility } from "./github.js";
@@ -311,6 +312,7 @@ export async function applyDatasetVisibility(
       // on a private repository, which is how a depositor loses the ability to
       // commit their restored attribution (#1408). The same literal was a bug
       // in the publication orchestrator; an exhaustive scan found this one.
+      installShims: !centralCheckDispatchOn(env, repoName),
       visibility: isPrivate ? "private" : "public",
       // The row after the update above, so a dataset made public and reviewed is given the
       // required review and one made private has it taken off (ADR 0107). The owner's switch

@@ -13,6 +13,7 @@ import { z } from "zod";
 import { LIVE_DATASETS, isLiveDataset } from "../../constants";
 import { auditLogStatement } from "../../db/audit-log";
 import { expectedRepoVisibility } from "../../services/anonymity";
+import { centralCheckDispatchOn } from "../../services/central-check-dispatch";
 import { isValidDatasetId } from "../../services/datasetId";
 import {
   type DriftBucket,
@@ -30,12 +31,14 @@ import {
   getBranchRulesetInfo,
   getMainBranchSha,
   getWorkflowRuns,
+  readCentralBidsRun,
   reconcileReviewRuleset,
   syncWorkflowTemplates,
   triggerBidsValidation,
   validateDeployedWorkflows,
 } from "../../services/github";
 import { type GitHubAppEnv, getDatasetsToken } from "../../services/github-auth";
+import { bidsValidationGatesPublication } from "../../services/mirror-bids-validation";
 import {
   type NotReviewableReason,
   OUTSIDE_FIXTURE_BAND,
@@ -355,6 +358,7 @@ export function registerFleetRoutes(admin: AdminRouter): void {
             repoName,
             visibility,
             pat,
+            centralCheckDispatchOn(c.env, repoName),
             reviewIntentOf(d.dataset_id, d, requirementOn),
           ),
         );
@@ -422,6 +426,7 @@ export function registerFleetRoutes(admin: AdminRouter): void {
     let result: Awaited<ReturnType<typeof ensureRepoToSpec>>;
     try {
       result = await ensureRepoToSpec(repoName, pat, {
+        installShims: !centralCheckDispatchOn(c.env, repoName),
         visibility,
         collaborators: { ownerLogin, approvedWriters },
         dryRun: dryRun,
@@ -490,29 +495,25 @@ export function registerFleetRoutes(admin: AdminRouter): void {
       console.error(`[revalidate] ruleset check failed for ${datasetId}:`, e);
     }
 
-    let triggeredBy: "sync" | "dispatch";
+    let triggeredBy: "sync" | "dispatch" = "dispatch";
     let headSha: string;
     try {
-      // Ensure the central shim is deployed. If it was inline, the sync commit
-      // auto-triggers validation; re-read HEAD to point the caller at the new sha.
-      const sync = await syncWorkflowTemplates(repoName, "main", pat);
-      if (sync.listFailed) {
-        return c.json(
-          { error: "Workflow listing failed (transient?)", details: sync.errors.join("; ") },
-          502,
-        );
+      if (!centralCheckDispatchOn(c.env, repoName)) {
+        // A shim sync commit triggers validation itself.
+        const sync = await syncWorkflowTemplates(repoName, "main", pat);
+        if (sync.listFailed) {
+          return c.json(
+            { error: "Workflow listing failed (transient?)", details: sync.errors.join("; ") },
+            502,
+          );
+        }
+        if (sync.errors.length > 0) {
+          return c.json({ error: "Workflow sync failed", details: sync.errors.join("; ") }, 502);
+        }
+        if (sync.committed) triggeredBy = "sync";
       }
-      if (sync.errors.length > 0) {
-        return c.json({ error: "Workflow sync failed", details: sync.errors.join("; ") }, 502);
-      }
-      if (sync.committed) {
-        triggeredBy = "sync";
-        headSha = await getMainBranchSha(repoName, "main", pat);
-      } else {
-        triggeredBy = "dispatch";
-        headSha = await getMainBranchSha(repoName, "main", pat);
-        await triggerBidsValidation(datasetId, headSha, pat);
-      }
+      headSha = await getMainBranchSha(repoName, "main", pat);
+      if (triggeredBy === "dispatch") await triggerBidsValidation(datasetId, headSha, pat);
     } catch (e) {
       return c.json(
         { error: "Revalidation failed", details: e instanceof Error ? e.message : String(e) },
@@ -607,6 +608,7 @@ export function registerFleetRoutes(admin: AdminRouter): void {
       try {
         const { ownerLogin, approvedWriters } = await resolveRepoCollaborators(db, d.dataset_id);
         const spec = await ensureRepoToSpec(repoName, pat, {
+          installShims: !centralCheckDispatchOn(c.env, repoName),
           visibility: vis,
           collaborators: { ownerLogin, approvedWriters },
           dryRun: dryRun,
@@ -799,9 +801,9 @@ export function registerFleetRoutes(admin: AdminRouter): void {
     const db = c.env.DB;
 
     const dataset = await db
-      .prepare("SELECT dataset_id, github_repo FROM datasets WHERE dataset_id = ?")
+      .prepare("SELECT dataset_id, github_repo, source FROM datasets WHERE dataset_id = ?")
       .bind(datasetId)
-      .first<{ dataset_id: string; github_repo: string | null }>();
+      .first<{ dataset_id: string; github_repo: string | null; source: string | null }>();
 
     if (!dataset) {
       return c.json({ error: "Dataset not found" }, 404);
@@ -824,26 +826,38 @@ export function registerFleetRoutes(admin: AdminRouter): void {
     let latestRunUrl: string | null = null;
 
     try {
-      bidsWorkflowExists = await checkWorkflowExists(
-        repoName,
-        ".github/workflows/bids-validation.yml",
-        pat,
-      );
-
-      versionCheckExists = await checkWorkflowExists(
-        repoName,
-        ".github/workflows/version-check.yml",
-        pat,
-      );
-
-      if (bidsWorkflowExists) {
-        const runs = await getWorkflowRuns(repoName, "bids-validation.yml", pat);
-        if (runs.length > 0) {
-          const latest = runs[0];
-          latestRunStatus = latest.conclusion || latest.status;
-          latestRunUrl = latest.html_url;
+      if (centralCheckDispatchOn(c.env, repoName)) {
+        bidsWorkflowExists = true;
+        versionCheckExists = true;
+        if (!bidsValidationGatesPublication(dataset)) {
+          latestRunStatus = "skipped";
         } else {
-          latestRunStatus = "no_runs";
+          const latest = await readCentralBidsRun(repoName, pat);
+          latestRunStatus = latest ? latest.conclusion || latest.status : "no_runs";
+          latestRunUrl = latest?.html_url ?? null;
+        }
+      } else {
+        bidsWorkflowExists = await checkWorkflowExists(
+          repoName,
+          ".github/workflows/bids-validation.yml",
+          pat,
+        );
+
+        versionCheckExists = await checkWorkflowExists(
+          repoName,
+          ".github/workflows/version-check.yml",
+          pat,
+        );
+
+        if (bidsWorkflowExists) {
+          const runs = await getWorkflowRuns(repoName, "bids-validation.yml", pat);
+          if (runs.length > 0) {
+            const latest = runs[0];
+            latestRunStatus = latest.conclusion || latest.status;
+            latestRunUrl = latest.html_url;
+          } else {
+            latestRunStatus = "no_runs";
+          }
         }
       }
     } catch (githubError) {
@@ -906,6 +920,15 @@ export function registerFleetRoutes(admin: AdminRouter): void {
     // The CLI polls POST /admin/datasets/:id/ci/validate after this returns.
     // The legacy ?validate=false query param is accepted but ignored — old
     // CLIs that sent it still get a successful, fast deploy.
+    if (centralCheckDispatchOn(c.env, repoName)) {
+      return c.json({
+        message: "CI checks run centrally",
+        dataset_id: datasetId,
+        deployed: [],
+        workflows_deployed: [],
+        skipped: "central_check_dispatch",
+      });
+    }
     const result = await deployWorkflows(repoName, await getDatasetsToken(c.env));
 
     if (!result.success) {
@@ -975,6 +998,17 @@ export function registerFleetRoutes(admin: AdminRouter): void {
       return c.json({ error: "Invalid repository format" }, 500);
     }
 
+    // Gated like `ci add` and `ci sync`: a central repository has no shims to probe, and a probe
+    // of its emptied workflow directory would report every template missing.
+    if (centralCheckDispatchOn(c.env, repoName)) {
+      return c.json({
+        dataset_id: datasetId,
+        valid: [],
+        missing: [],
+        errors: [],
+        skipped: "central_check_dispatch",
+      });
+    }
     const result = await validateDeployedWorkflows(repoName, await getDatasetsToken(c.env));
     return c.json({
       dataset_id: datasetId,
@@ -1023,6 +1057,18 @@ export function registerFleetRoutes(admin: AdminRouter): void {
       return c.json({ error: "Invalid repository format" }, 500);
     }
 
+    if (centralCheckDispatchOn(c.env, repoName)) {
+      return c.json({
+        dataset_id: datasetId,
+        checked: [],
+        changed: [],
+        added: [],
+        errors: [],
+        committed: false,
+        list_failed: false,
+        skipped: "central_check_dispatch",
+      });
+    }
     const result = await syncWorkflowTemplates(repoName, "main", await getDatasetsToken(c.env));
 
     try {

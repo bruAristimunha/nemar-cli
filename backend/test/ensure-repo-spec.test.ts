@@ -97,7 +97,11 @@ describe("ensureRepoToSpec and the required review", () => {
   const heldBy = (repo = REPO) => (standIn.rulesets.get(repo) ?? []).map((r) => r.name).sort();
 
   test("require puts the review ruleset on a public repository, next to the branch ruleset", async () => {
-    const result = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "require" });
+    const result = await ensureRepoToSpec(REPO, PAT, {
+      installShims: true,
+      visibility: "public",
+      review: "require",
+    });
 
     expect(result.steps.review_ruleset).toEqual({ status: "ok", detail: "created" });
     expect(result.steps.branch_ruleset).toEqual({ status: "ok" });
@@ -108,7 +112,11 @@ describe("ensureRepoToSpec and the required review", () => {
   test("require does not wait for the BIDS check: a red repository still gets the review", async () => {
     standIn.bidsConclusion.set(REPO, "failure");
 
-    const result = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "require" });
+    const result = await ensureRepoToSpec(REPO, PAT, {
+      installShims: true,
+      visibility: "public",
+      review: "require",
+    });
 
     expect(result.steps.branch_ruleset).toEqual({
       status: "skipped",
@@ -127,7 +135,7 @@ describe("ensureRepoToSpec and the required review", () => {
     const before = structuredClone(held);
     standIn.calls.length = 0;
 
-    const result = await ensureRepoToSpec(REPO, PAT, { visibility: "public" });
+    const result = await ensureRepoToSpec(REPO, PAT, { installShims: true, visibility: "public" });
 
     expect(result.steps.review_ruleset).toBeUndefined();
     expect(standIn.rulesets.get(REPO)?.find((r) => r.name === REVIEW_RULESET_NAME)).toStrictEqual(
@@ -142,7 +150,11 @@ describe("ensureRepoToSpec and the required review", () => {
   test("remove takes the review ruleset off and leaves the branch ruleset", async () => {
     await ensureReviewRuleset(REPO, PAT);
 
-    const result = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "remove" });
+    const result = await ensureRepoToSpec(REPO, PAT, {
+      installShims: true,
+      visibility: "public",
+      review: "remove",
+    });
 
     expect(result.steps.review_ruleset).toEqual({ status: "ok", detail: "removed" });
     expect(heldBy()).toContain(BRANCH_RULESET_NAME);
@@ -152,12 +164,17 @@ describe("ensureRepoToSpec and the required review", () => {
   test("on a private repository require is read as remove: nothing there publishes the check", async () => {
     await ensureReviewRuleset(REPO, PAT);
 
-    const result = await ensureRepoToSpec(REPO, PAT, { visibility: "private", review: "require" });
+    const result = await ensureRepoToSpec(REPO, PAT, {
+      installShims: true,
+      visibility: "private",
+      review: "require",
+    });
 
     expect(result.steps.review_ruleset).toEqual({ status: "ok", detail: "removed (private)" });
     expect(heldBy()).toEqual([]);
     // And a private repository that never had one is left with none, not given one.
     const clean = await ensureRepoToSpec("nm000202", PAT, {
+      installShims: true,
       visibility: "private",
       review: "require",
     });
@@ -193,7 +210,11 @@ describe("ensureRepoToSpec and the required review", () => {
 
     let result: Awaited<ReturnType<typeof ensureRepoToSpec>> | undefined;
     const lines = await logged(async () => {
-      result = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "require" });
+      result = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
+        visibility: "public",
+        review: "require",
+      });
     });
 
     expect(result?.steps.review_ruleset).toEqual({
@@ -223,7 +244,11 @@ describe("ensureRepoToSpec and the required review", () => {
 
     let result: Awaited<ReturnType<typeof ensureRepoToSpec>> | undefined;
     const lines = await logged(async () => {
-      result = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "require" });
+      result = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
+        visibility: "public",
+        review: "require",
+      });
     });
 
     expect(result?.steps.review_ruleset).toEqual({
@@ -242,7 +267,11 @@ describe("ensureRepoToSpec and the required review", () => {
 
     let live: Awaited<ReturnType<typeof ensureRepoToSpec>> | undefined;
     await logged(async () => {
-      live = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "require" });
+      live = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
+        visibility: "public",
+        review: "require",
+      });
     });
     expect(live?.steps.review_ruleset).toEqual({
       status: "failed",
@@ -255,6 +284,7 @@ describe("ensureRepoToSpec and the required review", () => {
     let dry: Awaited<ReturnType<typeof ensureRepoToSpec>> | undefined;
     await logged(async () => {
       dry = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
         visibility: "public",
         review: "require",
         dryRun: true,
@@ -300,6 +330,7 @@ describe("ensureRepoToSpec and the required review", () => {
 
   test("a dry run reports what each intent would do and writes nothing", async () => {
     const create = await ensureRepoToSpec(REPO, PAT, {
+      installShims: true,
       visibility: "public",
       review: "require",
       dryRun: true,
@@ -309,12 +340,14 @@ describe("ensureRepoToSpec and the required review", () => {
     await ensureReviewRuleset(REPO, PAT);
     standIn.calls.length = 0;
     const update = await ensureRepoToSpec(REPO, PAT, {
+      installShims: true,
       visibility: "public",
       review: "require",
       dryRun: true,
     });
     expect(update.steps.review_ruleset).toEqual({ status: "ok", detail: "would update" });
     const remove = await ensureRepoToSpec(REPO, PAT, {
+      installShims: true,
       visibility: "private",
       review: "require",
       dryRun: true,
@@ -334,6 +367,7 @@ describe("ensureRepoToSpec and the required review", () => {
       standIn.defaultBranches.set(REPO, "master");
 
       const result = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
         visibility: "public",
         review: "require",
         dryRun: true,
@@ -355,6 +389,7 @@ describe("ensureRepoToSpec and the required review", () => {
       standIn.calls.length = 0;
 
       const result = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
         visibility: "public",
         review: "require",
         dryRun: true,
@@ -370,7 +405,11 @@ describe("ensureRepoToSpec and the required review", () => {
     test("the live run does what the dry run said: it makes main the default, then creates the ruleset", async () => {
       standIn.defaultBranches.set(REPO, "master");
 
-      const live = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "require" });
+      const live = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
+        visibility: "public",
+        review: "require",
+      });
 
       expect(live.steps.main_branch).toEqual({ status: "ok", detail: "repointed from master" });
       expect(live.steps.review_ruleset).toEqual({ status: "ok", detail: "created" });
@@ -393,6 +432,7 @@ describe("ensureRepoToSpec and the required review", () => {
 
       standIn.defaultBranches.set(REPO, "master");
       const dryWithMain = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
         visibility: "public",
         review: "require",
         dryRun: true,
@@ -400,6 +440,7 @@ describe("ensureRepoToSpec and the required review", () => {
       expect(dryWithMain.steps.review_ruleset).toEqual(plan);
       expect(standIn.writes()).toHaveLength(0);
       const liveWithMain = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
         visibility: "public",
         review: "require",
       });
@@ -415,6 +456,7 @@ describe("ensureRepoToSpec and the required review", () => {
       standIn.defaultBranches.set(REPO, "master");
       standIn.missingMain.add(REPO);
       const dryNoMain = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
         visibility: "public",
         review: "require",
         dryRun: true,
@@ -422,6 +464,7 @@ describe("ensureRepoToSpec and the required review", () => {
       expect(dryNoMain.steps.review_ruleset).toEqual(plan);
       expect(standIn.writes()).toHaveLength(0);
       const liveNoMain = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
         visibility: "public",
         review: "require",
       });
@@ -433,7 +476,12 @@ describe("ensureRepoToSpec and the required review", () => {
     test("a dry run reads the repository once, and the review step does not read it again", async () => {
       standIn.defaultBranches.set(REPO, "master");
 
-      await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "require", dryRun: true });
+      await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
+        visibility: "public",
+        review: "require",
+        dryRun: true,
+      });
 
       expect(standIn.calls.filter((c) => c.method === "GET" && c.path === REPO_PATH)).toHaveLength(
         1,
@@ -444,6 +492,7 @@ describe("ensureRepoToSpec and the required review", () => {
       standIn.defaultBranches.set(REPO, "master");
 
       const priv = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
         visibility: "private",
         review: "require",
         dryRun: true,
@@ -453,6 +502,7 @@ describe("ensureRepoToSpec and the required review", () => {
         detail: "nothing to remove (private)",
       });
       const remove = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
         visibility: "public",
         review: "remove",
         dryRun: true,
@@ -475,7 +525,11 @@ describe("ensureRepoToSpec and the required review", () => {
       // The third, which the review step makes for itself, is the one that tells it the truth.
       standIn.failNext("GET", REPO_READ, 403, 2);
 
-      const result = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "require" });
+      const result = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
+        visibility: "public",
+        review: "require",
+      });
 
       expect(result.steps.main_branch?.status).toBe("failed");
       expect(result.steps.review_ruleset).toEqual({
@@ -489,7 +543,11 @@ describe("ensureRepoToSpec and the required review", () => {
     test("with every read refused the review step is not applied, in a sentence, and writes nothing", async () => {
       standIn.failNext("GET", REPO_READ, 403, 20);
 
-      const result = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "require" });
+      const result = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
+        visibility: "public",
+        review: "require",
+      });
 
       expect(result.steps.main_branch?.status).toBe("failed");
       expect(result.steps.review_ruleset).toEqual({
@@ -502,13 +560,18 @@ describe("ensureRepoToSpec and the required review", () => {
     test("a dry run says what the live run says for the same repository", async () => {
       standIn.failNext("GET", REPO_READ, 403, 20);
       const dry = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
         visibility: "public",
         review: "require",
         dryRun: true,
       });
       standIn.reset();
       standIn.failNext("GET", REPO_READ, 403, 20);
-      const live = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "require" });
+      const live = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
+        visibility: "public",
+        review: "require",
+      });
 
       expect(dry.steps.review_ruleset).toEqual(live.steps.review_ruleset);
       expect(dry.steps.review_ruleset?.status).toBe("failed");
@@ -523,10 +586,97 @@ describe("ensureRepoToSpec and the required review", () => {
       await ensureReviewRuleset(REPO, PAT);
       standIn.failNext("GET", REPO_READ, 403, 20);
 
-      const result = await ensureRepoToSpec(REPO, PAT, { visibility: "public", review: "remove" });
+      const result = await ensureRepoToSpec(REPO, PAT, {
+        installShims: true,
+        visibility: "public",
+        review: "remove",
+      });
 
       expect(result.steps.review_ruleset).toEqual({ status: "ok", detail: "removed" });
       expect(heldBy()).not.toContain(REVIEW_RULESET_NAME);
     });
   });
+});
+
+test("central repo enforcement skips shims, disables Actions and still applies the ruleset", async () => {
+  const standIn = startRulesetStandIn();
+  const actions: Array<{ repo: string; body: unknown }> = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (req.method === "PUT" && url.pathname.endsWith("/actions/permissions")) {
+        actions.push({ repo: url.pathname.split("/")[3], body: await req.json() });
+        return new Response(null, { status: 204 });
+      }
+      return fetch(new Request(new URL(url.pathname + url.search, standIn.url), req));
+    },
+  });
+  const github = globalThis as { NEMAR_GITHUB_API_URL?: string };
+  github.NEMAR_GITHUB_API_URL = server.url.origin;
+  try {
+    const plan = await ensureRepoToSpec("nm000201", "test-token", {
+      visibility: "public",
+      installShims: false,
+      dryRun: true,
+    });
+    expect(plan.steps.workflows).toEqual({ status: "skipped", detail: "central_check_dispatch" });
+    expect(plan.steps.actions).toEqual({ status: "ok", detail: "would disable" });
+    expect(actions).toEqual([]);
+
+    const result = await ensureRepoToSpec("nm000201", "test-token", {
+      visibility: "public",
+      installShims: false,
+    });
+    expect(result.steps.workflows).toEqual({ status: "skipped", detail: "central_check_dispatch" });
+    expect(result.steps.actions).toEqual({ status: "ok", detail: "disabled" });
+    expect(result.steps.branch_ruleset).toEqual({ status: "ok" });
+    expect(standIn.rulesets.get("nm000201")?.map((rule) => rule.name)).toContain(
+      BRANCH_RULESET_NAME,
+    );
+    expect(
+      standIn.calls.filter((call) => call.path.includes("/contents/.github/workflows")),
+    ).toEqual([]);
+
+    const fixture = await ensureRepoToSpec("nm099998", "test-token", {
+      visibility: "private",
+      installShims: false,
+    });
+    expect(fixture.steps.actions).toBeUndefined();
+    expect(actions).toEqual([{ repo: "nm000201", body: { enabled: false } }]);
+
+    // The production sandbox band is production-owned and treated like nm; the dev sandbox band
+    // is dev-owned and keeps its Actions.
+    const sandbox = await ensureRepoToSpec("xx000123", "test-token", {
+      visibility: "private",
+      installShims: false,
+    });
+    expect(sandbox.steps.actions).toEqual({ status: "ok", detail: "disabled" });
+    const devSandbox = await ensureRepoToSpec("xx090123", "test-token", {
+      visibility: "private",
+      installShims: false,
+    });
+    expect(devSandbox.steps.actions).toBeUndefined();
+    expect(actions).toEqual([
+      { repo: "nm000201", body: { enabled: false } },
+      { repo: "xx000123", body: { enabled: false } },
+    ]);
+
+    standIn.reset();
+    const shimmed = await ensureRepoToSpec("nm000201", "test-token", {
+      visibility: "private",
+      installShims: true,
+    });
+    expect(shimmed.steps.workflows?.status).toBe("ok");
+    expect(shimmed.steps.actions).toBeUndefined();
+    expect(standIn.calls.some((call) => call.path.endsWith("/contents/.github/workflows"))).toBe(
+      true,
+    );
+    expect(actions).toHaveLength(2);
+  } finally {
+    github.NEMAR_GITHUB_API_URL = undefined;
+    server.stop(true);
+    standIn.stop();
+  }
 });

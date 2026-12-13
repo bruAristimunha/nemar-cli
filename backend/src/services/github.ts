@@ -33,6 +33,8 @@ export {
   isRequiredCheckGreen,
   listRepoWorkflows,
   NEMAR_APP_ID,
+  readCheckRunAtRef,
+  readCentralBidsRun,
   reconcileReviewRuleset,
   removeBranchRuleset,
   removeReviewRuleset,
@@ -131,6 +133,7 @@ export {
 export type { GitHubIssue } from "./github/issues";
 export {
   buildBidsValidationDispatch,
+  sendCentralCheck,
   CENTRAL_WORKFLOW_REPO,
   IdentifierScreenDispatchRejected,
   triggerArchiveGeneration,

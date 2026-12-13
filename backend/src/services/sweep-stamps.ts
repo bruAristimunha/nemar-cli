@@ -238,3 +238,12 @@ export const IDENTIFIER_SWEEP_FAILURES_PATH = "$.identifier_sweep_failures";
  * newer finding, replaces it.
  */
 export const IDENTIFIER_SWEEP_FINDING_PATH = "$.identifier_sweep_finding";
+
+/**
+ * The blocked-request sweep's last redispatch of the central BIDS validation, as
+ * `{ request_id, at }`. Written on every attempt, sent or failed, so a central workflow
+ * that never posts its check (or a dispatch that keeps failing) is redispatched at most
+ * once an hour per publication request instead of every sweep. A new request on the
+ * dataset carries another id and is not held back by an older request's stamp.
+ */
+export const BIDS_REDISPATCH_PATH = "$.bids_redispatch";

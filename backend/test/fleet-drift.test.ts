@@ -4,7 +4,11 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { type RepoDriftState, classifyDatasetDrift } from "../src/services/fleet-drift";
+import {
+  type RepoDriftState,
+  classifyDatasetDrift,
+  gatherRepoDriftState,
+} from "../src/services/fleet-drift";
 
 const publicCompliant = (over: Partial<RepoDriftState> = {}): RepoDriftState => ({
   visibility: "public",
@@ -200,4 +204,29 @@ describe("classifyDatasetDrift", () => {
     );
     expect(b).not.toContain("COMPLIANT");
   });
+});
+
+test("central repositories without shims have no missing workflow drift", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/nm000201")) return Response.json({ default_branch: "main" });
+      if (path.endsWith("/contents/.github/workflows")) return Response.json([]);
+      if (path.endsWith("/rulesets") || path.endsWith("/collaborators")) return Response.json([]);
+      return new Response(null, { status: 404 });
+    },
+  });
+  const github = globalThis as { NEMAR_GITHUB_API_URL?: string };
+  github.NEMAR_GITHUB_API_URL = server.url.origin;
+  try {
+    const central = await gatherRepoDriftState("nm000201", "private", "test-token", true);
+    expect(classifyDatasetDrift(central)).toEqual(["COMPLIANT"]);
+    const shimmed = await gatherRepoDriftState("nm000201", "private", "test-token", false);
+    expect(classifyDatasetDrift(shimmed)).toContain("MISSING_REQUIRED_WORKFLOW");
+  } finally {
+    github.NEMAR_GITHUB_API_URL = undefined;
+    server.stop(true);
+  }
 });
