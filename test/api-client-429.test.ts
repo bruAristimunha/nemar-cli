@@ -12,6 +12,7 @@ async function exercise(
     method?: string;
     always?: boolean;
     credentials?: boolean;
+    approval?: boolean;
     optedOut?: boolean;
     status?: number;
   } = {},
@@ -32,17 +33,19 @@ async function exercise(
     const module = join(
       import.meta.dir,
       "../src/lib/api",
-      options.credentials ? "data.ts" : "client.ts",
+      options.credentials ? "data.ts" : options.approval ? "publish.ts" : "client.ts",
     );
     const expression = options.credentials
       ? 'requestUploadCredentials("nm099999")'
-      : `request("/test", { method: ${JSON.stringify(options.method ?? "GET")}, retryTransient: ${!options.optedOut},
+      : options.approval
+        ? 'approvePublication("nm099999")'
+        : `request("/test", { method: ${JSON.stringify(options.method ?? "GET")}, retryTransient: ${!options.optedOut},
           body: ${options.method === "POST" ? 'JSON.stringify({ value: "unchanged" })' : "undefined"} })`;
-    const source = `import { ${options.credentials ? "requestUploadCredentials" : "request"} } from ${JSON.stringify(module)};
+    const source = `import { ${options.credentials ? "requestUploadCredentials" : options.approval ? "approvePublication" : "request"} } from ${JSON.stringify(module)};
       try { console.log(JSON.stringify(await ${expression})); }
       catch (e) { console.error(e.message); process.exitCode = 1; }`;
     const proc = Bun.spawn([process.execPath, "-e", source], {
-      env: cli.env(),
+      env: cli.env({ NEMAR_APPROVE_RETRY_DELAY_MS: "0" }),
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -127,4 +130,12 @@ test("503 still never repeats a write", async () => {
   const r = await exercise("0", { method: "POST", status: 503 });
   expect(r.exitCode).toBe(1);
   expect(r.attempts).toBe(1);
+});
+
+test("publication approval keeps its resume-aware retry ladder", async () => {
+  const r = await exercise("0", { approval: true });
+  expect(r.exitCode, r.stderr).toBe(0);
+  expect(r.attempts).toBe(2);
+  expect(r.requests.map((r) => r.body?.resume)).toEqual([false, true]);
+  expect(r.stderr).not.toContain("retrying in");
 });
