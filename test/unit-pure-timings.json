@@ -1203,6 +1203,7 @@
     "test/scheduled-heartbeat-wiring.unit.test.ts": 363,
     "test/schema-check-contract.unit.test.ts": 5210,
     "test/screen-batch.unit.test.ts": 7,
+    "test/screen-blobless-clone.test.ts": 2500,
     "test/search-column-width.unit.test.ts": 93,
     "test/search-correct-param.test.ts": 674,
     "test/search-min-score.unit.test.ts": 538,

@@ -668,7 +668,7 @@ export const INCOMPLETE_COPY: Record<IncompleteReason, Copy> = {
   "history-unread": reason(
     "The repository's history could not be read in full, so earlier versions of files were not checked.",
     "the repository's history",
-    "If this is a partial clone (--filter=blob:none), run 'git fetch --refetch origin' or clone without --filter, then screen again. Otherwise run the screen again; if it repeats, report it.",
+    READ_AGAIN,
     "history-unread",
   ),
   "submodule-unread": reason(
@@ -1031,6 +1031,11 @@ export type LocalScannerKind = "checkout" | "release";
  * here; the other statements name counts and fixed words.
  */
 export const LOCAL_COPY = {
+  partialCloneHistory: local(
+    "This is a partial clone; Git objects needed to screen earlier commits may be absent.",
+    "the repository's locally available history",
+    "Fetch the missing Git objects with git fetch --refetch --no-filter <remote> (using your promisor remote), or clone without --filter, then run the screen again.",
+  ),
   constantNameRemedy: CONSTANT_NAME_REMEDY,
   constantName: (field: string, subjectCount: number) =>
     `The field ${field} carries this name for ${subjectCount} subjects.`,
