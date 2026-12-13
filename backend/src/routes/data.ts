@@ -823,15 +823,55 @@ async function loadVersionRows(env: Bindings, datasetId: string): Promise<Datase
 }
 
 /**
- * Ceiling on a git-tracked file the Worker will carry. Chosen far above any
- * real BIDS sidecar so it is a guard against an annex-policy slip, not a
- * working limit.
+ * Ceiling on a git-tracked file the Worker will carry. Files above it answer
+ * 410. The ceiling is far above any real BIDS sidecar and guards against
+ * slips in the policy described in "The annex policy has one source, and
+ * data may wear a metadata extension".
  */
 const MAX_BROKERED_FILE_BYTES = 32 * 1024 * 1024;
 
 /** Is this manifest entry carried by git rather than git-annex (ADR 0015)? */
 export function isGitTrackedFile(file: ManifestFile): boolean {
   return file.key.startsWith("git:");
+}
+
+/** The data API page a `too_large_in_git` refusal points the client at. */
+const DATA_API_DOCS_URL = "https://docs.nemar.org/platform/data-api/";
+
+/** Is this a git-held entry above the broker ceiling (answered 410)? */
+function isTooLargeInGit(file: ManifestFile): boolean {
+  return isGitTrackedFile(file) && file.size > MAX_BROKERED_FILE_BYTES;
+}
+
+/**
+ * The permanent refusal for a git-held file above the broker ceiling: 410,
+ * never cached (the visibility gate ran first, and an edge-cached 410 would
+ * outlive a private flip). GET and HEAD share status and headers; HEAD has no
+ * body.
+ */
+function tooLargeInGit(
+  where: { datasetId: string; version: string; bidsPath: string; size: number },
+  head: boolean,
+): Response {
+  const { datasetId, version, bidsPath, size } = where;
+  console.warn(
+    `[data] too_large_in_git dataset=${datasetId} version=${version} path=${bidsPath} size=${size}`,
+  );
+  const body = head
+    ? null
+    : JSON.stringify({
+        error:
+          "This version keeps the file in git above the size the data host serves; a later version may annex it (ADR 0031).",
+        reason: "too_large_in_git",
+        dataset_id: datasetId,
+        version,
+        path: bidsPath,
+        docs: DATA_API_DOCS_URL,
+      });
+  return new Response(body, {
+    status: 410,
+    headers: { "Cache-Control": "no-store", "Content-Type": "application/json" },
+  });
 }
 
 /**
@@ -894,26 +934,6 @@ async function streamGitTrackedFile(args: {
       );
     }
     console.warn(`[data] no GitHub credential configured dataset=${datasetId}: ${message}`);
-  }
-
-  // git is supposed to carry metadata (ADR 0015), and ADR 0031 records that
-  // the annex policy is a judgment call rather than a law of nature. One slip
-  // that commits a recording to git would otherwise make this Worker proxy a
-  // multi-gigabyte file -- the shape the zarr plane refuses on purpose. The
-  // ceiling is far above any real sidecar (the largest measured across the
-  // catalog is 283 KB) so it never fires in normal operation, and when it
-  // does it names the policy rather than timing out.
-  if (file.size > MAX_BROKERED_FILE_BYTES) {
-    console.error(
-      `[data] git-tracked file exceeds the broker ceiling dataset=${datasetId} path=${bidsPath} size=${file.size}`,
-    );
-    return new Response(
-      JSON.stringify({
-        error: "File is too large to serve from git; it should be annexed (ADR 0031)",
-        dataset_id: datasetId,
-      }),
-      { status: 502, headers: { "Cache-Control": "no-store", "Content-Type": "application/json" } },
-    );
   }
 
   const outcome = await fetchGitTrackedFile({
@@ -1095,11 +1115,10 @@ async function streamGitTrackedFile(args: {
 /**
  * The cache-then-broker front door for a git-tracked file GET (#1516).
  *
- * Runs strictly AFTER the caller's visibility gate and manifest resolution --
- * the same ordering `streamGitTrackedFile` always ran under, now with a cache
- * lookup inserted at the same point a token mint used to be the first thing
- * that happened. A hit never mints a token and never reaches GitHub: the
- * cached bytes already passed the size and blob-SHA check the first time they
+ * Runs after the caller's visibility gate and manifest resolution. An entry
+ * above the broker ceiling is refused before looking up its cached bytes.
+ * A hit never mints a token and never reaches GitHub: the cached bytes
+ * already passed the size and blob-SHA check the first time they
  * were fetched, and they are compared, on every use, against the manifest
  * entry (`file`, below) the caller already resolved for THIS request -- which
  * may itself have answered from the trust window or the per-isolate answer
@@ -1107,10 +1126,9 @@ async function streamGitTrackedFile(args: {
  * way. That comparison is what makes a manifest rewrite (ADR 0072) a miss
  * rather than a stale answer.
  *
- * `timing` is mutated in place: `cache` always gets a value when there is an
- * edge cache to ask (0 when there is none, so the header still reports a
- * completed stage rather than silently omitting it), and `upstream` is set
- * only when this fell through to `streamGitTrackedFile`.
+ * For entries within the ceiling, `timing` is mutated in place: `cache`
+ * gets a value when there is an edge cache to ask (0 when there is none),
+ * and `upstream` is set only when this fell through to `streamGitTrackedFile`.
  */
 async function serveGitTrackedFile(args: {
   env: Bindings;
@@ -1124,6 +1142,10 @@ async function serveGitTrackedFile(args: {
   timing: FileTiming;
 }): Promise<Response> {
   const { env, request, datasetId, version, bidsPath, file, createdIso, defer, timing } = args;
+  if (isTooLargeInGit(file)) {
+    return tooLargeInGit({ datasetId, version, bidsPath, size: file.size }, false);
+  }
+
   const cache = edgeCache();
   const key = cache
     ? gitFileCacheKey(new URL(request.url).origin, datasetId, version, bidsPath)
@@ -1502,6 +1524,19 @@ async function fileOrIndexHandler(
   // agreement contract is exactly what #1403 was careful about the first
   // time.
   if (isHead) {
+    if (result.kind === "file" && isTooLargeInGit(result.file)) {
+      // Same answer GET gives (minus the body), so HEAD never promises bytes
+      // GET refuses.
+      return tooLargeInGit(
+        {
+          datasetId: dataset.dataset_id,
+          version: resolved.version,
+          bidsPath: result.path,
+          size: result.file.size,
+        },
+        true,
+      );
+    }
     if (result.kind === "file") {
       const headers = new Headers(fileResponseHeaders(result.file, createdIso, true));
       // HEAD remains metadata-only; annex availability is checked only by GET.
