@@ -70,3 +70,12 @@ adds certainty for depositors, it does not replace the human gate.
 - `backend/src/services/submission-minimums.ts`;
   `backend/src/routes/datasets/publication.ts`
 - docs.nemar.org/policies/submission-standards/ (the policy this enforces)
+
+## Amendment: re-evaluate a changed head (2026-12-13, #1656, #3090)
+
+A minimums verdict records the main-branch commit whose description and README were read.
+The blocked-request sweep probes main within its read budget, and re-runs the gate only
+when that commit differs. A new failed verdict replaces the recorded commit; a clear
+verdict uses the existing capped screen-and-notify path. Legacy or unverified blocks
+without a judged commit still require a re-request to establish one. This supersedes
+the consequence above that only re-requesting clears a minimums block.

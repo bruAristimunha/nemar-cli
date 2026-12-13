@@ -67,6 +67,9 @@ type ReadmeMode = "text" | "empty" | "forbidden" | "missing";
 
 let server: Server;
 let runs: Runs = "none";
+let head = "a".repeat(40);
+let headReads = 0;
+let contentRefs: (string | null)[] = [];
 // A dataset's own run state, where it differs from `runs`.
 let runsFor: Record<string, Runs> = {};
 let descriptionBody: string | null = NAMED;
@@ -97,7 +100,12 @@ beforeAll(() => {
   server = Bun.serve({
     port: 0,
     async fetch(req) {
-      const p = new URL(req.url).pathname;
+      const url = new URL(req.url);
+      const p = url.pathname;
+      if (p.endsWith("/git/ref/heads/main")) {
+        headReads++;
+        return Response.json({ object: { sha: head } });
+      }
       if (req.method === "POST" && p === "/repos/nemarDatasets/.github/dispatches") {
         dispatches++;
         return new Response(null, { status: 204 });
@@ -126,7 +134,10 @@ beforeAll(() => {
         return Response.json({ workflow_runs });
       }
       const read = /\/contents\/([^/]+)$/.exec(p)?.[1];
-      if (read) contentReads.push(read);
+      if (read) {
+        contentReads.push(read);
+        contentRefs.push(url.searchParams.get("ref"));
+      }
       if (read === "dataset_description.json") {
         onDescriptionRead?.();
         if (descriptionStatus !== 200) {
@@ -162,6 +173,9 @@ afterAll(() => {
 
 afterEach(() => {
   runs = "none";
+  head = "a".repeat(40);
+  headReads = 0;
+  contentRefs = [];
   runsFor = {};
   descriptionBody = NAMED;
   descriptionStatus = 200;
@@ -286,6 +300,9 @@ const reasonsOf = (r: Row): string[] =>
 describe("the request route checks the minimums while CI is pending", () => {
   test("pending validation and a too-short Name: min_requirements_failed with its reasons", async () => {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = SHORT_NAME;
     const { status, body } = await requestPublication();
     expect(status).toBe(422);
@@ -303,6 +320,9 @@ describe("the request route checks the minimums while CI is pending", () => {
     // Proves the gate ran and passed, so the test above is not just "pending
     // always answers min_requirements_failed".
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = NAMED;
     const { status, body } = await requestPublication();
     expect(status).toBe(422);
@@ -316,6 +336,9 @@ describe("the request route checks the minimums while CI is pending", () => {
     // to "re-request publication" contradicts a request that continues on its
     // own.
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     const pending = (await requestPublication()).body.message ?? "";
     expect(pending).toBe(
       "BIDS validation has not run yet. Your request is recorded and continues automatically once validation passes.",
@@ -338,6 +361,9 @@ describe("the request route checks the minimums while CI is pending", () => {
     // And the pending refusal must NOT contain it: they must not start
     // retrying a request that has no run at all.
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     expect((await requestPublication()).body.message).not.toContain(
       "BIDS validation is currently running",
     );
@@ -355,6 +381,9 @@ describe("the request route checks the minimums while CI is pending", () => {
 
   test("an anonymous request whose Authors still names someone is refused, not left pending", async () => {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = NAMED;
     const { status, body } = await requestPublication({ anonymous: true });
     expect(status).toBe(422);
@@ -366,6 +395,9 @@ describe("the request route checks the minimums while CI is pending", () => {
 
   test("control: a blinded anonymous request is only pending", async () => {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = BLINDED;
     const { body } = await requestPublication({ anonymous: true });
     expect(body.block_reason).toBe("bids_validation_pending");
@@ -375,6 +407,9 @@ describe("the request route checks the minimums while CI is pending", () => {
   test("an anonymous request whose blind cannot be read is not granted", async () => {
     // 403, not 5xx: GitHub's retry loop sleeps between 5xx attempts.
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionStatus = 403;
     const { status, body } = await requestPublication({ anonymous: true });
     expect(status).toBe(422);
@@ -384,6 +419,9 @@ describe("the request route checks the minimums while CI is pending", () => {
 
   test("a native request whose description cannot be read stays pending (fail-open, as before)", async () => {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionStatus = 403;
     const { body } = await requestPublication();
     expect(body.block_reason).toBe("bids_validation_pending");
@@ -548,6 +586,9 @@ describe("the request route checks the minimums while CI is pending", () => {
 describe("the sweep checks the same minimums before it releases a request", () => {
   test("a request whose description was edited after it was made is re-blocked with the reasons", async () => {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = NAMED;
     const made = await requestPublication();
     expect(made.body.block_reason).toBe("bids_validation_pending");
@@ -564,13 +605,17 @@ describe("the sweep checks the same minimums before it releases a request", () =
     expect(r.block_reason).toBe("min_requirements_failed");
     expect(reasonsOf(r).join(" ")).toContain("Dataset Name must be a descriptive title");
 
-    // And it is no longer a candidate: the depositor fixes the data and asks.
+    // An unchanged head is probed but its files and CI are not re-read.
     const again = await sweepBlockedBidsValidationRequests(env());
-    expect(again.scanned).toBe(0);
+    expect(again.scanned).toBe(1);
+    expect(again.unblocked).toBe(0);
   });
 
   test("control: an unchanged, valid description is released and screened", async () => {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = NAMED;
     await requestPublication();
     runs = "success";
@@ -588,6 +633,9 @@ describe("the sweep checks the same minimums before it releases a request", () =
     // The irreversible case: released as requested, the real name would be
     // served under the blind label.
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = BLINDED;
     const made = await requestPublication({ anonymous: true });
     expect(made.body.block_reason).toBe("bids_validation_pending");
@@ -595,6 +643,7 @@ describe("the sweep checks the same minimums before it releases a request", () =
 
     runs = "success";
     descriptionBody = NAMED;
+    head = "b".repeat(40);
     const result = await sweepBlockedBidsValidationRequests(env());
     expect(result.unblocked).toBe(0);
     expect(result.reblocked).toBe(1);
@@ -607,6 +656,9 @@ describe("the sweep checks the same minimums before it releases a request", () =
 
   test("control: an anonymous request that stays blinded is released", async () => {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = BLINDED;
     await requestPublication({ anonymous: true });
     runs = "success";
@@ -620,6 +672,9 @@ describe("the sweep checks the same minimums before it releases a request", () =
 
   test("an anonymous blind that cannot be read is left blocked for the next run, not released", async () => {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = BLINDED;
     await requestPublication({ anonymous: true });
     runs = "success";
@@ -644,6 +699,9 @@ describe("the sweep checks the same minimums before it releases a request", () =
     // defers instead: leaving the row for the next run costs a day, and a
     // release on a failed read would be a verdict nobody reached.
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     await requestPublication();
     runs = "success";
     descriptionStatus = 403;
@@ -658,6 +716,9 @@ describe("the sweep checks the same minimums before it releases a request", () =
     // Native: made valid, then the file loses its approval and its Name while
     // the README is empty. The sweep reaches a verdict instead of releasing it.
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = NAMED;
     await requestPublication();
     runs = "success";
@@ -673,6 +734,9 @@ describe("the sweep checks the same minimums before it releases a request", () =
 
   test("an anonymous request with an empty README is judged, not counted as an error every day", async () => {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = BLINDED;
     await requestPublication({ anonymous: true });
     runs = "success";
@@ -709,6 +773,7 @@ describe("the sweep checks the same minimums before it releases a request", () =
     }
     runs = "success";
     descriptionBody = NAMED;
+    head = "b".repeat(40);
     const result = await sweepBlockedBidsValidationRequests(env());
     expect(result.unblocked).toBe(0);
     expect(result.reblocked).toBe(2);
@@ -731,6 +796,9 @@ describe("the sweep checks the same minimums before it releases a request", () =
       const id = `nm00056${i}`;
       seedDataset(id);
       runs = "none";
+      head = "a".repeat(40);
+      headReads = 0;
+      contentRefs = [];
       descriptionBody = body;
       const routeVerdict = (await requestPublication({ id })).body.block_reason;
       // Now let the sweep decide the same request.
@@ -872,6 +940,9 @@ describe("the bodies the CLI tests are answered with are the route's", () => {
 
   test("publish status of a request waiting on validation: the same keys", async () => {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     await requestPublication();
     const res = await app.request(
       `/datasets/${DATASET}/publish/status`,
@@ -1015,7 +1086,7 @@ describe("the sweep's reads never sleep, and share a budget", () => {
     readmeMode = "missing";
     contentReads = [];
     const first = await sweepBlockedBidsValidationRequests(env(), 50, 3);
-    expect(contentReads).toHaveLength(3);
+    expect(contentReads).toHaveLength(2);
     expect(first.gateReads).toBe(3);
     expect(first.deferred).toBe(ids.length);
     expect(first.unblocked + first.reblocked + first.errors).toBe(0);
@@ -1027,7 +1098,7 @@ describe("the sweep's reads never sleep, and share a budget", () => {
     const second = await sweepBlockedBidsValidationRequests(env(), 50, 100);
     expect(second.deferred).toBe(0);
     expect(second.reblocked).toBe(ids.length);
-    expect(second.gateReads).toBe(5 * ids.length);
+    expect(second.gateReads).toBe(6 * ids.length);
     for (const id of ids) expect(row(id).block_reason, id).toBe("min_requirements_failed");
   });
 
@@ -1040,7 +1111,7 @@ describe("the sweep's reads never sleep, and share a budget", () => {
       const result = await sweepBlockedBidsValidationRequests(env());
       expect(result.unblocked).toBe(ids.length);
       expect(result.deferred).toBe(0);
-      expect(result.gateReads).toBe(ids.length);
+      expect(result.gateReads).toBe(2 * ids.length);
     });
     expect(MAX_GATE_READS_PER_SWEEP).toBeGreaterThan(ids.length);
   });
@@ -1082,6 +1153,9 @@ describe("a request that changes while the sweep works on it is not overwritten"
 
   async function pending(): Promise<void> {
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     descriptionBody = NAMED;
     expect((await requestPublication()).body.block_reason).toBe("bids_validation_pending");
   }
@@ -1093,6 +1167,9 @@ describe("a request that changes while the sweep works on it is not overwritten"
     runs = "success";
     onRunsRead = async () => {
       runs = "none";
+      head = "a".repeat(40);
+      headReads = 0;
+      contentRefs = [];
       const again = await requestPublication({ anonymous: true });
       expect(again.body.block_reason).toBe("min_requirements_failed");
       runs = "success";
@@ -1249,6 +1326,9 @@ describe("rows the sweep looks at and leaves are queued behind the rest", () => 
   async function threeRows(): Promise<void> {
     descriptionBody = NAMED;
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     for (const id of ["nm000530", "nm000531", "nm000532"]) {
       seedDataset(id, { exemplar: id === "nm000532" });
       expect((await requestPublication({ id })).body.block_reason).toBe("bids_validation_pending");
@@ -1365,6 +1445,41 @@ describe("rows the sweep looks at and leaves are queued behind the rest", () => 
       .get("nm000531")?.age;
     expect(age).toBeGreaterThanOrEqual(2 * 3600 - 5);
   });
+
+  test("unblocks a min_requirements_failed request once EthicsApprovals is added (#1656)", async () => {
+    seedDataset("nm000530");
+    runs = "success";
+    descriptionBody = NO_ETHICS_FIELD;
+    readmeMode = "missing";
+    expect((await requestPublication({ id: "nm000530" })).body.block_reason).toBe(
+      "min_requirements_failed",
+    );
+    descriptionBody = NAMED;
+    head = "b".repeat(40);
+    const result = await sweepBlockedBidsValidationRequests(env());
+    expect(result.scanned).toBe(1);
+    expect(result.unblocked).toBe(1);
+    const after = row("nm000530");
+    expect(after.status).toBe("requested");
+    expect(after.block_reason).toBeNull();
+  });
+
+  test("keeps a min_requirements_failed request blocked when minimums still fail (#1656)", async () => {
+    seedDataset("nm000530");
+    runs = "success";
+    descriptionBody = NO_ETHICS_FIELD;
+    readmeMode = "missing";
+    expect((await requestPublication({ id: "nm000530" })).body.block_reason).toBe(
+      "min_requirements_failed",
+    );
+    const result = await sweepBlockedBidsValidationRequests(env());
+    expect(result.scanned).toBe(1);
+    expect(result.reblocked).toBe(0);
+    expect(result.unblocked).toBe(0);
+    const after = row("nm000530");
+    expect(after.status).toBe("blocked");
+    expect(after.block_reason).toBe("min_requirements_failed");
+  });
 });
 
 describe("an OpenNeuro mirror skips BIDS validation (ADR 0179)", () => {
@@ -1435,6 +1550,9 @@ describe("an OpenNeuro mirror skips BIDS validation (ADR 0179)", () => {
     seedDataset(MIRROR, { source: "openneuro" });
     seedMirrorBlocked("bids_validation_failed");
     runs = "none";
+    head = "a".repeat(40);
+    headReads = 0;
+    contentRefs = [];
     expect((await requestPublication()).body.block_reason).toBe("bids_validation_pending");
     runs = "failure";
     runReads = [];
@@ -1464,5 +1582,66 @@ describe("an OpenNeuro mirror skips BIDS validation (ADR 0179)", () => {
       });
       expect(row(MIRROR).status, reason).toBe("requested");
     }
+  });
+});
+
+describe("minimums verdicts belong to a commit", () => {
+  test("unchanged heads skip CI and content; each changed failure is stamped once", async () => {
+    seedDataset("nm000530");
+    runs = "success";
+    descriptionBody = NO_ETHICS_FIELD;
+    readmeMode = "missing";
+    await requestPublication({ id: "nm000530" });
+    const judgedHead = () =>
+      db
+        .query<{ min_requirements_head: string }, []>(
+          "SELECT min_requirements_head FROM publication_requests WHERE dataset_id = 'nm000530'",
+        )
+        .get()?.min_requirements_head;
+    expect(judgedHead()).toBe(head);
+    contentReads = [];
+    runReads = [];
+    headReads = 0;
+    const unchanged = await sweepBlockedBidsValidationRequests(env());
+    expect(unchanged.reblocked).toBe(0);
+    expect(headReads).toBe(1);
+    expect(contentReads).toEqual([]);
+    expect(runReads).toEqual([]);
+
+    head = "b".repeat(40);
+    contentRefs = [];
+    const changed = await sweepBlockedBidsValidationRequests(env());
+    expect(changed.reblocked).toBe(1);
+    expect(judgedHead()).toBe(head);
+    expect(contentRefs.length).toBeGreaterThan(0);
+    expect(contentRefs.every((ref) => ref === head)).toBe(true);
+    contentReads = [];
+    runReads = [];
+    await sweepBlockedBidsValidationRequests(env());
+    expect(contentReads).toEqual([]);
+    expect(runReads).toEqual([]);
+
+    descriptionBody = NAMED;
+    head = "c".repeat(40);
+    expect((await sweepBlockedBidsValidationRequests(env())).unblocked).toBe(1);
+    expect(judgedHead()).toBeNull();
+  });
+
+  test("re-request replaces the judged head and status explains automatic re-evaluation", async () => {
+    seedDataset("nm000530");
+    runs = "success";
+    descriptionBody = SHORT_NAME;
+    await requestPublication({ id: "nm000530" });
+    head = "b".repeat(40);
+    const again = await requestPublication({ id: "nm000530" });
+    expect(JSON.stringify(again.body)).toContain("new commit");
+    expect(
+      db
+        .query<{ min_requirements_head: string }, []>(
+          "SELECT min_requirements_head FROM publication_requests WHERE dataset_id = 'nm000530'",
+        )
+        .get()?.min_requirements_head,
+    ).toBe(head);
+    expect((await sweepBlockedBidsValidationRequests(env())).reblocked).toBe(0);
   });
 });

@@ -30,6 +30,7 @@ import { DEV_OWNED_FIXTURE_IDS } from "./datasetId.js";
 import { isNonProductionEnv } from "./environment.js";
 import { getDatasetsToken } from "./github-auth.js";
 import { getWorkflowRuns } from "./github.js";
+import { LOOKUP_ONCE, getMainBranchSha } from "./github/contents.js";
 import { RESET_SCREEN_COLUMNS_SQL, startScreenAndNotify } from "./identifier-screen.js";
 import { bidsValidationGatesPublication } from "./mirror-bids-validation.js";
 import { type GateReadBudget, checkSubmissionGate } from "./submission-gate.js";
@@ -45,10 +46,10 @@ export const MAX_SCREENED_UNBLOCKS_PER_SWEEP = 10;
 
 /**
  * GitHub reads the submission gate may make in ONE sweep, across all rows. A
- * row costs one read when its description lists an ethics approval and up to
- * five when it does not (the description and four README candidates), and the
+ * row costs two reads when its description lists an ethics approval and up to
+ * six when it does not (the head, description and four README candidates), and the
  * sweep also makes one CI lookup per row; unbounded, 50 rows with no README is
- * about 300 requests in a single scheduled invocation, which is over the
+ * about 350 requests in a single scheduled invocation, which is over the
  * platform's per-invocation subrequest limit. When it is spent the rows not yet
  * evaluated are left for the next run (`deferred`), which starts where this one
  * stopped because they are not touched.
@@ -59,6 +60,12 @@ export const MAX_GATE_READS_PER_SWEEP = 100;
 export const BIDS_VALIDATION_BLOCK_REASONS = [
   ...CI_PENDING_BLOCK_REASONS,
   "bids_validation_failed",
+] as const;
+
+/** All block_reason values re-evaluated by the blocked-request sweep. */
+export const SWEEPABLE_BLOCK_REASONS = [
+  ...BIDS_VALIDATION_BLOCK_REASONS,
+  "min_requirements_failed",
 ] as const;
 
 export type BlockedBidsAction =
@@ -101,6 +108,7 @@ interface Candidate {
   id: number;
   dataset_id: string;
   block_reason: string;
+  min_requirements_head: string | null;
   anonymous: number | null;
   updated_at: string;
   github_repo: string | null;
@@ -177,18 +185,19 @@ export function blockedCandidateQuery(
   limit: number,
 ): { sql: string; binds: (string | number)[] } {
   const { clause, ids } = blockedSweepScope(nonProduction);
-  const placeholders = BIDS_VALIDATION_BLOCK_REASONS.map(() => "?").join(", ");
+  const placeholders = SWEEPABLE_BLOCK_REASONS.map(() => "?").join(", ");
   return {
-    sql: `SELECT pr.id, pr.dataset_id, pr.block_reason, pr.anonymous, pr.updated_at, d.github_repo,
+    sql: `SELECT pr.id, pr.dataset_id, pr.block_reason, pr.anonymous, pr.updated_at, pr.min_requirements_head, d.github_repo,
                  d.source, d.is_exemplar
            FROM publication_requests pr
            JOIN datasets d ON d.dataset_id = pr.dataset_id
           WHERE pr.status = 'blocked'
             AND pr.block_reason IN (${placeholders})
+            AND (pr.block_reason <> 'min_requirements_failed' OR pr.min_requirements_head IS NOT NULL)
             ${clause}
           ORDER BY pr.updated_at ASC
           LIMIT ?`,
-    binds: [...BIDS_VALIDATION_BLOCK_REASONS, ...ids, limit],
+    binds: [...SWEEPABLE_BLOCK_REASONS, ...ids, limit],
   };
 }
 
@@ -310,6 +319,29 @@ export async function sweepBlockedBidsValidationRequests(
       continue;
     }
 
+    // Legacy/unverified minimums blocks have no judged head and require a re-request.
+    // For a recorded verdict, spend just one bounded ref read until main changes.
+    let head: string | undefined;
+    if (row.block_reason === "min_requirements_failed") {
+      if (budget.remaining <= 0) {
+        result.deferred++;
+        continue;
+      }
+      budget.remaining--;
+      try {
+        head = await getMainBranchSha(repoName, "main", pat, LOOKUP_ONCE);
+        if (head === row.min_requirements_head) {
+          await rotate(row);
+          continue;
+        }
+      } catch (err) {
+        result.errors++;
+        console.error(`[publish-sweep] head lookup failed for ${row.dataset_id}: ${errMsg(err)}`);
+        await rotate(row);
+        continue;
+      }
+    }
+
     let action: BlockedBidsAction;
     try {
       // An OpenNeuro mirror skips BIDS validation (ADR 0179): its run is not read, and a request
@@ -338,8 +370,8 @@ export async function sweepBlockedBidsValidationRequests(
         // checks these when it records one, but the depositor may have edited
         // `dataset_description.json` since, and a request is released under a
         // blind or a Name only if it passes NOW. A request that does not is
-        // re-blocked with the reasons, as the route would have, and is no longer
-        // a candidate here: the depositor fixes the data and requests again.
+        // re-blocked with the reasons, as the route would have, and is
+        // rechecked only after the depositor pushes a different head.
         // A file that could not be READ says nothing about the data, so the
         // request is left blocked for the next sweep rather than given a
         // verdict (native or anonymous: a daily batch loses a day by waiting,
@@ -355,6 +387,7 @@ export async function sweepBlockedBidsValidationRequests(
           anonymous: row.anonymous === 1,
           caller: "publish-sweep",
           budget,
+          head,
         });
         if (gate.kind === "unverified") {
           if (gate.cause === "budget") {
@@ -369,11 +402,11 @@ export async function sweepBlockedBidsValidationRequests(
           const reblock = await db
             .prepare(
               `UPDATE publication_requests
-                  SET block_reason = 'min_requirements_failed', min_requirements_reasons = ?,
+                  SET block_reason = 'min_requirements_failed', min_requirements_reasons = ?, min_requirements_head = ?,
                       updated_at = datetime('now')
                 WHERE ${AS_READ_SQL}`,
             )
-            .bind(JSON.stringify(gate.reasons), ...asRead(row))
+            .bind(JSON.stringify(gate.reasons), gate.head, ...asRead(row))
             .run();
           if ((reblock.meta.changes ?? 0) > 0) {
             result.reblocked++;
@@ -394,7 +427,7 @@ export async function sweepBlockedBidsValidationRequests(
         const upd = await db
           .prepare(
             `UPDATE publication_requests
-                SET status = 'requested', block_reason = NULL, min_requirements_reasons = NULL,
+                SET status = 'requested', block_reason = NULL, min_requirements_reasons = NULL, min_requirements_head = NULL,
                     prescreen_status = NULL, prescreen_nonce = NULL,
                     prescreen_issue_url = NULL, prescreen_reasons = NULL,
                     ${RESET_SCREEN_COLUMNS_SQL},
