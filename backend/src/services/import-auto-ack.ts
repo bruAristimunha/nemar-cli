@@ -281,6 +281,7 @@ export function causeOfRefusal(
       return findingsCause(report);
     case "screen_incomplete":
     case "person_field_unread":
+    case "annotations_budget":
     case "tree_unreadable":
     case "reason_too_long":
     case "evaluation_failed":

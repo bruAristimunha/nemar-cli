@@ -48,7 +48,11 @@ import {
   notifyAdminsOfScreen,
   screenEmailSection,
 } from "../src/services/identifier-screen";
-import { mirrorMayAutoPublish, recordMirrorAcknowledgment } from "../src/services/import-auto-ack";
+import {
+  causeOfRefusal,
+  mirrorMayAutoPublish,
+  recordMirrorAcknowledgment,
+} from "../src/services/import-auto-ack";
 import { DATA_UNVERIFIED_NOTE, runImportRecovery } from "../src/services/import-recovery";
 import {
   IMPORTER_HOLD_PREFIX,
@@ -254,7 +258,10 @@ function report(
     photos?: number | null;
     edf?: number;
     /** A partial read: its reasons, and the reader tallies that show it. */
-    partial?: { reasons: string[]; byFormat: Record<string, unknown> };
+    partial?: {
+      reasons: string[];
+      byFormat: Record<string, { files: number; read: number; partial: number; failed: number }>;
+    };
   } = {},
 ): ScreenReport {
   const edf = o.edf ?? 0;
@@ -270,7 +277,12 @@ function report(
       status,
       incomplete: o.partial !== undefined,
       incomplete_reasons: o.partial?.reasons ?? [],
-      files: { total: 20, edf_bdf: edf, header_read: edf, header_read_failed: 0 },
+      files: {
+        total: 20,
+        edf_bdf: edf,
+        header_read: o.partial?.byFormat.edf?.read ?? edf,
+        header_read_failed: o.partial?.byFormat.edf?.failed ?? 0,
+      },
       ...(o.kinds ? { findings_by_kind: o.kinds } : {}),
       unscreened_formats: o.formats ?? { ".set": 2 },
       read_by_format:
@@ -831,6 +843,27 @@ describe("what is never acknowledged, and the cause it is held for", () => {
     expect(row(id).held_cause).toBe("dates");
     expect(row(id).held_detail).toBe("retry: upstream access unknown");
     expect(row(id).identifier_screen_ack_at).toBeNull();
+  });
+
+  test("an exhausted annotations budget holds the mirror for manual review", async () => {
+    const screen = report(MIRROR, "unchecked", {
+      kinds: { "edf-startdate": 1 },
+      formats: {},
+      edf: 1,
+      partial: {
+        reasons: ["annotations-budget"],
+        byFormat: { edf: { files: 1, read: 0, partial: 1, failed: 0 } },
+      },
+    });
+    const id = seed({ screen });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
+    expect(row(id)).toMatchObject({
+      identifier_screen_ack_at: null,
+      held_cause: "no-rule",
+      held_detail: "annotations_budget",
+    });
+    // The mirror's no-rule fallback would otherwise hide a missing explicit classification.
+    expect(causeOfRefusal("annotations_budget", screen, null)).toBe("no-rule");
   });
 
   test("a FIF read left partial by a person field is never acknowledged; a FIF date is", async () => {

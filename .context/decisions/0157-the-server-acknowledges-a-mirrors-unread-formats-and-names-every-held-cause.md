@@ -77,6 +77,11 @@ The per-screen admin mail says a mirror may be published automatically when it i
 - Every mirror screened before the screen reported `bids_photo_files` is held as `photo-or-face` until it is screened again.
 - `scrub-needed` waits for an administrator with the correction tooling; nothing retries it.
 
+**Amendment 2026-12-12:** Both acknowledgments refuse `annotations-budget` as `annotations_budget`, alongside the existing `person_field_unread` refusal.
+When both reasons are present, `person_field_unread` takes precedence.
+The remaining EDF+/BDF+ annotations are in the recording's data records and require manual review because a re-run stops at the same read or byte limit.
+A mirror records the cause `no-rule` and held detail `annotations_budget`.
+
 ## Alternatives considered
 
 - **New, mirror-only acknowledgment rules.** Two rules for one question drift; the batch's rule is the one the owner and the reviews have read.
