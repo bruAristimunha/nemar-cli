@@ -991,6 +991,7 @@
     "test/import-upstream-moved-guard.test.ts": 15498,
     "test/import-upstream-tag.test.ts": 61,
     "test/install-git-annex-action.test.ts": 578,
+    "test/json-pipe-truncation.test.ts": 5500,
     "test/key-registration.test.ts": 5842,
     "test/license-file-fact.unit.test.ts": 494,
     "test/license-lineage-reliability.test.ts": 428,

@@ -63,6 +63,7 @@ import {
   listComputePools,
   putComputePolicy,
 } from "../lib/api/compute.js";
+import { writeJson } from "../lib/json-output.js";
 import { plain } from "../lib/terminal-text.js";
 import { accessCommand } from "./admin-compute-access.js";
 import { derivativesCommand } from "./admin-compute-derivatives.js";
@@ -183,9 +184,13 @@ function reasonArg(word: string | undefined, json: boolean): string | undefined 
 
 const holderName = (h: Holder) => (h.kind === "account" ? `account ${h.id}` : `platform ${h.key}`);
 
-function printWrite(headline: string, res: ComputePoolWriteResponse, json: boolean): void {
+async function printWrite(
+  headline: string,
+  res: ComputePoolWriteResponse,
+  json: boolean,
+): Promise<void> {
   if (json) {
-    console.log(JSON.stringify(res, null, 2));
+    await writeJson(res, 2);
     return;
   }
   say(res.replayed ? `${headline} (an earlier request with this key; nothing changed)` : headline);
@@ -270,7 +275,7 @@ policyCommand
     if (!requireSignedIn()) return;
     try {
       const res = await getComputePolicy();
-      if (json) console.log(JSON.stringify(res, null, 2));
+      if (json) await writeJson(res, 2);
       else showPolicy(res);
     } catch (err) {
       failWith(err, null, "Could not read the compute policy.", undefined, { json });
@@ -343,7 +348,7 @@ policyCommand
       }
       try {
         const res = await putComputePolicy(checked.data, o.note, o.forcePartnerOff === true);
-        if (json) console.log(JSON.stringify(res, null, 2));
+        if (json) await writeJson(res, 2);
         else {
           say(`Compute policy version ${res.version} set.`);
           const frozen = (res as { partner_reservations_frozen?: unknown })
@@ -483,7 +488,7 @@ poolCommand
           }
           const res = await getAccountComputePools(Number(o.account));
           if (json) {
-            console.log(JSON.stringify(res, null, 2));
+            await writeJson(res, 2);
             return;
           }
           if (res.pools.length === 0) say(`Account ${res.account_id} has no pool yet.`);
@@ -496,7 +501,7 @@ poolCommand
           limit,
         });
         if (json) {
-          console.log(JSON.stringify(res, null, 2));
+          await writeJson(res, 2);
           return;
         }
         for (const p of res.pools) say(poolLine(p));
@@ -544,7 +549,11 @@ poolCommand
         holder.kind === "account"
           ? await grantAccountComputePool(holder.id, body, key)
           : await grantPlatformComputePool(holder.key, body, key);
-      printWrite(`Granted ${su(amount)} SU to ${holderName(holder)}'s ${pool} pool.`, res, json);
+      await printWrite(
+        `Granted ${su(amount)} SU to ${holderName(holder)}'s ${pool} pool.`,
+        res,
+        json,
+      );
     } catch (err) {
       failWith(err, null, "Could not grant.", undefined, { json });
     }
@@ -596,7 +605,7 @@ poolCommand
         holder.kind === "account"
           ? await adjustAccountComputePool(holder.id, body, key)
           : await adjustPlatformComputePool(holder.key, body, key);
-      printWrite(
+      await printWrite(
         `Adjusted the ${target} total of ${holderName(holder)}'s ${pool} pool by ${o.decrease ? "-" : "+"}${su(amount)} SU.`,
         res,
         json,
@@ -732,7 +741,7 @@ const statusCommand = new Command("status")
     if (!requireSignedIn()) return;
     try {
       const res = await getComputeStatus();
-      if (json) console.log(JSON.stringify(res, null, 2));
+      if (json) await writeJson(res, 2);
       else printStatus(res);
     } catch (err) {
       failWith(err, null, "Could not read the compute status.", undefined, { json });
