@@ -3,7 +3,7 @@
  * every held mirror carries one cause (ADR 0157, epic #2713, #2715).
  *
  * Real engine only: bun:sqlite behind realD1 with every migration applied, and the real entry
- * points (`releaseHeldImport`, `sweepHeldImports`, `recheckCiPendingMirrors`, `notifyAdminsOfScreen`,
+ * points (`releaseHeldImport`, `sweepHeldImports`, `releaseBidsBlockedMirrors`, `notifyAdminsOfScreen`,
  * the batch route and `GET /admin/imports/held` through Hono's `app.request()`). GitHub is a
  * `Bun.serve()` stand-in (NEMAR_GITHUB_API_URL) that answers `main`'s head, the screened commit's
  * recursive tree, a ref's commit, the repository files, the BIDS validation runs, and records every
@@ -54,7 +54,7 @@ import {
   IMPORTER_HOLD_PREFIX,
   RESCREEN_FAILED_AUDIT_ACTION,
   RESCREEN_MAX_FAILED_STARTS,
-  recheckCiPendingMirrors,
+  releaseBidsBlockedMirrors,
   releaseHeldImport,
   sweepHeldImports,
 } from "../src/services/import-release";
@@ -1137,28 +1137,31 @@ describe("what is never acknowledged, and the cause it is held for", () => {
     ]);
   });
 
-  test("BIDS validation: pending and failed are stamped by the tick's re-check", async () => {
+  test("BIDS validation: a blocked mirror is named by its reason until the tick releases it (ADR 0179)", async () => {
     const pending = seed({
       status: "blocked",
       blockReason: "bids_validation_pending",
       screen: null,
     });
-    seed({
+    const failed = seed({
       dataset: "on000777",
       status: "blocked",
-      blockReason: "bids_validation_in_progress",
+      blockReason: "bids_validation_failed",
       screen: null,
     });
     runs.on000777 = "failure";
-    const tally = await recheckCiPendingMirrors(env());
-    expect(tally.failed).toBe(1);
-    expect(row(pending).held_cause).toBe("bids-pending");
-    expect(row(pending).held_since).not.toBeNull();
-    const q = await held();
-    expect(Object.fromEntries(q.held.map((h) => [h.dataset_id, h.cause]))).toEqual({
+    const before = await held();
+    expect(Object.fromEntries(before.held.map((h) => [h.dataset_id, h.cause]))).toEqual({
       [MIRROR]: "bids-pending",
       on000777: "bids-failed",
     });
+    // A mirror skips BIDS validation: the tick releases both, failed included, to the screen.
+    const tally = await releaseBidsBlockedMirrors(env());
+    expect(tally).toEqual({ checked: 2, unblocked: 2, errors: 0 });
+    for (const id of [pending, failed]) {
+      expect(row(id).status).toBe("requested");
+      expect(row(id).held_cause).toBeNull();
+    }
   });
 });
 

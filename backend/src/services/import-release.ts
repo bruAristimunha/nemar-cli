@@ -10,8 +10,9 @@
  *   - an administrator acknowledges the screen without approving (the batch acknowledgment's
  *     route calls it with `acknowledgment` for every mirror it acknowledged);
  *   - the release sweep (`sweepHeldImports`), every 30 minutes on its own production-only cron
- *     ({@link HELD_IMPORT_SWEEP_CRON}), which also re-checks a request blocked while BIDS validation
- *     was pending and re-dispatches a server-started run whose lease lapsed on an error.
+ *     ({@link HELD_IMPORT_SWEEP_CRON}), which also releases a request blocked on BIDS validation (a
+ *     mirror skips it, ADR 0179) and re-dispatches a server-started run whose lease lapsed on an
+ *     error.
  *
  * It publishes ONLY through the approve-dispatch path (`claimAndDispatchApproval`): the claim on the
  * lease, the dispatch token, the executor's run of `/approve`. Never `runPublicationApproval` in the
@@ -33,7 +34,6 @@
  * dispatch id pattern accepts `on` ids (`APPROVAL_DISPATCH_ID_RE.dev`).
  */
 
-import { CI_PENDING_BLOCK_REASONS } from "../../../shared/contract/publication.js";
 import type { HeldCause } from "../../../shared/contract/publish-metrics.js";
 import { type ScreenState, screenGate } from "../../../shared/identifier-screen-report.js";
 import { publishingStanding } from "../../../shared/publication-steps.js";
@@ -47,7 +47,6 @@ import {
   claimAndDispatchApproval,
 } from "./approval-dispatch";
 import { isNonProductionEnv } from "./environment";
-import { getWorkflowRuns } from "./github";
 import { getDatasetsToken } from "./github-auth";
 import { approvalDispatchEnvironment } from "./github/dispatch";
 import {
@@ -71,8 +70,9 @@ import {
   stampHeldCause,
 } from "./import-auto-ack";
 import { partialDataCheckAllowed, readJobCheck } from "./import-gap";
+import { bidsValidationGatesPublication } from "./mirror-bids-validation";
 import { type ReviewGateResult, evaluateApprovalReviewGate } from "./publication-review-gate";
-import { evaluateBlockedBidsValidation } from "./publication-sweep";
+import { BIDS_VALIDATION_BLOCK_REASONS } from "./publication-sweep";
 import { errorMessage } from "./repo-metadata";
 import { checkSubmissionGate } from "./submission-gate";
 import { githubRead, isObject } from "./upstream-repull-github";
@@ -110,8 +110,8 @@ export const RELEASE_SWEEP_LIMIT = 20;
 export const AUTO_ACK_RETRY_HOURS = 6;
 /** Lapsed, errored server runs the sweep re-dispatches, at most. */
 export const REDISPATCH_SWEEP_LIMIT = 10;
-/** CI-pending mirror requests the sweep re-checks, at most. */
-export const CI_RECHECK_LIMIT = 20;
+/** Mirror requests blocked on BIDS validation the sweep releases, at most (ADR 0179). */
+export const BIDS_RELEASE_LIMIT = 20;
 /** GitHub's comparison lists at most this many files: a list this long may not be all of them. */
 const COMPARE_FILES_MAX = 300;
 /** More commits than NEMAR's own writes make after an import is not NEMAR's own writes. */
@@ -754,10 +754,10 @@ async function decideRedispatch(env: Bindings, datasetId: string): Promise<Relea
 }
 
 // ============================================================================
-// BIDS validation: a mirror request blocked while CI was pending
+// BIDS validation: a mirror skips it (ADR 0179)
 // ============================================================================
 
-interface CiCandidate {
+interface BidsBlockedCandidate {
   id: number;
   dataset_id: string;
   block_reason: string;
@@ -773,26 +773,28 @@ const AS_READ_SQL =
   "id = ? AND status = 'blocked' AND anonymous IS ? AND block_reason IS ? AND updated_at IS ?";
 
 /**
- * Re-check the BIDS validation of mirror requests blocked while it was pending or running, the
- * daily sweep's rule (`evaluateBlockedBidsValidation`) on the release sweep: green releases the
- * request to `requested` and starts its screen; red re-blocks it with the block reason
- * `bids_validation_failed` ("BIDS validation failed"), which holds it for a person; anything else
- * waits.
+ * Release mirror requests blocked on BIDS validation (ADR 0179). An OpenNeuro mirror skips NEMAR's
+ * own validation: a request blocked on any of its reasons (`bids_validation_pending`,
+ * `bids_validation_in_progress`, `bids_validation_failed`, the last one a hold an earlier rule put
+ * there) goes back to `requested` and its identifier screen starts, as an unblock always has. No
+ * run is read, so a validation that fails, never runs or cannot be read never holds a mirror. What
+ * still applies is the submission gate (`checkSubmissionGate`): a mirror is exempt from the
+ * minimums, so for a native request it reads nothing, and an anonymous one is still released only
+ * on a blind it verified (a token that cannot be had leaves that one blocked for the next try).
  *
  * Rotated as the release half is, by `auto_release_tried_at` (the sweep's last try of the request,
- * migration 0181), stamped on every request it reads whatever the outcome: a request still pending
- * goes to the back, so {@link CI_RECHECK_LIMIT} requests that stay pending never starve the ones
- * behind them. Never tried comes first. `updated_at` is not touched by a request that waits: the
- * writes below are guarded by it. A request released to `requested` has the stamp cleared, so the
- * release half takes it first.
+ * migration 0181), stamped on every request it reads whatever the outcome: a request left blocked
+ * goes to the back, so {@link BIDS_RELEASE_LIMIT} requests that stay blocked never starve the ones
+ * behind them. Never tried comes first. A request released to `requested` has the stamp cleared,
+ * so the release half takes it first.
  */
-export async function recheckCiPendingMirrors(
+export async function releaseBidsBlockedMirrors(
   env: Bindings,
-): Promise<{ checked: number; unblocked: number; failed: number; errors: number }> {
-  const tally = { checked: 0, unblocked: 0, failed: 0, errors: 0 };
+): Promise<{ checked: number; unblocked: number; errors: number }> {
+  const tally = { checked: 0, unblocked: 0, errors: 0 };
   if (isNonProductionEnv(env)) return tally;
   const db = env.DB;
-  const reasons = CI_PENDING_BLOCK_REASONS.map((r) => `'${r}'`).join(", ");
+  const reasons = BIDS_VALIDATION_BLOCK_REASONS.map((r) => `'${r}'`).join(", ");
   const rows = (
     await db
       .prepare(
@@ -805,17 +807,17 @@ export async function recheckCiPendingMirrors(
                    pr.updated_at ASC
           LIMIT ?`,
       )
-      .bind(CI_RECHECK_LIMIT)
-      .all<CiCandidate>()
+      .bind(BIDS_RELEASE_LIMIT)
+      .all<BidsBlockedCandidate>()
   ).results.filter((r) => MIRROR_ID_RE.test(r.dataset_id));
   if (rows.length === 0) return tally;
-  let pat: string;
+  // Only an anonymous request's blind check reads the repository; a token that cannot be had
+  // holds that one alone, never a native mirror.
+  let pat: string | null = null;
   try {
     pat = await getDatasetsToken(env);
   } catch (err) {
-    tally.errors++;
-    console.error(`[import-release] CI re-check: no GitHub token: ${errorMessage(err)}`);
-    return tally;
+    console.error(`[import-release] BIDS release: no GitHub token: ${errorMessage(err)}`);
   }
   for (const row of rows) {
     tally.checked++;
@@ -830,38 +832,14 @@ export async function recheckCiPendingMirrors(
     } catch (err) {
       tally.errors++;
       console.error(
-        `[import-release] could not stamp the CI re-check of ${row.dataset_id}: ${errorMessage(err)}`,
+        `[import-release] could not stamp the BIDS release of ${row.dataset_id}: ${errorMessage(err)}`,
       );
     }
+    // A row whose `source` disagrees with its `on` id is not a mirror (ADR 0164): its block stands.
+    if (bidsValidationGatesPublication(row)) continue;
     const repoName = row.github_repo?.split("/")[1];
     if (!repoName) continue;
     try {
-      const runs = await getWorkflowRuns(repoName, "bids-validation.yml", pat);
-      const action = evaluateBlockedBidsValidation({
-        hasRuns: runs.length > 0,
-        latestConclusion: runs[0]?.conclusion ?? null,
-      });
-      const asRead = [row.id, row.anonymous, row.block_reason, row.updated_at];
-      if (action.kind === "reblock") {
-        const res = await db
-          .prepare(
-            `UPDATE publication_requests SET block_reason = ?, updated_at = datetime('now'),
-                    held_cause = 'bids-failed', held_detail = ?, held_at = datetime('now'),
-                    held_since = COALESCE(held_since, datetime('now'))
-              WHERE ${AS_READ_SQL}`,
-          )
-          .bind(action.blockReason, action.blockReason, ...asRead)
-          .run();
-        if ((res.meta.changes ?? 0) > 0) tally.failed++;
-        continue;
-      }
-      if (action.kind !== "unblock") {
-        // Still pending or running: held for BIDS validation (ADR 0157). `updated_at` untouched.
-        await stampHeldCause(db, row.id, "bids-pending", row.block_reason);
-        continue;
-      }
-      // The minimums, as the daily sweep asks them; an OpenNeuro mirror is exempt, so this reads
-      // nothing, and it is asked so a mirror is never released past a rule that applies.
       const gate = await checkSubmissionGate({
         datasetId: row.dataset_id,
         repoName,
@@ -870,7 +848,10 @@ export async function recheckCiPendingMirrors(
         anonymous: row.anonymous === 1,
         caller: "publish-sweep",
       });
+      // Not clear only for an anonymous request: the daily sweep re-blocks a blind that names
+      // someone with its reasons; one that could not be read waits for the next try.
       if (gate.kind !== "clear") continue;
+      const asRead = [row.id, row.anonymous, row.block_reason, row.updated_at];
       const upd = await db
         .prepare(
           `UPDATE publication_requests
@@ -886,6 +867,9 @@ export async function recheckCiPendingMirrors(
         .run();
       if ((upd.meta.changes ?? 0) === 0) continue;
       tally.unblocked++;
+      console.log(
+        `[import-release] ${row.dataset_id}: OpenNeuro mirror, BIDS validation skipped (ADR 0179); request ${row.id} ${row.block_reason} -> requested`,
+      );
       await startScreenAndNotify(env, {
         requestId: row.id,
         datasetId: row.dataset_id,
@@ -893,7 +877,7 @@ export async function recheckCiPendingMirrors(
       });
     } catch (err) {
       tally.errors++;
-      console.error(`[import-release] CI re-check of ${row.dataset_id}: ${errorMessage(err)}`);
+      console.error(`[import-release] BIDS release of ${row.dataset_id}: ${errorMessage(err)}`);
     }
   }
   return tally;
@@ -905,7 +889,7 @@ export async function recheckCiPendingMirrors(
 
 export interface HeldImportSweepResult {
   skipped: boolean;
-  ci: { checked: number; unblocked: number; failed: number; errors: number };
+  bids: { checked: number; unblocked: number; errors: number };
   tried: number;
   released: number;
   redispatched: number;
@@ -913,7 +897,8 @@ export interface HeldImportSweepResult {
 }
 
 /**
- * The release sweep (production only, {@link HELD_IMPORT_SWEEP_CRON}): the CI re-check, then up to
+ * The release sweep (production only, {@link HELD_IMPORT_SWEEP_CRON}): the release of mirror
+ * requests blocked on BIDS validation (ADR 0179), then up to
  * {@link RELEASE_SWEEP_LIMIT} held mirror requests whose job is complete and whose data is verified
  * and whose screen can lead somewhere (a clear verdict, an acknowledged one, or one that asks for
  * the re-run not yet spent), then up to {@link REDISPATCH_SWEEP_LIMIT} lapsed, errored server
@@ -922,7 +907,7 @@ export interface HeldImportSweepResult {
 export async function sweepHeldImports(env: Bindings): Promise<HeldImportSweepResult> {
   const result: HeldImportSweepResult = {
     skipped: false,
-    ci: { checked: 0, unblocked: 0, failed: 0, errors: 0 },
+    bids: { checked: 0, unblocked: 0, errors: 0 },
     tried: 0,
     released: 0,
     redispatched: 0,
@@ -933,10 +918,10 @@ export async function sweepHeldImports(env: Bindings): Promise<HeldImportSweepRe
     return result;
   }
   try {
-    result.ci = await recheckCiPendingMirrors(env);
+    result.bids = await releaseBidsBlockedMirrors(env);
   } catch (err) {
     result.errors++;
-    console.error(`[import-release] CI re-check failed: ${errorMessage(err)}`);
+    console.error(`[import-release] BIDS release failed: ${errorMessage(err)}`);
   }
   try {
     // Rotated by the last attempt (`auto_release_tried_at`, migration 0181): a request whose

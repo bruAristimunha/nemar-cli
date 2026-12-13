@@ -1087,9 +1087,7 @@ export async function finalizeExemplar(
   const ciSpinner = ora("Deploying CI workflows...").start();
   try {
     await addCi(xxId);
-    ciSpinner.succeed(
-      "CI workflows deployed (BIDS validation, LLM enrichment, archive generation)",
-    );
+    ciSpinner.succeed("CI workflows deployed (BIDS validation, version check, pull-request merge)");
     ciDeployed = true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

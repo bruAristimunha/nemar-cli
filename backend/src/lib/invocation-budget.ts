@@ -71,13 +71,13 @@
  * job starts, so it shares neither allowance with the jobs above. Its jobs, in the order it runs them:
  *
  *   job                                    stated D1 bound, and where it comes from
- *   CI re-check (`recheckCiPendingMirrors`) unstated (at most `CI_RECHECK_LIMIT` = 20 rows)
+ *   BIDS release (`releaseBidsBlockedMirrors`) unstated (at most `BIDS_RELEASE_LIMIT` = 20 rows)
  *   held releases                          unstated (at most `RELEASE_SWEEP_LIMIT` = 20 rows: a stamp and a
  *                                          release each, with an automatic acknowledgment for a screen that
  *                                          awaits one)
  *   lapsed re-dispatches                   unstated (at most `REDISPATCH_SWEEP_LIMIT` = 10 rows)
  *
- * Estimated from those row caps (not measured): about 8 statements a CI re-check, 15 a release and 10 a
+ * Estimated from those row caps (not measured): about 8 statements a BIDS release, 15 a release and 10 a
  * re-dispatch, plus its three selects, so about 600 D1 queries, inside D1_QUERIES_PER_INVOCATION. Its
  * subrequests are counted beside the tick's in `services/compute-derivatives.ts`.
  *
