@@ -96,7 +96,7 @@ export const MINIMUMS_BODY = {
   ...PENDING_BODY,
   block_reason: "min_requirements_failed",
   message:
-    "The dataset does not meet the minimum submission requirements. Push a new commit fixing the stated items; your request is then re-evaluated automatically. You can also re-request publication.",
+    "The dataset does not meet the minimum submission requirements. Fix the stated items and push a new commit. Requests with a recorded minimums verdict are re-evaluated automatically; older requests need one re-request. You can also re-request publication.",
   reasons: MINIMUM_REASONS,
   policy_url: SUBMISSION_POLICY_URL,
   details: { reasons: MINIMUM_REASONS, policy_url: SUBMISSION_POLICY_URL },
