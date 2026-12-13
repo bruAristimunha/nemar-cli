@@ -4458,7 +4458,7 @@ const importOpenneuroCommand = new Command("openneuro")
   .option("--skip-data", "Skip S3 data copy, metadata only (requires --local)")
   .option(
     "--trust-upstream",
-    "If BIDS validation does not register within the bounded poll, fall back to skip_ci_check=true at approval. OpenNeuro data is pre-validated upstream so this is the recommended setting for OpenNeuro imports (#431).",
+    "For an import id that is not an OpenNeuro mirror: if BIDS validation does not register within the bounded poll, request publication instead of aborting (#431). An `on` mirror skips BIDS validation and is never polled (ADR 0179).",
   )
   .option(
     "--phase <phase>",

@@ -37,7 +37,7 @@ import { signIdentifierScreenCallbackToken } from "../src/services/github";
 import { sweepIdentifierScreens } from "../src/services/identifier-screen";
 import { OPENNEURO_UPSTREAM_MARKER } from "../src/services/import-recovery";
 import {
-  CI_RECHECK_LIMIT,
+  BIDS_RELEASE_LIMIT,
   IMPORTER_HOLD_PREFIX,
   RELEASE_AUDIT_ACTION,
   RELEASE_SWEEP_LIMIT,
@@ -45,8 +45,8 @@ import {
   RESCREEN_MAX_FAILED_STARTS,
   dataCoversHead,
   importDataUnverified,
-  recheckCiPendingMirrors,
   redispatchLapsedRun,
+  releaseBidsBlockedMirrors,
   releaseHeldImport,
   sweepHeldImports,
 } from "../src/services/import-release";
@@ -151,8 +151,8 @@ beforeAll(() => {
       const runsOf =
         /^\/repos\/nemarDatasets\/([^/]+)\/actions\/workflows\/bids-validation\.yml\/runs$/.exec(p);
       if (runsOf) {
-        // An approval's ci_check fails here unless a case says otherwise, so the admin's own
-        // approval below stops at its first step and never reaches a DOI.
+        // Red unless a case says otherwise. A mirror's ci_check does not read it (ADR 0179), so
+        // the release must not either: a test that sees a mirror held on it has found a regression.
         const state = runs[runsOf[1] as string] ?? "failure";
         return Response.json({
           workflow_runs:
@@ -619,8 +619,10 @@ describe("exactly once", () => {
       approve,
     ]);
     // The administrator's call is their own act: it marks the request and takes over any claim a
-    // release made. Its first step (ci_check) fails here by the stand-in's design, after the mark.
-    expect(answer.status).toBe(422);
+    // release made. A mirror's ci_check passes (ADR 0179); the run stops at s3_public_read, which
+    // has no bucket here, after the mark.
+    expect(answer.status).toBe(500);
+    expect(((await answer.json()) as { step: string }).step).toBe("s3_public_read");
     const r = request(id);
     expect(r.approved_by).toBe(importerId);
     expect(r.status).toBe("approving");
@@ -878,60 +880,139 @@ describe("the screen", () => {
   });
 });
 
-describe("BIDS validation", () => {
-  test("a mirror request blocked while CI was pending is re-checked: green releases it to the screen", async () => {
-    const id = seed({
-      status: "blocked",
-      blockReason: "bids_validation_in_progress",
-      screen: null,
+describe("BIDS validation: an OpenNeuro mirror skips it (ADR 0179)", () => {
+  const BIDS_BLOCKS = [
+    ["bids_validation_failed", "failure"],
+    ["bids_validation_pending", "none"],
+    ["bids_validation_in_progress", "running"],
+  ] as const;
+
+  for (const [reason, state] of BIDS_BLOCKS) {
+    test(`a mirror request blocked as ${reason} is released to the screen; its run (${state}) is not read`, async () => {
+      const id = seed({ status: "blocked", blockReason: reason, screen: null });
+      runs[DATASET] = state;
+      const tally = await releaseBidsBlockedMirrors(env());
+      expect(tally).toEqual({ checked: 1, unblocked: 1, errors: 0 });
+      const r = db
+        .query("SELECT status, block_reason FROM publication_requests WHERE id = ?")
+        .get(id) as { status: string; block_reason: string | null };
+      expect(r).toEqual({ status: "requested", block_reason: null });
+      // An unblock starts the screen, as it always has; nothing is approved yet.
+      expect(screens()).toHaveLength(1);
+      expect(approvals()).toEqual([]);
     });
-    runs[DATASET] = "success";
-    const tally = await recheckCiPendingMirrors(env());
-    expect(tally).toMatchObject({ checked: 1, unblocked: 1, failed: 0 });
+  }
+
+  test("no GitHub token: a mirror is released all the same", async () => {
+    const id = seed({ status: "blocked", blockReason: "bids_validation_failed", screen: null });
+    envOverrides = { GITHUB_ADMIN_PAT: undefined };
+    const tally = await releaseBidsBlockedMirrors(env());
+    expect(tally.unblocked).toBe(1);
     expect(request(id).status).toBe("requested");
-    expect(screens()).toHaveLength(1);
   });
 
-  test("red CI leaves it held as failed; still running leaves it as it is", async () => {
-    const id = seed({ status: "blocked", blockReason: "bids_validation_pending", screen: null });
-    runs[DATASET] = "running";
-    expect((await recheckCiPendingMirrors(env())).unblocked).toBe(0);
+  test("an anonymous mirror request still meets the blind check: no token, no release", async () => {
+    const id = seed({ status: "blocked", blockReason: "bids_validation_failed", screen: null });
+    db.run("UPDATE publication_requests SET anonymous = 1 WHERE id = ?", [id]);
+    envOverrides = { GITHUB_ADMIN_PAT: undefined };
+    const tally = await releaseBidsBlockedMirrors(env());
+    expect(tally).toEqual({ checked: 1, unblocked: 0, errors: 0 });
     expect(request(id).status).toBe("blocked");
+  });
+
+  test("an `on` row whose source is not OpenNeuro is not a mirror: its block stands", async () => {
+    const id = seed({ status: "blocked", blockReason: "bids_validation_failed", screen: null });
+    db.run("UPDATE datasets SET source = NULL WHERE dataset_id = ?", [DATASET]);
+    const tally = await releaseBidsBlockedMirrors(env());
+    expect(tally).toEqual({ checked: 1, unblocked: 0, errors: 0 });
+    expect(request(id).status).toBe("blocked");
+    expect(screens()).toEqual([]);
+  });
+
+  test("the release sweep runs it first: a blocked mirror is back to requested after one tick", async () => {
+    const id = seed({ status: "blocked", blockReason: "bids_validation_failed", screen: null });
+    const result = await sweepHeldImports(env());
+    expect(result.bids).toEqual({ checked: 1, unblocked: 1, errors: 0 });
+    expect(request(id).status).toBe("requested");
+  });
+
+  test("the approval's ci_check passes a mirror whose BIDS validation is failing", async () => {
+    // `runs` answers `failure` for this mirror (the stand-in's default). The approval is past
+    // ci_check when it is recorded as completed, whatever a later step does with the stand-in.
+    const id = seed();
     runs[DATASET] = "failure";
-    expect((await recheckCiPendingMirrors(env())).failed).toBe(1);
-    const r = db
-      .query("SELECT status, block_reason FROM publication_requests WHERE id = ?")
-      .get(id) as { status: string; block_reason: string };
-    expect(r).toEqual({ status: "blocked", block_reason: "bids_validation_failed" });
-    expect(dispatches).toEqual([]);
+    const res = await app.request(
+      `/admin/publish/${DATASET}/approve`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${IMPORTER_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      },
+      env(),
+    );
+    const body = (await res.json()) as { step?: string; error?: string };
+    expect(body.step).not.toBe("ci_check");
+    const steps = db
+      .query("SELECT steps_completed FROM publication_requests WHERE id = ?")
+      .get(id) as { steps_completed: string | null };
+    expect(JSON.parse(steps.steps_completed ?? "[]")).toContain("ci_check");
+  });
+
+  test("control: the same approval of a row that is not an OpenNeuro import stops at ci_check", async () => {
+    const id = seed();
+    db.run("UPDATE datasets SET source = NULL WHERE dataset_id = ?", [DATASET]);
+    // Not an import, so the owner-name rule applies too: the importer gets a name to pass it.
+    db.run("UPDATE users SET given_name = 'Ada', family_name = 'Lovelace' WHERE id = ?", [
+      importerId,
+    ]);
+    runs[DATASET] = "failure";
+    const res = await app.request(
+      `/admin/publish/${DATASET}/approve`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${IMPORTER_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      },
+      env(),
+    );
+    const body = (await res.json()) as { step?: string; error?: string };
+    expect(res.status).toBe(422);
+    expect(body.step).toBe("ci_check");
+    expect(body.error).toContain("BIDS validation is failing");
+    expect(request(id).status).toBe("approving");
   });
 });
 
-describe("the CI re-check rotates", () => {
-  test("21 requests still pending: the 21st is re-checked on the next run", async () => {
+describe("the BIDS release rotates", () => {
+  test("21 blocked mirror requests: the 21st is released on the next run", async () => {
     // Oldest `updated_at` first: the 21st is the newest, outside the first run's window.
     const ids: string[] = [];
-    for (let n = 1; n <= CI_RECHECK_LIMIT + 1; n++) {
+    for (let n = 1; n <= BIDS_RELEASE_LIMIT + 1; n++) {
       const ds = `on0006${String(n).padStart(2, "0")}`;
       seed({
         dataset: ds,
         status: "blocked",
-        blockReason: "bids_validation_pending",
+        blockReason: "bids_validation_failed",
         screen: null,
       });
       db.run(
         "UPDATE publication_requests SET updated_at = datetime('now', ?) WHERE dataset_id = ?",
         [`-${100 - n} minutes`, ds],
       );
-      runs[ds] = "running";
       ids.push(ds);
     }
     const last = ids.at(-1) as string;
-    expect((await recheckCiPendingMirrors(env())).checked).toBe(CI_RECHECK_LIMIT);
-    // Its validation went green meanwhile; the first 20 are still running.
-    runs[last] = "success";
-    const second = await recheckCiPendingMirrors(env());
-    expect(second.unblocked).toBe(1);
+    const first = await releaseBidsBlockedMirrors(env());
+    expect(first).toMatchObject({ checked: BIDS_RELEASE_LIMIT, unblocked: BIDS_RELEASE_LIMIT });
+    const statusOf = (ds: string) =>
+      (
+        db.query("SELECT status FROM publication_requests WHERE dataset_id = ?").get(ds) as {
+          status: string;
+        }
+      ).status;
+    expect(statusOf(last)).toBe("blocked");
+    const second = await releaseBidsBlockedMirrors(env());
+    expect(second).toMatchObject({ checked: 1, unblocked: 1 });
     const r = db
       .query("SELECT status, auto_release_tried_at FROM publication_requests WHERE dataset_id = ?")
       .get(last) as { status: string; auto_release_tried_at: string | null };
@@ -955,7 +1036,7 @@ describe("what is never touched", () => {
       envOverrides = { ENVIRONMENT };
       expect(await releaseHeldImport(env(), DATASET, "screen-callback")).toBe("non-production");
       expect((await sweepHeldImports(env())).skipped).toBe(true);
-      expect((await recheckCiPendingMirrors(env())).checked).toBe(0);
+      expect((await releaseBidsBlockedMirrors(env())).checked).toBe(0);
     }
     expect(dispatches).toEqual([]);
   });
@@ -994,7 +1075,7 @@ describe("the approval's data gate", () => {
       },
       env(),
     );
-    // Past the data gate: marked, then stopped at ci_check by the stand-in.
+    // Past the data gate: marked, then stopped at a later step by the stand-in.
     expect(res.status).not.toBe(409);
     expect(request(id).approved_by).toBe(importerId);
   });
@@ -1061,7 +1142,7 @@ describe("the approval's data gate", () => {
       partial();
       recovered([...MISSING].reverse());
       const res = await approve();
-      // Past the data gate: marked, then stopped at ci_check by the stand-in.
+      // Past the data gate: marked, then stopped at a later step by the stand-in.
       expect(res.status).not.toBe(409);
       expect(request(id).approved_by).toBe(importerId);
       expect(await importDataUnverified(realD1(db), DATASET)).toBe(false);
@@ -1527,8 +1608,10 @@ describe("an importer-held import", () => {
       },
       env(),
     );
-    // Past every gate and marked; its first step fails here by the stand-in's design.
-    expect(res.status).toBe(422);
+    // Past every gate and marked; a mirror's ci_check passes (ADR 0179), and the run stops at
+    // s3_public_read, which has no bucket here.
+    expect(res.status).toBe(500);
+    expect(((await res.json()) as { step: string }).step).toBe("s3_public_read");
     expect(request(id).approved_by).toBe(importerId);
     expect(request(id).status).toBe("approving");
   });
