@@ -181,7 +181,7 @@ describe("the ticket's twelve datasets", () => {
     const [, license, sources, outcome, extra] = row;
     const r = await run(inputs(license, sources, extra));
     expect(r.outcome).toBe(outcome);
-    expect(r.resolver_version).toBe("license-lineage/7");
+    expect(r.resolver_version).toBe("license-lineage/8");
     expect(standIn.misses).toEqual([]);
   });
 });
@@ -675,8 +675,8 @@ describe("an OSF project whose license is Other", () => {
 });
 
 describe("OSF child component DOIs (#2920)", () => {
-  test("ProjectComponent OSF DOI routes to OSF node resolver instead of source_is_publication", async () => {
-    const osfDoi = "10.17605/osf.io/aqrns";
+  const osfDoi = "10.17605/osf.io/aqrns";
+  beforeEach(() => {
     standIn.override(`datacite /dois/${osfDoi}`, {
       status: 200,
       body: JSON.stringify({
@@ -716,13 +716,12 @@ describe("OSF child component DOIs (#2920)", () => {
         },
       }),
     });
+  });
+
+  test("ProjectComponent OSF DOI routes to OSF node resolver instead of source_is_publication", async () => {
     standIn.override("osf /v2/nodes/aqrns/children", {
       status: 200,
       body: JSON.stringify({ data: [], links: { next: null } }),
-    });
-    standIn.override("osf /v2/nodes/aqrns/files", {
-      status: 200,
-      body: JSON.stringify({ data: [] }),
     });
     const r = await run(inputs("CC-BY-4.0", [{ DOI: osfDoi }]));
     expect(r.sources[0]).toMatchObject({
@@ -732,5 +731,46 @@ describe("OSF child component DOIs (#2920)", () => {
       status: "resolved",
     });
     expect(r.outcome).toBe("compatible_attribution");
+  });
+  test("a component's stricter direct child wins with two license parts", async () => {
+    // Vary the recorded child license to isolate the component routing boundary.
+    const child = JSON.parse(readFileSync(join(FIXTURES, "55-osf-children-yb3pq.json"), "utf-8"))
+      .data[0];
+    child.relationships.children.links.related.meta.count = 0;
+    child.embeds.license.data.attributes = {
+      name: "CC BY-NC 4.0",
+      url: "https://creativecommons.org/licenses/by-nc/4.0/",
+    };
+    standIn.override("osf /v2/nodes/aqrns/children", {
+      status: 200,
+      body: JSON.stringify({ data: [child], links: { next: null } }),
+    });
+    const r = await run(inputs("CC-BY-4.0", [{ DOI: osfDoi }]));
+    expect(r.outcome).toBe("needs_permission");
+    expect(r.sources[0]).toMatchObject({
+      resolver: "osf",
+      license: "cc-by-nc",
+      parts: [
+        { license: "cc-by", version: "4.0" },
+        { license: "cc-by-nc", version: "4.0" },
+      ],
+    });
+    expect(r.sources[0].parts).toHaveLength(2);
+    expect(standIn.misses).toEqual([]);
+  });
+
+  test("a component's child with children stays unresolved without walking the tree", async () => {
+    const child = JSON.parse(readFileSync(join(FIXTURES, "55-osf-children-yb3pq.json"), "utf-8"))
+      .data[0];
+    standIn.override("osf /v2/nodes/aqrns/children", {
+      status: 200,
+      body: JSON.stringify({ data: [child], links: { next: null } }),
+    });
+    const r = await run(inputs("CC-BY-4.0", [{ DOI: osfDoi }]));
+    expect(r.outcome).toBe("unresolved");
+    expect(r.sources[0]).toMatchObject({ resolver: "osf", license: null });
+    expect(standIn.requests.filter((k) => k.includes("osf /v2/nodes/"))).toHaveLength(2);
+    expect(count(`/v2/nodes/${child.id}`)).toBe(0);
+    expect(standIn.misses).toEqual([]);
   });
 });
