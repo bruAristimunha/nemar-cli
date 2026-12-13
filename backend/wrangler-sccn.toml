@@ -457,12 +457,14 @@ MANIFEST_VIA_CENTRAL_WORKFLOW = "true"
 # prod. Absent from [env.dev.vars] so the dev worker never mirrors.
 DEV_WEBHOOK_MIRROR_URL = "https://api-test.nemar.org/webhooks/github"
 # Zarr serving copy (epic #684). Base URL of the Cloudflare-cached zarr host the
-# browser viewer reads and /webhooks/zarr-ready purges. Inert (purge no-ops, with
-# a logged "skipped" detail) until CLOUDFLARE_ZONE_ID + the CLOUDFLARE_API_TOKEN
-# secret below are also provisioned at CDN setup; safe to point at the intended
-# host meanwhile.
+# browser viewer reads and /webhooks/zarr-ready purges by URL, with the
+# CLOUDFLARE_CACHE_PURGE_TOKEN secret below and the zone id that follows.
 ZARR_CACHE_BASE_URL = "https://zarr.nemar.org"
-# CLOUDFLARE_ZONE_ID = "<SCCN zone id for zarr.nemar.org>"  # uncomment + set at CDN provisioning
+# The nemar.org zone (Free plan): data.nemar.org, data-test.nemar.org,
+# zarr.nemar.org and zarr-test.nemar.org are all in it. Every purge by URL
+# (/webhooks/zarr-ready, the quality views' tag, the data plane's public gate,
+# ADR 0173) is sent to this zone. Not a secret; the token is.
+CLOUDFLARE_ZONE_ID = "e684135de46029c91fd6c93715ace4ce"
 # Automatic OpenNeuro import (#775). When "true" the */30 cron tick discovers new
 # OpenNeuro datasets and imports+publishes every eligible one (ADR 0158); OFF = the tick
 # no-ops. ACTIVATED on prod (#775 finalize). Pinned per-env so a deploy can't
@@ -551,10 +553,12 @@ OPENNEURO_MAINTAINER_EMAIL_ENABLED = "false"
 #                           Rotating it ends every link in every mailbox: first copy the old value to MAIL_LINK_SECRET_PREVIOUS.
 #                           The owner sets it; an agent never does. Never a [vars] entry.)
 # - MAIL_LINK_SECRET_PREVIOUS  (optional; the rotation slot, links signed under it still verify while it is set. Never a [vars] entry.)
-# - CLOUDFLARE_API_TOKEN   (epic #684; scoped token with Zone.Cache Purge on the SCCN zone, used by
-#                           /webhooks/zarr-ready cache purge. WARNING: same name as wrangler's own
-#                           deploy-auth env var -- unset it from the shell before `secret put`, e.g.
-#                           env -u CLOUDFLARE_API_TOKEN npx cfman wrangler --account sccn secret put CLOUDFLARE_API_TOKEN -c backend/wrangler-sccn.toml)
+# - CLOUDFLARE_CACHE_PURGE_TOKEN  (epic #684, renamed for ADR 0173; a token with Zone > Cache Purge only,
+#                           on the nemar.org zone, used by every purge by URL or tag: /webhooks/zarr-ready,
+#                           the quality views and the data plane's public gate. Never a deploy-scoped
+#                           token: the old name, CLOUDFLARE_API_TOKEN, matched the deploy token and
+#                           wrangler's own auth variable. Set on production and dev:
+#                           bunx cfman wrangler --account sccn secret put CLOUDFLARE_CACHE_PURGE_TOKEN [--env dev] -c backend/wrangler-sccn.toml)
 # Compute gateway storage (epic #2005 phase A3): one R2 API token per environment, Object Read & Write
 # on that environment's three compute buckets (records, results and derivatives; the derivative store
 # reuses this token; R2 has no write-only or prefix scoping), and the account's S3 endpoint. The owner
@@ -871,9 +875,13 @@ REPLY_TO = "support@test.nemar.org"
 # closed and the dev worker sends nothing, which is the safe default.
 # Set it with: bunx cfman wrangler --account sccn secret put DEV_EMAIL_ALLOWLIST --env dev -c wrangler-sccn.toml
 # Staging zarr cache host (epic #923). URL-scoped purges of zarr-test.* can't
-# touch prod cache entries; purge stays inert until CLOUDFLARE_ZONE_ID + a purge
-# token are provisioned on dev (/webhooks/zarr-ready logs "purge skipped").
+# touch prod cache entries; dev holds its own CLOUDFLARE_CACHE_PURGE_TOKEN.
 ZARR_CACHE_BASE_URL = "https://zarr-test.nemar.org"
+# The same nemar.org zone as production (see [vars]): staging's hosts are in it,
+# and a purge by URL names only staging's own URLs. A purge by TAG is zone-wide:
+# a dev unpublish, withdrawal or concealment also purges production's
+# `nemar-dq-<id>` quality views for that id (a harmless cache miss there).
+CLOUDFLARE_ZONE_ID = "e684135de46029c91fd6c93715ace4ce"
 # Web-dashboard session cookie Domain (#569). Kept EMPTY (host-only) on staging:
 # the test.nemar.org website serves in single-host mode and mirrors Set-Cookie
 # through its same-origin /auth proxy, so a host-only cookie scopes correctly to

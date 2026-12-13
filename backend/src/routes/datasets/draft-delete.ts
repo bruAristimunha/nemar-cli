@@ -9,6 +9,7 @@
 import { auditLogStatement } from "../../db/audit-log";
 import { authMiddleware } from "../../middleware/auth";
 import { deleteDatasetCascade } from "../../services/deletion";
+import { deferFromContext } from "../../services/public-gate";
 import { hasRole } from "../../types/bindings";
 import type { DatasetsRouter } from "./shared";
 
@@ -106,7 +107,9 @@ export function registerDraftDeleteRoutes(datasetRoutes: DatasetsRouter): void {
       return c.json({ error: "not_deletable", reason: deletability.reason }, 403);
     }
 
-    const result = await deleteDatasetCascade(db, c.env, datasetId, {});
+    const result = await deleteDatasetCascade(db, c.env, datasetId, {
+      defer: deferFromContext(c),
+    });
 
     // Audit log (best-effort).
     try {

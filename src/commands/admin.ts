@@ -126,6 +126,7 @@ import {
   type NeurobagelStatus,
   type NeurobagelVerification,
   type NeurobagelVerifyResult,
+  type PurgeGateResponse,
   type RecordingStatsSweepBatchResponse,
   type ReindexBulkOptions,
   type ReindexBulkResponse,
@@ -191,6 +192,7 @@ import {
   neurobagelRegenerate,
   neurobagelVerify,
   publishZarrCatalog,
+  purgeDatasetGate,
   readRevokeFailure,
   reconcileCollaborators,
   recordingStatsSweep,
@@ -3742,6 +3744,9 @@ function printTransitionResult(
   if (result.warning) {
     console.log(chalk.yellow(`    warning: ${result.warning}`));
   }
+  if (result.gate_purge_error) {
+    console.log(chalk.red(`    ${result.gate_purge_error}`));
+  }
 }
 
 /** Print one unpublish result (the plan on a dry run, the outcome on an --apply run). */
@@ -3774,6 +3779,7 @@ function printUnpublishResult(tag: string, result: UnpublishResponse): void {
   );
   if (result.warning) console.log(chalk.yellow(`    warning: ${result.warning}`));
   if (result.record_error) console.log(chalk.red(`    ${result.record_error}`));
+  if (result.gate_purge_error) console.log(chalk.red(`    ${result.gate_purge_error}`));
   // Only an execute changed anything: a dry run has nothing to wait for.
   if (!tag && result.visibility.status !== "failed")
     console.log(chalk.dim(`    ${UNPUBLISH_CACHE_NOTE}`));
@@ -3856,6 +3862,8 @@ Examples:
         }
       }
       if (!("skipped" in result) && result.visibility.status === "failed") process.exit(1);
+      // The unpublish stands, but the data plane may keep serving the dataset (ADR 0173).
+      if (!("skipped" in result) && result.gate_purge_error) process.exit(1);
     },
   );
 
@@ -3961,6 +3969,14 @@ addApplyOption(
         } catch (error) {
           results.push({ dataset_id: t.datasetId, error: errorDetail(error) });
         }
+      }
+
+      // A withdrawal whose data-plane purge failed stands, but the dataset may still be served
+      // (ADR 0173): exit 1, with or without --json.
+      if (
+        results.some((r) => r.result && "gate_purge_error" in r.result && r.result.gate_purge_error)
+      ) {
+        process.exitCode = 1;
       }
 
       if (options.json) {
@@ -8849,6 +8865,49 @@ adminUsersCommand
       spinner.fail("Account kind check failed");
       console.error(chalk.red(errorDetail(err)));
       process.exit(1);
+    }
+  });
+
+// The gate purge's retry is a heal, so it sits with the dataset checks: `admin dataset` is at
+// ADR 0135's cap of twelve visible children.
+datasetDoctorCommand
+  .command("purge-gate")
+  .description(
+    "Purge one dataset's cached public answer on data.nemar.org, so its next request reads the catalog row again. The retry when an unpublish, withdraw or delete reported that the purge failed.",
+  )
+  .argument("<dataset-id>", "Dataset id (e.g., nm000104)")
+  .option("--json", "Output raw JSON")
+  .addHelpText(
+    "after",
+    `
+The data plane keeps a public dataset's answer for up to 7 days and drops it when the dataset
+stops being public (ADR 0173). This asks Cloudflare to drop it now. It is safe on any dataset:
+a public one only pays one catalog read on its next request. Exits 1 when the purge failed.`,
+  )
+  .action(async (datasetId: string, options: { json?: boolean }) => {
+    if (!requireAuth()) return;
+    if (!checkedDatasetId(datasetId, options.json)) return;
+    const spinner = options.json ? null : ora(`Purging the gate of ${datasetId}...`).start();
+    let result: PurgeGateResponse;
+    try {
+      result = await purgeDatasetGate(datasetId);
+    } catch (error) {
+      failWith(error, spinner, "The gate purge failed", { 400: "Invalid dataset id" }, options);
+      return;
+    }
+    if (options.json) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    const outcome = result.gate_purge;
+    if (outcome.status === "purged") {
+      spinner?.succeed(`Purged ${result.key}`);
+    } else if (outcome.status === "skipped") {
+      spinner?.info(`Nothing to purge (${outcome.reason})${result.key ? `: ${result.key}` : ""}`);
+    } else {
+      // A 502 is thrown above; a failed outcome in a 2xx would be a Worker bug, and still a failure.
+      spinner?.fail(`The gate purge failed: ${outcome.error}`);
+      process.exitCode = 1;
     }
   });
 

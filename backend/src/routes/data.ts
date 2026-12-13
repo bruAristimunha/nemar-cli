@@ -105,7 +105,8 @@ import {
   rememberPathAnswer,
   resolvePathRead,
 } from "../services/manifest-source";
-import { buildPageBundle } from "../services/page-bundle";
+import { DatasetNotPublicError, buildPageBundle } from "../services/page-bundle";
+import { loadPublicGate, resolveVersionCached } from "../services/public-gate";
 import {
   type ManifestUnavailable,
   generatePresignedGetUrl,
@@ -121,13 +122,13 @@ import { qualityHandler } from "./quality";
 export const dataRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
 /**
- * Resolve a dataset id to its public-readable D1 row. Collapses every
- * reject reason into the same `null` return so the route cannot leak
- * whether a private dataset exists. The invocation log records each kept
- * 404 (logs are sampled); the reason is deliberately not logged per request
- * (#2634).
+ * The dataset root's own gate: the public-readable D1 row with the archive columns its landing
+ * payload shows. Never cached (ADR 0173 caches only the gate answer, in `loadPublicGate`), so an
+ * archive write needs no purge. Collapses every reject reason into the same `null` return so the
+ * route cannot leak whether a private dataset exists. The invocation log records each kept 404
+ * (logs are sampled); the reason is deliberately not logged per request (#2634).
  */
-async function loadPublishedDataset(env: Bindings, datasetId: string) {
+async function loadPublishedDatasetWithArchive(env: Bindings, datasetId: string) {
   if (!isValidDatasetId(datasetId)) return null;
   const row = await env.DB.prepare(
     // archive_checked_at (#1514) is when the archive was last confirmed
@@ -718,7 +719,7 @@ async function manifestJsonHandler(
   versionParam: string,
   defer: Defer | undefined,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId, defer);
   if (!dataset) return notFound("Dataset not found");
 
   const resolved = await resolveVersion(env.DB, datasetId, versionParam);
@@ -1051,9 +1052,11 @@ async function streamGitTrackedFile(args: {
   headers.set("Content-Type", contentTypeForBidsPath(bidsPath));
   // NOT immutable, and not a year. The content at this URL is immutable --
   // it is version-pinned and content-addressed -- but the AUTHORIZATION is
-  // not: `applyVisibilityTransition` can take a dataset private, and it
-  // purges nothing (per-URL purge caps at 30 URLs and prefix purge is
-  // Enterprise-only, services/cloudflare.ts). A year-long `immutable` would
+  // not: `applyDatasetVisibility` can take a dataset private, and it purges
+  // only the dataset's gate key (ADR 0173), never its file URLs (a purge by
+  // URL names every URL, up to 100 per request on the Free plan and sent 30
+  // at a time by services/cloudflare.ts, and prefix purge is
+  // Enterprise-only). A year-long `immutable` would
   // leave every shared cache serving a withdrawn dataset's participants and
   // sidecars to other readers, with no recovery and no revalidation. The
   // redirect this replaces bounded that at 300s; so does this.
@@ -1455,11 +1458,14 @@ async function fileOrIndexHandler(
   const isHead = request.method === "HEAD";
   const timing: FileTiming = {};
 
+  // The gate and the version both come from the edge cache when it holds them (ADR 0173): a public
+  // answer for up to 7 days, purged when the dataset stops being public, and `latest` for 60 s. A
+  // warm file request reads no D1 at all.
   const gateStart = performance.now();
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId, defer);
   if (!dataset) return notFound("Dataset not found");
 
-  const resolved = await resolveVersion(env.DB, datasetId, versionParam);
+  const resolved = await resolveVersionCached(env, datasetId, versionParam, defer);
   timing.gate = performance.now() - gateStart;
   if (!resolved.ok) return notFound("Version not found");
 
@@ -1828,7 +1834,7 @@ async function fullManifestHandler(
   versionParam: string,
   defer: Defer | undefined,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId, defer);
   if (!dataset) return notFound("Dataset not found");
   const resolved = await resolveVersion(env.DB, datasetId, versionParam);
   if (!resolved.ok) return notFound("Version not found");
@@ -1912,7 +1918,7 @@ async function summaryJsonHandler(
   datasetId: string,
   versionParam: string,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId);
   if (!dataset) return notFound("Dataset not found", undefined, true);
 
   const resolved = await resolveVersion(env.DB, datasetId, versionParam);
@@ -1981,7 +1987,7 @@ async function recordsJsonHandler(
   datasetId: string,
   versionParam: string,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId);
   if (!dataset) return notFound("Dataset not found", undefined, true);
 
   const resolved = await resolveVersion(env.DB, datasetId, versionParam);
@@ -2063,7 +2069,7 @@ async function metadataJsonHandler(
   datasetId: string,
   defer: Defer | undefined,
 ): Promise<Response> {
-  const gate = await loadPublishedDataset(env, datasetId);
+  const gate = await loadPublicGate(env, datasetId, defer);
   if (!gate) return notFound("Dataset not found");
 
   const row = await env.DB.prepare(
@@ -2077,17 +2083,16 @@ async function metadataJsonHandler(
             sampling_frequency, power_line_frequency, eeg_reference,
             placement_scheme, electrode_system, data_papers
      FROM datasets
-     WHERE dataset_id = ?`,
+     WHERE dataset_id = ? AND visibility = 'public'`,
   )
     .bind(datasetId)
     .first<DatasetRowForMetadata & { enrichment_json: string | null }>();
   if (!row) {
-    // The visibility gate just succeeded, so a null here means the row was
-    // deleted (or replaced) between the two reads -- an infra anomaly worth
-    // surfacing so it can be correlated with deletion events / D1 replica
-    // lag, not a normal traffic pattern.
+    // The gate answered public, possibly from its cached answer (ADR 0173), and
+    // the row is now private or gone: a flip or a deletion whose purge has not
+    // landed yet (or was lost). The row's own text is never served for it.
     console.warn(
-      `[data] metadata.json: row disappeared after visibility gate dataset=${datasetId}`,
+      `[data] metadata.json: row not public after a public gate answer dataset=${datasetId}`,
     );
     return notFound("Dataset not found");
   }
@@ -2230,13 +2235,16 @@ async function pageBundleHandler(
   datasetId: string,
   versionParam: string | null,
 ): Promise<Response> {
-  const gate = await loadPublishedDataset(env, datasetId);
+  const gate = await loadPublicGate(env, datasetId);
   if (!gate) return notFound("Dataset not found");
 
   let bundle: Awaited<ReturnType<typeof buildPageBundle>>;
   try {
     bundle = await buildPageBundle(env, datasetId, versionParam);
   } catch (err) {
+    // The gate answered public, possibly from its cached answer (ADR 0173), and the row is now
+    // private or gone: refused like any dataset that is not public.
+    if (err instanceof DatasetNotPublicError) return notFound("Dataset not found");
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[data] page-bundle assembly crashed dataset=${datasetId}:`, msg);
     if (isS3ReadRefusal(err))
@@ -2294,7 +2302,7 @@ async function qaHandler(
   datasetId: string,
   rawPath: string,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId);
   if (!dataset) return notFound("Dataset not found");
 
   const s3 = s3OptionsFromEnv(env);
@@ -2406,7 +2414,7 @@ dataRoutes.get("/:datasetId/qa", async (c) => {
   // a private or nonexistent dataset (information disclosure parity with the
   // version-route 308 handler).
   const { datasetId } = c.req.param();
-  const dataset = await loadPublishedDataset(c.env, datasetId);
+  const dataset = await loadPublicGate(c.env, datasetId, deferOf(c));
   if (!dataset) return notFound("Dataset not found");
   const url = new URL(c.req.url);
   url.pathname = `${url.pathname.replace(/\/+$/, "")}/`;
@@ -2475,7 +2483,7 @@ dataRoutes.get("/:datasetId/quality/*", (c) => {
 // Location header.
 dataRoutes.get("/:datasetId/:version", async (c) => {
   const { datasetId, version } = c.req.param();
-  const dataset = await loadPublishedDataset(c.env, datasetId);
+  const dataset = await loadPublicGate(c.env, datasetId, deferOf(c));
   if (!dataset) return notFound("Dataset not found");
 
   // Archive zip download: /<id>/<version>.zip -> 302 to the presigned S3
@@ -2726,7 +2734,7 @@ dataRoutes.get("/:datasetId/:version/*", (c) => {
  * machine entry point for "what versions does this dataset have?".
  *
  * Unknown / private datasets 404 with no existence leak (the same
- * pattern loadPublishedDataset enforces everywhere else). A dataset
+ * pattern `loadPublicGate` enforces everywhere else). A dataset
  * that exists but has no published versions returns the landing page
  * with an empty version list and an "unpublished" notice (status 200) --
  * the row is real, just not ready to serve files yet.
@@ -2736,7 +2744,7 @@ async function datasetRootResponse(
   request: Request,
   datasetId: string,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublishedDatasetWithArchive(env, datasetId);
   if (!dataset) return notFound("Dataset not found");
 
   const versionRows = await loadVersionRows(env, datasetId);
@@ -2789,7 +2797,7 @@ dataRoutes.get("/:datasetId/", (c) =>
  * GET / -> catalog index of every publicly-hosted dataset.
  *
  * SQL filter (`visibility='public' AND dataset_id NOT LIKE 'xx%' AND
- * dataset_id <> 'nm099999'`) mirrors the predicate `loadPublishedDataset`
+ * dataset_id <> 'nm099999'`) mirrors the predicate `loadPublicGate`
  * enforces on every per-id route, with `xx*` and the E2E-test id stripped.
  * `buildCatalogIndexPayload` re-asserts the id filter (including a strict
  * `isValidDatasetId` shape check) in pure TS as defense in depth, so a

@@ -27,6 +27,7 @@ import {
 } from "../../services/import-recovery.js";
 import { DATA_UNVERIFIED, partialDataCheckAllowed } from "../../services/import-release.js";
 import { scheduleNeurobagelSync } from "../../services/neurobagel-hooks.js";
+import { deferFromContext } from "../../services/public-gate.js";
 import type { WebhookRouter } from "../webhooks/shared.js";
 
 // ============================================================================
@@ -446,7 +447,9 @@ export function registerImportStateRoutes(webhooks: WebhookRouter): void {
           (async () => {
             let landed: Awaited<ReturnType<typeof runImportRecovery>> | null = null;
             try {
-              landed = await runImportRecovery(c.env.DB, c.env, body.dataset_id);
+              landed = await runImportRecovery(c.env.DB, c.env, body.dataset_id, {
+                defer: deferFromContext(c),
+              });
             } catch (err) {
               console.error(`[import-state] recovery failed for ${body.dataset_id}:`, err);
             }

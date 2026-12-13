@@ -43,6 +43,7 @@ import { dataRoutes } from "../src/routes/data";
 import { gitFileCacheKey } from "../src/services/git-file-cache";
 import { fetchGitTrackedFile } from "../src/services/github/git-file-broker";
 import { MANIFEST_TRUST_WINDOW_MS, resetManifestAnswerMemo } from "../src/services/manifest-source";
+import { publicGateKey } from "../src/services/public-gate";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { DrainingCache, StalledCache } from "./helpers/cache";
 import { freshDb, realD1 } from "./helpers/d1";
@@ -274,6 +275,7 @@ describe("the route: the gate, then the bytes", () => {
     return {
       DB: realD1(db),
       ENVIRONMENT: "test",
+      DATA_HOSTNAME: "data.nemar.org",
       GITHUB_RAW_BASE: base,
       S3_ENDPOINT_URL: base,
       S3_BUCKET: "nemar",
@@ -981,17 +983,20 @@ describe("the route: the gate, then the bytes", () => {
       expect(cache.store.size).toBeGreaterThan(0);
 
       db.prepare("UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?").run("nm000862");
+      // What the flip's purge does at Cloudflare (ADR 0173): the cached public gate answer is gone.
+      cache.store.delete(publicGateKey(env(db), "nm000862"));
       const matchesBefore = cache.matches;
       const hitsBefore = rawHits();
 
       const second = await app().request(`/nm000862/${VERSION}/${PATH}`, {}, env(db));
 
       expect(second.status).toBe(404);
-      // The gate ran first and rejected the request before the cache was
-      // ever asked (ADR 0066's amendment: nothing to purge, because nothing
-      // reaches the cache without re-proving visibility first) -- not merely
-      // that its answer went unused.
-      expect(cache.matches).toBe(matchesBefore);
+      // The gate ran first and rejected the request before the git-file cache
+      // was ever asked (ADR 0066's amendment: nothing to purge there, because
+      // nothing reaches it without re-proving visibility first) -- not merely
+      // that its answer went unused. The one match is the gate's own lookup,
+      // which misses once its key is purged.
+      expect(cache.matches).toBe(matchesBefore + 1);
       expect(rawHits()).toBe(hitsBefore);
     });
 
@@ -1032,11 +1037,11 @@ describe("the route: the gate, then the bytes", () => {
       // Far under GIT_FILE_CACHE_STALL_MS's no-waitUntil fallback bound: the
       // wedged put was handed off instead of being waited for.
       expect(elapsed).toBeLessThan(200);
-      // Two writes share this one stalled cache: the git-file entry itself,
-      // and the miss-budget counter (#1516 review) -- both handed to
-      // waitUntil, neither awaited.
-      expect(cache.puts).toBe(2);
-      expect(deferred).toHaveLength(2);
+      // Three writes share this one stalled cache: the public gate answer
+      // (ADR 0173), the git-file entry itself, and the miss-budget counter
+      // (#1516 review) -- all handed to waitUntil, none awaited.
+      expect(cache.puts).toBe(3);
+      expect(deferred).toHaveLength(3);
     });
 
     test("without an execution context, a stalled cache write is bounded and the answer is still right", async () => {

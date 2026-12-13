@@ -733,6 +733,8 @@ export type DatasetTransitionResponse =
       visibility: VisibilityStepResult;
       dois: DoiStepResult[];
       warning?: string;
+      /** Private everywhere, but the data plane's cached public answer was not purged (ADR 0173). */
+      gate_purge_error?: string;
     };
 
 /**
@@ -786,6 +788,8 @@ export type UnpublishResponse =
       warning?: string;
       /** The visibility change was applied but the publication record was not reset; re-run. */
       record_error?: string;
+      /** Private everywhere, but the data plane's cached public answer was not purged (ADR 0173). */
+      gate_purge_error?: string;
     };
 
 /**
@@ -804,6 +808,33 @@ export async function unpublishDataset(
       method: "POST",
       body: JSON.stringify({ reason: opts.reason, dry_run: opts.dryRun }),
     },
+    true,
+  );
+}
+
+/** Mirrors backend/src/services/public-gate.ts's GatePurgeOutcome. */
+export type GatePurgeOutcome =
+  | { status: "purged"; attempts: number }
+  | { status: "skipped"; reason: "no-edge-cache" | "not-public" }
+  | { status: "failed"; attempts: number; error: string; key: string; datasetId: string };
+
+/** Mirrors backend/src/routes/admin/purge-gate.ts's PurgeGateResult. */
+export interface PurgeGateResponse {
+  dataset_id: string;
+  /** Null when the Worker has no `DATA_HOSTNAME`, so caches nothing. */
+  key: string | null;
+  gate_purge: GatePurgeOutcome;
+}
+
+/**
+ * Purge one dataset's cached public gate answer on the data plane (ADR 0173): the retry after an
+ * unpublish, withdrawal or deletion reported `gate_purge_error`. A failed purge is a 502, thrown as
+ * an ApiError.
+ */
+export async function purgeDatasetGate(datasetId: string): Promise<PurgeGateResponse> {
+  return request<PurgeGateResponse>(
+    `/admin/datasets/${datasetId}/purge-gate`,
+    { method: "POST", body: JSON.stringify({}) },
     true,
   );
 }

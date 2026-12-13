@@ -392,6 +392,7 @@ nemar admin users keys list <username>     # API keys of a service or test accou
 nemar admin dataset unpublish <id>         # Authors pull a published dataset back to private (DOIs untouched, can publish again)
 nemar admin dataset withdraw <id>          # Broken or removed dataset: private and DOIs tombstoned
 nemar admin dataset restore <id>           # Reverse a withdraw
+nemar admin dataset doctor purge-gate <id>        # Drop data.nemar.org's cached public answer now (retry of a failed purge)
 nemar admin dataset ci check <id>          # Check CI status
 nemar admin dataset ci add <id>            # Deploy CI workflows
 nemar admin dataset s3 lock <id>           # Apply S3 Object Lock to a dataset

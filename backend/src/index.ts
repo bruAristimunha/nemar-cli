@@ -143,6 +143,7 @@ import {
 import { getActiveNotices } from "./services/notices";
 import { logoutTickLogLine, runOidcLogoutRetryTick } from "./services/oidc-logout";
 import { sweepStalePrReviews } from "./services/pr-review";
+import type { GateDefer } from "./services/public-gate";
 import { resumeCappedDenials, sendAutoDenyDigest } from "./services/publication-auto-deny";
 import { sweepPublicationReviews } from "./services/publication-review";
 import { sweepBlockedBidsValidationRequests } from "./services/publication-sweep";
@@ -543,8 +544,17 @@ setWorkerRouteSource(() => app.routes);
  *   warning runway (30/14/7/2/1 days) and, at the deadline, asks admins to
  *   delete manually via `nemar admin dataset delete`. Real archive data is only
  *   ever removed by a deliberate human action.
+ *
+ * Every cascade delete and import rollback here is handed `defer`, which collects the gate purge's
+ * delayed second attempt (ADR 0173); the run awaits them all before it returns, so they finish
+ * inside this job's own `beat` instead of a second `ctx.waitUntil`, which `scheduled()` does not
+ * allow (test/scheduled-heartbeat-wiring.unit.test.ts). Each is bounded by `WAIT_UNTIL_CEILING_MS`.
  */
 async function scheduledCleanup(env: Bindings): Promise<void> {
+  const deferred: Promise<unknown>[] = [];
+  const defer: GateDefer = (work) => {
+    deferred.push(work);
+  };
   const db = env.DB;
   const now = new Date();
   const results: Array<{
@@ -608,7 +618,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   async function deleteRows(rows: Array<{ dataset_id: string }>): Promise<void> {
     for (const row of rows) {
       try {
-        const result = await deleteDatasetCascade(db, env, row.dataset_id, {});
+        const result = await deleteDatasetCascade(db, env, row.dataset_id, { defer });
         results.push({
           dataset_id: row.dataset_id,
           success: result.deleted,
@@ -928,7 +938,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
             .bind(row.dataset_id)
             .run();
           if (upd.meta.changes > 0) {
-            await runImportRecovery(db, env, row.dataset_id);
+            await runImportRecovery(db, env, row.dataset_id, { defer });
             importsSwept++;
           }
         } catch (err) {
@@ -1018,6 +1028,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   } catch (err) {
     console.error("Scheduled cleanup: failed to write audit log:", err);
   }
+  await Promise.allSettled(deferred);
   console.log(
     `Scheduled cleanup: ${deleted} deleted, ${failed} failed; staleness warned=${staleness.warned} adminNotified=${staleness.adminNotified} reset=${staleness.reset}; importsSwept=${importsSwept}; blockedSweep unblocked=${blockedSweep.unblocked} reblocked=${blockedSweep.reblocked} errors=${blockedSweep.errors} deferred=${blockedSweep.deferred} skipped=${blockedSweep.skipped}; testAccountSweep ran=${testAccountSweep.ran} tombstoned=${testAccountSweep.tombstoned} skipped=${testAccountSweep.skipped} errors=${testAccountSweep.errors}`,
   );
