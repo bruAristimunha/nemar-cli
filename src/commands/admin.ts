@@ -6968,7 +6968,7 @@ Examples:
     const { isVersionTag } = await import("../../shared/contract/version.js");
 
     if (options.version !== undefined && !isVersionTag(options.version)) {
-      console.log(chalk.red("Error: --version must be a canonical release tag such as v1.0.0."));
+      console.error(chalk.red("Error: --version must be a canonical release tag such as v1.0.0."));
       process.exit(1);
     }
 
