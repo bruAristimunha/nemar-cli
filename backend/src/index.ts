@@ -146,7 +146,10 @@ import { sweepStalePrReviews } from "./services/pr-review";
 import type { GateDefer } from "./services/public-gate";
 import { resumeCappedDenials, sendAutoDenyDigest } from "./services/publication-auto-deny";
 import { sweepPublicationReviews } from "./services/publication-review";
-import { sweepBlockedBidsValidationRequests } from "./services/publication-sweep";
+import {
+  type BlockedSweepResult,
+  sweepBlockedBidsValidationRequests,
+} from "./services/publication-sweep";
 import { dispatchQueueBatch } from "./services/queue-dispatch";
 import { runRecordingStatsSweepCron } from "./services/recording-stats-sweep";
 import { runSignalDefaultsSweepCron } from "./services/signal-defaults-sweep";
@@ -966,7 +969,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   //    and rewrite their status. Narrowed rather than skipped: staging needs
   //    this sweep, since an exemplar published while BIDS validation is still
   //    running lands in 'blocked' and would otherwise stay stuck.
-  let blockedSweep = {
+  let blockedSweep: BlockedSweepResult = {
     scanned: 0,
     unblocked: 0,
     reblocked: 0,
@@ -974,6 +977,10 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
     deferred: 0,
     skipped: 0,
     gateReads: 0,
+    redispatched: 0,
+    stuck: 0,
+    redispatchCapped: 0,
+    redispatchDeferred: 0,
   };
   try {
     blockedSweep = await sweepBlockedBidsValidationRequests(env);

@@ -494,7 +494,7 @@ export async function checkRunGreenOnDefaultHead(
 
 type CheckRunAtRef =
   | { kind: "absent" }
-  | { kind: "in_progress"; url: string | null }
+  | { kind: "in_progress"; url: string | null; id: number | null; startedAt: string | null }
   | { kind: "completed"; conclusion: string | null; url: string | null }
   | { kind: "fetch_error"; detail: string };
 
@@ -553,7 +553,7 @@ export async function readCheckRunAtRef(
     const url = latest.html_url ?? null;
     return latest.status === "completed"
       ? { kind: "completed", conclusion: latest.conclusion, url }
-      : { kind: "in_progress", url };
+      : { kind: "in_progress", url, id: latest.id ?? null, startedAt: latest.started_at ?? null };
   } catch (err) {
     return { kind: "fetch_error", detail: errText(err) };
   }
@@ -569,6 +569,8 @@ export async function readCentralBidsRun(repo: string, pat: string, ref = "main"
     status: result.kind,
     conclusion: result.kind === "completed" ? result.conclusion : null,
     html_url: result.url,
+    check_run_id: result.kind === "in_progress" ? result.id : null,
+    started_at: result.kind === "in_progress" ? result.startedAt : null,
   };
 }
 

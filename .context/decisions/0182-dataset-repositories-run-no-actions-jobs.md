@@ -35,13 +35,15 @@ It accepts only the NEMAR App's check runs and selects the newest:
 a run that has not started (a queued re-validation) is newer than any started one, and equal starts go to the higher check run id.
 Only a completed run with conclusion `success` releases a publication request or passes the approval's CI step;
 absent, queued, in progress, cancelled, timed out, neutral, skipped and stale all keep it blocked, as the blocked-request sweep's table does.
-The blocked-request sweep can redispatch validation at the same head if the check is absent, cancelled or timed out.
-It records each attempt and redispatches at most once an hour per publication request.
+The blocked-request sweep redispatches validation at the same head when the newest check is absent, cancelled, timed out or stale, or has not completed six hours after it started.
+Six hours is GitHub's cap on a hosted job and three times the workflow's 120-minute timeout, so no live run holds such a check; when GitHub gives no `started_at`, the age counts from the sweep's first sighting of that check.
+It does not cancel the old run: the workflow's concurrency group per dataset and commit starts a redispatched run only after a live one ends, each run completes only the check run it created, and readers take the newest, so a run that finishes late never replaces a newer verdict.
+It records each attempt, and redispatches at most once an hour per publication request, at most ten times per sweep, and at most three times per `main` commit whatever the reason.
+After the third it stops for that commit, writes one `bids_redispatch_capped` audit row and mails the admins once; `nemar admin fleet revalidate <id>` dispatches a new run by hand, and a new push to `main` starts a new count.
 A central run that ends without the validator's verdict (a step before the report failed, the validator wrote no report with a list of issues, or the run was cancelled or timed out) posts its check as `cancelled`, titled `BIDS validation could not complete`; only the validator's own errors post `failure`.
 A new publication request is blocked as `bids_validation_pending` when it reads a `cancelled` check.
 A request already blocked as `bids_validation_failed` keeps that reason until a run completes, even when the sweep redispatches validation for the `cancelled` check.
 The sweep runs with the daily cleanup (production `0 3 * * *`).
-A check left `queued` or `in_progress` by a run that never finalized is not redispatched: the read below lists it, and `nemar admin fleet revalidate <id>` dispatches a new run (with `--force` when the repository already has its branch ruleset).
 OpenNeuro mirrors continue to skip the publication BIDS gate under [An OpenNeuro mirror skips NEMAR's BIDS validation](0179-an-openneuro-mirror-skips-nemars-bids-validation.md).
 
 `nm000103`, `nm000105`, `nm000106` and `nm000107` receive the same dispatches and publication reads as other production dataset repositories.
