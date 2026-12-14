@@ -1501,7 +1501,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     // Fetch dataset with ownership check
     const dataset = await db
       .prepare(`
-        SELECT id, dataset_id, name, owner_user_id, github_repo, visibility, is_sandbox, anonymous
+        SELECT id, dataset_id, name, owner_user_id, github_repo, visibility, is_sandbox, anonymous, source
         FROM datasets
         WHERE dataset_id = ? AND status = 'active'
       `)
@@ -1514,6 +1514,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         github_repo: string | null;
         visibility: string;
         is_sandbox: number;
+        source: string | null;
         anonymous: number | null;
       }>();
 
@@ -1725,6 +1726,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         // today -- but it is correct by a guard two hundred lines away rather
         // than by construction, and that is the shape of the bug the
         // orchestrator had.
+        bidsGatesRuleset: bidsValidationGatesPublication(dataset),
         installShims: !centralCheckDispatchOn(c.env, repoName),
         visibility: repoShouldBePrivate ? "private" : "public",
         // The row after the update above: a published dataset is given the required review

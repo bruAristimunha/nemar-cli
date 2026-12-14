@@ -1043,6 +1043,7 @@ async function stepRepoPublic(c: ApproveStepContext): Promise<RespondOutcome | u
           // PR-only rule has not bitten yet. It applied silently: a successful
           // ruleset is not logged, and the depositor would have found out at
           // acceptance time.
+          bidsGatesRuleset: bidsValidationGatesPublication(c.dataset),
           installShims: !centralCheckDispatchOn(c.env, repoName),
           visibility: repoShouldBePrivate ? "private" : "public",
           // Read after the visibility update and the stamp above, so a published dataset is given

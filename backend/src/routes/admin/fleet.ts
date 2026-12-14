@@ -38,6 +38,7 @@ import {
   validateDeployedWorkflows,
 } from "../../services/github";
 import { type GitHubAppEnv, getDatasetsToken } from "../../services/github-auth";
+import { readBranchRulesetPresence } from "../../services/github/branch-protection";
 import { bidsValidationGatesPublication } from "../../services/mirror-bids-validation";
 import {
   type NotReviewableReason,
@@ -61,6 +62,12 @@ import type { Bindings } from "../../types/bindings";
 import type { AdminRouter } from "./shared";
 
 const REVIEW_DISABLED_SENTENCE = `The pull-request review is off in this environment (PR_REVIEW_ENABLED is not 1), so nothing would post the check, and requiring it would block every merge. Turn the review on first. ${REMOVAL_IS_NEVER_REFUSED}`;
+
+interface FleetRepoRow extends ReviewableRow {
+  dataset_id: string;
+  github_repo: string;
+  source: string | null;
+}
 
 /** A dataset row as the review-ruleset routes read it. */
 interface ReviewRulesetRow extends ReviewableRow {
@@ -331,11 +338,11 @@ export function registerFleetRoutes(admin: AdminRouter): void {
 
     const rows = await db
       .prepare(
-        `SELECT dataset_id, github_repo, ${REVIEWABLE_ROW_COLUMNS} FROM datasets
+        `SELECT dataset_id, github_repo, source, ${REVIEWABLE_ROW_COLUMNS} FROM datasets
         WHERE ${clauses.join(" AND ")} ORDER BY dataset_id LIMIT ?`,
       )
       .bind(...binds, limit)
-      .all<ReviewableRow & { dataset_id: string; github_repo: string }>();
+      .all<FleetRepoRow>();
 
     const datasets = rows.results ?? [];
     const pat = await getDatasetsToken(c.env);
@@ -345,28 +352,28 @@ export function registerFleetRoutes(admin: AdminRouter): void {
     // ruleset on a dataset that is not reviewed is stray whatever the switches say.
     const requirementOn = isRequirementTarget(c.env);
     const buckets: Partial<Record<DriftBucket, string[]>> = {};
-    const repos: Array<{ dataset_id: string; buckets: DriftBucket[] }> = [];
+    const repos: Array<{ dataset_id: string; buckets: DriftBucket[]; note?: string }> = [];
 
     for (const d of datasets) {
       const repoName = d.github_repo.split("/")[1];
       if (!repoName) continue;
       const visibility = expectedRepoVisibility(d);
-      let result: DriftBucket[];
+      let state: Awaited<ReturnType<typeof gatherRepoDriftState>>;
       try {
-        result = classifyDatasetDrift(
-          await gatherRepoDriftState(
-            repoName,
-            visibility,
-            pat,
-            centralCheckDispatchOn(c.env, repoName),
-            reviewIntentOf(d.dataset_id, d, requirementOn),
-          ),
+        state = await gatherRepoDriftState(
+          repoName,
+          visibility,
+          pat,
+          centralCheckDispatchOn(c.env, repoName),
+          bidsValidationGatesPublication(d),
+          reviewIntentOf(d.dataset_id, d, requirementOn),
         );
       } catch (e) {
         console.error(`[fleet/drift] gather failed for ${d.dataset_id}:`, e);
         continue;
       }
-      repos.push({ dataset_id: d.dataset_id, buckets: result });
+      const result = classifyDatasetDrift(state);
+      repos.push({ dataset_id: d.dataset_id, buckets: result, note: state.redRequiredCheckNote });
       for (const b of result) {
         const list = buckets[b] ?? [];
         list.push(d.dataset_id);
@@ -376,6 +383,60 @@ export function registerFleetRoutes(admin: AdminRouter): void {
 
     const counts = Object.fromEntries(Object.entries(buckets).map(([k, v]) => [k, v.length]));
     return c.json({ scanned: datasets.length, limit, counts, buckets, repos });
+  });
+
+  /** List published OpenNeuro mirrors eligible for branch-ruleset backfill. */
+  admin.get("/fleet/mirror-rulesets", async (c) => {
+    const limit = Math.min(
+      Math.max(Number.parseInt(c.req.query("limit") ?? "25", 10) || 25, 1),
+      50,
+    );
+    let cursor = c.req.query("after") ?? "";
+    type Candidate = Pick<
+      FleetRepoRow,
+      "dataset_id" | "github_repo" | "source" | "visibility" | "anonymous"
+    >;
+    const query = c.env.DB.prepare(
+      `SELECT dataset_id, github_repo, source, visibility, anonymous FROM datasets
+       WHERE dataset_id LIKE 'on%' AND source = 'openneuro' AND visibility = 'public'
+         AND github_repo IS NOT NULL AND dataset_id > ?
+       ORDER BY dataset_id LIMIT ?`,
+    );
+    const candidates: Candidate[] = [];
+    // Look ahead one eligible row so the last page has no continuation, even when the
+    // visibility or mirror predicate filters out the tail of the SQL results.
+    while (candidates.length <= limit) {
+      const { results } = await query.bind(cursor, limit + 1).all<Candidate>();
+      for (const row of results) {
+        if (!bidsValidationGatesPublication(row) && expectedRepoVisibility(row) === "public") {
+          candidates.push(row);
+        }
+      }
+      if (results.length <= limit) break;
+      cursor = results[results.length - 1].dataset_id;
+    }
+
+    const page = candidates.slice(0, limit);
+    const missing: string[] = [];
+    const unknown: string[] = [];
+    let present = 0;
+    if (page.length > 0) {
+      const pat = await getDatasetsToken(c.env);
+      for (const row of page) {
+        const repo = row.github_repo.split("/")[1];
+        const presence = repo ? await readBranchRulesetPresence(repo, pat) : "unknown";
+        if (presence === "present") present++;
+        if (presence === "absent") missing.push(row.dataset_id);
+        if (presence === "unknown") unknown.push(row.dataset_id);
+      }
+    }
+    return c.json({
+      scanned: page.length,
+      next_after: candidates.length > limit ? page[page.length - 1].dataset_id : null,
+      present,
+      missing,
+      unknown,
+    });
   });
 
   const enforceSchema = z.object({ dry_run: z.boolean().optional() });
@@ -411,9 +472,11 @@ export function registerFleetRoutes(admin: AdminRouter): void {
     }
 
     const dataset = await db
-      .prepare(`SELECT github_repo, ${REVIEWABLE_ROW_COLUMNS} FROM datasets WHERE dataset_id = ?`)
+      .prepare(
+        `SELECT dataset_id, github_repo, source, ${REVIEWABLE_ROW_COLUMNS} FROM datasets WHERE dataset_id = ?`,
+      )
       .bind(datasetId)
-      .first<ReviewableRow & { github_repo: string | null }>();
+      .first<Omit<FleetRepoRow, "github_repo"> & { github_repo: string | null }>();
     if (!dataset) return c.json({ error: "Dataset not found" }, 404);
     if (!dataset.github_repo) return c.json({ error: "Dataset has no GitHub repository" }, 400);
     const repoName = dataset.github_repo.split("/")[1];
@@ -426,6 +489,7 @@ export function registerFleetRoutes(admin: AdminRouter): void {
     let result: Awaited<ReturnType<typeof ensureRepoToSpec>>;
     try {
       result = await ensureRepoToSpec(repoName, pat, {
+        bidsGatesRuleset: bidsValidationGatesPublication(dataset),
         installShims: !centralCheckDispatchOn(c.env, repoName),
         visibility,
         collaborators: { ownerLogin, approvedWriters },
@@ -584,11 +648,11 @@ export function registerFleetRoutes(admin: AdminRouter): void {
 
     const rows = await db
       .prepare(
-        `SELECT dataset_id, github_repo, ${REVIEWABLE_ROW_COLUMNS} FROM datasets
+        `SELECT dataset_id, github_repo, source, ${REVIEWABLE_ROW_COLUMNS} FROM datasets
         WHERE ${clauses.join(" AND ")} ORDER BY dataset_id LIMIT ?`,
       )
       .bind(...binds, cap)
-      .all<ReviewableRow & { dataset_id: string; github_repo: string }>();
+      .all<FleetRepoRow>();
 
     const datasets = rows.results ?? [];
     const pat = await getDatasetsToken(c.env);
@@ -608,6 +672,7 @@ export function registerFleetRoutes(admin: AdminRouter): void {
       try {
         const { ownerLogin, approvedWriters } = await resolveRepoCollaborators(db, d.dataset_id);
         const spec = await ensureRepoToSpec(repoName, pat, {
+          bidsGatesRuleset: bidsValidationGatesPublication(d),
           installShims: !centralCheckDispatchOn(c.env, repoName),
           visibility: vis,
           collaborators: { ownerLogin, approvedWriters },

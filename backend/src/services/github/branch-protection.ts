@@ -371,6 +371,26 @@ export async function getBranchRulesetInfo(
   return { present: true, contexts };
 }
 
+/** Read the repository's own ruleset list before deciding whether to backfill. */
+export async function readBranchRulesetPresence(
+  repo: string,
+  pat: string,
+): Promise<"present" | "absent" | "unknown"> {
+  try {
+    const list = await githubFetchWithRetry(
+      `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/rulesets?includes_parents=false`,
+      { headers: ghHeaders(pat) },
+      { retryOn404: true },
+    );
+    // An empty list confirms absence; a 404 can mean the repository is unreadable.
+    if (!list.ok) return "unknown";
+    const rulesets = (await list.json()) as Array<{ name: string }>;
+    return rulesets.some((r) => r.name === BRANCH_RULESET_NAME) ? "present" : "absent";
+  } catch {
+    return "unknown";
+  }
+}
+
 /** List a repo's `.github/workflows` filenames (drift reporting). [] if none. */
 export async function listRepoWorkflows(repo: string, pat: string): Promise<string[]> {
   const r = await githubFetchWithRetry(
@@ -990,7 +1010,7 @@ async function reviewRulesetStepOf(
 /**
  * The single idempotent enforcement point: bring a dataset repo to its target
  * spec for the given publish state. PUBLIC = locked main (branch + tag ruleset,
- * green-gated) + workflows + collaborator reconcile; PRIVATE = open push (NO
+ * BIDS-gated for depositor datasets) + workflows + collaborator reconcile; PRIVATE = open push (NO
  * branch ruleset) + workflows + reconcile. Each step records a structured
  * status; no cross-step rollback. `dryRun` computes the plan without mutating.
  *
@@ -1009,6 +1029,7 @@ export async function ensureRepoToSpec(
   opts: {
     visibility: "public" | "private";
     installShims: boolean;
+    bidsGatesRuleset: boolean;
     collaborators?: {
       ownerLogin: string | null;
       approvedWriters: ApprovedWriter[];
@@ -1025,7 +1046,15 @@ export async function ensureRepoToSpec(
 ): Promise<RepoSpecResult> {
   const steps: RepoSpecResult["steps"] = {};
   const isPublic = opts.visibility === "public";
-  const bidsCheck = deriveContexts(repo)[0];
+  const checks = deriveContexts(repo);
+  // ADR "A published OpenNeuro mirror gets the full branch ruleset: the import is exempt
+  // from BIDS validation, later changes are not".
+  const branchRulesetGate = async (branch: string) => {
+    const check = await checkRunGreenOnDefaultHead(repo, branch, checks[0], pat);
+    if (check.green) return "green";
+    if (check.reason === "fetch_error") return "FETCH_ERROR";
+    return opts.bidsGatesRuleset ? "RED_REQUIRED_CHECK" : "mirror";
+  };
   // Actions are disabled for every production-owned repository under central dispatch: `nm`,
   // `on` and the production sandbox band `xx000001`-`xx089999` alike. Only dev-owned repositories
   // are skipped, because the dev Worker never dispatches and their shims still run.
@@ -1069,13 +1098,19 @@ export async function ensureRepoToSpec(
     };
     if (disableActions) steps.actions = { status: "ok", detail: "would disable" };
     if (isPublic) {
-      const g = await checkRunGreenOnDefaultHead(repo, defaultBranch, bidsCheck, pat);
-      steps.branch_ruleset = g.green
-        ? { status: "ok", detail: "would apply" }
-        : {
-            status: "skipped",
-            detail: g.reason === "fetch_error" ? "FETCH_ERROR" : "RED_REQUIRED_CHECK",
-          };
+      // A dry run plans the ruleset assuming the preceding deployment step succeeds.
+      const gate = await branchRulesetGate(defaultBranch);
+      if (gate === "green" || gate === "mirror") {
+        steps.branch_ruleset = {
+          status: "ok",
+          detail:
+            gate === "mirror"
+              ? "would apply the full ruleset; BIDS check not green"
+              : "would apply",
+        };
+      } else {
+        steps.branch_ruleset = { status: "skipped", detail: gate };
+      }
     } else {
       steps.branch_ruleset = { status: "skipped", detail: "private: no ruleset" };
     }
@@ -1177,21 +1212,23 @@ export async function ensureRepoToSpec(
     steps.auto_merge = { status: "failed", detail: errText(e) };
   }
 
-  // 5. Branch protection — PUBLIC only, green-gated; PRIVATE removes any ruleset.
+  // 5. Branch protection for public repositories. Private repositories shed the ruleset.
   if (isPublic) {
     if (!workflowsOk) {
       steps.branch_ruleset = { status: "skipped", detail: "workflows not deployed" };
     } else {
-      const g = await checkRunGreenOnDefaultHead(repo, defaultBranch, bidsCheck, pat);
-      if (!g.green) {
-        steps.branch_ruleset = {
-          status: "skipped",
-          detail: g.reason === "fetch_error" ? "FETCH_ERROR" : "RED_REQUIRED_CHECK",
-        };
-      } else {
+      const gate = await branchRulesetGate(defaultBranch);
+      if (gate === "green" || gate === "mirror") {
         try {
-          await ensureBranchRuleset(repo, pat, { checks: deriveContexts(repo), strict: false });
-          steps.branch_ruleset = { status: "ok" };
+          await ensureBranchRuleset(repo, pat, { checks, strict: false });
+          steps.branch_ruleset =
+            gate === "mirror"
+              ? {
+                  status: "ok",
+                  detail:
+                    "mirror: onboarded with the BIDS check not green; later changes must pass it",
+                }
+              : { status: "ok" };
         } catch (e) {
           steps.branch_ruleset = { status: "failed", detail: errText(e) };
         }
@@ -1201,6 +1238,8 @@ export async function ensureRepoToSpec(
         } catch (e) {
           steps.tag_ruleset = { status: "failed", detail: errText(e) };
         }
+      } else {
+        steps.branch_ruleset = { status: "skipped", detail: gate };
       }
     }
   } else {

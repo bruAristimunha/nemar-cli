@@ -246,15 +246,19 @@ const switchOn = () => {
 
 function seedDataset(
   id: string,
-  o: { visibility?: "public" | "private"; first_published_at?: string | null } = {},
+  o: {
+    visibility?: "public" | "private";
+    first_published_at?: string | null;
+    source?: string;
+  } = {},
 ): void {
   const owner = db
     .query<{ id: number }, []>("SELECT id FROM users WHERE username = 'autoreqadmin'")
     .get();
   db.run(
     `INSERT INTO datasets (dataset_id, name, owner_user_id, is_sandbox, github_repo,
-                           status, visibility, anonymous, first_published_at)
-     VALUES (?, ?, ?, ?, ?, 'active', ?, 0, ?)`,
+                           status, visibility, anonymous, first_published_at, source)
+     VALUES (?, ?, ?, ?, ?, 'active', ?, 0, ?, ?)`,
     [
       id,
       `A sufficiently descriptive title for ${id}`,
@@ -263,6 +267,7 @@ function seedDataset(
       `nemarDatasets/${id}`,
       o.visibility ?? "private",
       o.first_published_at === undefined ? null : o.first_published_at,
+      o.source ?? null,
     ],
   );
 }
@@ -709,14 +714,62 @@ describe("POST /datasets/:id/publish (the direct publish route)", () => {
  * (the DOI among them) are the ones a run records as complete. A resume of a run that has started
  * publishing skips the identifier screen and the publication review, as it does for a real run.
  */
-function seedRunAtRepoPublic(datasetId: string): number {
-  const { requestId } = seedScreenedRequest(db, { datasetId, requestStatus: "approving" });
+function seedRunAtRepoPublic(datasetId: string, source?: string | null): number {
+  const { requestId } = seedScreenedRequest(db, { datasetId, source, requestStatus: "approving" });
   db.run("UPDATE publication_requests SET steps_completed = ? WHERE id = ?", [
     JSON.stringify(PUBLICATION_STEPS.filter((s) => s !== "repo_public")),
     requestId,
   ]);
   return requestId;
 }
+
+function expectFullBranchRuleset(id: string): void {
+  const branch = github.rulesets.get(id)?.find((rule) => rule.name === BRANCH_RULESET_NAME);
+  expect(branch?.body.rules ?? []).toContainEqual(
+    expect.objectContaining({
+      type: "required_status_checks",
+      parameters: expect.objectContaining({
+        required_status_checks: [
+          expect.objectContaining({ context: "Run BIDS Validation" }),
+          expect.objectContaining({ context: "version-check" }),
+        ],
+      }),
+    }),
+  );
+}
+
+describe("red mirror enforcement", () => {
+  const id = "on000503";
+
+  beforeEach(() => {
+    github.bidsConclusion.set(id, "failure");
+  });
+
+  test("direct publish reads the mirror source", async () => {
+    seedDataset(id, { source: "openneuro" });
+    s3.policy = buildPublicAccessPolicy(BUCKET, [id]);
+    const res = await request(`/datasets/${id}/publish`, "POST");
+    expect(res.status).toBe(200);
+    expectFullBranchRuleset(id);
+  });
+
+  test("visibility service reads the mirror source", async () => {
+    seedDataset(id, { source: "openneuro" });
+    s3.policy = buildPublicAccessPolicy(BUCKET, [id]);
+    const result = await applyDatasetVisibility(env(), id, "public");
+    expect(result.ok).toBe(true);
+    expectFullBranchRuleset(id);
+  });
+
+  test("bulk enforce reads the mirror source", async () => {
+    seedDataset(id, { source: "openneuro", visibility: "public" });
+    const ownerKey = "autoreq-fleet-owner-0123456789abcdef0123456789abcdef";
+    await seedUser(db, "autoreqowner", "owner", ownerKey);
+    const res = await request("/admin/datasets/enforce/bulk", "POST", { dry_run: false }, ownerKey);
+    expect(res.status).toBe(200);
+    expectFullBranchRuleset(id);
+  });
+});
 
 describe("POST /admin/publish/:id/approve (the publication orchestrator)", () => {
   const ID = "nm000503";
@@ -725,6 +778,27 @@ describe("POST /admin/publish/:id/approve (the publication orchestrator)", () =>
     const res = await request(`/admin/publish/${ID}/approve`, "POST", { resume: true });
     return { status: res.status, body: (await res.json()) as Json };
   };
+
+  test.each([
+    ["openneuro", true],
+    [null, false],
+  ] as const)(
+    "an on dataset from %s with a red check follows the mirror predicate",
+    async (source, mirror) => {
+      const id = "on000503";
+      seedRunAtRepoPublic(id, source);
+      github.bidsConclusion.set(id, "failure");
+
+      const r = await request(`/admin/publish/${id}/approve`, "POST", { resume: true });
+
+      expect(r.status).toBe(200);
+      if (mirror) {
+        expectFullBranchRuleset(id);
+      } else {
+        expect(held(id)).not.toContain(BRANCH_RULESET_NAME);
+      }
+    },
+  );
 
   test("off, the run makes the dataset public and writes no review ruleset", async () => {
     const requestId = seedRunAtRepoPublic(ID);

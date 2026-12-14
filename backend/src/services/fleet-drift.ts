@@ -66,6 +66,7 @@ export interface RepoDriftState {
    * null when not determinable / not applicable (e.g. unprotected private).
    */
   requiredCheckGreen: boolean | null;
+  redRequiredCheckNote?: string;
   /** Any deprecated per-repo workflow present (version-doi / generate-archive / llm-enrichment). */
   hasDeprecatedWorkflow: boolean;
   /**
@@ -148,6 +149,7 @@ export async function gatherRepoDriftState(
   visibility: "public" | "private",
   pat: string,
   centralChecks: boolean,
+  bidsGatesRuleset: boolean,
   reviewIntent?: ReviewIntent,
 ): Promise<RepoDriftState> {
   const expected = deriveContexts(repo);
@@ -163,12 +165,16 @@ export async function gatherRepoDriftState(
   ]);
 
   let requiredCheckGreen: boolean | null = null;
+  let redRequiredCheckNote: string | undefined;
   if (visibility === "public" && ruleset.present) {
     const g = await checkRunGreenOnDefaultHead(repo, defaultBranch, expected[0], pat).catch(() => ({
       green: false,
       reason: "fetch_error" as const,
     }));
     requiredCheckGreen = g.green;
+    if (!bidsGatesRuleset && g.reason === "red") {
+      redRequiredCheckNote = "mirror: later changes must pass BIDS";
+    }
   }
 
   return {
@@ -181,6 +187,7 @@ export async function gatherRepoDriftState(
     directReadGrants: collaborators.filter((c) => c.role_name === "read" || c.role_name === "pull")
       .length,
     requiredCheckGreen,
+    redRequiredCheckNote,
     hasDeprecatedWorkflow: workflows.some((w) => DEPRECATED_WORKFLOWS.has(w)),
     reviewIntent,
     reviewRuleset,

@@ -61,8 +61,8 @@ export interface RulesetStandIn {
    * it back as `private`. A repository nobody set reads as private, as a new dataset repository is.
    */
   repoPrivate: Map<string, boolean>;
-  /** The conclusion of the BIDS check on a repository's head ("success" if absent). */
-  bidsConclusion: Map<string, string>;
+  /** BIDS conclusion ("success" by default, null to omit the check). */
+  bidsConclusion: Map<string, string | null>;
   /**
    * Answer the next `times` requests that match with `status` and no work done. Use a status the
    * transport does not retry (403, 422), or the test waits out its backoff.
@@ -240,7 +240,7 @@ export function startRulesetStandIn(): RulesetStandIn {
   const rulesets = new Map<string, RulesetRecord[]>();
   const orgRulesets: RulesetRecord[] = [];
   const defaultBranches = new Map<string, string | null>();
-  const bidsConclusion = new Map<string, string>();
+  const bidsConclusion = new Map<string, string | null>();
   const repoPrivate = new Map<string, boolean>();
   const missingMain = new Set<string>();
   const failures: Array<{ method: string; path: RegExp; status: number; remaining: number }> = [];
@@ -355,13 +355,16 @@ export function startRulesetStandIn(): RulesetStandIn {
     }
     if (/^\/commits\/[^/]+\/check-runs$/.test(rest) && method === "GET") {
       return Response.json({
-        check_runs: [
-          {
-            name: "Run BIDS Validation",
-            conclusion: bidsConclusion.get(repo) ?? "success",
-            app: { id: 3679074 },
-          },
-        ],
+        check_runs:
+          bidsConclusion.get(repo) === null
+            ? []
+            : [
+                {
+                  name: "Run BIDS Validation",
+                  conclusion: bidsConclusion.get(repo) ?? "success",
+                  app: { id: 3679074 },
+                },
+              ],
       });
     }
     if (/^\/commits\/[^/]+\/status$/.test(rest) && method === "GET") {
