@@ -69,6 +69,7 @@ function scrubResult(over: Partial<ImportScrubResult> = {}): ImportScrubResult {
   return {
     // The scrub re-keyed a recording, so it wrote its one ledger line.
     counts: { headers_scrubbed: 1 } as ImportScrubResult["counts"],
+    unchecked: [],
     items: [local(K.rekeyed)],
     replacedKeys: new Set([K.upstreamFlagged]),
     handledPaths: new Set(),

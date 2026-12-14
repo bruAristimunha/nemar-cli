@@ -20,12 +20,10 @@
  *   finer than the year), replaced in place, size for size, by ADR 0159's rule
  *   (`shared/scrub/fif-patch.ts`, the rule ADR 0085's plan uses for FIF), proven by
  *   `proveFifPatch`, and through the same key replacement; the FIF reader reads upstream by ranged
- *   reads, as far as the screen does. A FIF file that cannot be read to the end of its measurement
- *   info refuses, whatever was found in it, because nothing unscrubbed is copied (ADR 0089): a
- *   bound that stopped the walk before the measurement info closed, or a cut or duplicated person
- *   tag (`fif-person-field-unread`, the reader's word since card S3), or a damaged file
- *   (`fif-corrupt`, `fif-unsupported-datatype`)
- *   and identifiers that cannot be replaced in place (`fif-gzip`, `fif-birthday-not-julian`,
+ *   reads, as far as the screen does. "A mirror's FIF recording the scrub cannot read is imported
+ *   unchecked, with an attestation" allows a first import, including retries before release, to retain a recording judged
+ *   `fif-corrupt` or `fif-person-field-unread` when no identifying tag was found. Other incomplete
+ *   reads and identifiers that cannot be replaced in place (`fif-gzip`, `fif-birthday-not-julian`,
  *   `fif-tag-overlap`, `fif-range-covers-tag-header`), a reader fault (`fif-read-failed`), and one
  *   key whose paths give different patches (`fif-labels-disagree`) are `scrub-unverified`, which a
  *   retry cannot clear; the reader's time bound (`fif-time`) is `header-unreadable`, which it can.
@@ -39,7 +37,8 @@
  * - a value under an identifier key in an inline JSON file (`blankIdentifierJsonKeys`);
  * - when headers were changed, the provenance file's `privacy_correction` sentence and the note in
  *   its README (`shared/privacy-correction-text.ts`);
- * - one `import-scrubbed` ledger line, counts only, in `.nemar/corrections.jsonl`.
+ * - for unchecked FIFs, the attestation in the root README and tracked provenance, and path counts
+ *   by reason in the `import-scrubbed` ledger line in `.nemar/corrections.jsonl`.
  *
  * A re-import changes no date: its tree is the dataset NEMAR already holds, which may be public, and
  * ADR 0091 leaves that as it is.
@@ -51,14 +50,16 @@
  * Images and documents are counted and left for the identifier screen, which holds them for a person;
  * nothing here removes a file.
  *
- * **It fails closed.** Anything it cannot read, verify or move refuses with
- * {@link ImportScrubRefused}, before the caller pushes, so nothing it could not check is copied.
+ * **It fails closed.** A recording it cannot read, verify or move refuses with
+ * {@link ImportScrubRefused} before the caller pushes. A first import can attest the eligible
+ * unread FIFs above and retain their upstream bytes.
  *
  * **It prints nothing, and nothing it writes or throws names a path, a key or a value.** The import
  * runs in `nemarDatasets/.github`, whose Actions logs are public, and a path can be the identifier:
  * refusals, the ledger line and the commit message carry counts and fixed words, and any other error
  * is converted to a refusal that names only its class (`scrub-failed`, `upload-failed`). The result
- * holds keys and paths for the caller's own use; the caller prints only its counts.
+ * holds unchecked paths and keys. The caller posts them to the Worker before pushing or staging
+ * the copy manifest and prints them only under `--local`.
  */
 
 import { createHash } from "node:crypto";
@@ -95,13 +96,16 @@ import {
   importHeaderPatch,
   normalizeScansTableDates,
 } from "../../shared/identifier-scrub.js";
+import type { ScrubUncheckedRecording } from "../../shared/import-scrub-unchecked.js";
 import {
   PROVENANCE_NOTE_KEY,
   PROVENANCE_PATH,
   PROVENANCE_README_PATH,
+  PROVENANCE_UNCHECKED_KEY,
   type ProvenanceChange,
   provenanceNote,
   provenanceReadmeNote,
+  uncheckedFifNote,
 } from "../../shared/privacy-correction-text.js";
 import {
   type FifPatchPlan,
@@ -110,6 +114,11 @@ import {
   planFifPatch,
   proveFifPatch,
 } from "../../shared/scrub/fif-patch.js";
+import {
+  PUBLISH_README_ORDER,
+  decideReadme,
+  readmeProvenanceStub,
+} from "../../shared/standard-edits/readme.js";
 import { fileRangeSource, writePatchRanges } from "./file-ranges.js";
 import { chunkAddTargets } from "./git-annex/init.js";
 import { runCommand } from "./git-annex/run-command.js";
@@ -162,6 +171,8 @@ export const IMPORT_SCRUB_REFUSALS = [
   "retire-failed",
   /** A patched header or a blanked document could not be proven. */
   "scrub-unverified",
+  /** Prepare could not record its unchecked recordings with the server. */
+  "scrub-unrecorded",
   /** The scrubbed recordings could not be annexed or uploaded from the host. */
   "upload-failed",
   /**
@@ -185,7 +196,7 @@ export class ImportScrubRefused extends Error {
     readonly code: ImportScrubRefusal,
     detail: string,
     /** Prefix the upstream marker: the failure is OpenNeuro not serving its bytes (#808). */
-    upstreamInaccessible = false,
+    readonly upstreamInaccessible = false,
   ) {
     super(
       `${upstreamInaccessible ? `${OPENNEURO_UPSTREAM_MARKER} ` : ""}${IMPORT_SCRUB_MARKER} refused: ${code} (${detail}). Nothing was pushed, and the copy phase did not run.`,
@@ -528,6 +539,8 @@ export interface ImportScrubCounts {
   recordings: number;
   /** Of those, FIF files (`.fif`, `.fif.gz`; ADR 0159). */
   fif_recordings: number;
+  /** FIF paths retained with an unchecked attestation. */
+  fif_unchecked: number;
   /** Headers read and judged, from the clone or from upstream. */
   headers_read: number;
   /** Annexed headers not read because `--skip-data` copies no data. */
@@ -594,6 +607,7 @@ function zeroCounts(): ImportScrubCounts {
   return {
     recordings: 0,
     fif_recordings: 0,
+    fif_unchecked: 0,
     headers_read: 0,
     headers_not_read_skip_data: 0,
     headers_not_read_no_source: 0,
@@ -629,11 +643,15 @@ function zeroCounts(): ImportScrubCounts {
 
 export interface ImportScrubResult {
   counts: ImportScrubCounts;
+  /** Private details, one entry per unchecked path, sorted by path. */
+  unchecked: ReadonlyArray<ScrubUncheckedRecording>;
+  /** Attested upstream README whose spelling Prepare needs to normalize for publication. */
+  attestationReadmeToRename?: string;
   /** Manifest entries for the scrubbed recordings: new keys, already uploaded (`origin: "local"`). */
   items: ImportManifestItem[];
   /** Upstream keys the scrub replaced. None may reach the copy. */
   replacedKeys: Set<string>;
-  /** Paths git held that the scrub annexed and uploaded itself; the annex-policy leg skips them. */
+  /** Paths the scrub already annexed or staged after patching. */
   handledPaths: Set<string>;
   /**
    * True when content git tracks was changed by a forward fix (a JSON value, a recording git held),
@@ -657,6 +675,10 @@ export interface ImportScrubInput {
   /** True when prepare reset the clone onto the dataset's own `main` (a re-import). */
   reimport: boolean;
   skipData: boolean;
+  /** First-import prepare can attest unchecked FIFs. Re-pulls have no attestation path. */
+  attestUnchecked?: true;
+  /** Upstream DOI for the provenance stub when the attestation needs to create a README. */
+  openNeuroDoi?: string | null;
   /** The bound on bytes this host moves; defaults to {@link NORMALIZE_MAX_BYTES}. */
   maxBytes?: number;
   reader: UpstreamReader;
@@ -847,20 +869,25 @@ function upstreamFifSource(
 }
 
 /**
- * What reading one FIF file decided: clean, a patch, or a refusal with its fixed word. A refusal is
+ * What reading one FIF file decided: clean, a patch, unchecked, or a refusal. A refusal is
  * `retryable` only for the reader's time bound; every other word repeats on a retry.
  */
 type FifJudgment =
   | { kind: "refused"; word: string; retryable: boolean }
+  | { kind: "unchecked"; word: string }
   | { kind: "read"; ranges: PatchRange[]; change: HeaderChange };
 
 /**
- * A read that stopped short refuses whatever it found (ADR 0089: nothing unscrubbed is copied, and
- * a file the reader did not finish is one nobody can vouch for), as an unreadable EDF header does;
- * so do identifiers that cannot be replaced in place.
+ * Only a corrupt or unread person field with no identified tag can be attested unchecked.
  */
 function judgeFif(plan: FifPatchPlan): FifJudgment {
   if (plan.incomplete) {
+    if (
+      (plan.incomplete === "corrupt" || plan.incomplete === "person-field-unread") &&
+      plan.tags.length === 0
+    ) {
+      return { kind: "unchecked", word: `fif-${plan.incomplete}` };
+    }
     return {
       kind: "refused",
       word: `fif-${plan.incomplete}`,
@@ -887,8 +914,8 @@ const FIF_READ_FAILED: FifJudgment = { kind: "refused", word: "fif-read-failed",
 /** The same judgment: two paths of one key must give one patch, or one key would get two new keys. */
 function sameJudgment(a: FifJudgment, b: FifJudgment): boolean {
   if (a.kind === "read" && b.kind === "read") return sameRanges(a.ranges, b.ranges);
-  if (a.kind === "refused" && b.kind === "refused") return a.word === b.word;
-  return a.kind === b.kind;
+  if (a.kind === "read" || b.kind === "read") return false;
+  return a.kind === b.kind && a.word === b.word;
 }
 
 /**
@@ -1272,6 +1299,8 @@ async function scrubTree(input: ImportScrubInput): Promise<ImportScrubResult> {
   }
 
   const flaggedGitHeld: Array<{ path: string; change: HeaderChange; fif?: PatchRange[] }> = [];
+  const unchecked: ScrubUncheckedRecording[] = [];
+  const attestUnchecked = input.attestUnchecked === true;
   // FIF files that cannot be scrubbed, by fixed word: refused below, with retryable ones first.
   const fifRefused: string[] = [];
   const fifRetryable: string[] = [];
@@ -1293,9 +1322,12 @@ async function scrubTree(input: ImportScrubInput): Promise<ImportScrubResult> {
         localFailures.push("local-unreadable");
         continue;
       }
-      counts.headers_read++;
       if (judged.kind === "refused") fifRefusal(judged);
-      else {
+      else if (judged.kind === "unchecked") {
+        if (attestUnchecked) unchecked.push({ path, key: null, word: judged.word });
+        else fifRefused.push(judged.word);
+      } else {
+        counts.headers_read++;
         countDatesLeft(judged.change);
         if (judged.ranges.length > 0) {
           flaggedGitHeld.push({ path, change: judged.change, fif: judged.ranges });
@@ -1383,7 +1415,7 @@ async function scrubTree(input: ImportScrubInput): Promise<ImportScrubResult> {
   });
   // One key at several paths is one object with one new key: every path must give the same patch
   // (the subject label is in the patch, so two subjects' paths of one file may not).
-  const judgedByKey = new Map<string, FifJudgment[]>();
+  const judgedByKey = new Map<string, Array<{ path: string; judged: FifJudgment }>>();
   fifReads.forEach((read, i) => {
     const u = fifUpstream[i] as (typeof upstream)[number];
     if (!read.ok) {
@@ -1391,11 +1423,13 @@ async function scrubTree(input: ImportScrubInput): Promise<ImportScrubResult> {
       else failures.push(read.failure);
       return;
     }
-    counts.headers_read++;
     headerReadKeys.add(u.key);
     const { judged } = read;
-    judgedByKey.set(u.key, [...(judgedByKey.get(u.key) ?? []), judged]);
-    if (judged.kind === "refused") return;
+    const entries = judgedByKey.get(u.key) ?? [];
+    entries.push({ path: u.path, judged });
+    judgedByKey.set(u.key, entries);
+    if (judged.kind !== "read") return;
+    counts.headers_read++;
     countDatesLeft(judged.change);
     if (judged.ranges.length > 0) {
       const size = annexKeyDeclaredSize(u.key) ?? 0;
@@ -1404,15 +1438,18 @@ async function scrubTree(input: ImportScrubInput): Promise<ImportScrubResult> {
   });
   // One word per key, not per path. A key one of whose reads ran out of time is judged again on
   // the retry, so it is not compared; otherwise its paths must agree, or it is one refusal.
-  for (const judgments of judgedByKey.values()) {
-    const refused = judgments.filter(
-      (j): j is Extract<FifJudgment, { kind: "refused" }> => j.kind === "refused",
-    );
-    const retry = refused.find((j) => j.retryable);
-    if (retry) fifRefusal(retry);
-    else if (judgments.some((j) => !sameJudgment(judgments[0] as FifJudgment, j))) {
+  for (const [key, entries] of judgedByKey) {
+    const first = entries[0].judged;
+    const retry = entries.some(({ judged }) => judged.kind === "refused" && judged.retryable);
+    if (retry) fifRetryable.push("fif-time");
+    else if (entries.some(({ judged }) => !sameJudgment(first, judged))) {
       fifRefused.push("fif-labels-disagree");
-    } else if (refused[0]) fifRefusal(refused[0]);
+    } else if (first.kind === "refused") fifRefusal(first);
+    else if (first.kind === "unchecked") {
+      if (attestUnchecked) {
+        for (const { path } of entries) unchecked.push({ path, key, word: first.word });
+      } else fifRefused.push(first.word);
+    }
   }
   // The reader's time bound can clear on a retry: it refuses with the read failures.
   failures.push(...fifRetryable);
@@ -1438,6 +1475,8 @@ async function scrubTree(input: ImportScrubInput): Promise<ImportScrubResult> {
       `${fifRefused.length} FIF recording(s) cannot be scrubbed in place or read to the end of their measurement info: ${countWords(fifRefused)}`,
     );
   }
+  unchecked.sort((a, b) => a.path.localeCompare(b.path));
+  counts.fif_unchecked = unchecked.length;
   // What the identifier scrub must do refuses when it cannot be done; what only the date rule would
   // do is left undone instead, because a date never gates (ADR 0090, ADR 0091).
   const scrubUpstream = flaggedUpstream.filter((f) => f.change.scrub);
@@ -1733,7 +1772,8 @@ async function scrubTree(input: ImportScrubInput): Promise<ImportScrubResult> {
     counts.headers_scrubbed > 0 ||
     counts.headers_dates_normalized > 0 ||
     counts.json_values_blanked > 0 ||
-    counts.scans_values_normalized > 0;
+    counts.scans_values_normalized > 0 ||
+    counts.fif_unchecked > 0;
   const now = input.now ?? new Date();
   const date = now.toISOString().slice(0, 10);
 
@@ -1781,6 +1821,72 @@ async function scrubTree(input: ImportScrubInput): Promise<ImportScrubResult> {
     }
   }
 
+  let attestationReadmeToRename: string | undefined;
+  const uncheckedWords = new Map<string, number>();
+  for (const { word } of unchecked) uncheckedWords.set(word, (uncheckedWords.get(word) ?? 0) + 1);
+  if (counts.fif_unchecked > 0) {
+    const note = uncheckedFifNote(uncheckedWords);
+    const noteLine = Buffer.from(`\n${note}\n`);
+    // Prefer the README publication already recognizes. For other spellings, annotate the
+    // upstream file and let Prepare's metadata commit carry the rename for publication.
+    const candidates = tracked.filter(
+      (path) => /^README(\.(md|txt|rst))?$/i.test(path) && isRegularFile(join(datasetPath, path)),
+    );
+    if (tracked.includes("README.md") && !candidates.includes("README.md")) {
+      throw new ImportScrubRefused(
+        "scrub-unverified",
+        "the attestation README could not be annotated",
+      );
+    }
+    const exact = PUBLISH_README_ORDER.find((path) => candidates.includes(path));
+    const decision =
+      exact === undefined ? decideReadme(candidates) : { kind: "kept" as const, path: exact };
+    const readme =
+      decision.kind === "renamed"
+        ? decision.from
+        : decision.kind === "kept"
+          ? decision.path
+          : undefined;
+    const content = readme === undefined ? undefined : readFileSync(join(datasetPath, readme));
+    const utf16 =
+      content !== undefined &&
+      content.length >= 2 &&
+      [0xfffe, 0xfeff].includes(content.readUInt16BE(0));
+    if (readme !== undefined && content !== undefined && !content.includes(0x00) && !utf16) {
+      if (!content.includes(noteLine)) {
+        const appendix =
+          content.at(-1) === 0x0a ? noteLine : Buffer.concat([Buffer.from("\n"), noteLine]);
+        writeFileSync(join(datasetPath, readme), appendix, { flag: "a" });
+        toStage.push(readme);
+      }
+      if (exact === undefined) attestationReadmeToRename = readme;
+    } else if (exact !== undefined) {
+      throw new ImportScrubRefused(
+        "scrub-unverified",
+        "the attestation README could not be annotated",
+      );
+    } else {
+      const stub = readmeProvenanceStub(`ds${input.nemarId.slice(2)}`, input.openNeuroDoi ?? null);
+      writeFileSync(join(datasetPath, "README.md"), `${stub}\n${note}\n`, { flag: "wx" });
+      toStage.push("README.md");
+    }
+
+    if (tracked.includes(PROVENANCE_PATH)) {
+      const provenance = join(datasetPath, PROVENANCE_PATH);
+      const text = isRegularFile(provenance) ? readFileSync(provenance, "utf8") : "";
+      const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
+      const next = setTopLevelString(text.slice(bom.length), PROVENANCE_UNCHECKED_KEY, note);
+      if (next === null) {
+        throw new ImportScrubRefused(
+          "scrub-unverified",
+          "the attestation provenance could not be written",
+        );
+      }
+      writeFileSync(provenance, `${bom}${next}`);
+      toStage.push(PROVENANCE_PATH);
+    }
+  }
+
   // 9. The ledger line and the commit.
   let committed = false;
   if (changed) {
@@ -1792,9 +1898,17 @@ async function scrubTree(input: ImportScrubInput): Promise<ImportScrubResult> {
       dataset: input.nemarId,
       action: input.ledgerAction ?? "import-scrubbed",
       versions: [],
-      counts: { ...counts },
+      counts: {
+        ...counts,
+        ...Object.fromEntries(
+          [...uncheckedWords].map(([word, count]) => [
+            `fif_unchecked_${word.replaceAll("-", "_")}`,
+            count,
+          ]),
+        ),
+      },
       scanner: IMPORT_SCANNER_ID,
-      verification: "scanner-clean+payload-identical",
+      verification: unchecked.length > 0 ? "none" : "scanner-clean+payload-identical",
       actor,
     });
     toStage.push(LEDGER_REPO_PATH);
@@ -1839,6 +1953,8 @@ async function scrubTree(input: ImportScrubInput): Promise<ImportScrubResult> {
 
   return {
     counts,
+    unchecked,
+    attestationReadmeToRename,
     items,
     replacedKeys,
     handledPaths,
@@ -1918,8 +2034,8 @@ async function restrictToTree(
  * Refuse unless every recording a copy would bring from upstream had its header read by this run:
  * an item of `items` that is not a local upload and whose key `tree` (path -> key, as
  * `listAnnexedKeys` lists it) names at a recording path must be in `headerReadKeys`. The closing
- * check of {@link prepareImportedTreeForCopy}, exported so an upstream re-pull, which copies by
- * key too, closes its scrub with the same rule.
+ * check counts a judged key, including a refused or unchecked one, as read for this purpose.
+ * Exported so an upstream re-pull, which copies by key too, closes its scrub with the same rule.
  */
 export function assertCopiedRecordingsRead(
   items: readonly ImportManifestItem[],
@@ -1963,6 +2079,9 @@ export async function prepareImportedTreeForCopy(args: {
   upstreamItems: ImportManifestItem[];
   unannexedData: Array<{ path: string; size: number }>;
   reimport: boolean;
+  /** A previously pushed prepare can still be an unreleased first import. */
+  retryingFirstImport?: boolean;
+  openNeuroDoi?: string | null;
   skipData: boolean;
   nemarLocationLog?: NemarLocationLog;
   maxBytes?: number;
@@ -1980,6 +2099,8 @@ export async function prepareImportedTreeForCopy(args: {
     unannexedData: args.unannexedData,
     reimport: args.reimport,
     skipData: args.skipData,
+    attestUnchecked: !args.reimport || args.retryingFirstImport ? true : undefined,
+    openNeuroDoi: args.openNeuroDoi,
     maxBytes: args.maxBytes,
     reader: args.reader,
     upload: args.upload,
@@ -2017,8 +2138,12 @@ export async function prepareImportedTreeForCopy(args: {
     throw new ImportScrubRefused("scrub-failed", describeError(err));
   }
   assertCopiedRecordingsRead(manifest.items, tree, scrub.headerReadKeys);
+  const unchecked = scrub.unchecked.map((recording) => ({
+    ...recording,
+    key: recording.key ?? tree.get(recording.path) ?? null,
+  }));
   return {
-    scrub,
+    scrub: { ...scrub, unchecked },
     normalized,
     manifest,
     privacy: { version: 1, historyHoldsOriginals: scrub.historyHoldsOriginals },

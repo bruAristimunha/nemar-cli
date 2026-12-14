@@ -72,6 +72,18 @@ In December 2026 parallel downloaders overloaded D1 on the data plane (#2975), s
 - **Key the cache by the dataset's epoch, as the quality route does:** every request would read the epoch from D1 first; the tag purge and the 60-second gate bound staleness without it.
 - **Serve the host only once production lights it:** staging could not be tested end to end, and the production route is one line the owner adds when ready.
 
+## Amendment of 2026-12-13: production serves the host
+
+On 2026-12-13 the owner approved serving the production host in release 0.10.75 so the store's documentation can ship.
+Production's `routes` adds `derivatives.nemar.org` as a Workers Custom Domain, declared the same way as the Zarr host.
+Cloudflare creates the custom domain's DNS record and certificate at deploy.
+Production's `[vars]` sets `DERIVATIVES_HOSTNAME` to `derivatives.nemar.org`.
+Decisions 2 to 7 apply in production as on staging.
+
+`backend/test/derivatives-host-config.test.ts` pins the route and the variable.
+The owner checks for an existing DNS record and confirms custom-domain attachment permissions before deploying.
+These pre-deploy checks are outside automated test coverage.
+
 ## Receipts
 
 - Read on nemar-cli `dev` at `b75a65ca`: `backend/src/routes/zarr-data.ts` (the redirect before D1, `isRedirectCandidate`, `s3PublicUrl`, `allowedOrigin`, `corsHeaders`, the Range cache), `backend/src/middleware/rateLimit.ts` (the data-plane bucket and `observeOnly`), `backend/src/routes/quality.ts` (the tag `nemar-dq-{id}`), `backend/src/services/quality-documents.ts` (`QUALITY_DATASET_GATE_SQL`), `backend/src/services/compute-derivatives.ts` (`TAKEDOWN_SQL`), `backend/src/services/compute-product-location.ts` (`derivativeFileRef`, `readStoreObject` with its range), `shared/contract/derivatives.ts` (`DERIVATIVE_FOLDER_RE`, `DERIVATIVE_PUBLIC_PREFIX`) and `shared/contract/derivative-public-view.ts` (`isPrivate`, the public description).

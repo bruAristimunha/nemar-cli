@@ -1316,7 +1316,11 @@
     "backend/test/purge-gate-route.test.ts": 2660,
     "backend/test/zarr-ready-purge.test.ts": 260,
     "test/admin-purge-gate-cli.test.ts": 2400,
-    "test/reader-versions.test.ts": 602
+    "test/reader-versions.test.ts": 602,
+    "backend/test/central-check-dispatch.unit.test.ts": 27,
+    "backend/test/central-check-dispatch-flag.test.ts": 21,
+    "backend/test/webhook-github-central-checks.test.ts": 576,
+    "backend/test/derivatives-host-config.test.ts": 81
   },
   "version": 1
 }

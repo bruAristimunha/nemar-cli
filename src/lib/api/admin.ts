@@ -98,6 +98,7 @@ import type {
   RfcWeekFacts,
   TicketWeekFacts,
 } from "../../../shared/contract/weekly-attention.js";
+import type { ScrubUncheckedRecording } from "../../../shared/import-scrub-unchecked.js";
 import type { LineageResult } from "../../../shared/license-lineage.js";
 import type { RepullWeekFacts } from "../../../shared/repull-observability.js";
 import type {
@@ -1005,6 +1006,8 @@ export interface ImportJobRow {
   stage: string;
   status: string;
   last_error: string | null;
+  scrub_unchecked?: ScrubUncheckedRecording[] | null;
+  scrub_unchecked_total?: number | null;
   workflow_run_url: string | null;
   created_at: string;
   updated_at: string;
@@ -1539,7 +1542,7 @@ export interface FleetDriftResponse {
   limit: number;
   counts: Record<string, number>;
   buckets: Record<string, string[]>;
-  repos: Array<{ dataset_id: string; buckets: string[] }>;
+  repos: Array<{ dataset_id: string; buckets: string[]; note?: string }>;
 }
 
 export async function getFleetDrift(opts?: {
@@ -1553,6 +1556,23 @@ export async function getFleetDrift(opts?: {
   if (opts?.limit) qs.set("limit", String(opts.limit));
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   return request<FleetDriftResponse>(`/admin/fleet/drift${suffix}`, {}, true);
+}
+
+export interface FleetMirrorRulesetsResponse {
+  scanned: number;
+  next_after: string | null;
+  present: number;
+  missing: string[];
+  unknown: string[];
+}
+
+export async function getFleetMirrorRulesets(opts: {
+  after?: string;
+  limit: number;
+}): Promise<FleetMirrorRulesetsResponse> {
+  const qs = new URLSearchParams({ limit: String(opts.limit) });
+  if (opts.after) qs.set("after", opts.after);
+  return request<FleetMirrorRulesetsResponse>(`/admin/fleet/mirror-rulesets?${qs}`, {}, true);
 }
 
 export interface EnforceResponse {

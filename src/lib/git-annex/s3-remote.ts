@@ -262,6 +262,7 @@ export async function initOrEnableSpecialRemote(
   name: string,
   params: string[],
   env: Record<string, string>,
+  warn = console.warn,
 ): Promise<{ success: boolean; error?: string }> {
   if (await annexRemoteExists(path, name)) {
     return enableSpecialRemoteWithParams(path, name, params, env);
@@ -285,7 +286,7 @@ export async function initOrEnableSpecialRemote(
 
   const residual = filterAnnexInfoMessages(stderr);
   if (residual) {
-    console.warn(`  Warning during special remote setup: ${residual}`);
+    warn(`  Warning during special remote setup: ${residual}`);
   }
   return { success: true };
 }
@@ -317,6 +318,7 @@ export async function configureS3Remote(
   path: string,
   config: S3RemoteConfig,
   credentials: S3Credentials,
+  warn = console.warn,
 ): Promise<{ success: boolean; error?: string }> {
   const env: Record<string, string> = {
     AWS_ACCESS_KEY_ID: credentials.accessKeyId,
@@ -333,9 +335,7 @@ export async function configureS3Remote(
     cwd: path,
   });
   if (configResult.exitCode !== 0) {
-    console.warn(
-      `Warning: could not set remote.origin.annex-ignore: ${configResult.stderr.trim()}`,
-    );
+    warn(`Warning: could not set remote.origin.annex-ignore: ${configResult.stderr.trim()}`);
   }
 
   try {
@@ -345,6 +345,7 @@ export async function configureS3Remote(
       config.name,
       configureS3RemoteArgs(config),
       env,
+      warn,
     );
     if (!configured.success) return configured;
     // An existing remote was enabled (an upload resumed, a push from a clone): git-annex

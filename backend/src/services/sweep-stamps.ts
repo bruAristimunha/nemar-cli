@@ -238,3 +238,21 @@ export const IDENTIFIER_SWEEP_FAILURES_PATH = "$.identifier_sweep_failures";
  * newer finding, replaces it.
  */
 export const IDENTIFIER_SWEEP_FINDING_PATH = "$.identifier_sweep_finding";
+
+/**
+ * The blocked-request sweep's central BIDS retry stamp, as
+ * `{ request_id, at, head_sha, count, capped_at? }`. The sweep records each attempt
+ * before dispatch, so a Worker that stops after claiming it spends an attempt
+ * even if no run was sent. Every attempt counts toward the cap at this main
+ * commit, even across publication requests.
+ * The timestamp backs off the same request for an hour. The cap is audited and
+ * reported once, at `capped_at`. A new main head starts a new count.
+ */
+export const BIDS_REDISPATCH_PATH = "$.bids_redispatch";
+
+/**
+ * The blocked-request sweep's first sighting of the latest unfinished central
+ * BIDS check without a usable start time, as `{ check_id, at }`. Age is measured
+ * from this timestamp until a different check is seen.
+ */
+export const BIDS_CHECK_SEEN_PATH = "$.bids_check_seen";

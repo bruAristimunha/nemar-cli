@@ -33,6 +33,7 @@ import {
   READER_IDS,
   READER_INCOMPLETE_REASONS,
   type RangeSource,
+  ZIP_READER,
   bufferSource,
   cachedSource,
   formatCoverage,
@@ -63,6 +64,14 @@ import {
   parseScreenReport,
   screenGate,
 } from "../shared/identifier-screen-report";
+import { BRAINVISION_READER } from "../shared/readers/brainvision";
+import { EEGLAB_READER } from "../shared/readers/eeglab";
+import { FIF_READER } from "../shared/readers/fif";
+import { HOMER_NIRS_READER } from "../shared/readers/homer-nirs";
+import { MAT_GENERIC_READER } from "../shared/readers/mat-generic";
+import { MEF3_READER } from "../shared/readers/mef3";
+import { NIFTI_READER } from "../shared/readers/nifti";
+import { NIRX_READER } from "../shared/readers/nirx";
 import { overlapPaths, overlapRegistry } from "./helpers/overlap-readers";
 
 const HEAD = "a".repeat(40);
@@ -154,7 +163,8 @@ const bytes = (n: number) => new Uint8Array(n).fill(7);
 describe("recordings are read through the registry", () => {
   test("a clean v2 report with no EDF and one complete other reader is accepted", async () => {
     const files = { "sub-01/nirs/sub-01_task-a_nirs.snirf": bytes(4096), README: bytes(8) };
-    const { record, report } = await scan(files, [...WITHOUT_HDF5, stubReader()]);
+    const snirfReader = stubReader();
+    const { record, report } = await scan(files, [...WITHOUT_HDF5, snirfReader]);
     expect(record.status).toBe("clean");
     expect(report.version).toBe(2);
     expect(report.scan?.status).toBe("clean");
@@ -164,16 +174,16 @@ describe("recordings are read through the registry", () => {
     });
     expect(report.scan?.readers).toEqual({
       edf: EDF_READER.version,
-      brainvision: "1",
-      nirx: "1",
-      snirf: "test-1",
-      eeglab: "2",
-      "homer-nirs": "1",
-      mat: "1",
-      zip: "1",
-      fif: "3",
-      nifti: "1",
-      mef3: "1",
+      brainvision: BRAINVISION_READER.version,
+      nirx: NIRX_READER.version,
+      snirf: snirfReader.version,
+      eeglab: EEGLAB_READER.version,
+      "homer-nirs": HOMER_NIRS_READER.version,
+      mat: MAT_GENERIC_READER.version,
+      zip: ZIP_READER.version,
+      fif: FIF_READER.version,
+      nifti: NIFTI_READER.version,
+      mef3: MEF3_READER.version,
     });
     // The twin: without the reader the same file is a format nobody reads.
     const without = await scan(files, WITHOUT_HDF5);

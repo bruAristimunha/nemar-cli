@@ -2126,13 +2126,13 @@ export function isPaperRecord(resourceTypeGeneral: string | null, type: string |
 }
 
 /**
- * An OSF project (ADR 0139 decision 7, amendment of 2026-11-27): an OSF DOI whose DataCite
- * resourceType is `Project`, which OSF registers as `Text` (`10.17605/osf.io/f8sq3`) or `Dataset`.
+ * An OSF project or component (ADR 0139 decision 7, amendment of 2026-12-12): an OSF DOI
+ * whose DataCite resourceType is `Project` or `ProjectComponent`, registered as `Text` or `Dataset`.
  * It holds data, and its license is read from OSF's API for the node and each child component
  * ({@link resolveOsf}), never from DataCite's rights alone.
  */
 export function isOsfProject(doi: string, resourceType: unknown): boolean {
-  return resourceType === "Project" && OSF_DOI.test(doi);
+  return (resourceType === "Project" || resourceType === "ProjectComponent") && OSF_DOI.test(doi);
 }
 
 /** A figshare collection DOI (`10.6084/m9.figshare.c.6979581.v1`) and its collection id. */

@@ -7,8 +7,8 @@
  * touches is remote:
  *   - the OpenNeuro mirror and the dataset's origin are local repositories, reached by git's own
  *     `url.<base>.insteadOf` rewrite of the two GitHub URLs prepare builds, so no production code
- *     path is replaced and nothing can reach GitHub (the dataset id, ds999990, names no real
- *     dataset, and the token is not one);
+ *     path is replaced and nothing can reach GitHub (the dataset id is a local fixture, and the
+ *     token is a placeholder);
  *   - the backend is the REAL admin and datasets routers over bun:sqlite with every migration
  *     applied, behind their real auth, on a local port that the CLI's own API client reaches
  *     through a scratch config: the import create answers 409 because the database holds the
@@ -16,13 +16,15 @@
  *     GitHub stand-in, which answers 404);
  *   - OpenNeuro's GraphQL is a local server that names a newer latest tag than the one imported,
  *     the condition the warning is for.
- * `skipData` keeps S3 out: the guard, the clone and the entry are all before or beside the data.
+ * `skipData` keeps S3 out of the tag guard tests. The attestation and copy tests use loopback S3.
  */
 
 import type { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { parse } from "yaml";
 import { hashApiKey } from "../backend/src/services/token";
 import type { Bindings } from "../backend/src/types/bindings";
 import { freshDb, realD1 } from "../backend/test/helpers/d1";
@@ -42,8 +44,8 @@ import { type GitHubStandin, WORKER_TOKEN, startGitHubStandin } from "./helpers/
 import { buildTaggedUpstream } from "./helpers/tagged-upstream";
 import { startS3Standin } from "./scrub/helpers/s3-standin";
 
-const DS = "ds999990";
-const NEMAR_ID = "on999990";
+const DS = "ds089990";
+const NEMAR_ID = "on089990";
 const ADMIN_KEY = "prepare-pin-admin-key-0123456789abcdef0123456789abcdef";
 const scratch = makeScratch("import-prepare-pin");
 
@@ -53,6 +55,8 @@ let backend: ReturnType<typeof Bun.serve>;
 let graphql: ReturnType<typeof Bun.serve>;
 let restoreGitIdentity: () => void;
 const handle = makeRepullFullApp();
+let scrubCallback: ((req: Request) => Promise<Response>) | undefined;
+let versionLookupUnavailable = false;
 
 /** The dataset's release state as the version list reads it: one version row, or none. */
 function setReleased(released: boolean): void {
@@ -92,7 +96,20 @@ beforeAll(async () => {
     ENVIRONMENT: "production",
     GITHUB_ADMIN_PAT: WORKER_TOKEN,
   } as Bindings;
-  backend = Bun.serve({ port: 0, fetch: (req) => handle(req, env) });
+  backend = Bun.serve({
+    port: 0,
+    fetch: (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === `/datasets/${NEMAR_ID}/versions` && versionLookupUnavailable) {
+        return Response.json(
+          { error: "release lookup timed out: private/recording.fif" },
+          { status: 503 },
+        );
+      }
+      if (path === "/webhooks/import-state" && scrubCallback) return scrubCallback(req);
+      return handle(req, env);
+    },
+  });
   graphql = Bun.serve({
     port: 0,
     fetch: () => Response.json({ data: { dataset: { latestSnapshot: { tag: "1.0.2" } } } }),
@@ -164,8 +181,16 @@ async function world(sourceDatasets: unknown[] | undefined): Promise<{
 async function prepare(
   root: string,
   tag: string,
-  options: { workDir?: boolean; skipData?: boolean; pathPrefix?: string } = {},
-): Promise<{ code: number; log: string; lastFailure: string }> {
+  options: {
+    workDir?: boolean;
+    skipData?: boolean;
+    pathPrefix?: string;
+    local?: boolean;
+    diagnosticFlags?: boolean;
+    s3TestEndpoint?: string;
+    webhookToken?: string;
+  } = {},
+): Promise<{ code: number; log: string; out: string; err: string; lastFailure: string }> {
   const home = join(root, "home");
   mkdirSync(home, { recursive: true });
   writeFileSync(
@@ -183,10 +208,19 @@ async function prepare(
     script,
     [
       `import { prepareImport } from ${JSON.stringify(join(import.meta.dir, "..", "src/lib/import-openneuro.ts"))};`,
+      ...(options.diagnosticFlags
+        ? [
+            `import { setVerbose } from ${JSON.stringify(join(import.meta.dir, "../src/lib/verbose.ts"))};`,
+            `import { enableDebug } from ${JSON.stringify(join(import.meta.dir, "../src/lib/debug-log.ts"))};`,
+            "setVerbose(true); enableDebug();",
+          ]
+        : []),
       `await prepareImport(${JSON.stringify(DS)}, ${JSON.stringify({
         tag,
         ...(workDir ? { workDir } : {}),
         skipData: options.skipData ?? true,
+        local: options.local,
+        s3TestEndpoint: options.s3TestEndpoint,
         persistStaging: false,
         openNeuroLookup: {
           graphqlUrl: `http://127.0.0.1:${graphql.port}/crn/graphql`,
@@ -200,6 +234,7 @@ async function prepare(
     env: {
       PATH: [options.pathPrefix, process.env.PATH ?? ""].filter(Boolean).join(":"),
       HOME: home,
+      TMPDIR: home,
       NEMAR_CONFIG_DIR: home,
       // configureGitHubRemote takes the HTTPS form with a token; this one is not a token, and
       // the rewrite below means it is never sent anywhere.
@@ -208,11 +243,22 @@ async function prepare(
       GIT_AUTHOR_EMAIL: "test@test.com",
       GIT_COMMITTER_NAME: "Test",
       GIT_COMMITTER_EMAIL: "test@test.com",
-      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_COUNT: "3",
       GIT_CONFIG_KEY_0: `url.${join(root, "openneuro")}/.insteadOf`,
       GIT_CONFIG_VALUE_0: "https://github.com/OpenNeuroDatasets/",
       GIT_CONFIG_KEY_1: `url.${join(root, "datasets")}/.insteadOf`,
       GIT_CONFIG_VALUE_1: "https://github.com/nemarDatasets/",
+      GIT_CONFIG_KEY_2: "annex.security.allowed-ip-addresses",
+      GIT_CONFIG_VALUE_2: "127.0.0.1",
+      ...(options.s3TestEndpoint
+        ? {
+            NEMAR_TEST_S3_ENDPOINT: options.s3TestEndpoint,
+            AWS_ACCESS_KEY_ID: "TESTONLYKEY0000000000",
+            AWS_SECRET_ACCESS_KEY: "dummySecretAccessKeyForPrepare",
+            AWS_EC2_METADATA_DISABLED: "true",
+          }
+        : {}),
+      ...(options.webhookToken ? { NEMAR_WEBHOOK_TOKEN: options.webhookToken } : {}),
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -224,8 +270,11 @@ async function prepare(
   const log = out + err;
   const ansi = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
   const failures = log.split("\n").filter((l) => l.includes("✖"));
-  const lastFailure = (failures.at(-1) ?? "").replace(ansi, "").replace("✖", "").trim();
-  return { code: await child.exited, log, lastFailure };
+  const lastFailure = (failures.at(-1) ?? "")
+    .replace(ansi, "")
+    .replace("✖ prepare-failure: ", "")
+    .trim();
+  return { code: await child.exited, log, out, err, lastFailure };
 }
 
 const RECORDED_1_0_0 = [sourceDatasetEntry(DS, "1.0.0")];
@@ -242,12 +291,10 @@ describe("prepareImport at a tag against a dataset that already exists", () => {
   test("released, recorded at 1.0.0, imported at 1.0.1: refused, nothing pushed, its work dir removed", async () => {
     setReleased(true);
     const { root, bare, tip } = await world(RECORDED_1_0_0);
-    const r = await prepare(root, "1.0.1", { workDir: false });
+    const r = await prepare(root, "1.0.1", { workDir: false, local: true });
     expect(r.code).toBe(1);
-    expect(
-      r.lastFailure.startsWith(`[openneuro-upstream-moved] ${DS}: ${NEMAR_ID} has released`),
-    ).toBe(true);
-    expect(r.lastFailure.endsWith(`nemar admin import openneuro ${DS} --tag 1.0.0`)).toBe(true);
+    expect(r.lastFailure).toBe("[openneuro-upstream-moved]");
+    expect(r.err).toContain(`nemar admin import openneuro ${DS} --tag 1.0.0`);
     expect(await git(bare, "rev-parse", "main")).toBe(tip);
     // The work directory prepare made for itself does not outlive the refusal.
     const made = /Working directory: (\S+)/.exec(r.log)?.[1];
@@ -268,11 +315,7 @@ describe("prepareImport at a tag against a dataset that already exists", () => {
     // README renamed to README.md by Step 6, content untouched.
     expect(await git(bare, "show", "main:README.md")).toBe("README at 1.0.1");
     // The tag imported is not OpenNeuro's latest, and the run says so.
-    expect(r.log).toContain("importing 1.0.1, but OpenNeuro's latest is 1.0.2");
-    // And it says why the copy can differ: a re-pull's copy pins the object version; this import's does not.
-    expect(r.log).toContain("a re-pull's copy pins the object version, ADR 0111 decision 8");
-    expect(r.log).not.toContain("is not built");
-    expect(r.log).not.toContain("only a re-pull");
+    expect(r.err).toContain("upstream-tag-not-latest");
   }, 120_000);
 
   test("released, recorded at the tag imported: the same-version reset, no refusal", async () => {
@@ -284,6 +327,20 @@ describe("prepareImport at a tag against a dataset that already exists", () => {
     expect(sourceSnapshotOf(desc, DS).source_version).toBe("1.0.0");
   }, 120_000);
 
+  test("the same-version reset refuses with a fixed class when release state is unavailable", async () => {
+    const { root, bare, tip } = await world(RECORDED_1_0_0);
+    versionLookupUnavailable = true;
+    try {
+      const result = await prepare(root, "1.0.0");
+      expect(result.code, result.log).toBe(1);
+      expect(result.lastFailure).toBe("release-state-unavailable");
+      expect(result.log).not.toContain("private/recording.fif");
+      expect(await git(bare, "rev-parse", "main")).toBe(tip);
+    } finally {
+      versionLookupUnavailable = false;
+    }
+  }, 60_000);
+
   test("origin records no tag: the hard reset records none either, and says the guard is inert", async () => {
     setReleased(true);
     const { root, bare } = await world(undefined);
@@ -291,7 +348,7 @@ describe("prepareImport at a tag against a dataset that already exists", () => {
     expect({ code: r.code, lastFailure: r.lastFailure }).toEqual({ code: 0, lastFailure: "" });
     const desc = JSON.parse(await git(bare, "show", "main:dataset_description.json"));
     expect(hasSourceEntryFor(desc, DS)).toBe(false);
-    expect(r.log).toContain(`${NEMAR_ID}'s main records no upstream tag for ${DS}`);
+    expect(r.err).toContain("origin-tag-unrecorded");
   }, 120_000);
 });
 
@@ -346,6 +403,112 @@ describe("prepareImport's data path and OpenNeuro's s3-PUBLIC (#2675)", () => {
     return { root, bare };
   }
 
+  test("git-annex failure is private and the reporter posts the class alone", async () => {
+    setReleased(false);
+    const privatePath = "sub-private/meg/sub-private_task-rest_meg.fif";
+    const bin = join(scratch.root, "annex-failure-bin");
+    mkdirSync(bin);
+    const realAnnex = Bun.which("git-annex");
+    if (!realAnnex) throw new Error("git-annex is not on PATH");
+    writeFileSync(
+      join(bin, "git-annex"),
+      [
+        "#!/bin/sh",
+        'if [ "$1 $2" = "enableremote s3-PUBLIC" ]; then',
+        `  echo "failed on ${privatePath}" >&2`,
+        "  exit 1",
+        "fi",
+        `exec ${JSON.stringify(realAnnex)} "$@"`,
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const { root } = await worldWithS3Public();
+    const publicRun = await prepare(root, "1.0.0", {
+      skipData: false,
+      pathPrefix: bin,
+      diagnosticFlags: true,
+    });
+    expect(publicRun.code).toBe(1);
+    expect(publicRun.lastFailure).toBe("git-annex-failed");
+    expect(publicRun.log).not.toContain(privatePath);
+    expect(publicRun.log).not.toContain(root);
+
+    const localWorld = await worldWithS3Public();
+    const local = await prepare(localWorld.root, "1.0.0", {
+      skipData: false,
+      pathPrefix: bin,
+      local: true,
+    });
+    expect(local.code).toBe(1);
+    expect(local.err).toContain(privatePath);
+    expect(local.out).not.toContain(privatePath);
+
+    const workflow = parse(
+      readFileSync(
+        join(import.meta.dir, "../.github/dataset-workflows/onboard-openneuro.yml"),
+        "utf8",
+      ),
+    ) as { jobs: { prepare: { steps: Array<{ name?: string; run?: string }> } } };
+    const reporter = workflow.jobs.prepare.steps.find(
+      (step) => step.name === "Report prepare failure",
+    )?.run;
+    if (!reporter) throw new Error("Prepare reporter is absent");
+    const log = join(root, "prepare.log");
+    writeFileSync(log, `${publicRun.log}${privatePath}\n`);
+    // Use the workflow's jq payload and intercept curl before it can access the network.
+    const process = Bun.spawn(
+      [
+        "bash",
+        "-e",
+        "-c",
+        `curl() { printf '%s\n' "\${@: -1}"; };\n${reporter.replace('"/tmp/prepare-${DATASET_ID}.log"', '"$PREPARE_TEST_LOG"')}`,
+      ],
+      {
+        env: {
+          PATH: Bun.env.PATH ?? "",
+          HOME: root,
+          DATASET_ID: DS,
+          NEMAR_WEBHOOK_TOKEN: TEST_TOKEN,
+          RUN_URL: "https://example.test/run/1",
+          PREPARE_TEST_LOG: log,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [out, err, code] = await Promise.all([
+      new Response(process.stdout).text(),
+      new Response(process.stderr).text(),
+      process.exited,
+    ]);
+    expect(code, err).toBe(0);
+    expect(JSON.parse(out.trim().split("\n").at(-1) ?? "")).toMatchObject({
+      stage: "prepare",
+      status: "failed",
+      error_message: "git-annex-failed",
+    });
+    expect(out + err).not.toContain(privatePath);
+  }, 120_000);
+
+  test("quoted annex rules are counted publicly and shown only on local stderr", async () => {
+    setReleased(false);
+    const rule = '"private recording.fif" annex.largefiles=anything';
+    for (const local of [false, true]) {
+      const { root } = await worldWithS3Public();
+      const upstream = join(root, "openneuro", `${DS}.git`);
+      writeFileSync(join(upstream, ".gitattributes"), `${rule}\n`);
+      await git(upstream, "add", ".gitattributes");
+      await git(upstream, "commit", "-qm", "quoted annex rule");
+      await git(upstream, "tag", "1.0.1");
+      const result = await prepare(root, "1.0.1", { local });
+      expect(result.code, result.log).toBe(0);
+      expect(result.err).toContain("gitattributes-rule-unparsed x1");
+      expect(result.out).not.toContain(rule);
+      expect(result.err.includes(rule)).toBe(local);
+    }
+  }, 120_000);
+
   test("s3-PUBLIC is read and disabled, never vouched for, and the push goes through", async () => {
     setReleased(false);
     const { root, bare } = await worldWithS3Public();
@@ -355,7 +518,7 @@ describe("prepareImport's data path and OpenNeuro's s3-PUBLIC (#2675)", () => {
       lastFailure: "",
     });
     // The data path ran: s3-PUBLIC was enabled and mapped, and had nothing annexed.
-    expect(r.log).toContain("No annexed files found, skipping data copy");
+    expect(r.err).toContain("annex-empty");
     expect(await git(bare, "show", "main:README.md")).toBe("README at 1.0.0");
     // The clone prepare pushed from has no s3-PUBLIC enabled: on a git-annex with the gate, an
     // enabled one would have been unverified and the push refused.
@@ -369,7 +532,222 @@ describe("prepareImport's data path and OpenNeuro's s3-PUBLIC (#2675)", () => {
     // Its record stays in the git-annex branch the dataset carries.
     expect(await git(bare, "cat-file", "blob", "git-annex:remote.log")).toContain("name=s3-PUBLIC");
   }, 120_000);
+
+  const HELD_FIF = "sub-01/meg/sub-01_task-git-held_meg.fif";
+  const ANNEXED_FIF = "sub-01/meg/sub-01_task-annexed_meg.fif";
+  const TEST_TOKEN = "prepare-attestation-test-token";
+
+  test.each([
+    { label: "public", local: false, response: "recorded", attempts: 1 },
+    { label: "local", local: true, response: "recorded", attempts: 1 },
+    { label: "HTTP 500", local: false, response: "error", attempts: 3 },
+    {
+      label: "older Worker success without a receipt",
+      local: false,
+      response: "legacy",
+      attempts: 3,
+    },
+    { label: "missing token", local: false, response: "missing", attempts: 0 },
+  ])(
+    "Prepare's attestation and diagnostics with $label",
+    async ({ local, response, attempts }) => {
+      setReleased(false);
+      const { root, bare } = await worldWithS3Public();
+      const upstream = join(root, "openneuro", `${DS}.git`);
+      const s3 = startS3Standin({ region: "us-east-2" });
+      const bytes = Buffer.alloc(4096);
+      const heldBytes = Buffer.from(bytes);
+      heldBytes[heldBytes.length - 1] = 1;
+      const heldKey = `SHA256E-s${heldBytes.length}--${createHash("sha256").update(heldBytes).digest("hex")}.fif`;
+      const upstreamFiles = Bun.serve({
+        port: 0,
+        fetch: (req) => {
+          if (new URL(req.url).pathname !== `/${ANNEXED_FIF}`)
+            return new Response(null, { status: 404 });
+          return new Response(bytes, {
+            status: 206,
+            headers: { "Content-Range": `bytes 0-${bytes.length - 1}/${bytes.length}` },
+          });
+        },
+      });
+      try {
+        const readme = local ? "Readme.md" : "readme";
+        await git(upstream, "mv", "README", "README-temp");
+        await git(upstream, "mv", "README-temp", readme);
+        mkdirSync(join(upstream, "sub-01/meg"), { recursive: true });
+        writeFileSync(join(upstream, HELD_FIF), heldBytes);
+        writeFileSync(join(upstream, ANNEXED_FIF), bytes);
+        await git(upstream, "-c", "annex.largefiles=nothing", "add", HELD_FIF);
+        await git(upstream, "annex", "add", ANNEXED_FIF);
+        const key = await git(upstream, "annex", "lookupkey", ANNEXED_FIF);
+        await git(
+          upstream,
+          "annex",
+          "registerurl",
+          key,
+          `http://127.0.0.1:${upstreamFiles.port}/${ANNEXED_FIF}`,
+        );
+        await git(upstream, "commit", "-qm", "include unreadable FIF recordings");
+        await git(upstream, "tag", "1.0.1");
+        const posted: Array<{ token: string | null; body: unknown; pushed: boolean }> = [];
+        const rawError = `upstream detail ${ANNEXED_FIF} ${key}`;
+        scrubCallback = async (req) => {
+          posted.push({
+            token: req.headers.get("X-Webhook-Token"),
+            body: await req.json(),
+            pushed: existsSync(join(bare, "refs/heads/main")),
+          });
+          if (response === "error") return new Response(rawError, { status: 500 });
+          return Response.json(
+            response === "legacy" ? { status: "preparing" } : { scrub_unchecked_recorded: true },
+          );
+        };
+        const result = await prepare(root, "1.0.1", {
+          skipData: false,
+          local,
+          s3TestEndpoint: s3.url,
+          webhookToken: response === "missing" ? undefined : TEST_TOKEN,
+        });
+        expect(result.code, result.log).toBe(response === "recorded" ? 0 : 1);
+        expect(posted).toHaveLength(attempts);
+        for (const post of posted) {
+          expect(post).toEqual({
+            token: TEST_TOKEN,
+            pushed: false,
+            body: {
+              dataset_id: NEMAR_ID,
+              source: "openneuro",
+              source_id: DS,
+              stage: "prepare",
+              status: "preparing",
+              scrub_unchecked: [
+                { path: ANNEXED_FIF, key, word: "fif-corrupt" },
+                { path: HELD_FIF, key: heldKey, word: "fif-corrupt" },
+              ],
+              scrub_unchecked_total: 2,
+            },
+          });
+        }
+        expect(result.err).toContain("unannexed-data x1");
+        for (const privateValue of [ANNEXED_FIF, HELD_FIF, key, heldKey, rawError]) {
+          expect(result.out).not.toContain(privateValue);
+          if (!local) expect(result.err).not.toContain(privateValue);
+        }
+        if (local) {
+          expect(result.err).toContain(`${HELD_FIF} (${bytes.length} bytes)`);
+          expect(result.err).toContain(`${ANNEXED_FIF}  ${key}  fif-corrupt`);
+          expect(result.err).toContain(`${HELD_FIF}  ${heldKey}  fif-corrupt`);
+        }
+        if (response === "recorded") {
+          expect(result.log).toContain(
+            `2 recording(s) were imported unchecked; administrators: nemar admin import status ${NEMAR_ID}`,
+          );
+          const publishedReadme = await git(bare, "show", "main:README.md");
+          expect(publishedReadme).toStartWith("README at 1.0.0");
+          expect(publishedReadme).toContain(
+            "2 FIF recordings are published as OpenNeuro holds them",
+          );
+          expect(await git(bare, "show", `main:${HELD_FIF}`)).toContain(heldKey);
+          expect(s3.current("nemar", `${NEMAR_ID}/objects/${heldKey}`)?.data).toEqual(
+            new Uint8Array(heldBytes),
+          );
+        } else {
+          expect(result.lastFailure).toContain("scrub-unrecorded");
+          expect(existsSync(join(bare, "refs/heads/main"))).toBe(false);
+        }
+      } finally {
+        scrubCallback = undefined;
+        upstreamFiles.stop(true);
+        s3.stop();
+      }
+    },
+    120_000,
+  );
 });
+
+test("a failed copy emits its raw key, path and error only on the local stderr", async () => {
+  const key = "SHA256E-s4--e1bca33ea2a55e5367a871d5bd80d4e8f3589b4108fecfd20d4baead3e31e6ff.fif";
+  const sourcePath = "sub-01/meg/sub-01_task-copy_meg.fif";
+  const rawError = `stand-in refused the recording upload for ${sourcePath}`;
+  const s3 = Bun.serve({
+    port: 0,
+    fetch: (req) => {
+      const url = new URL(req.url);
+      if (url.pathname === `/${sourcePath}`) return new Response("abcd");
+      if (req.method === "GET" && url.searchParams.get("list-type") === "2") {
+        return new Response(
+          "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+          { headers: { "Content-Type": "application/xml" } },
+        );
+      }
+      if (req.method === "PUT") {
+        return new Response(
+          `<Error><Code>AccessDenied</Code><Message>${rawError}</Message></Error>`,
+          { status: 403, headers: { "Content-Type": "application/xml" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  try {
+    const endpoint = `http://127.0.0.1:${s3.port}`;
+    const manifest = {
+      openneuroId: DS,
+      nemarId: NEMAR_ID,
+      nemarUuid: "",
+      items: [
+        {
+          key,
+          source: null,
+          sourceUrl: `${endpoint}/${sourcePath}`,
+          destUri: `s3://nemar/${NEMAR_ID}/objects/${key}`,
+        },
+      ],
+    };
+    const library = join(import.meta.dir, "..", "src/lib/import-openneuro.ts");
+    const invoke = async (local: boolean) => {
+      const child = Bun.spawn(
+        [
+          "bun",
+          "-e",
+          `import {copyShard} from ${JSON.stringify(library)};
+        await copyShard(${JSON.stringify(DS)}, {index: 0, count: 1}, {local: ${local}}, ${JSON.stringify(manifest)});`,
+        ],
+        {
+          env: {
+            HOME: scratch.root,
+            TMPDIR: scratch.root,
+            PATH: process.env.PATH ?? "",
+            AWS_ENDPOINT_URL_S3: endpoint,
+            AWS_ACCESS_KEY_ID: "TESTONLYKEY0000000000",
+            AWS_SECRET_ACCESS_KEY: "dummySecretAccessKeyForCopy",
+            AWS_EC2_METADATA_DISABLED: "true",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [out, err, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect(code, out + err).toBe(1);
+      expect(out + err).toContain("1 of 1 files failed");
+      return { out, err };
+    };
+    const publicRun = await invoke(false);
+    const localRun = await invoke(true);
+    for (const privateValue of [key, sourcePath, rawError]) {
+      expect(publicRun.out + publicRun.err).not.toContain(privateValue);
+      expect(localRun.out).not.toContain(privateValue);
+      expect(localRun.err).toContain(privateValue);
+    }
+    expect(publicRun.err).toContain("copy-object-failed x1");
+  } finally {
+    s3.stop(true);
+  }
+}, 45_000);
 
 describe("whereis reads OpenNeuro's URLs from an unverified s3-PUBLIC (#2675)", () => {
   test("the import's enableremote leaves s3-PUBLIC unverified on a gated git-annex, and whereis still maps every key", async () => {
@@ -535,11 +913,11 @@ describe("prepareImport's re-import when origin's git-annex branch will not merg
       lastFailure: "",
     });
     expect(existsSync(tripped)).toBe(true);
-    expect(r.log).toContain("could not fetch or merge");
-    expect(r.log).toContain("injected merge failure");
+    expect(r.err).toContain("origin-annex-merge-failed");
+    expect(r.log).not.toContain("injected merge failure");
     expect(r.log).toContain("Re-import: based main on origin/main");
     // Carried, not cut: the key is in the manifest as one NEMAR already uploaded, and said so.
-    expect(r.log).toContain("Warning: the NEMAR location log was not read.");
+    expect(r.err).toContain("annex-location-log-warning");
     expect(r.log).toContain("Carried 1 key(s) already in this tree into the manifest");
     expect(r.log).not.toContain("no upstream URL and no NEMAR copy");
     expect(r.log).toContain(`[prepare] done: ${NEMAR_ID} (0 files to copy, 1 already uploaded)`);

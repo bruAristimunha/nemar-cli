@@ -18,6 +18,7 @@ import {
 } from "../../../../shared/dataset-checks.js";
 import { NEMAR_APP_ID } from "../../../../shared/nemar-app.js";
 import { PR_REVIEW_CHECK_NAME } from "../../../../shared/pr-review.js";
+import { isDevOwnedDatasetId } from "../datasetId";
 import { HttpError } from "../retry";
 import {
   type ApprovedWriter,
@@ -370,6 +371,26 @@ export async function getBranchRulesetInfo(
   return { present: true, contexts };
 }
 
+/** Read the repository's own ruleset list before deciding whether to backfill. */
+export async function readBranchRulesetPresence(
+  repo: string,
+  pat: string,
+): Promise<"present" | "absent" | "unknown"> {
+  try {
+    const list = await githubFetchWithRetry(
+      `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/rulesets?includes_parents=false`,
+      { headers: ghHeaders(pat) },
+      { retryOn404: true },
+    );
+    // An empty list confirms absence; a 404 can mean the repository is unreadable.
+    if (!list.ok) return "unknown";
+    const rulesets = (await list.json()) as Array<{ name: string }>;
+    return rulesets.some((r) => r.name === BRANCH_RULESET_NAME) ? "present" : "absent";
+  } catch {
+    return "unknown";
+  }
+}
+
 /** List a repo's `.github/workflows` filenames (drift reporting). [] if none. */
 export async function listRepoWorkflows(repo: string, pat: string): Promise<string[]> {
   const r = await githubFetchWithRetry(
@@ -469,6 +490,88 @@ export async function checkRunGreenOnDefaultHead(
   }
   const green = isRequiredCheckGreen(required, checkRuns, statuses);
   return { green, reason: green ? "green" : "red" };
+}
+
+type CheckRunAtRef =
+  | { kind: "absent" }
+  | { kind: "in_progress"; url: string | null; id: number | null; startedAt: string | null }
+  | { kind: "completed"; conclusion: string | null; url: string | null }
+  | { kind: "fetch_error"; detail: string };
+
+interface GitHubCheckRun {
+  id?: number;
+  name: string;
+  app?: { id?: number };
+  status: string;
+  conclusion: string | null;
+  html_url?: string;
+  started_at?: string | null;
+}
+
+/**
+ * Order two of the App's check runs on one commit: is `run` newer than `latest`? A run that has
+ * not started (`started_at: null`, a queued re-validation) is newer than every started one, and
+ * equal starts fall back to the check run id, which GitHub assigns in increasing order.
+ */
+function isNewerCheckRun(run: GitHubCheckRun, latest: GitHubCheckRun): boolean {
+  const runStart = run.started_at ?? null;
+  const latestStart = latest.started_at ?? null;
+  if (runStart !== latestStart) {
+    if (runStart === null) return true;
+    if (latestStart === null) return false;
+    return runStart > latestStart;
+  }
+  return (run.id ?? 0) > (latest.id ?? 0);
+}
+
+/**
+ * The App's latest check on this ref. A depositor's same-named check cannot supply the verdict.
+ * Used by the publish request, the approval's `ci_check` step, both dataset and admin CI status
+ * routes, and the scheduled blocked-request sweep. A nearly spent quota throws at once and a
+ * failing read is tried twice: either becomes `fetch_error`, never a sleep of up to a minute.
+ */
+export async function readCheckRunAtRef(
+  repo: string,
+  ref: string,
+  name: string,
+  pat: string,
+): Promise<CheckRunAtRef> {
+  try {
+    const response = await githubFetchWithRetry(
+      `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/commits/${encodeURIComponent(ref)}/check-runs?check_name=${encodeURIComponent(name)}`,
+      { headers: ghHeaders(pat) },
+      { retryOn404: true, kind: "interactive", maxAttempts: 2 },
+    );
+    if (!response.ok) return { kind: "fetch_error", detail: `HTTP ${response.status}` };
+    const { check_runs: runs } = (await response.json()) as { check_runs: GitHubCheckRun[] };
+    let latest: GitHubCheckRun | undefined;
+    for (const run of runs) {
+      if (run.app?.id !== NEMAR_APP_ID || run.name !== name) continue;
+      if (!latest || isNewerCheckRun(run, latest)) latest = run;
+    }
+    if (!latest) return { kind: "absent" };
+    const url = latest.html_url ?? null;
+    return latest.status === "completed"
+      ? { kind: "completed", conclusion: latest.conclusion, url }
+      : { kind: "in_progress", url, id: latest.id ?? null, startedAt: latest.started_at ?? null };
+  } catch (err) {
+    return { kind: "fetch_error", detail: errText(err) };
+  }
+}
+
+/** Map the central BIDS check into the fields shared with the old workflow-run readers. */
+export async function readCentralBidsRun(repo: string, pat: string, ref = "main") {
+  const result = await readCheckRunAtRef(repo, ref, BIDS_CHECK_NAME, pat);
+  if (result.kind === "fetch_error")
+    throw new Error(`Central BIDS check lookup failed: ${result.detail}`);
+  if (result.kind === "absent") return undefined;
+  return {
+    status: result.kind,
+    conclusion: result.kind === "completed" ? result.conclusion : null,
+    html_url: result.url,
+    check_run_id: result.kind === "in_progress" ? result.id : null,
+    started_at: result.kind === "in_progress" ? result.startedAt : null,
+  };
 }
 
 // ===========================================================================
@@ -909,7 +1012,7 @@ async function reviewRulesetStepOf(
 /**
  * The single idempotent enforcement point: bring a dataset repo to its target
  * spec for the given publish state. PUBLIC = locked main (branch + tag ruleset,
- * green-gated) + workflows + collaborator reconcile; PRIVATE = open push (NO
+ * BIDS-gated for depositor datasets) + workflows + collaborator reconcile; PRIVATE = open push (NO
  * branch ruleset) + workflows + reconcile. Each step records a structured
  * status; no cross-step rollback. `dryRun` computes the plan without mutating.
  *
@@ -927,6 +1030,8 @@ export async function ensureRepoToSpec(
   pat: string,
   opts: {
     visibility: "public" | "private";
+    installShims: boolean;
+    bidsGatesRuleset: boolean;
     collaborators?: {
       ownerLogin: string | null;
       approvedWriters: ApprovedWriter[];
@@ -943,7 +1048,22 @@ export async function ensureRepoToSpec(
 ): Promise<RepoSpecResult> {
   const steps: RepoSpecResult["steps"] = {};
   const isPublic = opts.visibility === "public";
-  const bidsCheck = deriveContexts(repo)[0];
+  const checks = deriveContexts(repo);
+  // ADR "A published OpenNeuro mirror gets the full branch ruleset: the import is exempt
+  // from BIDS validation, later changes are not".
+  const branchRulesetGate = async (branch: string) => {
+    const check = await checkRunGreenOnDefaultHead(repo, branch, checks[0], pat);
+    if (check.green) return "green";
+    if (check.reason === "fetch_error") return "FETCH_ERROR";
+    return opts.bidsGatesRuleset ? "RED_REQUIRED_CHECK" : "mirror";
+  };
+  // Actions are disabled for every production-owned repository under central dispatch: `nm`,
+  // `on` and the production sandbox band `xx000001`-`xx089999` alike. Only dev-owned repositories
+  // are skipped, because the dev Worker never dispatches and their shims still run.
+  const disableActions = !opts.installShims && !isDevOwnedDatasetId(repo);
+  if (!opts.installShims) {
+    steps.workflows = { status: "skipped", detail: "central_check_dispatch" };
+  }
 
   // 1. Capture the default branch. The steps that only need a branch to look at (the BIDS check
   // on its head) fall back to "main" when the read fails. The review step does not: it is given
@@ -978,14 +1098,21 @@ export async function ensureRepoToSpec(
       status: "ok",
       detail: `${opts.visibility}, default=${knownBranch ?? "unknown"}`,
     };
+    if (disableActions) steps.actions = { status: "ok", detail: "would disable" };
     if (isPublic) {
-      const g = await checkRunGreenOnDefaultHead(repo, defaultBranch, bidsCheck, pat);
-      steps.branch_ruleset = g.green
-        ? { status: "ok", detail: "would apply" }
-        : {
-            status: "skipped",
-            detail: g.reason === "fetch_error" ? "FETCH_ERROR" : "RED_REQUIRED_CHECK",
-          };
+      // A dry run plans the ruleset assuming the preceding deployment step succeeds.
+      const gate = await branchRulesetGate(defaultBranch);
+      if (gate === "green" || gate === "mirror") {
+        steps.branch_ruleset = {
+          status: "ok",
+          detail:
+            gate === "mirror"
+              ? "would apply the full ruleset; BIDS check not green"
+              : "would apply",
+        };
+      } else {
+        steps.branch_ruleset = { status: "skipped", detail: gate };
+      }
     } else {
       steps.branch_ruleset = { status: "skipped", detail: "private: no ruleset" };
     }
@@ -1044,20 +1171,39 @@ export async function ensureRepoToSpec(
 
   // 3. Workflows must be deployed before protection can require their checks.
   let workflowsOk = true;
-  try {
-    const wr = await ensureWorkflowsDeployed(repo, "main", pat);
-    if (wr.errors.length > 0) {
+  if (opts.installShims) {
+    try {
+      const wr = await ensureWorkflowsDeployed(repo, "main", pat);
+      if (wr.errors.length > 0) {
+        workflowsOk = false;
+        steps.workflows = { status: "failed", detail: wr.errors.join("; ") };
+      } else {
+        steps.workflows = {
+          status: "ok",
+          detail: `deployed ${wr.deployed.length}, present ${wr.alreadyPresent.length}`,
+        };
+      }
+    } catch (e) {
       workflowsOk = false;
-      steps.workflows = { status: "failed", detail: wr.errors.join("; ") };
-    } else {
-      steps.workflows = {
-        status: "ok",
-        detail: `deployed ${wr.deployed.length}, present ${wr.alreadyPresent.length}`,
-      };
+      steps.workflows = { status: "failed", detail: errText(e) };
     }
-  } catch (e) {
-    workflowsOk = false;
-    steps.workflows = { status: "failed", detail: errText(e) };
+  }
+  if (disableActions) {
+    try {
+      const response = await githubFetchWithRetry(
+        `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/actions/permissions`,
+        {
+          method: "PUT",
+          headers: { ...ghHeaders(pat), "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: false }),
+        },
+      );
+      steps.actions = response.ok
+        ? { status: "ok", detail: "disabled" }
+        : { status: "failed", detail: `HTTP ${response.status}` };
+    } catch (err) {
+      steps.actions = { status: "failed", detail: errText(err) };
+    }
   }
 
   // 4. Auto-merge (so green PRs land without manual button-press).
@@ -1068,21 +1214,23 @@ export async function ensureRepoToSpec(
     steps.auto_merge = { status: "failed", detail: errText(e) };
   }
 
-  // 5. Branch protection — PUBLIC only, green-gated; PRIVATE removes any ruleset.
+  // 5. Branch protection for public repositories. Private repositories shed the ruleset.
   if (isPublic) {
     if (!workflowsOk) {
       steps.branch_ruleset = { status: "skipped", detail: "workflows not deployed" };
     } else {
-      const g = await checkRunGreenOnDefaultHead(repo, defaultBranch, bidsCheck, pat);
-      if (!g.green) {
-        steps.branch_ruleset = {
-          status: "skipped",
-          detail: g.reason === "fetch_error" ? "FETCH_ERROR" : "RED_REQUIRED_CHECK",
-        };
-      } else {
+      const gate = await branchRulesetGate(defaultBranch);
+      if (gate === "green" || gate === "mirror") {
         try {
-          await ensureBranchRuleset(repo, pat, { checks: deriveContexts(repo), strict: false });
-          steps.branch_ruleset = { status: "ok" };
+          await ensureBranchRuleset(repo, pat, { checks, strict: false });
+          steps.branch_ruleset =
+            gate === "mirror"
+              ? {
+                  status: "ok",
+                  detail:
+                    "mirror: onboarded with the BIDS check not green; later changes must pass it",
+                }
+              : { status: "ok" };
         } catch (e) {
           steps.branch_ruleset = { status: "failed", detail: errText(e) };
         }
@@ -1092,6 +1240,8 @@ export async function ensureRepoToSpec(
         } catch (e) {
           steps.tag_ruleset = { status: "failed", detail: errText(e) };
         }
+      } else {
+        steps.branch_ruleset = { status: "skipped", detail: gate };
       }
     }
   } else {
