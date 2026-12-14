@@ -37,6 +37,11 @@ Only a completed run with conclusion `success` releases a publication request or
 absent, queued, in progress, cancelled, timed out, neutral, skipped and stale all keep it blocked, as the blocked-request sweep's table does.
 The blocked-request sweep can redispatch validation at the same head if the check is absent, cancelled or timed out.
 It records each attempt and redispatches at most once an hour per publication request.
+A central run that ends without the validator's verdict (a step before the report failed, the validator wrote no report with a list of issues, or the run was cancelled or timed out) posts its check as `cancelled`, titled `BIDS validation could not complete`; only the validator's own errors post `failure`.
+A new publication request is blocked as `bids_validation_pending` when it reads a `cancelled` check.
+A request already blocked as `bids_validation_failed` keeps that reason until a run completes, even when the sweep redispatches validation for the `cancelled` check.
+The sweep runs with the daily cleanup (production `0 3 * * *`).
+A check left `queued` or `in_progress` by a run that never finalized is not redispatched: the read below lists it, and `nemar admin fleet revalidate <id>` dispatches a new run (with `--force` when the repository already has its branch ruleset).
 OpenNeuro mirrors continue to skip the publication BIDS gate under [An OpenNeuro mirror skips NEMAR's BIDS validation](0179-an-openneuro-mirror-skips-nemars-bids-validation.md).
 
 `nm000103`, `nm000105`, `nm000106` and `nm000107` receive the same dispatches and publication reads as other production dataset repositories.
@@ -48,7 +53,7 @@ Reconciliation stops installing shims and disables Actions on repositories under
 ## Rollout and rollback
 
 1. Merge the Worker and central workflow changes, then ship the release with the switch off.
-2. The lead runs the read below and reports red and unreadable checks to the owner.
+2. The lead runs the read below and reports to the owner every row whose check is not a completed success, grouped by state, and every unreadable row.
 3. The owner sets the production switch in a reviewed PR that changes its flag test.
 4. Immediately after the switch reaches production, the owner sweeps old shims using `scripts/strip-per-repo-workflow.ts`, leaving the dev-owned repositories and shared fixture in place.
    Between the switch and the sweep, an eligible event in a repository with its shims and Actions still enabled dispatches twice, once from the shim and once from the webhook.
@@ -96,7 +101,8 @@ ORDER BY d.dataset_id, r.id;
 ```
 
 From the exported array, use an authenticated GitHub account that can read the private dataset repositories.
-The following read lists red rows with their request IDs and GitHub check URLs.
+The following read prints one line for every row whose newest NEMAR App `Run BIDS Validation` check at `main` is not a completed success: the row, its `state` and its `check_url`.
+The state is `absent` when the App posted no such check (the URL is then null), the check's status before completion (`queued`, `in_progress`, or another status GitHub reports before completion, such as `waiting`, `requested` or `pending`), and otherwise its conclusion (`failure`, `cancelled`, `timed_out`, `neutral`, `skipped`, `stale` or `action_required`).
 A GitHub read error prints `unreadable` to stderr and leaves that row unclassified.
 
 ```bash
@@ -112,8 +118,11 @@ jq -c '.[]' candidates.json | while IFS= read -r row; do
      | select(.app.id == 3679074 and .name == "Run BIDS Validation")]
     | sort_by([(.started_at // "9999"), .id])
     | last
-    | select(.status == "completed" and .conclusion == "failure")
-    | $row + {check_url: .html_url}
+    | if . == null then $row + {state: "absent", check_url: null}
+      elif .status != "completed" then $row + {state: .status, check_url: .html_url}
+      elif .conclusion == "success" then empty
+      else $row + {state: (.conclusion // "unknown"), check_url: .html_url}
+      end
   ' <<<"$runs"
 done
 ```
