@@ -11,8 +11,8 @@
  *                                 checked and kept
  *   `readPipelineExtensions`      a dataset's `processing`, `signalJourney` and `dataQuality`, for its pages
  *
- * THE GATE. A report is one D1 batch whose FIRST statement upserts the run row of the stamp
- * (`compute_pipeline_progress_runs`) only when, in that same statement: the stamp is still dispatched and
+ * THE GATE. A report is one D1 batch whose FIRST statement updates the run columns of the stamp
+ * (`compute_pipeline_stamps`, migration 0197) only when, in that same statement: the stamp is still dispatched and
  * names this job; the job is in an accepted state (and, for a runner job, still held by this runner and
  * lease); the run is not reconciled; and the last accepted report is at least
  * `PROGRESS_MIN_INTERVAL_SECONDS` old, by D1's own clock. It sets a fresh random `write_id`. Every later
@@ -22,10 +22,16 @@
  *
  * WHAT A PUBLIC PAGE SHOWS IS THE PROMOTED RUN (ADR 0134 decision 9 as amended 2026-11-26). The dataset's
  * `processing`, `signalJourney` and `dataQuality` all describe each recipe's current public derivative
- * (ADR 0137 decision 7), built when they are read from rows kept per run: the reconciled counts, the order
- * the run declared, the link reconciliation wrote on the run row, and the quality summary. Nothing live is
+ * (ADR 0137 decision 7), built when they are read from what is kept per run: the reconciled counts, and on the
+ * stamp the order the run declared, the link reconciliation wrote and the quality summary. Nothing live is
  * public: a run in progress, a canary run and a failed run show nothing, and administrators see them on
  * the grid.
+ *
+ * THE RUN IS ON THE STAMP (ADR 0177). The run's columns (`checkpoint`, `write_id`, `reported_at`, `reports`,
+ * `reconciled_at`, `outcome`, `disagreement`, `declared`, `link`) and its quality summary (`quality_entry`,
+ * `quality_record_sha256`) are columns of `compute_pipeline_stamps`; `reports` and `disagreement` are NULL exactly
+ * when the stamp has no run. No statement here writes `updated_at`: the open-stamp and reconcile queues are
+ * ordered by it.
  *
  * Every value written is a count, a checkpoint the registry declares, a capped failure list that already
  * passed the closed schema and `progressProblem`, or an entry the shared builders made from registry values
@@ -61,16 +67,22 @@ import {
   recipeQualityPlugins,
   recipeRequiredOutputs,
 } from "../../../shared/compute-recipes.js";
-import { resultsOutputKey } from "../../../shared/contract/compute-launch.js";
 import {
   PROGRESS_MIN_INTERVAL_SECONDS,
   type Progress,
   type ProgressCheckpointCounts,
 } from "../../../shared/contract/compute-progress.js";
 import { DATA_QUALITY_MAX_BYTES } from "../../../shared/contract/data-quality.js";
+import { isPrivate } from "../../../shared/contract/derivative-public-view.js";
 import { sha256HexOfBytes } from "../../../shared/contract/view-digest.js";
 import type { Bindings } from "../types/bindings.js";
 import { RECORD_READ_MAX_BYTES, TABLE_READ_MAX_BYTES } from "./compute-derivative-constants.js";
+import {
+  type StoreEnv,
+  jobOutputRef,
+  readJobProduct,
+  readStoreObject,
+} from "./compute-product-location.js";
 import { type PipelineExtensions, pipelineExtensions } from "./data-router.js";
 import {
   CURRENT_PUBLIC_DERIVATIVE_SQL,
@@ -153,33 +165,30 @@ const STAMP_GATE = `EXISTS (SELECT 1 FROM compute_pipeline_stamps s
       WHERE s.id = ?1 AND s.job_id = ?2 AND s.state = 'dispatched')`;
 
 /**
- * THE GATE: the run row of the stamp, inserted or updated only when the stamp is dispatched and names the
- * job, the job is in an accepted state, the run is not reconciled, and the last report is at least the
- * floor old. ?1 stamp, ?2 job, ?3 current checkpoint, ?4 write id, and for a runner ?5 runner and ?6 lease.
+ * THE GATE: the run columns of the stamp, set only when the stamp is dispatched and names the job, the job is in
+ * an accepted state, the run is not reconciled, and the last report is at least the floor old. The first report
+ * gives the stamp its run (`reports` 1, `disagreement` 0). `updated_at` is not written. ?1 stamp, ?2 job, ?3
+ * current checkpoint, ?4 write id, and for a runner ?5 runner and ?6 lease.
  */
 export function progressGateSql(executor: ProgressReporter["executor"]): string {
   const gate = executor === "tapis" ? JOB_GATE_TAPIS : JOB_GATE_RUNNER;
-  return `INSERT INTO compute_pipeline_progress_runs
-      (stamp_id, job_id, checkpoint, write_id, reported_at, reports)
-    SELECT ?1, ?2, ?3, ?4, datetime('now'), 1
-     WHERE EXISTS (SELECT 1 FROM compute_jobs j WHERE j.id = ?2 AND ${gate})
-       AND ${STAMP_GATE}
-    ON CONFLICT(stamp_id) DO UPDATE SET
-      checkpoint = excluded.checkpoint,
-      write_id = excluded.write_id,
-      reported_at = excluded.reported_at,
-      reports = compute_pipeline_progress_runs.reports + 1
-     WHERE compute_pipeline_progress_runs.reconciled_at IS NULL
-       AND compute_pipeline_progress_runs.job_id = excluded.job_id
-       AND (compute_pipeline_progress_runs.reported_at IS NULL
-         OR compute_pipeline_progress_runs.reported_at
-           <= datetime('now', '-${PROGRESS_MIN_INTERVAL_SECONDS} seconds'))`;
+  return `UPDATE compute_pipeline_stamps SET
+      checkpoint = ?3,
+      write_id = ?4,
+      reported_at = datetime('now'),
+      reports = COALESCE(reports, 0) + 1,
+      disagreement = COALESCE(disagreement, 0)
+     WHERE id = ?1 AND job_id = ?2 AND state = 'dispatched'
+       AND reconciled_at IS NULL
+       AND (reported_at IS NULL
+         OR reported_at <= datetime('now', '-${PROGRESS_MIN_INTERVAL_SECONDS} seconds'))
+       AND EXISTS (SELECT 1 FROM compute_jobs j WHERE j.id = ?2 AND ${gate})`;
 }
 
 /** Every statement after the gate writes only where the gate's write id stands. */
 const WON = (stampParam: string, writeParam: string) => `EXISTS (SELECT 1
-    FROM compute_pipeline_progress_runs r
-   WHERE r.stamp_id = ${stampParam} AND r.write_id = ${writeParam} AND r.reconciled_at IS NULL)`;
+    FROM compute_pipeline_stamps w
+   WHERE w.id = ${stampParam} AND w.write_id = ${writeParam} AND w.reconciled_at IS NULL)`;
 
 /** One checkpoint's live counts and failures. ?1 stamp, ?2 checkpoint, ?3-?6 counts, ?7 failures, ?8 write id. */
 export const PROGRESS_ROW_SQL = `INSERT INTO compute_pipeline_progress
@@ -189,6 +198,15 @@ export const PROGRESS_ROW_SQL = `INSERT INTO compute_pipeline_progress
     passed = excluded.passed, failed = excluded.failed, skipped = excluded.skipped,
     total = excluded.total, failures = excluded.failures, reported_at = excluded.reported_at
    WHERE compute_pipeline_progress.reconciled = 0`;
+
+/**
+ * Whether a gate (a report's or a reconciliation's) wrote its stamp. A gate names one stamp by its id, so it changed
+ * it exactly when D1 counts any change: D1 counts the rows a trigger writes too, and until card SCHEMA2 drops the old
+ * tables migration 0197's triggers copy the stamp's run into its old run row, so a gate that won counts 2.
+ */
+function gateWon(result: D1Result | undefined): boolean {
+  return (result?.meta?.changes ?? 0) > 0;
+}
 
 function randomHex(bytes: number): string {
   const buffer = crypto.getRandomValues(new Uint8Array(bytes));
@@ -228,7 +246,7 @@ export async function recordProgress(
   }
   try {
     const results = await db.batch(statements);
-    if ((results[0]?.meta?.changes ?? 0) === 1) return "accepted";
+    if (gateWon(results[0])) return "accepted";
     return await refusalOf(db, stamp.id, jobId, reporter);
   } catch (err) {
     console.error(`${LOG} report_failed class=${errClass(err)}`);
@@ -249,14 +267,21 @@ async function refusalOf(
   if (reporter.executor === "runner") binds.push(reporter.runnerId, reporter.leaseId);
   const row = await db
     .prepare(
-      `SELECT r.reconciled_at, r.job_id,
+      `SELECT r.reports, r.reconciled_at, r.job_id,
          EXISTS (SELECT 1 FROM compute_jobs j WHERE j.id = ?2 AND ${gate}) AS job_ok,
          ${STAMP_GATE} AS stamp_ok, ?3 + ?4 AS unused
-         FROM compute_pipeline_progress_runs r WHERE r.stamp_id = ?1`,
+         FROM compute_pipeline_stamps r WHERE r.id = ?1`,
     )
     .bind(...binds)
-    .first<{ reconciled_at: string | null; job_id: string; job_ok: number; stamp_ok: number }>();
-  if (!row) return "bad_state";
+    .first<{
+      reports: number | null;
+      reconciled_at: string | null;
+      job_id: string | null;
+      job_ok: number;
+      stamp_ok: number;
+    }>();
+  // A stamp with no run (`reports` NULL) was refused by its stamp or job, never by the clock.
+  if (!row || row.reports === null) return "bad_state";
   if (
     row.reconciled_at !== null ||
     row.job_id !== jobId ||
@@ -304,17 +329,17 @@ export async function recordHeartbeatProgress(
 }
 
 /**
- * The SQL predicate equal to `pipelineRunStatus` saying `stalled`, for a list read (s = stamp, j = job,
- * r = run row): a dispatched stamp whose job is `unreported`, or `submitted`, `queued` or `running` with a
+ * The SQL predicate equal to `pipelineRunStatus` saying `stalled`, for a list read (s = stamp, which carries its
+ * run, j = job): a dispatched stamp whose job is `unreported`, or `submitted`, `queued` or `running` with a
  * last report older than three minutes.
  */
 export const PIPELINE_STALLED_SQL = `(s.state = 'dispatched' AND (j.state = 'unreported'
-    OR (j.state IN (${quoted(STALLABLE_JOB_STATES)}) AND r.reported_at IS NOT NULL
-      AND r.reported_at < datetime('now', '-${PIPELINE_STALLED_SECONDS} seconds'))))`;
+    OR (j.state IN (${quoted(STALLABLE_JOB_STATES)}) AND s.reported_at IS NOT NULL
+      AND s.reported_at < datetime('now', '-${PIPELINE_STALLED_SECONDS} seconds'))))`;
 
 /**
- * What a run shows (`pipelineRunStatus`), as a SQL expression over a stamp `s`, its job `j` and its run row
- * `r` (each may be absent: a LEFT JOIN), in exactly the order of the TypeScript rule: a missing stamp is
+ * What a run shows (`pipelineRunStatus`), as a SQL expression over a stamp `s`, which carries its run, and its
+ * job `j` (each may be absent: a LEFT JOIN), in exactly the order of the TypeScript rule: a missing stamp is
  * `not_started`; an ended stamp is `finished` or `failed`; a terminal job is its end; an `unreported` job,
  * or a `submitted`, `queued` or `running` job whose last report is older than {@link PIPELINE_STALLED_SECONDS},
  * is `stalled`; a job that never reported and has not started (or has no job yet) is `waiting`; anything
@@ -328,9 +353,9 @@ export const PIPELINE_RUN_STATUS_SQL = `(CASE
     WHEN j.state = 'finished' THEN 'finished'
     WHEN j.state IN ('failed', 'cancelled') THEN 'failed'
     WHEN j.state = 'unreported' THEN 'stalled'
-    WHEN j.state IN (${quoted(STALLABLE_JOB_STATES)}) AND r.reported_at IS NOT NULL
-      AND r.reported_at < datetime('now', '-${PIPELINE_STALLED_SECONDS} seconds') THEN 'stalled'
-    WHEN r.reported_at IS NULL AND (j.state IS NULL OR j.state IN (${quoted(WAITING_JOB_STATES)}))
+    WHEN j.state IN (${quoted(STALLABLE_JOB_STATES)}) AND s.reported_at IS NOT NULL
+      AND s.reported_at < datetime('now', '-${PIPELINE_STALLED_SECONDS} seconds') THEN 'stalled'
+    WHEN s.reported_at IS NULL AND (j.state IS NULL OR j.state IN (${quoted(WAITING_JOB_STATES)}))
       THEN 'waiting'
     ELSE 'running'
   END)`;
@@ -339,15 +364,15 @@ export const PIPELINE_RUN_STATUS_SQL = `(CASE
 
 /**
  * Each recipe's PROMOTED run of a dataset (`?1`): its current public derivative (ADR 0137 decision 7) of a
- * dataset that passes the quality route's gate, with the run row reconciliation left for that derivative's
- * stamp (its outcome, the recipe version and declared order it recorded, and its link). One predicate with
+ * dataset that passes the quality route's gate, with what reconciliation left on that derivative's stamp (its
+ * outcome, the declared order it recorded and its link) and the stamp's recipe version. One predicate with
  * {@link PROMOTED_COUNTS_SQL} and the quality summaries, read in one batch, so the three namespaces of one
  * answer describe one run.
  */
 export const PROMOTED_RUNS_SQL = `SELECT cd.recipe, cd.stamp_id, r.outcome, r.recipe_version, r.declared, r.link
   FROM compute_derivatives cd
   JOIN datasets d ON d.dataset_id = cd.dataset_id AND ${QUALITY_DATASET_GATE_SQL}
-  LEFT JOIN compute_pipeline_progress_runs r ON r.stamp_id = cd.stamp_id
+  LEFT JOIN compute_pipeline_stamps r ON r.id = cd.stamp_id
   WHERE cd.dataset_id = ?1 AND ${CURRENT_PUBLIC_DERIVATIVE_SQL("cd")}
   ORDER BY cd.recipe`;
 
@@ -379,8 +404,8 @@ interface PromotedCountsRow extends CountsRow {
 /**
  * The dataset-level `processing` entry of a promoted run from its reconciled counts, or the word it is not
  * shown with: the run was not reconciled from a table (`not_reconciled`: an outcome without counts, or no
- * run row), its declared order cannot be read (`no_declared_order`), or the counts break the writer's rules
- * (`processingEntryProblem`'s words, `keys_differ` for a missing checkpoint).
+ * run on its stamp), its declared order cannot be read (`no_declared_order`), or the counts break the
+ * writer's rules (`processingEntryProblem`'s words, `keys_differ` for a missing checkpoint).
  */
 function promotedProcessingEntry(
   run: Pick<PromotedRunRow, "outcome" | "recipe_version" | "declared">,
@@ -516,30 +541,27 @@ export interface ReconcileResult {
 export const RECONCILE_CANDIDATES_SQL = `SELECT s.id, s.dataset_id, s.version, s.recipe, s.recipe_version,
     s.input, s.state, s.job_id
   FROM compute_pipeline_stamps s
-  LEFT JOIN compute_pipeline_progress_runs r ON r.stamp_id = s.id
   WHERE s.state IN ('succeeded', 'failed') AND s.job_id IS NOT NULL
-    AND (r.stamp_id IS NULL OR r.reconciled_at IS NULL)
+    AND s.reconciled_at IS NULL
     AND ${NOT_HOLD_STAMP_SQL("s")}
   ORDER BY s.updated_at ASC, s.id ASC LIMIT ?1`;
 
 /**
- * THE RECONCILE GATE: the run row given its outcome, the recipe version, the declared checkpoints and the
- * run's link, only while it has no outcome. ?1 stamp, ?2 job, ?3 write id, ?4 outcome, ?5 disagreement, ?6
- * recipe version, ?7 declared (JSON list or null), ?8 the completed link of the run's dataset record (JSON
- * object or null, migration 0160). Every later statement writes only where the write id stands.
+ * THE RECONCILE GATE: the stamp's run given its outcome, the declared checkpoints and the run's link, only while
+ * it has no outcome and still names the job. A run that never reported gets its run here (`reports` 0). The
+ * recipe version the run is read with is the stamp's own. `updated_at` is not written. ?1 stamp, ?2 job, ?3
+ * write id, ?4 outcome, ?5 disagreement, ?6 declared (JSON list or null), ?7 the completed link of the run's
+ * dataset record (JSON object or null, migration 0160). Every later statement writes only where the write id
+ * stands.
  */
-export const RECONCILE_GATE_SQL = `INSERT INTO compute_pipeline_progress_runs
-    (stamp_id, job_id, write_id, reconciled_at, outcome, disagreement, recipe_version, declared, link)
-  VALUES (?1, ?2, ?3, datetime('now'), ?4, ?5, ?6, ?7, ?8)
-  ON CONFLICT(stamp_id) DO UPDATE SET
-    write_id = excluded.write_id, reconciled_at = excluded.reconciled_at,
-    outcome = excluded.outcome, disagreement = excluded.disagreement,
-    recipe_version = excluded.recipe_version, declared = excluded.declared, link = excluded.link
-   WHERE compute_pipeline_progress_runs.reconciled_at IS NULL`;
+export const RECONCILE_GATE_SQL = `UPDATE compute_pipeline_stamps SET
+    write_id = ?3, reconciled_at = datetime('now'), outcome = ?4, disagreement = ?5,
+    reports = COALESCE(reports, 0), declared = ?6, link = ?7
+  WHERE id = ?1 AND job_id = ?2 AND reconciled_at IS NULL`;
 
 const BY_WRITE = (stampParam: string, writeParam: string) => `EXISTS (SELECT 1
-    FROM compute_pipeline_progress_runs r
-   WHERE r.stamp_id = ${stampParam} AND r.write_id = ${writeParam})`;
+    FROM compute_pipeline_stamps w
+   WHERE w.id = ${stampParam} AND w.write_id = ${writeParam})`;
 
 /**
  * One checkpoint's reconciled row. ?1 stamp, ?2 checkpoint, ?3-?6 counts, ?7 failures, ?8-?11 the last live
@@ -558,14 +580,13 @@ export const RECONCILE_ROW_SQL = `INSERT INTO compute_pipeline_progress
     reconciled = excluded.reconciled, disagreement = excluded.disagreement`;
 
 /**
- * A succeeded run's dataset quality summary (migration 0157, ADR 0137 decision 8), kept for its stamp, only
- * where the write id stands; a stamp's summary is written once. ?1 stamp, ?2 dataset (the STAMP's), ?3
- * recipe, ?4 entry, ?5 the dataset record's digest, ?6 write id.
+ * A succeeded run's dataset quality summary (ADR 0137 decision 8), kept on its stamp (migration 0197), only
+ * where the write id stands; a stamp's summary is written once. ?1 stamp, ?2 entry, ?3 the dataset record's
+ * digest, ?4 write id.
  */
-export const QUALITY_DOCUMENT_SQL = `INSERT INTO compute_quality_documents
-    (stamp_id, dataset_id, recipe, entry, record_sha256)
-  SELECT ?1, ?2, ?3, ?4, ?5 WHERE ${BY_WRITE("?1", "?6")}
-  ON CONFLICT(stamp_id) DO NOTHING`;
+export const QUALITY_DOCUMENT_SQL = `UPDATE compute_pipeline_stamps
+    SET quality_entry = ?2, quality_record_sha256 = ?3
+  WHERE id = ?1 AND write_id = ?4 AND quality_entry IS NULL`;
 
 interface CandidateRow {
   id: number;
@@ -589,15 +610,27 @@ interface CountsRow {
 
 type BytesRead = { kind: "ok"; bytes: Uint8Array } | { kind: "absent" } | { kind: "too_large" };
 
-async function readBounded(bucket: R2Bucket, key: string, max: number): Promise<BytesRead> {
-  const head = await bucket.head(key);
-  if (!head) return { kind: "absent" };
-  if (head.size > max) return { kind: "too_large" };
-  const object = await bucket.get(key);
-  if (!object) return { kind: "absent" };
-  const bytes = new Uint8Array(await object.arrayBuffer());
-  if (bytes.byteLength > max) return { kind: "too_large" };
-  return { kind: "ok", bytes };
+/**
+ * One output of a run's job, at most `max` bytes, read where the location module says it is: the results bucket,
+ * or for a direct job (card D2) the public or records prefix its declaration names (`readJobProduct`; the run's
+ * few reads each ask, since nothing is kept between them). A store that is not bound throws, as a read that fails
+ * does: each caller answers `later` for both.
+ */
+async function readOutput(
+  env: StoreEnv,
+  jobId: string,
+  path: string,
+  max: number,
+): Promise<BytesRead> {
+  const product = await readJobProduct(env, jobId);
+  const read = await readStoreObject(
+    env,
+    jobOutputRef({ id: jobId }, product, path, isPrivate),
+    max,
+  );
+  if (read.kind === "later") throw new Error("the store is not bound");
+  if (read.kind === "ok") return { kind: "ok", bytes: read.bytes };
+  return { kind: read.kind };
 }
 
 /** Text as an R2 object's `text()` reads it: UTF-8, a byte order mark dropped, a bad sequence replaced. */
@@ -677,8 +710,8 @@ export async function resolveDecidedStored(
 }
 
 /**
- * The completed signalJourney link of a succeeded run's dataset record, kept on its run row (migration
- * 0160) as JSON, or null, or `later`:
+ * The completed signalJourney link of a succeeded run's dataset record, kept on its stamp (migrations
+ * 0160 and 0197) as JSON, or null, or `later`:
  *  - a failed stamp: null (the run ended without a record NEMAR shows; a failed run is never promoted);
  *  - a succeeded stamp of a known recipe: the `completed` link built from its record, which needs no
  *    checkpoint map; a record that cannot make one keeps none (`link_not_written reason=record_unlinkable`);
@@ -707,7 +740,7 @@ async function runLink(
   if (read !== undefined) {
     record = read;
   } else {
-    const fresh = await readRunRecord(results, stamp, recipe);
+    const fresh = await readRunRecord(env, stamp, recipe);
     if (fresh === "later") return "later";
     record = fresh;
   }
@@ -730,14 +763,15 @@ async function runLink(
 
 /** A run's dataset record (bounded), or `later` when the results bucket did not answer. */
 async function readRunRecord(
-  results: R2Bucket,
+  env: StoreEnv,
   stamp: CandidateRow,
   recipe: Pick<ComputeRecipe, "name">,
 ): Promise<BytesRead | "later"> {
   try {
-    return await readBounded(
-      results,
-      resultsOutputKey(stamp.job_id, recipeRequiredOutputs(recipe).record),
+    return await readOutput(
+      env,
+      stamp.job_id,
+      recipeRequiredOutputs(recipe).record,
       RECORD_READ_MAX_BYTES,
     );
   } catch {
@@ -766,7 +800,7 @@ function statusCounts(rows: readonly RecordingRow[]): ProgressCheckpointCounts {
  */
 async function qualityDocumentStatement(
   db: D1Database,
-  results: R2Bucket,
+  env: StoreEnv,
   stamp: CandidateRow,
   recipe: ComputeRecipe,
   checkpoints: readonly RecipeCheckpoint[],
@@ -782,9 +816,10 @@ async function qualityDocumentStatement(
   if (record.kind === "too_large") return notWritten("record_too_large");
   let document: BytesRead;
   try {
-    document = await readBounded(
-      results,
-      resultsOutputKey(stamp.job_id, recipeQualityDocumentPath(recipe)),
+    document = await readOutput(
+      env,
+      stamp.job_id,
+      recipeQualityDocumentPath(recipe),
       DATA_QUALITY_MAX_BYTES,
     );
   } catch {
@@ -807,18 +842,11 @@ async function qualityDocumentStatement(
   if (!check.ok) return notWritten(check.reason);
   return db
     .prepare(QUALITY_DOCUMENT_SQL)
-    .bind(
-      stamp.id,
-      stamp.dataset_id,
-      stamp.recipe,
-      check.entryText,
-      check.entry.record_sha256,
-      writeId,
-    );
+    .bind(stamp.id, check.entryText, check.entry.record_sha256, writeId);
 }
 
 /**
- * An outcome with no counts: the run row, with the run's link (`runLink`) when a succeeded run's record
+ * An outcome with no counts: the stamp's run, with the run's link (`runLink`) when a succeeded run's record
  * makes one, so a promoted run of a version the registry no longer maps still shows its link.
  */
 async function outcomeOnly(
@@ -832,9 +860,9 @@ async function outcomeOnly(
   const done = await db.batch([
     db
       .prepare(RECONCILE_GATE_SQL)
-      .bind(stamp.id, stamp.job_id, randomHex(16), outcome, 0, stamp.recipe_version, null, link),
+      .bind(stamp.id, stamp.job_id, randomHex(16), outcome, 0, null, link),
   ]);
-  return { outcome, won: (done[0]?.meta?.changes ?? 0) === 1 };
+  return { outcome, won: gateWon(done[0]) };
 }
 
 /** Reconcile one ended run from its recordings table; `later` when the results bucket cannot be read. */
@@ -855,11 +883,7 @@ async function reconcileRun(
   const wanted = recipeRequiredOutputs(recipe);
   let table: BytesRead;
   try {
-    table = await readBounded(
-      results,
-      resultsOutputKey(stamp.job_id, wanted.table),
-      TABLE_READ_MAX_BYTES,
-    );
+    table = await readOutput(env, stamp.job_id, wanted.table, TABLE_READ_MAX_BYTES);
   } catch {
     console.log(`${LOG} reconcile_later stamp=${stamp.id} reason=read_failed`);
     return "later";
@@ -885,7 +909,9 @@ async function reconcileRun(
   const failures = failuresByCheckpoint(rows, checkpoints);
   const declared = declaredCheckpoints({ checkpoints });
 
-  // `stored`: a failed run stored nothing; a succeeded run waits for the derivative store.
+  // `stored`: a failed run stored nothing; a succeeded run waits for the derivative store. While automatic
+  // copying is off (`COMPUTE_DERIVATIVES_CRON` not "1", ADR 0123 amendment 2026-12-10), a run's `stored`
+  // resolves only when an administrator runs a manual sync (`POST /admin/compute/derivatives/sync`).
   const last = counts[checkpoints[checkpoints.length - 1].checkpoint];
   const storedFinal = stamp.state === "failed";
   const stored: ProgressCheckpointCounts = storedFinal
@@ -928,11 +954,11 @@ async function reconcileRun(
   }
   statements.push(rowStatement(STORED_CHECKPOINT, stored, storedFinal ? 1 : 0, []));
 
-  // The run's link, kept on its run row: completed with the record's digest and version, or none. A
+  // The run's link, kept on its stamp: completed with the record's digest and version, or none. A
   // succeeded run's record is read once, for its link and for the digest its quality summary must name.
   let record: BytesRead | undefined;
   if (stamp.state === "succeeded") {
-    const read = await readRunRecord(results, stamp, recipe);
+    const read = await readRunRecord(env, stamp, recipe);
     if (read === "later") return "later";
     record = read;
   }
@@ -941,7 +967,7 @@ async function reconcileRun(
   if (record !== undefined) {
     const quality = await qualityDocumentStatement(
       db,
-      results,
+      env,
       stamp,
       recipe,
       checkpoints,
@@ -962,13 +988,12 @@ async function reconcileRun(
         writeId,
         "reconciled",
         disagreement,
-        stamp.recipe_version,
         JSON.stringify(declared),
         link,
       ),
   );
   const done = await db.batch(statements);
-  return { outcome: "reconciled", won: (done[0]?.meta?.changes ?? 0) === 1 };
+  return { outcome: "reconciled", won: gateWon(done[0]) };
 }
 
 interface StoredPending {
@@ -984,16 +1009,18 @@ interface StoredPending {
  */
 export const STORED_PENDING_SQL = `SELECT p.stamp_id, r.declared, d.state AS derivative_state, d.stored_at
   FROM compute_pipeline_progress p
-  JOIN compute_pipeline_progress_runs r ON r.stamp_id = p.stamp_id
+  JOIN compute_pipeline_stamps r ON r.id = p.stamp_id AND r.reports IS NOT NULL
   LEFT JOIN compute_derivatives d ON d.stamp_id = p.stamp_id
   WHERE p.checkpoint = 'stored' AND p.reconciled = 0
-    AND (d.state IN ('stored', 'failed', 'expired')
-      OR EXISTS (SELECT 1 FROM compute_derivative_skips k WHERE k.stamp_id = p.stamp_id))
+    AND (d.state IN ('stored', 'failed', 'expired') OR r.derivative_skip IS NOT NULL)
   ORDER BY p.stamp_id ASC LIMIT ?1`;
 
-/** Claim a pending `stored` row for this write: ?1 stamp, ?2 write id. */
-export const STORED_CLAIM_SQL = `UPDATE compute_pipeline_progress_runs SET write_id = ?2
-  WHERE stamp_id = ?1 AND EXISTS (SELECT 1 FROM compute_pipeline_progress
+/**
+ * Claim a pending `stored` row for this write, on a stamp with a run; `updated_at` is not written. ?1 stamp, ?2
+ * write id.
+ */
+export const STORED_CLAIM_SQL = `UPDATE compute_pipeline_stamps SET write_id = ?2
+  WHERE id = ?1 AND reports IS NOT NULL AND EXISTS (SELECT 1 FROM compute_pipeline_progress
     WHERE stamp_id = ?1 AND checkpoint = 'stored' AND reconciled = 0)`;
 
 /** The `stored` row reconciled, where the write id stands. ?1 stamp, ?2-?4 passed, failed, skipped, ?5 write id. */
@@ -1053,5 +1080,6 @@ async function resolveStored(db: D1Database, p: StoredPending): Promise<boolean>
       .prepare(STORED_RESOLVE_SQL)
       .bind(p.stamp_id, stored.passed, stored.failed, stored.skipped, writeId),
   ]);
-  return (done[1]?.meta?.changes ?? 0) === 1;
+  // Any change, as `gateWon` reads one: right whether or not a count includes rows a trigger wrote.
+  return (done[1]?.meta?.changes ?? 0) > 0;
 }

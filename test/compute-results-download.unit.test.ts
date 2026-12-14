@@ -25,6 +25,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ComputeResultsResponseSchema } from "../shared/contract/compute-submit";
 import { lastLines, plainLog } from "../src/commands/compute-jobs";
 import { caseCollision, downloadOne, safeResultPath } from "../src/lib/compute/download";
 import { isStoreUrlAllowed } from "../src/lib/compute/store-url";
@@ -362,5 +363,29 @@ describe("a log on a terminal", () => {
     expect(lastLines("1\n2\n3\n4", 2)).toBe("3\n4");
     expect(lastLines("1\n2\n", 10)).toBe("1\n2\n");
     expect(lastLines("", 3)).toBe("");
+  });
+});
+
+describe("a direct job's results answer (card D2 decision 13)", () => {
+  const answer = {
+    expires_at: "2026-12-17T00:00:00Z",
+    files: [],
+    total: 0,
+    truncated: false,
+    next_after: null,
+    bearer_links: true,
+    notice: "n",
+  };
+  test("carries product_location when its product went to the derivative store, and parses without it", () => {
+    const direct = ComputeResultsResponseSchema.parse({
+      ...answer,
+      product_location:
+        "nm000999/nemar-derivatives/nemar-floor_1.0.0-b5_v1.0.0_zarr_job_543ac4c8887db96b46e0f5e2/",
+    });
+    expect(direct.product_location).toContain("/nemar-derivatives/");
+    expect(ComputeResultsResponseSchema.parse(answer).product_location).toBeUndefined();
+    expect(ComputeResultsResponseSchema.safeParse({ ...answer, product_location: 7 }).success).toBe(
+      false,
+    );
   });
 });

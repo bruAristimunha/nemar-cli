@@ -31,6 +31,7 @@ Tapis has no allocations and no idempotency key, signs no webhook, lets a job's 
 7. **Retention is a policy row, not a constant**: records 7 years, logs 1 year, results 30 days and never fewer than 14.
    Storage is two private Cloudflare R2 buckets, records (locked by prefix) and results (expiring), outside the Amazon Web Services (AWS) account that holds the Open Data buckets.
    Only the Worker reaches them, through bindings, and no storage credential reaches Tapis, a node or the launcher: uploads go to addresses the Worker signs for one file of one job.
+   A pipeline job whose product goes direct under [ADR 0175](0175-a-pipeline-product-is-uploaded-once-into-a-public-store-beside-its-datasets-zarr-copy.md) uploads its product files, still at addresses the Worker signs for one file of one job, to the public S3 bucket `nemar` and the records bucket instead of the results bucket, which keeps its launcher files.
 8. **`COMPUTE_ENABLED` is a dark switch**: exactly `1` and absent from the wrangler configuration. The switch and the test that pins it landed in phase A4 (issue #2009); every compute cron runs in production only.
 9. **NEMAR reports ACCESS gateway attributes for every tenant job**, once, under a per-account pseudonym that is not the sign-in subject.
 10. **Every compute word is declared once**, in one of these modules:
@@ -439,6 +440,7 @@ Not verified against a real tenant, and listed so nobody reads it as fact: how t
    Deleting a dataset deletes its stamps; the job rows and the ledger stay.
 3. **The stamp says what ran.**
    It is claimed with the registry's version and engine and, when the job succeeds, rewritten from the recipe's own dataset record (`extensions.nemar.recipe` and `.engine`), read from the results bucket; a record that is absent, unreadable or another recipe's ends the stamp `failed`, and the job is untouched.
+   For a job whose product went direct ([ADR 0175](0175-a-pipeline-product-is-uploaded-once-into-a-public-store-beside-its-datasets-zarr-copy.md)), the record is read from the derivative store, where that ADR puts it, not from the results bucket.
    When a job finishes, the sync compares the tuple its record names with the tuple its stamp claimed.
    A difference holds the CLAIMED tuple (a `failed` stamp with the word `tuple_mismatch`, written once per job, before the stamp is rewritten): the registry is out of date or the image is, and dispatching again would run the same datasets over and over under a tuple the table does not name.
    The hold is checked in the shared dispatch path, so a single dispatch, the queue, the daily dispatcher and the dry run all refuse with `registry_drift`, writing nothing.

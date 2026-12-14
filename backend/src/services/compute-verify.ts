@@ -22,6 +22,11 @@
  * number of subrequests, so the objects under a prefix are read with a paginated listing (1,000 to a
  * call) and compared by key and size. A listing carries what a head would, for this check.
  *
+ * A DIRECT JOB (plan derivative-store-direct, card D2): its `declared.json` also names where its product went
+ * (`product_location`, `product_records`, `product_rule`), and its `product/` outputs are listed there, in the
+ * public bucket and the records bucket, through the location module (`listOutputs`). An output a store holds
+ * that cannot be listed reads as missing: fail closed.
+ *
  * Every refusal is a fixed word (`VerifyReason`), stored as the job's `failure_detail` for a
  * verification failure so an administrator can see why; nothing a document or a path held is stored or
  * logged.
@@ -34,7 +39,7 @@ import {
   RECORDS_UNREADABLE,
   type VerifyReason,
 } from "../../../shared/compute-state.js";
-import { resultsLauncherKey, resultsOutputKey } from "../../../shared/contract/compute-launch.js";
+import { resultsLauncherKey } from "../../../shared/contract/compute-launch.js";
 import {
   COMPUTE_JOB_ID_RE,
   COMPUTE_SHA256_RE,
@@ -48,21 +53,30 @@ import {
   ResultManifestSchema,
   isSafeComputePath,
 } from "../../../shared/contract/compute.js";
+import { isPrivate } from "../../../shared/contract/derivative-public-view.js";
 import type { ComputeJobRow } from "./compute-jobs.js";
+import {
+  DECLARED_FILE_NAME,
+  type JobProduct,
+  type StoreEnv,
+  type StoreListed,
+  declaredKey,
+  jobOutputRef,
+  jobProductOf,
+  listStoreObjects,
+  resultsLauncherPrefix,
+  resultsOutputsPrefix,
+} from "./compute-product-location.js";
 import { OUTPUTS_BODY_CEILING_BYTES, recordKey, sha256Hex } from "./compute-records.js";
 import type { TapisJob } from "./tapis/client.js";
 
 // --- Keys and the declared file ------------------------------------------------------------------
 
-/** The file the Worker keeps of what the launcher declared, under the job's prefix and outside the two prefixes it signs. */
-export const DECLARED_FILE_NAME = "declared.json";
-
-export function declaredKey(jobId: string): string {
-  if (typeof jobId !== "string" || !COMPUTE_JOB_ID_RE.test(jobId)) {
-    throw new RangeError("not a job id");
-  }
-  return `jobs/${jobId}/${DECLARED_FILE_NAME}`;
-}
+/**
+ * The file the Worker keeps of what the launcher declared (`jobs/<id>/declared.json`), under the job's prefix
+ * and outside the two prefixes it signs. Declared in the location module, which reads a job's product from it.
+ */
+export { DECLARED_FILE_NAME, declaredKey };
 
 export interface DeclaredOutput {
   path: string;
@@ -79,16 +93,25 @@ export interface Declared {
   job_id: string;
   outputs: DeclaredOutput[];
   launcher: DeclaredLauncherFile[];
+  /**
+   * Where a direct job's product goes (card D2 decisions 1 and 3), absent for a job that uploaded to the results
+   * bucket: the public prefix, the records prefix and the store's rule (`jobProductOf` reads them).
+   */
+  product_location?: string;
+  product_records?: string;
+  product_rule?: JobProduct["product_rule"];
 }
 
 /**
  * The canonical text of what a request declares: outputs sorted by path and launcher files sorted by
- * name, so a replay of the same request (in any order) is the same bytes and is recognised as one.
+ * name, so a replay of the same request (in any order) is the same bytes and is recognised as one. A direct
+ * job's product (card D2) is written after them; a results job's text is byte for byte what it was before.
  */
 export function declaredText(
   jobId: string,
   outputs: readonly DeclaredOutput[],
   launcher: readonly DeclaredLauncherFile[],
+  product: JobProduct | null = null,
 ): string {
   const byPath = [...outputs].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const byName = [...launcher].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -96,7 +119,19 @@ export function declaredText(
     job_id: jobId,
     outputs: byPath.map((o) => ({ path: o.path, size: o.size, sha256: o.sha256 })),
     launcher: byName.map((f) => ({ name: f.name, size: f.size })),
+    ...(product === null
+      ? {}
+      : {
+          product_location: product.product_location,
+          product_records: product.product_records,
+          product_rule: product.product_rule,
+        }),
   });
+}
+
+/** A declaration's product: the direct job's, or null for a results job. */
+export function declaredProduct(declared: Declared): JobProduct | null {
+  return jobProductOf(declared);
 }
 
 // --- Reading documents ---------------------------------------------------------------------------
@@ -158,6 +193,11 @@ const declaredParser = (jobId: string): Parser<Declared> => ({
         return { success: false };
       }
     }
+    try {
+      jobProductOf(v);
+    } catch {
+      return { success: false };
+    }
     for (const f of v.launcher as Array<Record<string, unknown>>) {
       if (
         typeof f !== "object" ||
@@ -215,22 +255,69 @@ function hexOf(bytes: Uint8Array): string {
 
 // --- What is missing -----------------------------------------------------------------------------
 
+/** The listings a declaration's outputs are checked against: the results outputs, and a direct job's two prefixes. */
+interface OutputListings {
+  results: Map<string, ListedObject>;
+  records: Map<string, StoreListed> | null;
+  public: Map<string, StoreListed> | null;
+}
+
 /**
- * The first declared object that is not in the bucket with its exact size, or null when every one is:
+ * List where a declaration's outputs are (card D2 decision 5): the job's results outputs, and for a direct job its
+ * records prefix and its public prefix, through the location module. A store that cannot be reached lists as
+ * null, and every output it holds then reads as missing: fail closed.
+ */
+async function listOutputs(
+  results: R2Bucket,
+  stores: StoreEnv,
+  declared: Declared,
+): Promise<OutputListings> {
+  const product = declaredProduct(declared);
+  const env: StoreEnv = { ...stores, COMPUTE_RESULTS: results };
+  return {
+    results: await listObjects(results, resultsOutputsPrefix(declared.job_id)),
+    records:
+      product === null ? null : await listStoreObjects(env, "records", product.product_records),
+    public:
+      product === null ? null : await listStoreObjects(env, "public", product.product_location),
+  };
+}
+
+/**
+ * What the listings say of a declared output: where the location module puts it (the results bucket, or a direct
+ * job's records or public prefix), looked up in that store's listing. An output a store holds whose listing is
+ * absent reads as missing: fail closed.
+ */
+function listedOutput(
+  listings: OutputListings,
+  declared: Declared,
+  path: string,
+): ListedObject | undefined {
+  const ref = jobOutputRef({ id: declared.job_id }, declaredProduct(declared), path, isPrivate);
+  if (ref.store === "results") return listings.results.get(ref.key);
+  if (ref.store === "records") return listings.records?.get(ref.key);
+  if (ref.store === "public") return listings.public?.get(ref.key);
+  return undefined;
+}
+
+/**
+ * The first declared object that is not in its store with its exact size, or null when every one is:
  * the outputs and the four launcher files. `missing` is for an object that is not there at all, and
- * `short` for one whose size is not the declared one. Listings only (see the header).
+ * `short` for one whose size is not the declared one. Listings only (see the header). `stores` reaches a
+ * direct job's records and public prefixes.
  */
 export async function firstIncomplete(
   results: R2Bucket,
   declared: Declared,
+  stores: StoreEnv = {},
 ): Promise<{ kind: "missing" | "short" } | null> {
-  const outputs = await listObjects(results, `jobs/${declared.job_id}/outputs/`);
+  const listings = await listOutputs(results, stores, declared);
   for (const o of declared.outputs) {
-    const there = outputs.get(resultsOutputKey(declared.job_id, o.path));
+    const there = listedOutput(listings, declared, o.path);
     if (!there) return { kind: "missing" };
     if (there.size !== o.size) return { kind: "short" };
   }
-  const launcher = await listObjects(results, `jobs/${declared.job_id}/launcher/`);
+  const launcher = await listObjects(results, resultsLauncherPrefix(declared.job_id));
   for (const f of declared.launcher) {
     const there = launcher.get(resultsLauncherKey(declared.job_id, f.name));
     if (!there) return { kind: "missing" };
@@ -350,6 +437,8 @@ export async function verifyResults(
   job: ComputeJobRow,
   rec: TapisJob,
   limit: LauncherDocumentLimit,
+  /** What reaches a direct job's public prefix (the Worker's bindings); without it those outputs read as missing. */
+  stores: StoreEnv = {},
 ): Promise<VerifyResult> {
   if (job.outputs_completed_at === null) return fail("result_upload_failed", "not_completed");
 
@@ -411,9 +500,14 @@ export async function verifyResults(
   // carries no checksum unless the launcher sends one, so an output without one is verified by size
   // alone (UNVERIFIED in the ADR: whether R2 returns a SHA-256 on a listing for the launcher's uploads).
   // Nothing counts how many were size-only: a count nobody reads is not a record.
-  const outputs = await listObjects(results, `jobs/${job.id}/outputs/`);
+  // A direct job's product is listed where it went (card D2 decision 5); the records bucket is this binding.
+  const listings = await listOutputs(
+    results,
+    { ...stores, COMPUTE_RECORDS: records },
+    declared.value,
+  );
   for (const o of declared.value.outputs) {
-    const there = outputs.get(resultsOutputKey(job.id, o.path));
+    const there = listedOutput(listings, declared.value, o.path);
     if (!there) return fail("result_verification_failed", "output_missing");
     if (there.size !== o.size) return fail("result_verification_failed", "output_size_mismatch");
     if (there.sha256 !== null && there.sha256 !== o.sha256) {
@@ -421,7 +515,7 @@ export async function verifyResults(
     }
   }
 
-  const launcher = await listObjects(results, `jobs/${job.id}/launcher/`);
+  const launcher = await listObjects(results, resultsLauncherPrefix(job.id));
   for (const f of declared.value.launcher) {
     const there = launcher.get(resultsLauncherKey(job.id, f.name));
     if (!there || there.size !== f.size) {

@@ -645,6 +645,16 @@ describe("the progress vectors file", () => {
       ],
     },
     {
+      // nemar-floor 1.0.0-b6 on the Zarr input: a recording that fails writing its signal (ADR 0176) passed every
+      // floor step and fails at `quality`, where the map counts `signal` (RECIPE_ZARR_STEPS)
+      name: "floor_zarr_signal",
+      recipe: "nemar-floor",
+      rows: [
+        row("sub-01/eeg/sub-01_task-rest_eeg.zarr", "succeeded", null, null),
+        row("sub-02/eeg/sub-02_task-rest_eeg.zarr", "failed", "internal_error", "signal"),
+      ],
+    },
+    {
       name: "floor_live_partial",
       recipe: "nemar-floor",
       rows: [

@@ -37,7 +37,11 @@ import {
   runEnrichmentForDataset,
 } from "../../services/dataset-reindex";
 import { embedsNonPublic, reembedDatasetVector } from "../../services/dataset-search";
-import { ProdRepoFenceError, deleteDatasetCascade } from "../../services/deletion";
+import {
+  ProdRepoFenceError,
+  deleteDatasetCascade,
+  publishedDerivativeFolders,
+} from "../../services/deletion";
 import { DOCTOR_CHECKS, getCheck, listChecks } from "../../services/doctor/registry";
 import type { CheckContext, Finding } from "../../services/doctor/types";
 import type { DoiResolutionSummary } from "../../services/doi-metadata";
@@ -54,6 +58,11 @@ import { verifyDatasetVersionS3 } from "../../services/import-integrity";
 import type { LlmUsageTotals } from "../../services/llm-enrich";
 import { generateManifest } from "../../services/manifest";
 import { buildCoverageReport } from "../../services/manifest-coverage";
+import {
+  type GatePurgeOutcome,
+  deferFromContext,
+  purgePublicGate,
+} from "../../services/public-gate";
 import {
   RECORDING_STATS_SWEEP_RESET_SQL,
   runRecordingStatsSweep,
@@ -200,7 +209,7 @@ export function registerDatasetLifecycleRoutes(admin: AdminRouter): void {
 
     // Candidates: real (non-catalog), public, non-sandbox (exemplars included) datasets we have never
     // checked for an archive. Public-only because archives are a published-data
-    // concern and the data-plane download is public-only (loadPublishedDataset).
+    // concern and the data-plane download is public-only (loadPublicGate).
     // A bare throw here (e.g. migration 0036 not yet applied) would surface a
     // contextless 500, so handle it explicitly.
     let candidates: { dataset_id: string; file_size: number | null; total_files: number | null }[];
@@ -1510,7 +1519,13 @@ export function registerDatasetLifecycleRoutes(admin: AdminRouter): void {
         .run();
     }
 
-    const steps: { s3_deleted: number; github_recreated: boolean; d1_cleaned: boolean } = {
+    const steps: {
+      s3_deleted: number;
+      github_recreated: boolean;
+      d1_cleaned: boolean;
+      /** The purge of the data plane's cached public answer once the row is private (ADR 0173). */
+      gate_purge?: GatePurgeOutcome;
+    } = {
       s3_deleted: 0,
       github_recreated: false,
       d1_cleaned: false,
@@ -1524,7 +1539,9 @@ export function registerDatasetLifecycleRoutes(admin: AdminRouter): void {
         accessKeyId: c.env.AWS_ACCESS_KEY_ID,
         secretAccessKey: c.env.AWS_SECRET_ACCESS_KEY,
       };
-      const s3Result = await deleteDatasetObjects(s3Options, datasetId, true);
+      // A published derivative's folder is never deleted (ADR 0175 decision 8), a reset included.
+      const keep = await publishedDerivativeFolders(db, datasetId);
+      const s3Result = await deleteDatasetObjects(s3Options, datasetId, true, keep);
       steps.s3_deleted = s3Result.deleted;
     } catch (err) {
       console.error(
@@ -1578,9 +1595,20 @@ export function registerDatasetLifecycleRoutes(admin: AdminRouter): void {
         err instanceof Error ? err.message : err,
       );
     }
+    // The fixture may have been published by the run before this one: drop the data plane's cached
+    // public answer now that the row is private (ADR 0173). A failure is retried and recorded inside.
+    if (steps.d1_cleaned) {
+      steps.gate_purge = await purgePublicGate(c.env, datasetId, "e2e-reset", {
+        defer: deferFromContext(c),
+      });
+    }
 
     const githubRepo = `nemarDatasets/${datasetId}`;
-    const allOk = steps.s3_deleted >= 0 && steps.github_recreated && steps.d1_cleaned;
+    const allOk =
+      steps.s3_deleted >= 0 &&
+      steps.github_recreated &&
+      steps.d1_cleaned &&
+      steps.gate_purge?.status !== "failed";
     return c.json(
       {
         message: allOk ? `Dataset ${datasetId} reset` : `Dataset ${datasetId} partially reset`,
@@ -1698,6 +1726,7 @@ export function registerDatasetLifecycleRoutes(admin: AdminRouter): void {
     let result: Awaited<ReturnType<typeof deleteDatasetCascade>>;
     try {
       result = await deleteDatasetCascade(db, c.env, datasetId, {
+        defer: deferFromContext(c),
         bypassGovernance: force,
       });
     } catch (err) {
@@ -1774,7 +1803,9 @@ export function registerDatasetLifecycleRoutes(admin: AdminRouter): void {
           continue;
         }
 
-        const result = await deleteDatasetCascade(db, c.env, datasetId);
+        const result = await deleteDatasetCascade(db, c.env, datasetId, {
+          defer: deferFromContext(c),
+        });
         results.push({
           dataset_id: datasetId,
           deleted: result.deleted,

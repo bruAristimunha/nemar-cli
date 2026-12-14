@@ -1,7 +1,7 @@
 name: iEEG geometry
 
 # The core library under scripts/ieeg_geometry is its own uv project, so it has its own workflow:
-# test.yml runs only on main, dev and the epic issue branches. Network-marked tests (full public
+# test.yml runs only on main, dev and the epic branches (`feature/issue-*-epic-*`, `feature/epic-*`). Network-marked tests (full public
 # surfaces) are skipped here by the project's pytest default and run by hand.
 on:
   pull_request:

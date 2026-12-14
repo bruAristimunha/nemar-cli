@@ -43,9 +43,28 @@
  * through `buildPublicAccessStatement`, so the first write after deploy
  * compacts the whole list. ADR 0145 records the numbers and the capacity.
  *
+ * Derivative carve-outs (ADR 0145, amendment of 2026-12-10): a public
+ * dataset whose `license_tier` is `noderiv` or `unknown` keeps its derivative
+ * folder private with one more entry,
+ * `arn:aws:s3:::<bucket>/<id>/nemar-derivatives/*`. The entries are rebuilt
+ * on every write from the set of such datasets the caller read from D1, are
+ * never compacted (they are few), and are never written for a private
+ * dataset (its whole prefix is already carved out). They do not make a
+ * dataset private: `listPrivateDatasets` and `isDatasetPrivate` ignore them,
+ * and `isDerivativesPrivate` answers for the derivative folder.
+ *
+ * The dataset carve-outs come first; the derivative entries take what the cap
+ * leaves. When the exact entries do not fit, a write replaces all of them with
+ * ONE closed entry (`closedDerivativesArn`: any id, then `/nemar-derivatives/`, then any key), which keeps
+ * every derivative folder private (it never widens public access); the next
+ * write that fits restores the exact entries. A write is refused only when
+ * the dataset carve-outs and the closed entry together pass the cap.
+ *
  * These functions are pure transforms over the policy document (no network),
  * so they are unit-testable. The S3 get/put wrappers live in s3.ts.
  */
+
+import type { Bindings } from "../types/bindings.js";
 
 type PolicyPrincipal = "*" | { [key: string]: string | string[] };
 type PolicyCondition = Record<string, Record<string, string | string[]>>;
@@ -78,6 +97,27 @@ export const PUBLIC_ACCESS_SID = "PublicReadExceptPrivate";
 /** Top-level prefix used for in-flight PR upload staging (never public). */
 export const STAGING_PREFIX = "staging";
 
+/** The folder under a dataset's prefix that holds NEMAR's derivatives. */
+export const DERIVATIVES_FOLDER = "nemar-derivatives";
+
+/**
+ * The license tiers whose datasets' derivative folders stay private: a
+ * NoDerivatives license forbids publishing a derivative, and an unknown one
+ * cannot be shown to permit it.
+ */
+export const DERIVATIVE_CARVE_OUT_TIERS = ["noderiv", "unknown"] as const;
+
+/** True when a dataset of this license tier keeps its derivative folder private. */
+export function isDerivativeCarveOutTier(tier: string | null | undefined): boolean {
+  return (DERIVATIVE_CARVE_OUT_TIERS as readonly string[]).includes(tier ?? "");
+}
+
+/**
+ * Stable log tag for a policy written with the closed derivative entry because
+ * the exact derivative entries did not fit beside the dataset carve-outs.
+ */
+export const POLICY_DERIVATIVES_CLOSED_TAG = "[bucket-policy:derivatives-closed]";
+
 /** AWS hard limit on a bucket policy document, in bytes. */
 export const MAX_BUCKET_POLICY_BYTES = 20480;
 
@@ -99,6 +139,29 @@ export function prefixIdFromArn(bucket: string, arn: string): string | null {
   const id = arn.slice(head.length, -"/*".length);
   if (id === "" || id.includes("/")) return null;
   return id;
+}
+
+/** ARN pattern matching every object in a dataset's derivative folder. */
+export function derivativesArn(bucket: string, datasetId: string): string {
+  return bucketArn(bucket, `${datasetId}/${DERIVATIVES_FOLDER}/*`);
+}
+
+/**
+ * The closed derivative entry: every object of every dataset's derivative
+ * folder (`*` in an S3 ARN matches any run of characters, `/` included, so it
+ * also matches a deeper `nemar-derivatives/` folder, which only adds privacy).
+ */
+export function closedDerivativesArn(bucket: string): string {
+  return bucketArn(bucket, `*/${DERIVATIVES_FOLDER}/*`);
+}
+
+/** Parse a dataset id back out of a `arn:aws:s3:::<bucket>/<id>/nemar-derivatives/*` resource. */
+function derivativeIdFromArn(bucket: string, arn: string): string | null {
+  const head = `arn:aws:s3:::${bucket}/`;
+  const tail = `/${DERIVATIVES_FOLDER}/*`;
+  if (!arn.startsWith(head) || !arn.endsWith(tail)) return null;
+  const id = arn.slice(head.length, -tail.length);
+  return COMPACTABLE_ID.test(id) ? id : null;
 }
 
 function toArray(value: string | string[] | undefined): string[] {
@@ -123,6 +186,10 @@ const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 interface CarveOut {
   /** Every private dataset id, with wildcard entries expanded. */
   ids: Set<string>;
+  /** Every dataset id whose derivative folder has an entry of its own. */
+  derivativeIds: Set<string>;
+  /** Whether the closed derivative entry is present (every derivative folder private). */
+  derivativesClosed: boolean;
   /**
    * Entries kept verbatim because they are neither `staging` nor a dataset
    * id nor a wildcard this module writes (a hand-added ARN, another bucket's
@@ -133,11 +200,23 @@ interface CarveOut {
 
 function readCarveOut(policy: BucketPolicy | null, bucket: string): CarveOut {
   const ids = new Set<string>();
+  const derivativeIds = new Set<string>();
   const opaque: string[] = [];
-  if (!policy) return { ids, opaque };
+  let derivativesClosed = false;
+  if (!policy) return { ids, derivativeIds, derivativesClosed, opaque };
   const stmt = policy.Statement.find((s) => s.Sid === PUBLIC_ACCESS_SID);
-  if (!stmt) return { ids, opaque };
+  if (!stmt) return { ids, derivativeIds, derivativesClosed, opaque };
+  const closedArn = closedDerivativesArn(bucket);
   for (const arn of toArray(stmt.NotResource)) {
+    if (arn === closedArn) {
+      derivativesClosed = true;
+      continue;
+    }
+    const derivativeId = derivativeIdFromArn(bucket, arn);
+    if (derivativeId !== null) {
+      derivativeIds.add(derivativeId);
+      continue;
+    }
     const id = prefixIdFromArn(bucket, arn);
     if (id === STAGING_PREFIX) continue; // always re-added by the builder
     if (id === null) {
@@ -160,7 +239,7 @@ function readCarveOut(policy: BucketPolicy | null, bucket: string): CarveOut {
     }
     ids.add(id);
   }
-  return { ids, opaque };
+  return { ids, derivativeIds, derivativesClosed, opaque };
 }
 
 /**
@@ -204,19 +283,50 @@ export function compactPrivateIds(ids: Iterable<string>): string[] {
 }
 
 /**
+ * The derivative entries a policy carries for `privateIds`: every id of
+ * `derivativeIds` that is not itself private (a private dataset's whole prefix
+ * is already carved out), sorted and de-duplicated. Ids that are not of the
+ * allocator's shape are dropped, so nothing but a dataset id reaches an ARN.
+ */
+export function derivativeCarveOutIds(
+  privateIds: Iterable<string>,
+  derivativeIds: Iterable<string>,
+): string[] {
+  const priv = new Set(privateIds);
+  return [...new Set(derivativeIds)]
+    .filter((id) => COMPACTABLE_ID.test(id) && !priv.has(id))
+    .sort();
+}
+
+/**
+ * The derivative entries of a statement: one per id (`derivativeCarveOutIds`
+ * of these), or the closed entry in place of all of them.
+ */
+export type DerivativeEntries = Iterable<string> | "closed";
+
+/**
  * Build the single public-read statement for a given set of private dataset
  * ids, in the canonical compacted form (see the file header). The `staging/`
- * prefix is always excluded first; `opaque` entries (unrecognized ARNs read
- * from a live policy) are appended verbatim.
+ * prefix is always excluded first; the derivative entries (see
+ * `derivativeCarveOutIds`, or the closed entry) follow the private ones,
+ * never compacted; `opaque` entries (unrecognized ARNs read from a live
+ * policy) are appended verbatim.
  */
 export function buildPublicAccessStatement(
   bucket: string,
   privateDatasetIds: Iterable<string>,
   opaque: Iterable<string> = [],
+  derivatives: DerivativeEntries = [],
 ): PolicyStatement {
+  const priv = [...privateDatasetIds];
+  const derivativeArns =
+    derivatives === "closed"
+      ? [closedDerivativesArn(bucket)]
+      : derivativeCarveOutIds(priv, derivatives).map((id) => derivativesArn(bucket, id));
   const notResource = [
     prefixArn(bucket, STAGING_PREFIX),
-    ...compactPrivateIds(privateDatasetIds).map((id) => prefixArn(bucket, id)),
+    ...compactPrivateIds(priv).map((id) => prefixArn(bucket, id)),
+    ...derivativeArns,
     ...[...new Set(opaque)].sort(),
   ];
   return {
@@ -311,29 +421,76 @@ export function isDatasetPrivate(
 }
 
 /**
+ * True if the dataset's derivative folder is carved out of public access:
+ * its whole prefix is private, the folder has an entry of its own, or the
+ * closed entry keeps every derivative folder private.
+ */
+export function isDerivativesPrivate(
+  policy: BucketPolicy | null,
+  bucket: string,
+  datasetId: string,
+): boolean {
+  const { ids, derivativeIds, derivativesClosed } = readCarveOut(policy, bucket);
+  return derivativesClosed || ids.has(datasetId) || derivativeIds.has(datasetId);
+}
+
+/** The ids whose derivative folder has an entry of its own in the policy, sorted. */
+export function listDerivativeCarveOuts(policy: BucketPolicy | null, bucket: string): string[] {
+  return [...readCarveOut(policy, bucket).derivativeIds].sort();
+}
+
+/** True when the policy carries the closed derivative entry. */
+export function areDerivativesClosed(policy: BucketPolicy | null, bucket: string): boolean {
+  return readCarveOut(policy, bucket).derivativesClosed;
+}
+
+/**
+ * The derivative state of a policy as one comparable value: `closed`, or its
+ * exact entries. Two policies with equal keys keep the same folders private.
+ */
+export function derivativeStateKey(policy: BucketPolicy | null, bucket: string): string {
+  const { derivativeIds, derivativesClosed } = readCarveOut(policy, bucket);
+  return derivativesClosed ? "closed" : [...derivativeIds].sort().join(",");
+}
+
+/**
  * Return a policy whose public-read statement reflects the given private set,
  * compacted. Preserves every other statement (operates only on
  * PUBLIC_ACCESS_SID), the statement's opaque entries, and always keeps
- * `staging/` excluded.
+ * `staging/` excluded. The derivative entries are rebuilt from
+ * `derivativeIds` (the ids of every dataset whose tier keeps its derivatives
+ * private, read from D1 by the caller). When it is omitted, the policy keeps
+ * its existing derivative entries (less those of ids now private) and a closed
+ * entry stays closed; a dataset made public without the set gets no entry.
+ *
+ * The dataset carve-outs come first: when the exact derivative entries would
+ * take the policy past the cap, the closed entry replaces them (the caller
+ * still prices the result, and refuses it when even that does not fit).
  */
 function withPrivateSet(
   policy: BucketPolicy | null,
   bucket: string,
   privateIds: Iterable<string>,
+  derivativeIds?: Iterable<string>,
 ): BucketPolicy {
-  const statement = buildPublicAccessStatement(
-    bucket,
-    privateIds,
-    readCarveOut(policy, bucket).opaque,
-  );
-  if (!policy) {
-    return { Version: POLICY_VERSION, Statement: [statement] };
-  }
-  const others = policy.Statement.filter((s) => s.Sid !== PUBLIC_ACCESS_SID);
-  return {
-    Version: policy.Version || POLICY_VERSION,
-    Statement: [statement, ...others],
+  const carveOut = readCarveOut(policy, bucket);
+  const priv = [...privateIds];
+  const assemble = (derivatives: DerivativeEntries): BucketPolicy => {
+    const statement = buildPublicAccessStatement(bucket, priv, carveOut.opaque, derivatives);
+    if (!policy) return { Version: POLICY_VERSION, Statement: [statement] };
+    const others = policy.Statement.filter((s) => s.Sid !== PUBLIC_ACCESS_SID);
+    return { Version: policy.Version || POLICY_VERSION, Statement: [statement, ...others] };
   };
+  if (derivativeIds === undefined && carveOut.derivativesClosed) return assemble("closed");
+  const wanted = derivativeIds ?? carveOut.derivativeIds;
+  const exact = assemble(wanted);
+  if (
+    derivativeCarveOutIds(priv, wanted).length === 0 ||
+    policyByteSize(exact) <= MAX_BUCKET_POLICY_BYTES
+  ) {
+    return exact;
+  }
+  return assemble("closed");
 }
 
 /**
@@ -362,37 +519,85 @@ export function buildMigratedPolicy(
   return {
     Version: current?.Version ?? POLICY_VERSION,
     Statement: [
-      buildPublicAccessStatement(bucket, privateIds, readCarveOut(current, bucket).opaque),
+      buildPublicAccessStatement(
+        bucket,
+        privateIds,
+        readCarveOut(current, bucket).opaque,
+        readCarveOut(current, bucket).derivativesClosed
+          ? "closed"
+          : readCarveOut(current, bucket).derivativeIds,
+      ),
       ...preserved,
     ],
   };
 }
 
-/** Add a dataset to the private carve-out (make its objects non-public). Idempotent. */
+/**
+ * Add a dataset to the private carve-out (make its objects non-public).
+ * Idempotent. `derivativeIds` rebuilds the derivative entries (see
+ * `withPrivateSet`); omitted, the policy's own are kept.
+ */
 export function addPrivateDataset(
   policy: BucketPolicy | null,
   bucket: string,
   datasetId: string,
+  derivativeIds?: Iterable<string>,
 ): BucketPolicy {
   const { ids } = readCarveOut(policy, bucket);
   ids.add(datasetId);
-  return withPrivateSet(policy, bucket, ids);
+  return withPrivateSet(policy, bucket, ids, derivativeIds);
 }
 
 /**
  * Remove a dataset from the private carve-out (make its objects public).
  * Idempotent. When the id is covered by a wildcard, the wildcard is expanded
  * into its ids, this one is dropped, and the rest are recompacted, so the
- * other ids of the decade stay private.
+ * other ids of the decade stay private. `derivativeIds` rebuilds the
+ * derivative entries (see `withPrivateSet`); omitted, the policy's own are
+ * kept, so a dataset made public without it gets no derivative entry.
  */
 export function removePrivateDataset(
   policy: BucketPolicy | null,
   bucket: string,
   datasetId: string,
+  derivativeIds?: Iterable<string>,
 ): BucketPolicy {
   const { ids } = readCarveOut(policy, bucket);
   ids.delete(datasetId);
-  return withPrivateSet(policy, bucket, ids);
+  return withPrivateSet(policy, bucket, ids, derivativeIds);
+}
+
+/**
+ * The policy with the exact derivative entries of `derivativeIds`, whatever
+ * their size: what a write would hold if the cap were no object. Used to say
+ * how far over the cap the exact entries are when the closed one is written.
+ */
+export function withExactDerivativeCarveOuts(
+  policy: BucketPolicy,
+  bucket: string,
+  derivativeIds: Iterable<string>,
+): BucketPolicy {
+  const carveOut = readCarveOut(policy, bucket);
+  const statement = buildPublicAccessStatement(
+    bucket,
+    carveOut.ids,
+    carveOut.opaque,
+    derivativeIds,
+  );
+  const others = policy.Statement.filter((s) => s.Sid !== PUBLIC_ACCESS_SID);
+  return { Version: policy.Version || POLICY_VERSION, Statement: [statement, ...others] };
+}
+
+/**
+ * Rebuild only the derivative entries from `derivativeIds`, keeping the
+ * private set as it is (compacted canonically, like every write).
+ */
+export function withDerivativeCarveOuts(
+  policy: BucketPolicy | null,
+  bucket: string,
+  derivativeIds: Iterable<string>,
+): BucketPolicy {
+  return withPrivateSet(policy, bucket, readCarveOut(policy, bucket).ids, derivativeIds);
 }
 
 /** Serialized byte size of a policy document (UTF-8), for the 20KB cap check. */
@@ -421,6 +626,14 @@ const NEW_ID_LENGTH = 8;
  * on top of the canonical compacted policy: a real id can only cost that much
  * or less (completing a decade makes the policy smaller). The placeholder
  * never matches the compactable id shape, so it is always explicit.
+ *
+ * Derivative entries are priced at their smallest form: `addPrivateDataset`
+ * keeps the policy's own derivative entries and, through `withPrivateSet`,
+ * replaces them with the closed entry when they do not fit. So the check
+ * prices the dataset carve-outs, one more entry and at most the closed entry,
+ * and a create is refused only when the dataset carve-outs themselves are
+ * full, never because of derivative entries (ADR 0145, amendment of
+ * 2026-12-10).
  */
 export function hasHeadroomForNewDataset(
   policy: BucketPolicy | null,
@@ -429,6 +642,44 @@ export function hasHeadroomForNewDataset(
   const next = addPrivateDataset(policy, bucket, "~".repeat(NEW_ID_LENGTH));
   const bytes = policyByteSize(next);
   return { ok: bytes <= MAX_BUCKET_POLICY_BYTES, bytes };
+}
+
+/**
+ * What every policy writer of s3.ts is given: the Worker's environment (its
+ * D1, from which the derivative carve-outs are rebuilt at every write) and the
+ * sink a write tells when it put the closed derivative entry. The sink is a
+ * callback so s3.ts loads no mail module: `policyWriteContext(env)` in
+ * storage-policy-alert.ts builds the one that mails the admins.
+ */
+export interface PolicyWriteContext {
+  env: Bindings;
+  /** Told after a write that put the closed entry; `exactBytes` is what the exact entries would have cost. */
+  onDerivativesClosed(written: { bytes: number; exactBytes: number }): Promise<void>;
+}
+
+/**
+ * What a refused write was doing: a dataset visibility transition (a create,
+ * a publication, a revert), or a rewrite of the derivative carve-outs alone (a
+ * license-tier change, the administrator's rewrite). The alert says which.
+ */
+export type PolicyWriteSource = "dataset" | "derivatives";
+
+/**
+ * A policy write refused because the policy it would write is over AWS's cap
+ * (#2497, ADR 0145): the dataset carve-outs (with the closed derivative entry,
+ * when there are derivative entries) do not fit. Callers with an env pass it
+ * to `alertIfPolicyFull` (storage-policy-alert.ts), which mails the condition
+ * of its `source`. Re-exported by s3.ts, where the writers throw it.
+ */
+export class BucketPolicyFullError extends Error {
+  constructor(
+    message: string,
+    readonly bytes: number,
+    readonly source: PolicyWriteSource = "dataset",
+  ) {
+    super(message);
+    this.name = "BucketPolicyFullError";
+  }
 }
 
 /** True when a policy of `bytes` bytes is above `POLICY_WARN_FRACTION` of the cap. */

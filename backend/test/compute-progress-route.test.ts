@@ -34,6 +34,7 @@ import {
 } from "./helpers/compute-pipeline-fixture";
 import { type RoutesHandle, makeRoutesApp, serveRoutes } from "./helpers/compute-routes-app";
 import { logged } from "./helpers/logs";
+import { HAS_RUN, RUN_COLUMNS } from "./helpers/stamp-run";
 
 let fx: LifecycleFixture;
 let handle: RoutesHandle;
@@ -131,14 +132,14 @@ const progressRows = async (stampId: number) =>
 const anyRows = async () =>
   (
     await env.DB.prepare(
-      "SELECT (SELECT COUNT(*) FROM compute_pipeline_progress) + (SELECT COUNT(*) FROM compute_pipeline_progress_runs) AS n",
+      `SELECT (SELECT COUNT(*) FROM compute_pipeline_progress) + (SELECT COUNT(*) FROM compute_pipeline_stamps WHERE ${HAS_RUN}) AS n`,
     ).first<{ n: number }>()
   )?.n ?? 0;
 const setState = (jobId: string, state: string) =>
   env.DB.prepare("UPDATE compute_jobs SET state = ?1 WHERE id = ?2").bind(state, jobId).run();
 
 describe("an accepted report", () => {
-  test("stores the counts and the run row, and nothing public", async () => {
+  test("stores the counts and the run on its stamp, and nothing public", async () => {
     const { jobId, token, stampId, datasetId } = await tapisJob();
     const res = await report(jobId, { token });
     expect(res.status).toBe(200);
@@ -149,7 +150,7 @@ describe("an accepted report", () => {
       { checkpoint: "quality", passed: 0, failed: 0, skipped: 1, total: 5 },
     ]);
     const run = await env.DB.prepare(
-      "SELECT * FROM compute_pipeline_progress_runs WHERE stamp_id = ?1",
+      `SELECT ${RUN_COLUMNS} FROM compute_pipeline_stamps WHERE id = ?1 AND ${HAS_RUN}`,
     )
       .bind(stampId)
       .first<Loose>();
@@ -278,7 +279,7 @@ describe("the rate floor and the gate", () => {
     expect([soon.status, soon.body.code, soon.retryAfter]).toEqual([429, "report_too_soon", "60"]);
     expect((await progressRows(stampId)).find((r) => r.checkpoint === "quality")?.passed).toBe(0);
     await env.DB.prepare(
-      "UPDATE compute_pipeline_progress_runs SET reported_at = datetime('now', '-60 seconds') WHERE stamp_id = ?1",
+      "UPDATE compute_pipeline_stamps SET reported_at = datetime('now', '-60 seconds') WHERE id = ?1",
     )
       .bind(stampId)
       .run();
@@ -290,9 +291,7 @@ describe("the rate floor and the gate", () => {
     const { jobId, token, stampId } = await tapisJob();
     const [x, y] = await Promise.all([report(jobId, { token }), report(jobId, { token })]);
     expect([x.status, y.status].sort()).toEqual([200, 429]);
-    const run = await env.DB.prepare(
-      "SELECT reports FROM compute_pipeline_progress_runs WHERE stamp_id = ?1",
-    )
+    const run = await env.DB.prepare("SELECT reports FROM compute_pipeline_stamps WHERE id = ?1")
       .bind(stampId)
       .first<{ reports: number }>();
     expect(run?.reports).toBe(1);
@@ -302,14 +301,14 @@ describe("the rate floor and the gate", () => {
     const { jobId, token, stampId } = await tapisJob();
     expect((await report(jobId, { token })).status).toBe(200);
     await env.DB.prepare(
-      "UPDATE compute_pipeline_progress_runs SET reconciled_at = datetime('now'), outcome = 'reconciled', reported_at = datetime('now', '-120 seconds') WHERE stamp_id = ?1",
+      "UPDATE compute_pipeline_stamps SET reconciled_at = datetime('now'), outcome = 'reconciled', reported_at = datetime('now', '-120 seconds') WHERE id = ?1",
     )
       .bind(stampId)
       .run();
     const res = await report(jobId, { token, body: progress({ checkpoint: "quality" }) });
     expect([res.status, res.body.code]).toEqual([409, "bad_state"]);
     const run = await env.DB.prepare(
-      "SELECT checkpoint, reports FROM compute_pipeline_progress_runs WHERE stamp_id = ?1",
+      "SELECT checkpoint, reports FROM compute_pipeline_stamps WHERE id = ?1",
     )
       .bind(stampId)
       .first<Loose>();

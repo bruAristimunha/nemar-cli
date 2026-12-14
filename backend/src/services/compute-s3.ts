@@ -18,6 +18,10 @@
  * server-side copy from the results bucket) and by the Worker's binding: `presignPut` and `presignGet`
  * refuse it, so no address into it can be made.
  *
+ * THE RECORDS BUCKET'S DERIVATIVE PREFIX (plan derivative-store-direct, card D2): `presignRecordsPut` signs a PUT
+ * of a direct job's runner file only under `derivative-records/{dataset}/{folder}/`, and nothing else of the
+ * records bucket.
+ *
  * THE ENDPOINT. It is `globalThis.NEMAR_COMPUTE_S3_URL` when set, else the Worker secret
  * `COMPUTE_R2_S3_ENDPOINT` (the account endpoint, which is never written in this public repository).
  * `testS3EndpointOverride` is not used, and `S3_ENDPOINT_URL` is never read here: that seam is dead in
@@ -42,7 +46,15 @@
  */
 
 import { AwsClient } from "aws4fetch";
-import { COMPUTE_PATH_RE, isSafeComputePath } from "../../../shared/contract/compute.js";
+import {
+  COMPUTE_DATASET_ID_RE,
+  COMPUTE_PATH_RE,
+  isSafeComputePath,
+} from "../../../shared/contract/compute.js";
+import {
+  DERIVATIVE_FOLDER_RE,
+  DERIVATIVE_RECORDS_PREFIX,
+} from "../../../shared/contract/derivatives.js";
 import type { Bindings } from "../types/bindings.js";
 
 /** The longest expiry S3 and R2 take: seven days. */
@@ -370,6 +382,37 @@ export async function presignPut(
     signedOnly["content-length"] = String(options.contentLength);
   }
   return presign(s3, bucket, key, "PUT", options, headers, signedOnly);
+}
+
+/**
+ * Whether `key` is a direct derivative's private file in the records bucket:
+ * `derivative-records/{dataset}/{folder}/{path}`, the dataset an id the compute contract accepts, the folder one
+ * `DERIVATIVE_FOLDER_RE` matches, and a non-empty path (plan derivative-store-direct, card D2 decision 4).
+ */
+export function isDerivativeRecordsKey(key: string): boolean {
+  const m = /^([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/.exec(key);
+  return (
+    m !== null &&
+    m[1] === DERIVATIVE_RECORDS_PREFIX &&
+    COMPUTE_DATASET_ID_RE.test(m[2] as string) &&
+    DERIVATIVE_FOLDER_RE.test(m[3] as string)
+  );
+}
+
+/**
+ * A presigned PUT of a direct derivative's private file (its runner file) into the records bucket (ADR 0175
+ * decision 3): only a key {@link isDerivativeRecordsKey} accepts, so no address into another prefix of the
+ * records bucket can be made here. Otherwise as {@link presignPut}.
+ */
+export async function presignRecordsPut(
+  s3: ComputeS3,
+  key: string,
+  options: PresignPutOptions,
+): Promise<Presigned> {
+  if (!isDerivativeRecordsKey(key)) {
+    throw new ComputeS3Error("key_invalid", "the key is not a derivative record's key");
+  }
+  return presignPut(s3, "records", key, options);
 }
 
 /**

@@ -533,7 +533,7 @@ export function pipelineCellMark(input: {
   counts: ProgressCheckpointCounts | null;
   /** The cell's progress row is reconciled. */
   cellReconciled: boolean;
-  /** The run has an outcome (its run row's `reconciled_at` is set). */
+  /** The run has an outcome (its stamp's `reconciled_at` is set). */
   runReconciled: boolean;
   /**
    * The run has a job. A run that ended with none (`create_failed`, `no_job`) never reports and is never

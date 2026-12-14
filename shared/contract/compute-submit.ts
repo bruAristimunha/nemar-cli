@@ -170,6 +170,11 @@ export const ComputeResultsResponseSchema = z
     total: z.number().int().nonnegative(),
     truncated: z.boolean(),
     next_after: z.string().nullable(),
+    /**
+     * A pipeline job whose product went straight into the derivative store (plan derivative-store-direct, card
+     * D2): its public prefix. Its product files are not among `files`. Absent for every other job.
+     */
+    product_location: z.string().optional(),
     bearer_links: z.literal(true),
     notice: z.string(),
   })

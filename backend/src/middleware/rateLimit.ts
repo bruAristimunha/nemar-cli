@@ -966,6 +966,11 @@ const MAIL_LINK_READ_MAX_REQUESTS = 3000;
 //     the workers.dev fallback. `c.req.path` keeps the /zarrproxy prefix here.
 // Match both so neither entry point is mis-bucketed to the tighter ip cap.
 const ZARR_PATH_RE = /^(?:\/zarrproxy)?\/[a-z]{2}\d+\/zarr(\/|$)/;
+// ADR "The public derivative host is the Zarr host's twin, and lists only stored derivatives":
+// the host fork rewrites every path under the sub-app's one mount, so this one shape covers
+// the host and the path mount alike. The regex uses an independent literal of
+// `DERIVATIVE_HOST_PROXY_MOUNT` because routes/derivatives-host.ts imports `rateLimiter` from here.
+const DERIVATIVES_PATH_RE = /^\/derivativesproxy(\/|$)/;
 
 // Stricter limits for auth endpoints
 const AUTH_MAX_REQUESTS = 10;
@@ -1509,7 +1514,7 @@ export function __selectBucket(
   // Public read data plane gets its own generous IP bucket before the bearer
   // check: it is anonymous-by-design (no token), and even a tokened request to
   // a public file should not be charged against the tighter token bucket.
-  if (DATA_PATH_RE.test(path) || ZARR_PATH_RE.test(path)) {
+  if (DATA_PATH_RE.test(path) || ZARR_PATH_RE.test(path) || DERIVATIVES_PATH_RE.test(path)) {
     return { keyKind: "data-ip", rawKey: ip, maxRequests: DATA_MAX_REQUESTS };
   }
   // The artifact store's read route: IP-keyed whatever bearer it carries, so a made-up

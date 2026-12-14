@@ -23,6 +23,7 @@
 import type { ScreenGate, ScreenState } from "../identifier-screen-report.js";
 import type {
   Answer,
+  PreviousDenialState,
   PublicationDeclineDetail,
   PublicationOutcome,
   PublicationReviewDescription,
@@ -289,10 +290,16 @@ export interface PublicationReviewDetail {
    */
   resubmission_note?: string | null;
   /**
-   * The id of the denied request this one answers (migration 0151), or null for a first request
-   * and for one that follows a withdrawal. Optional for the same reason as the note.
+   * The id of the denied request this one answers, as resolved (`previous_denial.state` is
+   * `linked`), or null. Optional for the same reason as the note.
    */
   previous_request_id?: number | null;
+  /**
+   * The state the Worker resolved and the id it found in this dataset's history, either the
+   * linked denial or the non-denial a link records. `request_id` is null for `none` and
+   * `link_missing`. Optional because an older Worker sends none.
+   */
+  previous_denial?: { state: PreviousDenialState; request_id: number | null };
   /**
    * The request is `approving`, or `blocked` by the owner-name walk-back, and a step after the
    * validation-only ones completed (`hasStartedPublishing`): a resume passes no gate, and

@@ -1,0 +1,2 @@
+path	datatype	status	code	step	detail	n_channels	n_signal_channels	duration_s	srate_hz	plan_hash	pct_good_channels	pct_good_samples	line_hz	line_basis	line_db_before	line_db_after	line_step	n_bad_channels	n_not_assessed	n_bad_segments	skipped_steps	record_content_sha256
+sub-CUCOV076/eeg/sub-CUCOV076_task-COVID_eeg.edf	eeg	succeeded	n/a	n/a	n/a	22	21	282.000000	200.000000	sha256:1626deae4b81381531871f67edb9a76a77245e17968cdfe6f8ec988c0011455f	100.0000	61.0709	60	declared	7.480	0.835	cleaned	0	0	36	n/a	dbfba9ad4639fa5330ed59207ec61ce9cf9b5e1d4d95313c38f6969632bc440b

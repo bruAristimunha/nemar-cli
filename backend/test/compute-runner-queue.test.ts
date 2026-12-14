@@ -28,14 +28,24 @@
  *      row that DM-05's revoke left.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { findRecipe } from "../../shared/compute-recipes";
+import {
+  COMPUTE_RECIPES,
+  RECIPE_INPUTS,
+  findRecipe,
+  jobByteBound,
+  recipeRunsInput,
+} from "../../shared/compute-recipes";
 import { LAUNCHER_FILES } from "../../shared/contract/compute";
 import { ComputeStatusResponseSchema } from "../../shared/contract/compute-admin";
-import { LaunchSpecSchema, decodeLaunchSpecEnv } from "../../shared/contract/compute-launch";
+import {
+  LaunchSpecSchema,
+  decodeLaunchSpecEnv,
+  launchStagedBytes,
+} from "../../shared/contract/compute-launch";
 import {
   RUNNER_LEASE_HEADER,
   RUNNER_PROTOCOL,
@@ -46,20 +56,28 @@ import {
 import { adminRoutes } from "../src/routes/admin";
 import { computeRoutes } from "../src/routes/compute";
 import { computeRunnerRoutes } from "../src/routes/compute-runners";
+import { floorStoreSizes, recipeMemory } from "../src/services/compute-floor-memory";
 import { getJob } from "../src/services/compute-jobs";
-import { UNCOPIED_TERMINAL_SQL } from "../src/services/compute-lifecycle";
+import { LAUNCH_DATASET_LIMITS, UNCOPIED_TERMINAL_SQL } from "../src/services/compute-lifecycle";
 import { RUNNER_TERMINAL_TRANSITION_SQL } from "../src/services/compute-lifecycle";
 import {
   dispatchPipelineJob,
   pipelineDryRun,
   poolOfRecipe,
+  recipeJobSpec,
   syncPipelineStamps,
 } from "../src/services/compute-pipeline";
 import { recordKey, sha256Hex } from "../src/services/compute-records";
 import {
+  CLAIM_RUNNER_JOB_DISK_SQL,
+  CLAIM_RUNNER_JOB_DISK_SQL_NONPROD,
   CLAIM_RUNNER_JOB_SQL,
+  CLAIM_RUNNER_JOB_SQL_NONPROD,
+  claimRunnerJobSql,
   claimRunnerJobs,
   completeRunnerJob,
+  jobDiskBytes,
+  jobSignalBytes,
   runnerVersionAtLeast,
   sweepRunnerLeases,
 } from "../src/services/compute-runner-queue";
@@ -84,6 +102,7 @@ import {
   startGithubCompareStandin,
 } from "./helpers/github-compare-standin";
 import { CUDA_DIGEST, CUDA_REF } from "./helpers/recipe-version-fixture";
+import { sizedServingIndex } from "./helpers/serving-index-fixture";
 
 // --- The world ---------------------------------------------------------------------------------------
 
@@ -187,7 +206,7 @@ async function dataset(e: Bindings = env): Promise<string> {
   const id = `nm${String(1000 + ++seq).padStart(6, "0")}`;
   await seedEegDataset(e, id);
   github.tag(id, "v1.0.0", COMMIT);
-  github.index(id, { source_commit: COMMIT, store_count: 3 });
+  github.index(id, sizedServingIndex(COMMIT));
   await e.DB.prepare(
     "UPDATE datasets SET zarr_source_commit = ?1, zarr_status = 'ready', zarr_store_count = 3 WHERE dataset_id = ?2",
   )
@@ -2573,17 +2592,22 @@ describe("a floor job's memory is sized from its dataset's serving index (ADR 01
     expect(answered.map((j) => j.id)).toEqual([wanted[2]]);
   });
 
-  test("an index that does not state a store's size gives the registry's figure, in the row and the dry run (MUTATION: size from the stores that are known)", async () => {
-    const id = await sizedDataset(smallIndex(3, { n_samples: null }));
+  test("an index that does not state a store's size gives the registry's figure, and the floor, which writes signals from 1.0.0-b6, is not dispatched on it: the dry run is blocked index_unsized (MUTATION: size from the stores that are known)", async () => {
+    const index = smallIndex(3, { n_samples: null });
+    const floor = findRecipe("nemar-floor") as NonNullable<ReturnType<typeof findRecipe>>;
+    expect(recipeMemory(floor, "zarr", floorStoreSizes(index))).toEqual({
+      basis: "registry",
+      memoryMb: 16384,
+    });
+    // ADR 0176 decision 11 (card SIG1c): a signal recipe's Zarr job needs every store's size for its bound, so the
+    // registry's figure is never a dispatched floor job's on such an index
+    const id = await sizedDataset(index);
     const dry = await pipelineDryRun(env, {
       recipe: "nemar-floor",
       datasetId: id,
       executor: "runner",
     });
-    expect(dry).toMatchObject({
-      would_dispatch: [{ dataset_id: id, memory_mb: 16384, memory_basis: "registry" }],
-    });
-    expect((await row(await dispatch(env, id))).memory_mb).toBe(16384);
+    expect(dry).toMatchObject({ would_dispatch: [], blocked: { code: "index_unsized" } });
   });
 
   test("a sized job whose records never landed is replayed with the same figure, so its digest matches (MUTATION: drop the sizes from the rebuilt specification)", async () => {
@@ -2606,5 +2630,439 @@ describe("a floor job's memory is sized from its dataset's serving index (ADR 01
     await age(jobId, "created_at", "-6 minutes");
     expect((await sweepRunnerLeases(env)).replayed).toBe(1);
     expect((await row(jobId)).records_written_at).not.toBeNull();
+  });
+});
+
+// --- A signal recipe's job bound and the runner's free disk (card SIG1c; ADR 0176 decision 11) --------------------
+
+describe("a signal recipe's job is bounded by its dataset's stores, and a runner's free disk by that bound (card SIG1c)", () => {
+  const GIB = 1024 ** 3;
+  const signalSeam = globalThis as { NEMAR_SIGNAL_RECIPES?: unknown };
+
+  /** An index of three EEG stores of 64 channels whose `int16` level 0 sums to exactly 30 GiB. */
+  const thirtyGibIndex = (over: Record<string, unknown> = {}) => ({
+    source_commit: COMMIT,
+    store_count: 3,
+    stores: Array.from({ length: 3 }, (_, i) => ({
+      path: `sub-${i}/eeg/sub-${i}_task-rest_eeg.set`,
+      zarr: `sub-${i}/eeg/sub-${i}_task-rest_eeg.zarr`,
+      groups: [
+        {
+          name: "eeg_250hz",
+          modality: "EEG",
+          rate: 250,
+          n_channels: 64,
+          n_samples: 83_886_080,
+          ...over,
+        },
+      ],
+    })),
+  });
+
+  /**
+   * An index that lists no EEG store: the floor's Zarr job over it adds no signal bytes, so its bound is the policy's
+   * alone. nemar-floor writes signals from 1.0.0-b6 on (card B6), so this is how a case makes a job of the policy's
+   * bound beside a signal job.
+   */
+  const noEegIndex = () => ({ source_commit: COMMIT, store_count: 0, stores: [] });
+
+  async function indexed(index: Record<string, unknown>): Promise<string> {
+    const id = await dataset();
+    github.index(id, index);
+    return id;
+  }
+
+  const stampOf = async (jobId: string) =>
+    (await env.DB.prepare("SELECT id, signal_bytes FROM compute_pipeline_stamps WHERE job_id = ?1")
+      .bind(jobId)
+      .first<{ id: number; signal_bytes: number | null }>()) as {
+      id: number;
+      signal_bytes: number | null;
+    };
+
+  /** Dispatch the floor, which writes signals (its own entry since card B6; the seam that stood for it is harmless). */
+  async function dispatchSignals(datasetId: string): Promise<string> {
+    signalSeam.NEMAR_SIGNAL_RECIPES = ["nemar-floor"];
+    try {
+      return await dispatch(env, datasetId);
+    } finally {
+      signalSeam.NEMAR_SIGNAL_RECIPES = undefined;
+    }
+  }
+
+  test("the dispatch keeps 30 GiB of int16 on the stamp of a signal recipe's job, so its bound is 50 GiB; an index of no EEG store keeps 0 (MUTATION: write the bytes for every recipe)", async () => {
+    const jobId = await dispatchSignals(await indexed(thirtyGibIndex()));
+    expect((await stampOf(jobId)).signal_bytes).toBe(30 * GIB);
+    const job = (await getJob(env.DB, jobId)) as NonNullable<Awaited<ReturnType<typeof getJob>>>;
+    // The default policy's 20 GiB a job, plus the stamp's 30.
+    expect(jobByteBound(20 * GIB, await jobSignalBytes(env.DB, job))).toBe(50 * GIB);
+    const plain = await dispatch(env, await indexed(noEegIndex()));
+    expect((await stampOf(plain)).signal_bytes).toBe(0);
+  });
+
+  /** Dispatch the floor as a signal recipe and return the refusal, which a case expects. */
+  async function refusedSignals(datasetId: string) {
+    signalSeam.NEMAR_SIGNAL_RECIPES = ["nemar-floor"];
+    try {
+      return await dispatchPipelineJob(env, {
+        recipe: "nemar-floor",
+        datasetId,
+        actor: { kind: "admin", userId: ids.admin },
+        executor: "runner",
+      });
+    } finally {
+      signalSeam.NEMAR_SIGNAL_RECIPES = undefined;
+    }
+  }
+
+  const twoEegGroups = () => ({
+    source_commit: COMMIT,
+    store_count: 1,
+    stores: [
+      {
+        path: "sub-0/eeg/sub-0_task-rest_eeg.set",
+        zarr: "sub-0/eeg/sub-0_task-rest_eeg.zarr",
+        groups: [
+          { name: "eeg_a", modality: "EEG", rate: 250, n_channels: 32, n_samples: 1000 },
+          { name: "eeg_b", modality: "EEG", rate: 500, n_channels: 32, n_samples: 2000 },
+        ],
+      },
+    ],
+  });
+
+  test("an index that does not size every store fails closed: no job, the stamp refused index_unsized, the dry run blocked alike (MUTATION: dispatch with the policy's bound alone)", async () => {
+    for (const index of [thirtyGibIndex({ n_samples: null }), twoEegGroups()]) {
+      const id = await indexed(index);
+      signalSeam.NEMAR_SIGNAL_RECIPES = ["nemar-floor"];
+      let dry: Awaited<ReturnType<typeof pipelineDryRun>>;
+      try {
+        dry = await pipelineDryRun(env, {
+          recipe: "nemar-floor",
+          datasetId: id,
+          executor: "runner",
+        });
+      } finally {
+        signalSeam.NEMAR_SIGNAL_RECIPES = undefined;
+      }
+      expect(dry).toMatchObject({ would_dispatch: [], blocked: { code: "index_unsized" } });
+      const r = await refusedSignals(id);
+      expect(r).toMatchObject({ ok: false, code: "index_unsized", datasetId: id });
+      const stamps = await env.DB.prepare(
+        "SELECT state, refusal_code, job_id FROM compute_pipeline_stamps WHERE dataset_id = ?1",
+      )
+        .bind(id)
+        .all();
+      expect(stamps.results).toEqual([
+        { state: "refused", refusal_code: "index_unsized", job_id: null },
+      ]);
+    }
+    expect(await count("SELECT COUNT(*) AS n FROM compute_jobs")).toBe(0);
+  });
+
+  test("a stamp the bytes could not be written to ends create_failed, and no job is made (MUTATION: go on without checking the write)", async () => {
+    const id = await indexed(thirtyGibIndex());
+    // SQLite's own way to skip a write: the UPDATE runs and changes no row.
+    await sql(`CREATE TRIGGER skip_signal_bytes BEFORE UPDATE OF signal_bytes ON compute_pipeline_stamps
+               BEGIN SELECT RAISE(IGNORE); END`);
+    try {
+      const r = await refusedSignals(id);
+      expect(r).toMatchObject({ ok: false, code: "create_failed" });
+    } finally {
+      await sql("DROP TRIGGER skip_signal_bytes");
+    }
+    const stamp = await env.DB.prepare(
+      "SELECT state, refusal_code, job_id FROM compute_pipeline_stamps WHERE dataset_id = ?1",
+    )
+      .bind(id)
+      .first();
+    expect(stamp).toEqual({ state: "failed", refusal_code: "create_failed", job_id: null });
+    expect(await count("SELECT COUNT(*) AS n FROM compute_jobs")).toBe(0);
+  });
+
+  test("the column holds a whole number of bytes, zero or more (migration 0201's CHECK)", async () => {
+    const jobId = await dispatchSignals(await indexed(thirtyGibIndex()));
+    const { id } = await stampOf(jobId);
+    for (const bad of [-1, 1.5, "thirty"]) {
+      await expect(
+        (async () =>
+          sql("UPDATE compute_pipeline_stamps SET signal_bytes = ?1 WHERE id = ?2", bad, id))(),
+      ).rejects.toThrow(/CHECK constraint failed/);
+    }
+    await sql("UPDATE compute_pipeline_stamps SET signal_bytes = 0 WHERE id = ?1", id);
+    expect((await stampOf(jobId)).signal_bytes).toBe(0);
+  });
+
+  test("a runner stating 10 GiB free is not handed a 50 GiB job, and a runner stating none is (MUTATION: drop the free-disk term)", async () => {
+    const jobId = await dispatchSignals(await indexed(thirtyGibIndex()));
+    const small = await runner();
+    const tenFree = await claim(small, 3, { free_disk_bytes: 10 * GIB });
+    expect(tenFree.status).toBe(200);
+    expect(RunnerClaimResponseSchema.parse(tenFree.body).jobs).toHaveLength(0);
+    // 50 GiB less one byte is still short of the bound; exactly the bound is enough.
+    const almost = await claim(small, 3, { free_disk_bytes: 50 * GIB - 1 });
+    expect(RunnerClaimResponseSchema.parse(almost.body).jobs).toHaveLength(0);
+    const none = RunnerClaimResponseSchema.parse((await claim(await runner(), 3)).body)
+      .jobs as unknown as Claimed[];
+    expect(none.map((j) => j.id)).toEqual([jobId]);
+  });
+
+  test("a stated disk is used up by each job one claim hands out: 60 GiB admits one 50 GiB job, not two (MUTATION: compare each job with the whole figure)", async () => {
+    const first = await dispatchSignals(await indexed(thirtyGibIndex()));
+    const second = await dispatchSignals(await indexed(thirtyGibIndex()));
+    await age(first, "created_at", "-2 minutes");
+    await age(second, "created_at", "-1 minutes");
+    const r = await runner();
+    const answered = RunnerClaimResponseSchema.parse(
+      (await claim(r, 3, { free_disk_bytes: 60 * GIB })).body,
+    ).jobs as unknown as Claimed[];
+    expect(answered.map((j) => j.id)).toEqual([first]);
+    // A job of the policy's bound alone fits beside it in 70 GiB: 50 + 20.
+    const plain = await dispatch(env, await indexed(noEegIndex()));
+    const other = await runner();
+    const both = RunnerClaimResponseSchema.parse(
+      (await claim(other, 3, { free_disk_bytes: 70 * GIB })).body,
+    ).jobs as unknown as Claimed[];
+    expect(both.map((j) => j.id)).toEqual([second, plain]);
+  });
+
+  test("a stated free disk below the policy's bound is handed no job at all; zero is a valid figure (MUTATION: skip jobs with no signal bytes)", async () => {
+    await dispatch(env, await indexed(noEegIndex()));
+    const r = await runner();
+    for (const free of [0, 20 * GIB - 1]) {
+      const res = await claim(r, 1, { free_disk_bytes: free });
+      expect([free, res.status, RunnerClaimResponseSchema.parse(res.body).jobs.length]).toEqual([
+        free,
+        200,
+        0,
+      ]);
+    }
+    expect(
+      RunnerClaimResponseSchema.parse((await claim(r, 1, { free_disk_bytes: 20 * GIB })).body).jobs,
+    ).toHaveLength(1);
+  });
+
+  test("a claim that states none runs the statement it ran before; one that states it, the free-disk text (MUTATION: one statement for both)", () => {
+    expect(claimRunnerJobSql({ ENVIRONMENT: "production" } as Bindings)).toBe(CLAIM_RUNNER_JOB_SQL);
+    expect(claimRunnerJobSql({ ENVIRONMENT: "production" } as Bindings, true)).toBe(
+      CLAIM_RUNNER_JOB_DISK_SQL,
+    );
+    expect(CLAIM_RUNNER_JOB_SQL).not.toContain("?10");
+    expect(CLAIM_RUNNER_JOB_DISK_SQL).toContain("<= ?10");
+    // The job's own bound and the held jobs' bounds, over the picked row and the written row.
+    expect(CLAIM_RUNNER_JOB_DISK_SQL.split("?11 + COALESCE")).toHaveLength(5);
+    expect(claimRunnerJobSql({ ENVIRONMENT: "development" } as Bindings, true)).toBe(
+      CLAIM_RUNNER_JOB_DISK_SQL_NONPROD,
+    );
+    expect(claimRunnerJobSql({ ENVIRONMENT: "development" } as Bindings)).toBe(
+      CLAIM_RUNNER_JOB_SQL_NONPROD,
+    );
+  });
+
+  test("a runner's stated disk counts the jobs it already holds: 60 GiB holding a live 50 GiB job is handed nothing more, 100 GiB is (MUTATION: drop the held jobs' bounds)", async () => {
+    const first = await dispatchSignals(await indexed(thirtyGibIndex()));
+    const second = await dispatchSignals(await indexed(thirtyGibIndex()));
+    await age(first, "created_at", "-2 minutes");
+    await age(second, "created_at", "-1 minutes");
+    const r = await runner();
+    const one = RunnerClaimResponseSchema.parse(
+      (await claim(r, 1, { free_disk_bytes: 60 * GIB })).body,
+    ).jobs as unknown as Claimed[];
+    expect(one.map((j) => j.id)).toEqual([first]);
+    // The first job is running: its 50 GiB are still on the runner's disk.
+    expect((await heartbeat(r, first, (one[0] as Claimed).lease_id, "started")).status).toBe(200);
+    const again = await claim(r, 1, { free_disk_bytes: 60 * GIB });
+    expect(RunnerClaimResponseSchema.parse(again.body).jobs).toHaveLength(0);
+    const more = RunnerClaimResponseSchema.parse(
+      (await claim(r, 1, { free_disk_bytes: 100 * GIB })).body,
+    ).jobs as unknown as Claimed[];
+    expect(more.map((j) => j.id)).toEqual([second]);
+  });
+
+  test("two claims of one runner sent at once, each stating 60 GiB, get at most one 50 GiB job between them (MUTATION: drop the held jobs' bounds)", async () => {
+    const racing = { ...env, DB: roundTripD1(env.DB) } as Bindings;
+    for (let round = 0; round < 5; round++) {
+      // Two more waiting 50 GiB jobs each round; a fresh runner each round (a job an earlier round left waiting is
+      // still claimable, so the oldest waiting job is the one won).
+      await dispatchSignals(await indexed(thirtyGibIndex()));
+      await dispatchSignals(await indexed(thirtyGibIndex()));
+      const r = await runner();
+      const [x, y] = await Promise.all([
+        claimRunnerJobs(racing, r.principal, 1, 60 * GIB),
+        claimRunnerJobs(racing, r.principal, 1, 60 * GIB),
+      ]);
+      expect([round, x.jobs.length + y.jobs.length]).toEqual([round, 1]);
+      const held = await count("SELECT COUNT(*) AS n FROM compute_jobs WHERE runner_id = ?1", r.id);
+      expect([round, held]).toEqual([round, 1]);
+    }
+  });
+
+  describe("each job's disk need counts what its launch stages, and the answer states it (card NP4)", () => {
+    test("a Zarr runner job's answer states disk_bytes equal to its bound: 50 GiB for a signal job, 20 GiB for one without; a claim without the disk states none (MUTATION: drop disk_bytes)", async () => {
+      const signal = await dispatchSignals(await indexed(thirtyGibIndex()));
+      const plain = await dispatch(env, await indexed(noEegIndex()));
+      await age(signal, "created_at", "-2 minutes");
+      await age(plain, "created_at", "-1 minutes");
+      const r = await runner();
+      const answered = RunnerClaimResponseSchema.parse(
+        (await claim(r, 2, { free_disk_bytes: 100 * GIB })).body,
+      ).jobs;
+      expect(answered.map((j) => [j.id, j.disk_bytes])).toEqual([
+        [signal, 50 * GIB],
+        [plain, 20 * GIB],
+      ]);
+      // Each is the job's bound: a Zarr launch stages nothing on the runner's disk.
+      for (const job of answered) {
+        const text = decodeLaunchSpecEnv(job.launch_spec_env);
+        if (!text.ok) throw new Error("the answer's launch value does not decode");
+        expect(launchStagedBytes(LaunchSpecSchema.parse(JSON.parse(text.text)))).toBe(0);
+      }
+      // A claim that states no disk is answered as before, with no disk need.
+      await dispatch(env, await indexed(noEegIndex()));
+      const before = RunnerClaimResponseSchema.parse((await claim(await runner(), 1)).body).jobs;
+      expect(before).toHaveLength(1);
+      expect(Object.keys(before[0] as object)).not.toContain("disk_bytes");
+    });
+
+    /**
+     * The day a runner job's recorded specification stages input: the record names a dataset, which the launch
+     * stages up to its selection cap. The row's digest is the record's, as the dispatch writes it.
+     */
+    async function stageInput(jobId: string): Promise<void> {
+      const key = recordKey(jobId, "spec.json");
+      const recorded = JSON.parse(
+        await ((await fx.harness.records.get(key)) as R2ObjectBody).text(),
+      ) as { datasets: unknown[] };
+      const datasetId = (
+        (await env.DB.prepare("SELECT dataset_id FROM compute_pipeline_stamps WHERE job_id = ?1")
+          .bind(jobId)
+          .first()) as { dataset_id: string }
+      ).dataset_id;
+      recorded.datasets = [{ id: datasetId, version: "v1.0.0" }];
+      const text = JSON.stringify(recorded);
+      await fx.harness.records.put(key, text);
+      await sql("UPDATE compute_jobs SET spec_digest = ?1 WHERE id = ?2", await sha(text), jobId);
+    }
+
+    test("a job handed before a staged one in the same answer is still answered, and the staged one is given back uncounted (MUTATION: drop the jobs already handed)", async () => {
+      const ordinary = await dispatch(env, await indexed(noEegIndex()));
+      const staged = await dispatch(env, await indexed(noEegIndex()));
+      await age(ordinary, "created_at", "-3 minutes");
+      await age(staged, "created_at", "-2 minutes");
+      await stageInput(staged);
+      const spy = spyOn(console, "error").mockImplementation(() => {});
+      let answered: Claimed[];
+      try {
+        answered = RunnerClaimResponseSchema.parse(
+          (await claim(await runner(), 3, { free_disk_bytes: 100 * GIB })).body,
+        ).jobs as unknown as Claimed[];
+      } finally {
+        spy.mockRestore();
+      }
+      expect(answered.map((j) => [j.id, j.disk_bytes])).toEqual([[ordinary, 20 * GIB]]);
+      const back = await row(staged);
+      expect([back.runner_claimed_at, back.lease_id, back.claim_attempts]).toEqual([null, null, 0]);
+      expect((await row(ordinary)).lease_id).toBe(answered[0]?.lease_id);
+    });
+
+    test("a disk claim never hands a job whose recorded launch stages bytes: its claim goes back uncounted, it is logged, and nothing more is handed in that answer; a claim without the disk is handed it as before (MUTATION: drop the check, count the give-back, or go on to the next job)", async () => {
+      const staged = await dispatch(env, await indexed(noEegIndex()));
+      const after = await dispatch(env, await indexed(noEegIndex()));
+      await age(staged, "created_at", "-2 minutes");
+      await age(after, "created_at", "-1 minutes");
+      await stageInput(staged);
+
+      const logged: string[] = [];
+      const spy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+        logged.push(args.map(String).join(" "));
+      });
+      let answered: Claimed[];
+      try {
+        answered = RunnerClaimResponseSchema.parse(
+          (await claim(await runner(), 3, { free_disk_bytes: 100 * GIB })).body,
+        ).jobs as unknown as Claimed[];
+      } finally {
+        spy.mockRestore();
+      }
+      expect(answered).toEqual([]);
+      // Once: the answer stops there, and does not claim the given-back job again for the other two slots.
+      expect(logged.filter((l) => l.includes("claim_disk_staged_uncounted"))).toEqual([
+        "[compute-runner-queue] claim_disk_staged_uncounted",
+      ]);
+      for (const id of [staged, after]) {
+        const r = await row(id);
+        expect([id, r.runner_claimed_at, r.lease_id, r.claim_attempts]).toEqual([
+          id,
+          null,
+          null,
+          0,
+        ]);
+      }
+      // A claim that states no disk is handed jobs as before.
+      const plain = RunnerClaimResponseSchema.parse((await claim(await runner(), 1)).body).jobs;
+      expect(plain.map((j) => j.id)).toEqual([staged]);
+    });
+
+    test("the pure computation: a 40 GiB bound and a spec staging a 15 GiB derivative input and a 0-byte serving index need 55 GiB; a bundle and a dataset selection count too (MUTATION: leave out any member)", () => {
+      const none = { datasets: [], limits: { max_total_bytes: 7 * GIB } };
+      // A spec value: the launch schema caps a derivative input at 256 MiB, the arithmetic is the rule.
+      const staged = launchStagedBytes({
+        ...none,
+        derivative_inputs: [{ size: 15 * GIB }],
+        serving_index: { size: 0 },
+      });
+      expect(staged).toBe(15 * GIB);
+      expect(jobDiskBytes(20 * GIB, 20 * GIB, staged)).toBe(55 * GIB);
+      expect(jobDiskBytes(20 * GIB, null, 0)).toBe(20 * GIB);
+      expect(launchStagedBytes({ ...none, bundle: { size: 3 } })).toBe(3);
+      expect(launchStagedBytes({ ...none, serving_index: { size: 5 } })).toBe(5);
+      expect(launchStagedBytes({ ...none, derivative_inputs: [{ size: 1 }, { size: 2 }] })).toBe(3);
+      // A dataset entry states no size: the launch's cap on the selection is the most it stages.
+      expect(launchStagedBytes({ ...none, datasets: [{ id: "nm000001" }] })).toBe(7 * GIB);
+      expect(launchStagedBytes(none)).toBe(0);
+    });
+
+    test("GUARD: no job a runner can claim stages anything, so the claim statement may count each held job's bound alone (fails the day one does: then the statement must count the staged bytes)", () => {
+      // The statement reads `compute_jobs` and the stamps; the staged part lives in the launch specification in
+      // the records bucket. Every input a runner runs, of every recipe, is checked through the dispatch's own
+      // builder: the members `buildLaunch` copies into the launch must stage nothing.
+      let checked = 0;
+      for (const recipe of COMPUTE_RECIPES) {
+        for (const input of RECIPE_INPUTS) {
+          if (!recipeRunsInput(recipe, input, "runner")) continue;
+          const spec = recipeJobSpec(recipe, {
+            datasetId: "nm099996",
+            tag: "v1.0.0",
+            input,
+            image: {
+              ref: `ghcr.io/example/nemar-python@${RUNTIME_IMAGE_DIGEST}`,
+              digest: RUNTIME_IMAGE_DIGEST,
+            },
+            zarrSource: {
+              sourceCommit: COMMIT,
+              tagCommit: COMMIT,
+              equivalence: "exact",
+              deltaPaths: [],
+            },
+            sourceCommit: COMMIT,
+            servingIndex: { staged: true, sha256: "a".repeat(64), size: 1 },
+            env: { ENVIRONMENT: "production" },
+          } as Parameters<typeof recipeJobSpec>[1]);
+          const members = spec as unknown as Record<string, unknown>;
+          const staged = launchStagedBytes({
+            bundle: spec.bundle,
+            serving_index:
+              spec.serving_index !== undefined && "size" in spec.serving_index
+                ? spec.serving_index
+                : undefined,
+            derivative_inputs: members.derivative_inputs as { size: number }[] | undefined,
+            datasets: spec.datasets,
+            limits: { max_total_bytes: LAUNCH_DATASET_LIMITS.maxTotalBytes },
+          });
+          expect([recipe.name, input, staged]).toEqual([recipe.name, input, 0]);
+          checked++;
+        }
+      }
+      expect(checked).toBeGreaterThan(0);
+    });
   });
 });

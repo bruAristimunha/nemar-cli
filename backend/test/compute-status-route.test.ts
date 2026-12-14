@@ -154,6 +154,7 @@ describe("an unconfigured Worker", () => {
         environment: "production",
         compute_enabled: false,
         pipelines_dispatch_enabled: false,
+        product_direct: false,
       },
       tapis: {
         configured: false,
@@ -201,6 +202,7 @@ describe("an unconfigured Worker", () => {
           environment: "production",
           compute_enabled: false,
           pipelines_dispatch_enabled: false,
+          product_direct: false,
         },
         tapis: {
           configured: false,
@@ -493,7 +495,22 @@ describe("the switches, as the Worker reads them", () => {
         environment,
         compute_enabled: compute,
         pipelines_dispatch_enabled: dispatch,
+        product_direct: false,
       });
+    }
+  });
+
+  test("the direct store's switch is on only as the exact string 1 (card D2 decision 14)", async () => {
+    for (const [value, on] of [
+      ["1", true],
+      [undefined, false],
+      ["0", false],
+      [" 1", false],
+      ["true", false],
+      [1, false],
+    ] as const) {
+      const res = await status("admin", harness.env({ COMPUTE_PRODUCT_DIRECT: value } as never));
+      expect([value, res.body.switches.product_direct]).toEqual([value, on]);
     }
   });
 });

@@ -356,11 +356,10 @@ describe("where a run's derivative stands, one word each", () => {
       );
       follows = id;
       if (skip !== null) {
-        db.run("INSERT INTO compute_derivative_skips (stamp_id, word, held_by) VALUES (?, ?, ?)", [
-          id,
-          skip.word,
-          skip.heldBy,
-        ]);
+        db.run(
+          "UPDATE compute_pipeline_stamps SET derivative_skip = ?, derivative_skip_at = datetime('now'), derivative_held_by = ? WHERE id = ?",
+          [skip.word, skip.heldBy, id],
+        );
       }
       return id;
     };
@@ -419,7 +418,7 @@ describe("where a run's derivative stands, one word each", () => {
     expect((await quality(undecided)).body.quality).toBe("awaiting_derivative");
     const skipped = await stamp();
     db.run(
-      "INSERT INTO compute_derivative_skips (stamp_id, word) VALUES (?, 'transient_failure')",
+      "UPDATE compute_pipeline_stamps SET derivative_skip = 'transient_failure', derivative_skip_at = datetime('now') WHERE id = ?",
       [skipped],
     );
     const r = await quality(skipped);

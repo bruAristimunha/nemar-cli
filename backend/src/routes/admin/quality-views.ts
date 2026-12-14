@@ -61,7 +61,7 @@ import type { AdminRouter } from "./shared.js";
  */
 export const RUN_VIEW_DERIVATIVE_SQL = `SELECT s.id AS stamp_id,
        cd.key, cd.dataset_id, cd.recipe, cd.version, cd.recipe_version, cd.input, cd.retention, cd.stored_at,
-       cd.quality_plugins, cd.state,
+       cd.quality_plugins, cd.job_id, cd.location, cd.state,
        CASE WHEN cd.key IS NOT NULL AND (cd.state = 'expired'
               OR (cd.expires_at IS NOT NULL AND cd.expires_at <= datetime('now'))) THEN 1 ELSE 0 END AS past
   FROM compute_pipeline_stamps s
@@ -128,14 +128,13 @@ export function registerQualityViewAdminRoutes(admin: AdminRouter): void {
       if (row === null) return refuse("stamp_not_found");
       const word = runViewRefusal(row);
       if (word !== null || row.key === null) return refuse(word ?? "derivative_not_keyed");
-      const bucket = c.env.COMPUTE_DERIVATIVES;
-      if (!derivativesBound(c.env) || bucket === undefined) {
+      if (!derivativesBound(c.env)) {
         console.warn(`[quality-admin] stamp=${stampId} store_unavailable`);
         return refuse("quality_unavailable");
       }
 
       // 3. The record and file steps of the public route, and no cache.
-      const served = await serveRecordingViews(bucket, row, asked, {
+      const served = await serveRecordingViews(c.env, row, asked, {
         tag: "quality-admin",
         context: `stamp=${stampId}`,
       });

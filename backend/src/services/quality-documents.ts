@@ -324,7 +324,7 @@ export function checkDatasetQualityDocument(
   const names = [...Object.keys(entry.distributions), ...Object.keys(entry.observed_range)];
   if (metricNameOutsideRecipe(names, ctx.plugins) !== null) return refuse("metric_unknown_plugin");
   const entryText = JSON.stringify(raw[ctx.stamp.recipe]);
-  // The column holds at most this many characters (migration 0157); a UTF-16 length is never fewer.
+  // The column holds at most this many characters (migrations 0157 and 0197); a UTF-16 length is never fewer.
   if (entryText.length > DATA_QUALITY_MAX_BYTES) return refuse("entry_too_large");
   return { ok: true, entry, entryText };
 }
@@ -385,10 +385,11 @@ export const QUALITY_DATASET_GATE_SQL = QUALITY_GATE_TERMS.map((id) => {
  * or concealed dataset shows none, exactly as the route refuses it (owner ruling of 2026-11-25, review of
  * #2383).
  */
-export const CURRENT_QUALITY_DOCUMENTS_SQL = `SELECT cd.recipe, q.entry
+export const CURRENT_QUALITY_DOCUMENTS_SQL = `SELECT cd.recipe, q.quality_entry AS entry
   FROM compute_derivatives cd
-  JOIN compute_quality_documents q
-    ON q.stamp_id = cd.stamp_id AND q.dataset_id = cd.dataset_id AND q.recipe = cd.recipe
+  JOIN compute_pipeline_stamps q
+    ON q.id = cd.stamp_id AND q.dataset_id = cd.dataset_id AND q.recipe = cd.recipe
+    AND q.quality_entry IS NOT NULL
   JOIN datasets d ON d.dataset_id = cd.dataset_id AND ${QUALITY_DATASET_GATE_SQL}
   WHERE cd.dataset_id = ?1 AND ${CURRENT_PUBLIC_DERIVATIVE_SQL("cd")}
   ORDER BY cd.recipe`;

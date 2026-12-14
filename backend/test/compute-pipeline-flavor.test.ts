@@ -36,6 +36,7 @@ import {
   startGithubCompareStandin,
 } from "./helpers/github-compare-standin";
 import { CUDA_DIGEST, CUDA_REF } from "./helpers/recipe-version-fixture";
+import { sizedServingIndex } from "./helpers/serving-index-fixture";
 
 let fx: LifecycleFixture;
 const handle = makeComputeApp();
@@ -84,7 +85,7 @@ async function dataset(): Promise<string> {
   const env = envOf();
   await seedEegDataset(env, id);
   github.tag(id, "v1.0.0", COMMIT);
-  github.index(id, { source_commit: COMMIT, store_count: 3 });
+  github.index(id, sizedServingIndex(COMMIT));
   await env.DB.prepare(
     "UPDATE datasets SET zarr_source_commit = ?1, zarr_status = 'ready', zarr_store_count = 3 WHERE dataset_id = ?2",
   )

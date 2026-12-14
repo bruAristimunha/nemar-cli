@@ -1219,7 +1219,7 @@ describe("a deleted dataset", () => {
     expect(await jobCount(env)).toBe(2);
   });
 
-  test("loses its live progress, run rows (with their links) and quality summaries, and another dataset keeps its own (MUTATION: drop any of the three deletes)", async () => {
+  test("loses its live progress and its stamps' runs (with their links), quality summaries and derivative skips, and another dataset keeps its own (MUTATION: drop the progress delete or the stamp delete)", async () => {
     const { env } = await world();
     const owner = await seedUser(env.DB, {});
     await env.DB.prepare("UPDATE datasets SET owner_user_id = ?1 WHERE dataset_id = 'nm000104'")
@@ -1229,24 +1229,22 @@ describe("a deleted dataset", () => {
     const a = await run(env);
     const b = await run(env, { datasetId: "nm000105" });
     if (!a.ok || !b.ok) throw new Error("not dispatched");
-    for (const [stampId, jobId, datasetId] of [
-      [a.stampId, a.jobId, "nm000104"],
-      [b.stampId, b.jobId, "nm000105"],
+    for (const [stampId, jobId] of [
+      [a.stampId, a.jobId],
+      [b.stampId, b.jobId],
     ] as const) {
+      // The stamp's run, its quality summary and its derivative skip (migration 0197).
       await env.DB.prepare(
-        "INSERT INTO compute_pipeline_progress_runs (stamp_id, job_id, reports) VALUES (?1, ?2, 1)",
+        `UPDATE compute_pipeline_stamps SET reports = 1, disagreement = 0, quality_entry = '{}',
+           quality_record_sha256 = ?3, derivative_skip = 'duplicate_key', derivative_skip_at = datetime('now')
+         WHERE id = ?1 AND job_id = ?2`,
       )
-        .bind(stampId, jobId)
+        .bind(stampId, jobId, "a".repeat(64))
         .run();
       await env.DB.prepare(
         "INSERT INTO compute_pipeline_progress (stamp_id, checkpoint, passed, failed, skipped, total, reported_at) VALUES (?1, 'import', 1, 0, 0, 2, datetime('now'))",
       )
         .bind(stampId)
-        .run();
-      await env.DB.prepare(
-        "INSERT INTO compute_quality_documents (stamp_id, dataset_id, recipe, entry, record_sha256) VALUES (?1, ?2, 'nemar-floor', '{}', ?3)",
-      )
-        .bind(stampId, datasetId, "a".repeat(64))
         .run();
     }
     const count = async (table: string, where: string, bind: string | number) =>
@@ -1255,6 +1253,8 @@ describe("a deleted dataset", () => {
           .bind(bind)
           .first<{ n: number }>()
       )?.n ?? 0;
+    const merged =
+      "reports IS NOT NULL AND quality_entry IS NOT NULL AND derivative_skip IS NOT NULL AND dataset_id = ?1";
     const result = await deleteDatasetCascade(
       env.DB,
       { ...env, ENVIRONMENT: "production" },
@@ -1263,11 +1263,10 @@ describe("a deleted dataset", () => {
     );
     expect(result.steps.d1.success).toBe(true);
     expect(await count("compute_pipeline_progress", "stamp_id = ?1", a.stampId)).toBe(0);
-    expect(await count("compute_pipeline_progress_runs", "stamp_id = ?1", a.stampId)).toBe(0);
-    expect(await count("compute_quality_documents", "dataset_id = ?1", "nm000104")).toBe(0);
+    // The run, the summary and the skip went with the stamp: a skip outlived its dataset before 0197.
+    expect(await count("compute_pipeline_stamps", merged, "nm000104")).toBe(0);
     expect(await count("compute_pipeline_progress", "stamp_id = ?1", b.stampId)).toBe(1);
-    expect(await count("compute_pipeline_progress_runs", "stamp_id = ?1", b.stampId)).toBe(1);
-    expect(await count("compute_quality_documents", "dataset_id = ?1", "nm000105")).toBe(1);
+    expect(await count("compute_pipeline_stamps", merged, "nm000105")).toBe(1);
   });
 });
 

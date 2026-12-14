@@ -64,6 +64,7 @@ import {
 } from "./helpers/compute-pipeline-fixture";
 import { logged } from "./helpers/logs";
 import { seedDerivative } from "./helpers/quality-fixture";
+import { HAS_RUN, NO_RUN, RUN_COLUMNS } from "./helpers/stamp-run";
 
 let fx: LifecycleFixture;
 let env: Bindings;
@@ -167,11 +168,12 @@ const rows = async (stampId: number) =>
         .all<Loose>()
     ).results.map((r) => [r.checkpoint, r]),
   );
+/** A stamp's run (migration 0197), or null when it has none (it never reported and was never reconciled). */
 const runRow = (stampId: number) =>
-  env.DB.prepare("SELECT * FROM compute_pipeline_progress_runs WHERE stamp_id = ?1")
+  env.DB.prepare(`SELECT ${RUN_COLUMNS} FROM compute_pipeline_stamps WHERE id = ?1 AND ${HAS_RUN}`)
     .bind(stampId)
     .first<Loose>();
-/** The link reconciliation kept on a run's row (migration 0160), parsed, or null. */
+/** The link reconciliation kept on a run's stamp (migrations 0160 and 0197), parsed, or null. */
 const linkOf = async (stampId: number) => {
   const r = await runRow(stampId);
   return r?.link ? JSON.parse(r.link) : null;
@@ -213,7 +215,7 @@ async function seedLive(
   live: Record<string, [number, number, number, number]>,
 ) {
   await env.DB.prepare(
-    "INSERT INTO compute_pipeline_progress_runs (stamp_id, job_id, checkpoint, reported_at, reports) VALUES (?1, ?2, 'import', datetime('now', '-30 seconds'), 3)",
+    "UPDATE compute_pipeline_stamps SET checkpoint = 'import', reported_at = datetime('now', '-30 seconds'), reports = 3, disagreement = 0 WHERE id = ?1 AND job_id = ?2",
   )
     .bind(stampId, jobId)
     .run();
@@ -314,9 +316,12 @@ describe("a finished run", () => {
     const { stampId } = await finished();
     await syncPipelineStamps(env);
     // Undo the sync's own reconciliation, so two callers find the run unreconciled together.
-    for (const table of ["compute_pipeline_progress", "compute_pipeline_progress_runs"]) {
-      await env.DB.prepare(`DELETE FROM ${table} WHERE stamp_id = ?1`).bind(stampId).run();
-    }
+    await env.DB.prepare("DELETE FROM compute_pipeline_progress WHERE stamp_id = ?1")
+      .bind(stampId)
+      .run();
+    await env.DB.prepare(`UPDATE compute_pipeline_stamps SET ${NO_RUN} WHERE id = ?1`)
+      .bind(stampId)
+      .run();
     const [a, b] = await Promise.all([
       reconcilePipelineProgress(env),
       reconcilePipelineProgress(env),
@@ -611,7 +616,7 @@ describe("stored", () => {
   }
   const skip = (stampId: number) =>
     env.DB.prepare(
-      "INSERT INTO compute_derivative_skips (stamp_id, word) VALUES (?1, 'transient_failure')",
+      "UPDATE compute_pipeline_stamps SET derivative_skip = 'transient_failure', derivative_skip_at = datetime('now') WHERE id = ?1",
     )
       .bind(stampId)
       .run();
@@ -685,6 +690,9 @@ describe("stored", () => {
     expect(claim.meta.changes).toBe(0);
   });
 
+  // The run's recipe version is its stamp's (migration 0197): the copy the run row kept was written from the stamp
+  // at reconciliation, and a stamp's version is rewritten only while it is dispatched (`SUCCEED_STAMP_SQL`), so the
+  // two never differed. Moving the stamp's version here only takes the registry's map away from the run.
   test("resolves from the order the run recorded, after the stamp's version moved, and the promoted run shows that order (I2; reviewer repro 3)", async () => {
     const d = await pending();
     await env.DB.prepare(
@@ -696,7 +704,7 @@ describe("stored", () => {
     expect((await reconcilePipelineProgress(env, 1)).reconciled).toBe(1);
     expect((await rows(d.stampId)).stored).toMatchObject({ passed: 2, skipped: 2, reconciled: 1 });
     expect((await served(d.datasetId)).processing?.recipes["nemar-floor"]).toMatchObject({
-      recipe_version: floor.version,
+      recipe_version: "9.9.9",
       declared_checkpoints: ["import", "preprocess", "quality", "stored"],
     });
   });
@@ -717,9 +725,7 @@ describe("stored", () => {
     const bad = await pending();
     const good = await pending();
     expect(bad.stampId).toBeLessThan(good.stampId);
-    await env.DB.prepare(
-      "UPDATE compute_pipeline_progress_runs SET declared = '[\"x\"]' WHERE stamp_id = ?1",
-    )
+    await env.DB.prepare("UPDATE compute_pipeline_stamps SET declared = '[\"x\"]' WHERE id = ?1")
       .bind(bad.stampId)
       .run();
     await skip(bad.stampId);
@@ -753,7 +759,9 @@ describe("the gates", () => {
       });
       expect([state, result]).toEqual([state, "bad_state"]);
       expect(await anyCount("compute_pipeline_progress", "stamp_id = ?1", d.stampId)).toBe(0);
-      expect(await anyCount("compute_pipeline_progress_runs", "stamp_id = ?1", d.stampId)).toBe(0);
+      expect(await anyCount("compute_pipeline_stamps", `id = ?1 AND ${HAS_RUN}`, d.stampId)).toBe(
+        0,
+      );
     }
   });
 
@@ -785,7 +793,7 @@ describe("the gates", () => {
         }),
       ).toBe("bad_state");
     }
-    expect(await anyCount("compute_pipeline_progress_runs", "stamp_id = ?1", d.stampId)).toBe(0);
+    expect(await anyCount("compute_pipeline_stamps", `id = ?1 AND ${HAS_RUN}`, d.stampId)).toBe(0);
     expect(
       await recordProgress(env.DB, {
         jobId: d.jobId,
@@ -809,16 +817,17 @@ describe("the gates", () => {
         progress: liveProgress(3),
       }),
     ).toBe("bad_state");
-    expect(await anyCount("compute_pipeline_progress_runs", "stamp_id = ?1", d.stampId)).toBe(0);
+    expect(await anyCount("compute_pipeline_stamps", `id = ?1 AND ${HAS_RUN}`, d.stampId)).toBe(0);
   });
 
   test("the reconcile gate wins once, and a row with a stale write id is not written (MUTATION: drop the write-id guard)", async () => {
     const d = await failedRun(null);
     const gate = (writeId: string) =>
       env.DB.prepare(RECONCILE_GATE_SQL)
-        .bind(d.stampId, d.jobId, writeId, "table_missing", 0, floor.version, null, null)
+        .bind(d.stampId, d.jobId, writeId, "table_missing", 0, null, null)
         .run();
-    expect((await gate("1".repeat(32))).meta.changes).toBe(1);
+    // Any change: D1 counts the old run row a mirror trigger writes too (ADR 0177 decision 4).
+    expect((await gate("1".repeat(32))).meta.changes).toBeGreaterThan(0);
     expect((await gate("2".repeat(32))).meta.changes).toBe(0);
     const stale = await env.DB.prepare(RECONCILE_ROW_SQL)
       .bind(d.stampId, "import", 1, 0, 0, 1, "[]", null, null, null, null, 1, 0, "2".repeat(32))
@@ -846,7 +855,7 @@ describe("stalled", () => {
       ["failed", "unreported", 999],
     ];
     for (const [stampState, jobState, age] of cases) {
-      await env.DB.prepare("DELETE FROM compute_pipeline_progress_runs").run();
+      await env.DB.prepare(`UPDATE compute_pipeline_stamps SET ${NO_RUN}`).run();
       await env.DB.prepare("UPDATE compute_jobs SET state = ?1 WHERE id = ?2")
         .bind(jobState, d.jobId)
         .run();
@@ -857,15 +866,14 @@ describe("stalled", () => {
         .run();
       if (age !== null) {
         await env.DB.prepare(
-          `INSERT INTO compute_pipeline_progress_runs (stamp_id, job_id, reported_at, reports) VALUES (?1, ?2, datetime('now', '-${age} seconds'), 1)`,
+          `UPDATE compute_pipeline_stamps SET reported_at = datetime('now', '-${age} seconds'), reports = 1, disagreement = 0 WHERE id = ?1 AND job_id = ?2`,
         )
           .bind(d.stampId, d.jobId)
           .run();
       }
       const row = await env.DB.prepare(
         `SELECT ${PIPELINE_STALLED_SQL} AS stalled FROM compute_pipeline_stamps s
-           JOIN compute_jobs j ON j.id = s.job_id
-           LEFT JOIN compute_pipeline_progress_runs r ON r.stamp_id = s.id WHERE s.id = ?1`,
+           JOIN compute_jobs j ON j.id = s.job_id WHERE s.id = ?1`,
       )
         .bind(d.stampId)
         .first<{ stalled: number | null }>();

@@ -10,7 +10,9 @@
 
 import { COMPUTE_RECIPES, recipeRequiredOutputs } from "../../../shared/compute-recipes";
 import { PIPELINES_TAPIS_OWNER } from "../../../shared/contract/compute";
+import { GRANDFATHERED_RECIPES } from "../../../shared/contract/derivative-public-view";
 import { advanceComputeJob } from "../../src/services/compute-lifecycle";
+import { pipelineKey } from "../../src/services/compute-pipeline";
 import type { Bindings } from "../../src/types/bindings";
 import {
   type LifecycleFixture,
@@ -137,6 +139,73 @@ export const FLOOR_TUPLE = (() => {
     engineVersion: floor.engine.slice(at + 1),
   });
 })();
+
+/**
+ * The `nemar-floor` version the derivative-store worlds (cards D2, D3 and D4) pin every stamp to: the one
+ * `GRANDFATHERED_RECIPES` publishes as written (`1.0.0-b5`), never the registry's current version (card B6, the
+ * lead's ruling of 2026-12-11). A world dispatches through the real route, which claims the registry's tuple, and
+ * then pins its stamp here ({@link pinGrandfatheredFloor}) and has its record name this version, so a case's
+ * product goes direct or is relocated as written whatever the registry declares; a separated version is a case's
+ * own, through the `NEMAR_SEPARATED_RECIPES` seam.
+ */
+export const GRANDFATHERED_FLOOR_VERSION = (() => {
+  const found = GRANDFATHERED_RECIPES.filter((r) => r.recipe === "nemar-floor");
+  if (found.length !== 1)
+    throw new Error("GRANDFATHERED_RECIPES must hold exactly one nemar-floor version");
+  return (found[0] as { recipe_version: string }).recipe_version;
+})();
+
+/**
+ * Pin a dispatched stamp to {@link GRANDFATHERED_FLOOR_VERSION} (or `version`), as its world's records name it. The
+ * claim numbered the stamp's attempt and chose its rerun key within the registry's tuple; pinned, it takes them
+ * within the pinned tuple as the claim states them (migrations 0141 and 0169): the next attempt number, and for an
+ * administrator's `rerun` the id of the tuple's newest `succeeded` stamp (0 when there is none), the stamp itself
+ * left out of both. A pinned version is never the registry's current one (refused), so it writes no signals: the
+ * signal bytes the claim kept for the registry's signal recipe are cleared, and the job's bound is the policy's
+ * alone, unless a case that is about signals says `signals` (ADR 0176 decision 11).
+ */
+export async function pinGrandfatheredFloor(
+  db: D1Database,
+  stampId: number,
+  o: { version?: string; rerun?: boolean; signals?: boolean } = {},
+): Promise<void> {
+  const version = o.version ?? GRANDFATHERED_FLOOR_VERSION;
+  if (version === FLOOR_TUPLE.version) {
+    throw new Error(`a world never pins the registry's current version ${version}`);
+  }
+  const r = await db
+    .prepare(
+      `UPDATE compute_pipeline_stamps AS s
+          SET recipe_version = ?1,
+              attempt = 1 + COALESCE((SELECT MAX(t.attempt) FROM compute_pipeline_stamps t
+                 WHERE t.dataset_id = s.dataset_id AND t.version = s.version AND t.recipe = s.recipe
+                   AND t.recipe_version = ?1 AND t.engine = s.engine AND t.input = s.input
+                   AND t.id <> s.id), 0),
+              rerun_of = CASE WHEN ?3 = 1 THEN COALESCE((SELECT MAX(t.id) FROM compute_pipeline_stamps t
+                 WHERE t.dataset_id = s.dataset_id AND t.version = s.version AND t.recipe = s.recipe
+                   AND t.recipe_version = ?1 AND t.engine = s.engine AND t.input = s.input
+                   AND t.state = 'succeeded' AND t.id <> s.id), 0) ELSE 0 END,
+              signal_bytes = CASE WHEN ?4 = 1 THEN signal_bytes ELSE NULL END
+        WHERE s.id = ?2`,
+    )
+    .bind(version, stampId, o.rerun === true ? 1 : 0, o.signals === true ? 1 : 0)
+    .run();
+  if ((r.meta?.changes ?? 0) < 1) throw new Error(`stamp ${stampId} was not pinned to ${version}`);
+  // The job's idempotency key is the attempt's (`pipelineKey`): the pinned stamp's, as a claim of the pinned tuple
+  // made it, so the next claim of the registry's tuple (attempt 1 again) makes a job of its own.
+  const stamp = await db
+    .prepare(
+      "SELECT dataset_id, version, recipe, recipe_version, engine, input, attempt, job_id FROM compute_pipeline_stamps WHERE id = ?1",
+    )
+    .bind(stampId)
+    .first<Parameters<typeof pipelineKey>[0] & { job_id: string | null }>();
+  if (stamp?.job_id) {
+    await db
+      .prepare("UPDATE compute_jobs SET idempotency_key = ?1 WHERE id = ?2")
+      .bind(await pipelineKey(stamp), stamp.job_id)
+      .run();
+  }
+}
 
 /**
  * The record a `nemar-floor` run writes, in the shape `readRecipeRecord` reads: the version and the engine

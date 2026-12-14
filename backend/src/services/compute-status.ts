@@ -31,6 +31,7 @@ import { CANCEL_PENDING_FAILED_SQL, COPY_ABANDONED_COUNT_SQL } from "./compute-l
 import { PARTNER_CAPPED_NO_FINAL_SQL } from "./compute-partner-excess";
 import { pipelinesAccountId } from "./compute-pipeline";
 import { ComputePolicyUnreadable, getPolicy } from "./compute-policy";
+import { productDirectEnabled } from "./compute-product-location.js";
 import { RUNNER_ATTENTION_COUNTS } from "./compute-runner-queue";
 import { readRuntimeImage } from "./compute-runtime-image";
 import { computeS3 } from "./compute-s3";
@@ -206,6 +207,7 @@ export async function computeStatus(
       environment: environmentWord(env),
       compute_enabled: computeOn,
       pipelines_dispatch_enabled: computePipelinesDispatchEnabled(env),
+      product_direct: productDirectEnabled(env),
     },
     tapis: {
       configured: !config.unconfigured,

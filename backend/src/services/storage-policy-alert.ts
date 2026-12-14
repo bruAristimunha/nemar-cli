@@ -1,7 +1,7 @@
 /**
  * Admin alerts about the shared S3 bucket policy (#2497, ADR 0145).
  *
- * Three conditions, each logged with a stable tag every time and mailed to
+ * Six conditions, each logged with a stable tag every time and mailed to
  * the admins at most once a day:
  *
  *  - `near_cap`: a policy write left it above 80% of AWS's 20,480-byte cap,
@@ -9,7 +9,18 @@
  *  - `full`: a dataset creation was refused because one more carve-out would
  *    not fit;
  *  - `rollback_incomplete`: a creation whose carve-out failed could not be
- *    rolled back completely (keyed per dataset, so each leftover is mailed).
+ *    rolled back completely (keyed per dataset, so each leftover is mailed);
+ *  - `derivatives_closed`: a write put the closed derivative entry in place
+ *    of the exact ones, because they did not fit beside the dataset
+ *    carve-outs (ADR 0145, amendment of 2026-12-10);
+ *  - `derivatives_full`: a rewrite of the derivative carve-outs alone (after a
+ *    license-tier change, or the administrator's) was refused because even
+ *    the closed entry does not fit beside the dataset carve-outs;
+ *  - `derivatives_rewrite_failed`: the rewrite after a license-tier change
+ *    failed for another reason (S3, D1, a lost update), naming the first
+ *    dataset of the day, one daily stamp.
+ *
+ * Each condition has its own daily key, so one never silences another.
  *
  * The once-a-day stamp is an `audit_log` row (action `storage_policy_alert`,
  * `resource_id` the condition key), claimed by one conditional INSERT before
@@ -21,7 +32,13 @@
  */
 
 import type { Bindings } from "../types/bindings.js";
-import { MAX_BUCKET_POLICY_BYTES, POLICY_FULL_TAG, isPolicyNearCap } from "./bucket-policy.js";
+import {
+  BucketPolicyFullError,
+  MAX_BUCKET_POLICY_BYTES,
+  POLICY_FULL_TAG,
+  type PolicyWriteContext,
+  isPolicyNearCap,
+} from "./bucket-policy.js";
 import {
   type AdminAlertCategory,
   getAdminEmailsForCategory,
@@ -29,7 +46,6 @@ import {
   resolveEmailConfig,
   sendStoragePolicyAlertEmail,
 } from "./email.js";
-import { BucketPolicyFullError } from "./s3.js";
 
 export const STORAGE_POLICY_ALERT_ACTION = "storage_policy_alert";
 
@@ -46,7 +62,10 @@ function isEscalated(bytes: number, capBytes: number): boolean {
 export type StoragePolicyAlert =
   | { condition: "near_cap"; bytes: number; capBytes: number }
   | { condition: "full"; bytes: number; capBytes: number }
-  | { condition: "rollback_incomplete"; datasetId: string; leftovers: string[] };
+  | { condition: "rollback_incomplete"; datasetId: string; leftovers: string[] }
+  | { condition: "derivatives_closed"; bytes: number; exactBytes: number; capBytes: number }
+  | { condition: "derivatives_full"; bytes: number; capBytes: number }
+  | { condition: "derivatives_rewrite_failed"; datasetId: string; reason: string };
 
 function alertKey(alert: StoragePolicyAlert): string {
   if (alert.condition === "rollback_incomplete") return `rollback_incomplete:${alert.datasetId}`;
@@ -80,6 +99,34 @@ function describe(alert: StoragePolicyAlert): {
         lines: [
           `One more private carve-out would make the policy ${alert.bytes} of ${alert.capBytes} bytes.`,
           "No dataset was created; creations keep being refused until space is freed.",
+        ],
+      };
+    case "derivatives_closed":
+      return {
+        subject: "[NEMAR] ALERT: bucket policy full, every derivative folder closed",
+        headline: "Every derivative folder is private: the exact derivative carve-outs do not fit",
+        lines: [
+          `With an entry per NoDerivatives or unknown-license dataset the policy would be ${alert.exactBytes} of ${alert.capBytes} bytes, so one closed entry keeps every nemar-derivatives folder private (${alert.bytes} bytes written).`,
+          "No derivative is public until a policy write fits the exact entries again; free space in the bucket policy.",
+        ],
+      };
+    case "derivatives_full":
+      return {
+        subject: "[NEMAR] ALERT: bucket policy full, derivative carve-outs not rewritten",
+        headline: "The derivative carve-outs could not be rewritten: the S3 bucket policy is full",
+        lines: [
+          `The dataset carve-outs with the closed derivative entry would make the policy ${alert.bytes} of ${alert.capBytes} bytes.`,
+          "Nothing was written: the policy keeps its previous derivative entries, so a dataset whose license tier just changed may not have its derivative folder carved out (or still has it). Free space in the bucket policy, then run nemar admin storage policy rewrite.",
+        ],
+      };
+    case "derivatives_rewrite_failed":
+      return {
+        subject: "[NEMAR] ALERT: derivative carve-out rewrite failed",
+        headline: `The bucket policy was not rewritten after the license-tier change of ${alert.datasetId}`,
+        lines: [
+          `The rewrite failed: ${alert.reason}.`,
+          "The tier is stored; the policy keeps its previous derivative entries until the next policy write. Run nemar admin storage policy rewrite once the cause is fixed.",
+          "This alert is sent at most once a day: license-tier changes of other datasets may also have failed since then without a mail (search the logs for `[bucket-policy:derivatives]`). `nemar admin storage policy rewrite` rebuilds every dataset's entries from D1, so one run corrects them all.",
         ],
       };
     case "rollback_incomplete":
@@ -188,16 +235,38 @@ export async function notifyIfPolicyNearCap(env: Bindings, bytes: number | null)
 }
 
 /**
- * When `err` is a visibility transition refused at the cap, log it with the
- * stable tag and send the `full` alert. Callers still handle (or rethrow) the
- * error themselves; this only makes sure the admins hear of it.
+ * When `err` is a write refused at the cap, log it with the stable tag and send
+ * the alert of its source: `full` for a dataset visibility transition,
+ * `derivatives_full` for a rewrite of the derivative carve-outs alone. Callers
+ * still handle (or rethrow) the error themselves; this only makes sure the
+ * admins hear of it.
  */
 export async function alertIfPolicyFull(env: Bindings, err: unknown): Promise<void> {
   if (!(err instanceof BucketPolicyFullError)) return;
   console.error(`${POLICY_FULL_TAG} ${err.message}`);
   await notifyStoragePolicyAlert(env, {
-    condition: "full",
+    condition: err.source === "derivatives" ? "derivatives_full" : "full",
     bytes: err.bytes,
     capBytes: MAX_BUCKET_POLICY_BYTES,
   });
+}
+
+/**
+ * The context every policy writer of s3.ts takes: the env it rebuilds the
+ * derivative carve-outs from, and a sink that mails `derivatives_closed` when a
+ * write put the closed entry. Built here, not in s3.ts, so that s3.ts (which
+ * modules with no business sending mail import) never loads the mailer.
+ */
+export function policyWriteContext(env: Bindings): PolicyWriteContext {
+  return {
+    env,
+    onDerivativesClosed: async ({ bytes, exactBytes }) => {
+      await notifyStoragePolicyAlert(env, {
+        condition: "derivatives_closed",
+        bytes,
+        exactBytes,
+        capBytes: MAX_BUCKET_POLICY_BYTES,
+      });
+    },
+  };
 }

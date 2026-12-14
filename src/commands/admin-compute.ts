@@ -652,6 +652,10 @@ function printStatus(res: ComputeStatusResponse): void {
   say(`  environment: ${plain(res.switches.environment)}`);
   say(`  compute switch: ${onOff(res.switches.compute_enabled)}`);
   say(`  pipelines dispatch switch: ${onOff(res.switches.pipelines_dispatch_enabled)}`);
+  // A Worker from before the direct derivative store sends no `product_direct` (card D2 decision 14).
+  if (typeof res.switches.product_direct === "boolean") {
+    say(`  direct derivative store switch: ${onOff(res.switches.product_direct)}`);
+  }
   say("Tapis");
   if (res.tapis.configured) {
     say(`  configured: yes (strategy ${plain(res.tapis.strategy ?? "unknown")})`);

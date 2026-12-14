@@ -539,6 +539,8 @@ describe("the rule: one live or succeeded stamp per tuple", () => {
         "input_engine",
         "job_id",
         "parent_key",
+        "product_signed_until",
+        "product_swept_at",
         "reader",
         "recipe",
         "recipe_version",
@@ -547,6 +549,23 @@ describe("the rule: one live or succeeded stamp per tuple", () => {
         "state",
         "updated_at",
         "version",
+        // Migration 0197 (ADR 0177): the run, the derivative skip and the quality summary of the stamp.
+        "checkpoint",
+        "write_id",
+        "reported_at",
+        "reports",
+        "reconciled_at",
+        "outcome",
+        "disagreement",
+        "declared",
+        "link",
+        "quality_record_sha256",
+        "derivative_skip",
+        "derivative_skip_at",
+        "derivative_held_by",
+        "quality_entry",
+        // Migration 0201 (card SIG1c): a signal recipe's job keeps its dataset's EEG stores as int16 bytes.
+        "signal_bytes",
       ].sort(),
     );
     for (const c of cols) expect(c).not.toMatch(/name|email|orcid|country|affiliation|user/i);

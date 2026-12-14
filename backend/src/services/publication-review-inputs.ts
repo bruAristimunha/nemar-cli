@@ -53,6 +53,7 @@ import {
 import { getDatasetsToken } from "./github-auth.js";
 import { getFileContent } from "./github.js";
 import { resolveWorkerLineage } from "./license-lineage-cache.js";
+import { isAnsweredDenial, resolvePreviousDenial } from "./previous-denial.js";
 import { SHA40, errorWords } from "./publication-review-log.js";
 import { readReview } from "./publication-review-rows.js";
 import { extractRepoName } from "./repo-metadata.js";
@@ -280,9 +281,7 @@ export async function previousDenialOf(
       denied_reason: string | null;
       closed_outcome: string | null;
     }>();
-  if (!previous || previous.status !== "denied" || previous.withdrawn_at !== null) return null;
-  // A request closed for license evidence (migration 0165) was not denied: no previous denial.
-  if (previous.closed_outcome !== null) return null;
+  if (!previous || !isAnsweredDenial(previous)) return null;
   // `json_valid` guards `json_extract`, which throws on an audit payload that is not JSON.
   const agent = await db
     .prepare(
@@ -336,13 +335,12 @@ export async function publicationReviewInputs(
 
   const request = await db
     .prepare(
-      `SELECT resubmission_note, previous_request_id, identifier_screen_report, anonymous
+      `SELECT resubmission_note, identifier_screen_report, anonymous
          FROM publication_requests WHERE id = ? AND dataset_id = ?`,
     )
     .bind(row.requestId, datasetId)
     .first<{
       resubmission_note: string | null;
-      previous_request_id: number | null;
       identifier_screen_report: string | null;
       anonymous: number;
     }>();
@@ -370,6 +368,7 @@ export async function publicationReviewInputs(
     );
     return { kind: "unavailable" };
   }
+  const previous = await resolvePreviousDenial(db, { id: row.requestId, dataset_id: datasetId });
 
   // The enrichment as D1 holds it now, at review time: the copy the review reads and its record
   // names. One that is there and does not parse is not "no enrichment": nothing is reviewed.
@@ -446,8 +445,13 @@ export async function publicationReviewInputs(
       resolver_version: lineage.resolver_version,
       resolved_at: lineage.resolved_at,
     },
-    resubmission_note: note.note,
-    previous_denial: await previousDenialOf(db, datasetId, request.previous_request_id),
+    // A note that answers no denial is not applicable, so it is not sent and its question is not asked.
+    // An unresolved link still sends the note as evidence the request carried one; derivation ignores its answer.
+    resubmission_note: previous.state === "none" ? null : note.note,
+    previous_denial:
+      previous.state === "linked"
+        ? await previousDenialOf(db, datasetId, previous.requestId)
+        : null,
     coverage: coverageOf(readNarrowScreenReport(request.identifier_screen_report), row.headSha),
     // A confirming run is told its model here (ADR 0139, decision 1), so the dispatch payload and
     // the workflow stay as they are; a first run's body is exactly what it was.

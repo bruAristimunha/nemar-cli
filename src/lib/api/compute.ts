@@ -66,6 +66,11 @@ import {
   ComputeStatusResponseSchema,
   type ComputeUnmatchedResponse,
   ComputeUnmatchedResponseSchema,
+  type DerivativeRelocateResponse,
+  DerivativeRelocateResponseSchema,
+  type DerivativeTakedownCategory,
+  type DerivativeTakedownResponse,
+  DerivativeTakedownResponseSchema,
 } from "../../../shared/contract/compute-admin.js";
 import {
   type ComputeCancelResponse,
@@ -581,6 +586,50 @@ export async function mintComputeObserverRun(): Promise<ComputeObserverRunRespon
     ComputeObserverRunResponseSchema,
   );
 }
+
+/**
+ * `POST /admin/compute/derivatives/:key/takedown` (the owner; plan derivative-store-direct card K2): date one
+ * `canary` or `catalog` derivative now, for good, so the next daily pass ends it. A category word and an
+ * optional reference (an issue or ticket id), never free text.
+ */
+export async function takedownComputeDerivative(
+  key: string,
+  category: DerivativeTakedownCategory,
+  reference?: string,
+): Promise<DerivativeTakedownResponse> {
+  return request(
+    `/admin/compute/derivatives/${encodeURIComponent(key)}/takedown`,
+    {
+      method: "POST",
+      body: JSON.stringify(reference === undefined ? { category } : { category, reference }),
+    },
+    true,
+    DerivativeTakedownResponseSchema,
+  );
+}
+
+/**
+ * `POST /admin/compute/derivatives/:key/relocate` (admin; plan derivative-store-direct card D3): one bounded step
+ * of moving a stored derivative from `d/<key>/` in the private derivative bucket into its folder of the public
+ * store. The answer names the step (`copying`, `switched`, `cleaning`, `done`) and this call's counts; the
+ * caller repeats it until `done`.
+ */
+export async function relocateComputeDerivative(key: string): Promise<DerivativeRelocateResponse> {
+  return request(
+    `/admin/compute/derivatives/${encodeURIComponent(key)}/relocate`,
+    { method: "POST", body: "{}" },
+    true,
+    DerivativeRelocateResponseSchema,
+    "json",
+    RELOCATE_REQUEST_TIMEOUT_MS,
+  );
+}
+
+/**
+ * How long the command waits on one relocation call: above the Worker's working budget (two minutes from its claim)
+ * and the last request it may still have in flight (one more), so a call that hangs ends as a network failure.
+ */
+const RELOCATE_REQUEST_TIMEOUT_MS = 180_000;
 
 /**
  * The fixed word of a compute route's refusal (`rawBody.code`) and, for a refused dataset, the terms of

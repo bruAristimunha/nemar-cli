@@ -1167,14 +1167,14 @@ export async function resultMaxFilesFor(
  * The largest body the outputs route reads, derived from the owner's `resultLimits.maxFiles`.
  *
  * THE RECONCILIATION. The owner's policy lets `maxFiles` reach 100,000 outputs, and the launcher
- * validates its own request against a 1 MiB cap (about 8,000 ordinary entries) and fails a job over it
- * with the detail `too_many_outputs`. So the Worker does not bound `maxFiles` (that is a contract the
- * launcher's repository also holds); it derives the cap its route reads from `maxFiles`, so a body the
- * policy allows is never refused for its size: the base, plus `maxFiles` entries of the largest size one
- * entry can take, never less than the launcher's 1 MiB and never more than 64 MiB (what a Worker can
- * parse). Above about 39,470 outputs (64 MiB less the base, over 1,700 bytes an entry) the worst-case entry no longer fits the ceiling, and a body over it
- * is refused `too_many_outputs`, a refusal the submitter caused and is charged for. The launcher's own
- * 1 MiB cap is the tighter bound today, and raising it is the launcher's change.
+ * validates its own request against a 64 MiB cap and fails a job over it with the detail
+ * `too_many_outputs`. So the Worker does not bound `maxFiles` (that is a contract the launcher's
+ * repository also holds); it derives the cap its route reads from `maxFiles`, so a body the policy allows
+ * is never refused for its size: the base, plus `maxFiles` entries of the largest size one entry can
+ * take, never less than 1 MiB and never more than 64 MiB (what a Worker can parse, and the launcher's own
+ * cap). Above about 39,470 outputs (64 MiB less the base, over 1,700 bytes an entry) the worst-case entry
+ * no longer fits the ceiling, and a body over it is refused `too_many_outputs`, a refusal the submitter
+ * caused and is charged for.
  */
 export function outputsBodyLimitBytes(maxFiles: number): number {
   if (!Number.isSafeInteger(maxFiles) || maxFiles < 1 || maxFiles > COMPUTE_MAX_OUTPUT_FILES) {

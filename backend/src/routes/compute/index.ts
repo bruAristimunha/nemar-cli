@@ -139,5 +139,7 @@ computeRoutes.post("/jobs/:id/links", authMiddleware, cookieOriginGuard, async (
     total: result.total,
     truncated: result.truncated,
     next_after: result.next_after,
+    // A direct job's product went to the derivative store and is not linked (card D2 decision 13).
+    ...(result.product_location === undefined ? {} : { product_location: result.product_location }),
   });
 });

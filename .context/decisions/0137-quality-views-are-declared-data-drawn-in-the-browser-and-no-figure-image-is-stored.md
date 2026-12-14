@@ -127,6 +127,8 @@ Public responses are cached in a browser for at most 300 seconds, carry a per-da
 private and administrator responses are not cached.
 An expired derivative or a missing file is answered with a fixed word, never a server error.
 No address into the derivatives bucket is signed and no file is copied to a public bucket.
+A product stored under [ADR 0175](0175-a-pipeline-product-is-uploaded-once-into-a-public-store-beside-its-datasets-zarr-copy.md) is instead uploaded to the public S3 bucket and is public there with its dataset unless the bucket policy carves it out (a `noderiv` or `unknown` license), canaries included and labeled unreviewed; this route still decides what the quality pages read, and no read address into that store is signed.
+Its public host, which lists such products and proxies a browser's reads of them, is [ADR 0178](0178-the-public-derivative-host-is-the-zarr-hosts-twin-and-lists-only-stored-derivatives.md).
 A view file is from tens of kilobytes to about 1.5 megabytes at 256 channels, under the 4 mebibyte cap, which keeps serving it through the Worker within principle 9 of ADR 0136.
 
 **8. A recording's quality is read when asked; D1 holds dataset summaries only.**

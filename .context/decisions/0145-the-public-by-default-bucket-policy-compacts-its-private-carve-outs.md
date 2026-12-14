@@ -7,6 +7,7 @@
 
 Records the deny-list bucket policy, which had no ADR of its own (it was decided in #673 and lives in `backend/src/services/bucket-policy.ts`), and the compaction that keeps it under the cap.
 Production incident nemarOrg/nemar-cli#2497.
+Refined by [ADR 0175](0175-a-pipeline-product-is-uploaded-once-into-a-public-store-beside-its-datasets-zarr-copy.md), a pointer only, with nothing below changed: the derivative store's prefix `{id}/nemar-derivatives/` sits under each dataset's carve-out `{bucket}/{id}/*`, so it is public with its dataset and kept off while the dataset is private; ADR 0175 decision 8 also needs a second kind of entry, `{bucket}/{id}/nemar-derivatives/*` for each public dataset whose license tier is `noderiv` or `unknown`, closed to one `{bucket}/*/nemar-derivatives/*` entry when they do not fit, which an amendment of this ADR adds (plan card POL1).
 
 ## Context
 
@@ -48,6 +49,41 @@ After compaction the list is 223 entries, so about 400 more explicit entries fit
 This buys time, not a fix: the policy still grows with the private set, and private datasets accumulate (deposits that never publish, anonymous deposits, held datasets).
 A lasting design is still owed: for example a separate private prefix (`private/<id>/` objects moved on publication), object tags with a tag-conditioned policy, or an access point per visibility.
 Each changes the object layout or the IAM model and needs its own ADR.
+
+## Amendment of 2026-12-10: derivative folders of NoDerivatives and unknown-license datasets
+
+NEMAR's derivatives of a dataset are stored in the same public bucket, under `<id>/nemar-derivatives/`.
+A dataset whose license is NoDerivatives (`license_tier` `noderiv`) or unknown (`unknown`) must not have its derivatives shown publicly, and the bucket policy is where "not public" is enforced.
+
+1. **A new entry kind.**
+   The public-read statement's `NotResource` also lists `arn:aws:s3:::<bucket>/<id>/nemar-derivatives/*` for every public dataset whose tier is `noderiv` or `unknown`.
+   No entry is written for a private dataset: its whole prefix is already carved out.
+   A derivative entry does not make a dataset private (`listPrivateDatasets` and `isDatasetPrivate` ignore it); `isDerivativesPrivate` answers for the folder (the dataset's prefix, its own entry, or the closed entry below).
+2. **Rebuilt from D1 at every write.**
+   Every policy write (create, publish, unpublish, visibility change, deletion) reads the ids of every dataset of those two tiers from D1 and rebuilds the entries with the rest.
+   The candidates are not filtered by D1 visibility: the policy says what is public at the moment of the write, and a publication writes the policy before it flips the D1 row.
+   A license-tier change that moves a dataset into or out of the two tiers rewrites the policy in the same request, after the D1 write, whatever D1 says of its visibility: the rewrite rebuilds from D1 and writes nothing when the entries do not change, so a private dataset's change writes nothing.
+   A rewrite never refuses the tier change.
+   A failed rewrite is logged (`[bucket-policy:derivatives]`) and mailed: `derivatives_full` when even the closed entry below does not fit, `derivatives_rewrite_failed` (naming the first dataset of the day, one daily stamp) for any other failure; the next write corrects it.
+   An administrator rewrites the entries on demand with `POST /admin/storage/policy/rewrite` (`nemar admin storage policy rewrite [--dry-run]`), audited as counts only (`storage.policy.rewrite`).
+   A rewrite never creates a bucket policy: a bucket with none is refused (`no_bucket_policy`).
+   Every transition requires the Worker's environment, so no writer can skip the D1 rebuild.
+   Two policy writes that race can lose one derivative entry (each reads, rebuilds and writes the whole document; the read-after-write check covers the dataset each write is about, not the others) until the next write; the administrator's rewrite is the remedy.
+3. **Measured cost, and why they are not compacted.**
+   Read-only on production D1 on 2026-12-10: 26 public `noderiv` and 18 public `unknown` datasets, 44 entries of about 50 bytes, about 2.2 KB (about 71 of the 31-byte explicit entries of the capacity above).
+   On the measured carve-out list of 2026-11-27 (7,280 bytes compacted) 44 entries add 2,200 bytes.
+   They are not compacted: they are few and scattered, so a decade of them is rarely complete, and a wildcard over a decade that is not would also close the derivative folders of datasets whose license allows them.
+4. **The dataset carve-outs come first.**
+   The derivative entries take what the cap leaves.
+   When the exact entries do not fit beside the dataset carve-outs, the write replaces all of them with ONE closed entry, `arn:aws:s3:::<bucket>/*/nemar-derivatives/*`, which keeps every derivative folder private.
+   It never widens public access, deletes nothing, and refuses no tier change or metadata write.
+   The closed write logs `[bucket-policy:derivatives-closed]` every time and mails the admins under `storage_alerts` at most once a day (condition `derivatives_closed`); the administrator's dry run reports it (`closed`); the next write that fits restores the exact entries.
+   A write is refused (nothing written) only when the dataset carve-outs and the closed entry together pass the cap, with the full alert for a dataset transition and `derivatives_full` for a rewrite of the derivative entries alone; each condition has its own daily stamp, so none silences another.
+   A write without D1 (the migration script) keeps the policy's own derivative entries, and a closed entry stays closed.
+5. **The create route's headroom check** (decision 3) prices the dataset carve-outs, one more entry and at most the closed entry, so a create is refused only when the dataset carve-outs themselves are full, never because of derivative entries.
+   The 80% and 95% alerts price the policy as written.
+
+This does not replace the lasting design owed above: a later lasting policy design replaces the deny-list before the catalog's signals.
 
 ## Alternatives considered
 

@@ -3992,6 +3992,8 @@ describe("the launch specification on the wire: base64url in the shell-inert alp
       // Moved with version 2 (ADR 0141): the optional serving_index and the serving_index_response.
       // Moved again for the provenance's optional `device`, a runner's GPU decision (nemar-process L3).
       // Moved with version 3 (ADR 0148): the optional derivative_inputs and its route's request and response.
+      // Moved for the direct derivative store (card D2 decision 15): the outputs request's optional
+      // `launcher_version` and the outputs response's optional per-upload `headers`.
       const strip = (node: unknown): unknown =>
         Array.isArray(node)
           ? node.map(strip)
@@ -4006,7 +4008,7 @@ describe("the launch specification on the wire: base64url in the shell-inert alp
         createHash("sha256")
           .update(JSON.stringify(strip(launchSchema)))
           .digest("hex"),
-      ).toBe("e022b7c9add1534bc616578d3fa0b45007146ecb88c10e6e9630d38e5c6cc25d");
+      ).toBe("f348f3d78e7da210ec308b41d43eaf4292a1d7bee640e25d5ac619ee04c3955f");
     });
   });
 });

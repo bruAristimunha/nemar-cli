@@ -66,6 +66,7 @@ import {
   startGithubCompareStandin,
 } from "./helpers/github-compare-standin";
 import { startS3ManifestStandin } from "./helpers/s3-manifest-standin";
+import { sizedServingIndex } from "./helpers/serving-index-fixture";
 
 // --- The fixture -------------------------------------------------------------------------------------
 
@@ -138,7 +139,7 @@ async function dataset(
     )
     .run();
   if (over.tag !== null) github.tag(id, "v1.0.0", over.tag ?? T);
-  github.index(id, over.index ?? { source_commit: T, store_count: 3 });
+  github.index(id, over.index ?? sizedServingIndex(T));
   return id;
 }
 
@@ -258,7 +259,7 @@ describe("the verdict", () => {
   test("metadata_only: S is ahead of T by metadata, one --commit-delta-path per path in the compare's order (MUTATION: reverse the order; drop a path)", async () => {
     const env = devEnv();
     await seedPipelinesAccount(env);
-    await dataset(env, { index: { source_commit: S } });
+    await dataset(env, { index: sizedServingIndex(S) });
     github.compare(
       ID,
       T,
@@ -295,7 +296,7 @@ describe("the verdict", () => {
   test("a renamed file lists both of its paths; a rename out of a data path is a mismatch (MUTATION: ignore previous_filename)", async () => {
     const env = devEnv();
     await seedPipelinesAccount(env);
-    await dataset(env, { index: { source_commit: S } });
+    await dataset(env, { index: sizedServingIndex(S) });
     github.compare(ID, T, S, {
       status: "ahead",
       behind_by: 0,
@@ -306,7 +307,7 @@ describe("the verdict", () => {
     const args = await argsOf(ok.body.results[0].job_id);
     expect(args.filter((a) => a.startsWith(".nemar/"))).toEqual([".nemar/b.json", ".nemar/a.json"]);
 
-    await dataset(env, { id: "nm000105", index: { source_commit: S } });
+    await dataset(env, { id: "nm000105", index: sizedServingIndex(S) });
     github.tag("nm000105", "v1.0.0", T);
     github.compare("nm000105", T, S, {
       status: "ahead",
@@ -328,7 +329,7 @@ describe("the verdict", () => {
   test("a tag the repository carries without its v is found by the second request, and no more than three requests are ever made (MUTATION: no retry)", async () => {
     const env = devEnv();
     await seedPipelinesAccount(env);
-    await dataset(env, { tag: null, index: { source_commit: S } });
+    await dataset(env, { tag: null, index: sizedServingIndex(S) });
     github.tag(ID, "1.0.0", T);
     github.compare(ID, T, S, ahead(".nemar/a.json"));
     const r = await run(env);
@@ -435,7 +436,7 @@ describe("a definite mismatch is zarr_source_mismatch and writes nothing", () =>
       const env = devEnv();
       await seedPipelinesAccount(env);
       await fundPipelines(env);
-      await dataset(env, { index: { source_commit: S } });
+      await dataset(env, { index: sizedServingIndex(S) });
       github.compare(ID, T, S, compare as never);
       const before = await writes(env);
       const auditsBefore = await audits(env);
@@ -461,7 +462,7 @@ describe("a definite mismatch is zarr_source_mismatch and writes nothing", () =>
   test("the boundary the cases above pin from outside: 24 paths dispatch, with all the flags, and a job that fits the launcher (MUTATION: cap at 23)", async () => {
     const env = devEnv();
     await seedPipelinesAccount(env);
-    await dataset(env, { index: { source_commit: S } });
+    await dataset(env, { index: sizedServingIndex(S) });
     github.compare(ID, T, S, {
       status: "ahead",
       behind_by: 0,
@@ -493,7 +494,7 @@ describe("a definite mismatch is zarr_source_mismatch and writes nothing", () =>
 
   test("a compare GitHub answers 404 or 422 to (the copy's commit is not in the repository) is a mismatch", async () => {
     const env = devEnv();
-    await dataset(env, { index: { source_commit: S } });
+    await dataset(env, { index: sizedServingIndex(S) });
     for (const http of [404, 422]) {
       github.compare(ID, T, S, { http });
       expect(await checkZarrSource(env, ID, "v1.0.0")).toMatchObject({
@@ -595,49 +596,49 @@ describe("what cannot be read is zarr_source_unverifiable and writes nothing", (
     [
       "the compare answers 502",
       async (env) => {
-        await dataset(env, { index: { source_commit: S } });
+        await dataset(env, { index: sizedServingIndex(S) });
         github.compare(ID, T, S, { http: 502 });
       },
     ],
     [
       "the compare is refused (403)",
       async (env) => {
-        await dataset(env, { index: { source_commit: S } });
+        await dataset(env, { index: sizedServingIndex(S) });
         github.compare(ID, T, S, { http: 403 });
       },
     ],
     [
       "the compare has a status no rule names",
       async (env) => {
-        await dataset(env, { index: { source_commit: S } });
+        await dataset(env, { index: sizedServingIndex(S) });
         github.compare(ID, T, S, { status: "sideways", behind_by: 0, files: [] });
       },
     ],
     [
       "the compare has no behind_by",
       async (env) => {
-        await dataset(env, { index: { source_commit: S } });
+        await dataset(env, { index: sizedServingIndex(S) });
         github.compare(ID, T, S, { status: "ahead", files: [] } as never);
       },
     ],
     [
       "the compare has no files list",
       async (env) => {
-        await dataset(env, { index: { source_commit: S } });
+        await dataset(env, { index: sizedServingIndex(S) });
         github.compare(ID, T, S, { status: "ahead", behind_by: 0 });
       },
     ],
     [
       "a compare file has no name",
       async (env) => {
-        await dataset(env, { index: { source_commit: S } });
+        await dataset(env, { index: sizedServingIndex(S) });
         github.compare(ID, T, S, { status: "ahead", behind_by: 0, files: [{ status: "added" }] });
       },
     ],
     [
       "a compare file's previous name is not a string",
       async (env) => {
-        await dataset(env, { index: { source_commit: S } });
+        await dataset(env, { index: sizedServingIndex(S) });
         github.compare(ID, T, S, {
           status: "ahead",
           behind_by: 0,
@@ -708,7 +709,7 @@ describe("what cannot be read is zarr_source_unverifiable and writes nothing", (
     });
     expect(githubRequests()).toHaveLength(1);
     github.reset();
-    await dataset(env, { id: "nm000105", index: { source_commit: S } });
+    await dataset(env, { id: "nm000105", index: sizedServingIndex(S) });
     github.compare("nm000105", T, S, { http: 502 });
     expect(await checkZarrSource(env, "nm000105", "v1.0.0")).toMatchObject({
       ok: false,
@@ -778,7 +779,7 @@ describe("the bounds are literal", () => {
     const env = devEnv();
     const pad = (bytes: number) => "x".repeat(bytes);
     // Just inside each bound is read; just over is not.
-    await dataset(env, { index: { source_commit: S } });
+    await dataset(env, { index: sizedServingIndex(S) });
     github.compare(ID, T, S, {
       ...ahead(".nemar/a.json"),
       pad: pad(ZARR_SOURCE_COMPARE_MAX_BYTES - 1024),
@@ -1065,7 +1066,7 @@ describe("the commit is read from the TAG, never from another ref", () => {
     await seedPipelinesAccount(env);
     // The real tag is T; a branch of the same name points at S. The tag decides: T is S's parent here, and the
     // index is built from S, so the verdict is metadata_only over T, never exact over S.
-    await dataset(env, { tag: T, index: { source_commit: S } });
+    await dataset(env, { tag: T, index: sizedServingIndex(S) });
     github.branch(ID, "v1.0.0", S);
     github.compare(ID, T, S, ahead(".nemar/a.json"));
     const r = await run(env);
@@ -1094,7 +1095,7 @@ describe("the delta paths always make a job that builds", () => {
   test("24 paths of 512 ASCII characters dispatch and the job fits the launcher (MUTATION: lower the byte cap)", async () => {
     const env = devEnv();
     await seedPipelinesAccount(env);
-    await dataset(env, { index: { source_commit: S } });
+    await dataset(env, { index: sizedServingIndex(S) });
     const files = Array.from({ length: ZARR_SOURCE_MAX_DELTA_PATHS }, (_, i) => ({
       filename: `.nemar/${String(i).padStart(2, "0")}${"a".repeat(512 - 9)}`,
     }));
@@ -1109,14 +1110,14 @@ describe("the delta paths always make a job that builds", () => {
   test("10 paths of 500 non-ASCII characters (six launch bytes each) are just inside the cap and the job builds; 11 are refused (MUTATION: drop the byte cap)", async () => {
     const env = devEnv();
     await seedPipelinesAccount(env);
-    await dataset(env, { index: { source_commit: S } });
+    await dataset(env, { index: sizedServingIndex(S) });
     const path = (i: number) => `.nemar/${i}${"é".repeat(500)}`;
     github.compare(ID, T, S, ahead(...Array.from({ length: 10 }, (_, i) => path(i))));
     const ok = await run(env);
     expect(ok.status).toBe(201);
     expect(launchSpecFits(await specOf(ok.body.results[0].job_id))).toBe(true);
     // The 24-path case of the same paths would be `invalid_spec` if the cap were not here.
-    await dataset(env, { id: "nm000105", index: { source_commit: S } });
+    await dataset(env, { id: "nm000105", index: sizedServingIndex(S) });
     github.compare("nm000105", T, S, ahead(...Array.from({ length: 24 }, (_, i) => path(i))));
     const refused = await run(env, {}, "nm000105");
     expect([refused.status, refused.body.code, refused.body.reason]).toEqual([

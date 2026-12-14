@@ -188,7 +188,12 @@ computeRunnerRoutes.post("/claim", runnerAccess, async (c) => {
       `[compute-runner-queue] sweep_failed class=${err instanceof Error ? err.name : typeof err}`,
     );
   }
-  const claimed = await claimRunnerJobs(c.env, runner, parsed.data.free_slots);
+  const claimed = await claimRunnerJobs(
+    c.env,
+    runner,
+    parsed.data.free_slots,
+    parsed.data.free_disk_bytes,
+  );
   return c.json({ jobs: claimed.jobs, min_runner_version: RUNNER_MIN_VERSION });
 });
 

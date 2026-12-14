@@ -678,9 +678,22 @@ export async function startLocalStack(opts: StackOptions): Promise<LocalStack> {
     }
     if (zarrStandin) {
       zarrStandin.tag(FIXTURE_DATASET_ID, FIXTURE_VERSION_TAG, FIXTURE_SOURCE_COMMIT);
+      // Its one EEG store states its size, as the data plane's index does: nemar-floor writes derivative signals
+      // from 1.0.0-b6 on (ADR 0176), and its Zarr job is bounded by the stores' int16 level-0 bytes, so an index
+      // that does not size every store is refused `index_unsized`. The size is nemar-process's EEG fixture's
+      // (22 channels, 56,400 samples at 200 Hz).
       zarrStandin.index(FIXTURE_DATASET_ID, {
         source_commit: FIXTURE_SOURCE_COMMIT,
         store_count: 1,
+        stores: [
+          {
+            path: "sub-01/eeg/sub-01_task-rest_eeg.edf",
+            zarr: "sub-01/eeg/sub-01_task-rest_eeg.zarr",
+            groups: [
+              { name: "eeg_200hz", modality: "EEG", rate: 200, n_channels: 22, n_samples: 56_400 },
+            ],
+          },
+        ],
       });
     }
     const copied: Record<string, string[]> = {};

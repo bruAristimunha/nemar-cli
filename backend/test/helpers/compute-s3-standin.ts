@@ -23,6 +23,20 @@
  *    enforces what S3 documents, and the finding on the real service is the owner's to check;
  *  - `If-None-Match: *` on a PUT: 412 when the key exists.
  *
+ * WHAT IT ALSO SPEAKS FOR THE PUBLIC BUCKET (plan derivative-store-direct, card D2 decision 22), as S3 behaves:
+ *  - HeadObject in checksum mode (`x-amz-checksum-mode: ENABLED`) answers `x-amz-checksum-sha256`, the digest S3
+ *    verified when the current version was uploaded with that header, and nothing when it was uploaded without;
+ *  - a bucket named in `versioned` keeps object versions: a PUT over an object keeps the old body as a noncurrent
+ *    version, a plain DELETE writes a delete marker, `ListObjectVersions` (`GET /?versions`) names every version
+ *    and delete marker under a prefix (newest first per key; with `delimiter`, the folders below the prefix as
+ *    `CommonPrefixes`, each counted once; from `key-marker`, with `NextKeyMarker` on a truncated page, as S3 pages it;
+ *    card D8), and `DeleteObjects` (`POST /?delete`) by version id
+ *    removes exactly that version or marker, the newest that remains becoming current. An object written straight
+ *    into the Miniflare bucket, never through this server, is version `null`, as an object from before S3
+ *    versioning is. The versions live in this server's memory beside the bucket, which holds the current bodies;
+ *  - `DeleteObjects` without version ids on a bucket that is not versioned deletes the keys;
+ *  - `GET /?policy` answers the document `setBucketPolicy` set (404 `NoSuchBucketPolicy` while none is set).
+ *
  * WHAT IT DOES NOT DO: Miniflare does not enforce bucket lock, so an overwrite of a locked object
  * succeeds here and is refused by the real bucket. Lock and lifecycle rules are bucket
  * configuration, never code, and are not tested.
@@ -91,6 +105,9 @@ export type StandinOp =
   | "DeleteObject"
   | "CopyObject"
   | "ListObjectsV2"
+  | "ListObjectVersions"
+  | "DeleteObjects"
+  | "GetBucketPolicy"
   | "Unknown";
 
 export interface StandinRequest {
@@ -137,7 +154,22 @@ export interface ComputeS3Standin {
   /** Make the next `times` matching requests answer an error. */
   failWith(failure: StandinFailure): void;
   clearFailures(): void;
+  /** Every version and delete marker the server holds for a versioned bucket under `prefix`, newest first per key. */
+  versionsOf(bucket: string, prefix: string): StandinVersion[];
+  /** Forget the versions and checksums of every bucket (a test's buckets are emptied between cases). */
+  resetVersions(): void;
+  /** The bucket policy `GET /?policy` answers (null: none set). */
+  setBucketPolicy(bucket: string, policy: unknown): void;
   stop(): void;
+}
+
+/** One version of a key of a versioned bucket, as `ListObjectVersions` names it. */
+export interface StandinVersion {
+  key: string;
+  versionId: string;
+  deleteMarker: boolean;
+  isLatest: boolean;
+  size: number;
 }
 
 export interface StandinOptions {
@@ -147,6 +179,8 @@ export interface StandinOptions {
   secretAccessKey?: string;
   /** The port to listen on (default 0, an ephemeral one). The server always listens on loopback only. */
   port?: number;
+  /** The buckets that keep object versions, as the public bucket `nemar` does (ADR 0012). */
+  versioned?: string[];
   /**
    * Answer 421 `host_not_allowed` to any request whose `Host` is not `127.0.0.1:<port>` or
    * `localhost:<port>` (a browser rebound to this address by DNS sends its own name). Off by default:
@@ -208,6 +242,99 @@ export function startComputeS3Standin(options: StandinOptions): ComputeS3Standin
   const secretAccessKey = options.secretAccessKey ?? "standin-secret-access-key";
   const log: StandinRequest[] = [];
   const clock = { now: () => Date.now() };
+  const versioned = new Set(options.versioned ?? []);
+  /** A key's versions, newest first; the bytes of a noncurrent version are kept here, the current one in the bucket. */
+  interface Held {
+    versionId: string;
+    deleteMarker: boolean;
+    bytes: Uint8Array | null;
+    checksum: string | null;
+  }
+  const history = new Map<string, Held[]>();
+  /** The checksum the current object of a key was uploaded with, for a bucket that is not versioned. */
+  const checksums = new Map<string, string | null>();
+  const policies = new Map<string, string>();
+  let nextVersion = 0;
+  const slot = (bucket: string, key: string) => `${bucket}\u0000${key}`;
+  const newVersionId = () => `v${String(++nextVersion).padStart(8, "0")}`;
+
+  /** The versions of a key, the bucket's current object as version `null` when no PUT came through here. */
+  async function heldOf(bucketName: string, bucket: R2Bucket, key: string): Promise<Held[]> {
+    const known = history.get(slot(bucketName, key));
+    if (known !== undefined) return known;
+    const head = await bucket.head(key);
+    const held: Held[] =
+      head === null
+        ? []
+        : [{ versionId: "null", deleteMarker: false, bytes: null, checksum: null }];
+    history.set(slot(bucketName, key), held);
+    return held;
+  }
+
+  /** Make the bucket hold the newest version of a key: its body, or nothing when it is a marker or there is none. */
+  async function syncCurrent(bucket: R2Bucket, key: string, held: Held[]): Promise<void> {
+    const top = held[0];
+    if (top === undefined || top.deleteMarker) {
+      await bucket.delete(key);
+      return;
+    }
+    if (top.bytes !== null) {
+      await bucket.put(key, top.bytes);
+      top.bytes = null;
+    }
+  }
+
+  /** Keep the current body of a key as a noncurrent version before it is replaced. */
+  async function keepCurrent(bucket: R2Bucket, key: string, held: Held[]): Promise<void> {
+    const top = held[0];
+    if (top === undefined || top.deleteMarker || top.bytes !== null) return;
+    const object = await readObject(bucket, key);
+    top.bytes = object === null ? new Uint8Array(0) : object.bytes;
+  }
+
+  function checksumOf(bucketName: string, key: string): string | null {
+    if (versioned.has(bucketName)) {
+      const top = history.get(slot(bucketName, key))?.[0];
+      return top !== undefined && !top.deleteMarker ? top.checksum : null;
+    }
+    return checksums.get(slot(bucketName, key)) ?? null;
+  }
+
+  async function listVersions(
+    bucketName: string,
+    bucket: R2Bucket,
+    prefix: string,
+  ): Promise<StandinVersion[]> {
+    const keys = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const listed = await bucket.list({ prefix, cursor });
+      for (const o of listed.objects) keys.add(o.key);
+      cursor = listed.truncated ? listed.cursor : undefined;
+    } while (cursor);
+    for (const k of history.keys()) {
+      const [b, key] = k.split("\u0000") as [string, string];
+      if (b === bucketName && key.startsWith(prefix)) keys.add(key);
+    }
+    const out: StandinVersion[] = [];
+    for (const key of [...keys].sort()) {
+      const held = await heldOf(bucketName, bucket, key);
+      for (const [i, v] of held.entries()) {
+        let size = 0;
+        if (!v.deleteMarker) {
+          size = v.bytes !== null ? v.bytes.length : ((await bucket.head(key))?.size ?? 0);
+        }
+        out.push({
+          key,
+          versionId: v.versionId,
+          deleteMarker: v.deleteMarker,
+          isLatest: i === 0,
+          size,
+        });
+      }
+    }
+    return out;
+  }
   let failures: Array<StandinFailure & { left: number }> = [];
 
   async function authenticate(req: Request): Promise<Authentication> {
@@ -343,7 +470,8 @@ export function startComputeS3Standin(options: StandinOptions): ComputeS3Standin
     const [, bucketName = "", ...rest] = url.pathname.split("/");
     let key: string | null = null;
     try {
-      if (rest.length > 0) key = decodeURIComponent(rest.join("/"));
+      // `/<bucket>/` (a bucket-level request with a trailing slash) names no key, as on S3.
+      if (rest.length > 0 && rest.join("/") !== "") key = decodeURIComponent(rest.join("/"));
     } catch {
       return errorXml("InvalidURI", "the key is not valid percent-encoding", 400);
     }
@@ -352,20 +480,29 @@ export function startComputeS3Standin(options: StandinOptions): ComputeS3Standin
 
     const isList =
       req.method === "GET" && key === null && url.searchParams.get("list-type") === "2";
+    const isVersionList = req.method === "GET" && key === null && url.searchParams.has("versions");
+    const isMultiDelete = req.method === "POST" && key === null && url.searchParams.has("delete");
+    const isPolicy = req.method === "GET" && key === null && url.searchParams.has("policy");
     const copySourceHeader = req.headers.get("x-amz-copy-source");
     entry.op = isList
       ? "ListObjectsV2"
-      : req.method === "PUT" && copySourceHeader !== null
-        ? "CopyObject"
-        : req.method === "PUT"
-          ? "PutObject"
-          : req.method === "GET"
-            ? "GetObject"
-            : req.method === "HEAD"
-              ? "HeadObject"
-              : req.method === "DELETE"
-                ? "DeleteObject"
-                : "Unknown";
+      : isVersionList
+        ? "ListObjectVersions"
+        : isMultiDelete
+          ? "DeleteObjects"
+          : isPolicy
+            ? "GetBucketPolicy"
+            : req.method === "PUT" && copySourceHeader !== null
+              ? "CopyObject"
+              : req.method === "PUT"
+                ? "PutObject"
+                : req.method === "GET"
+                  ? "GetObject"
+                  : req.method === "HEAD"
+                    ? "HeadObject"
+                    : req.method === "DELETE"
+                      ? "DeleteObject"
+                      : "Unknown";
     if (copySourceHeader !== null) {
       try {
         entry.copySource = decodeURIComponent(copySourceHeader);
@@ -416,6 +553,112 @@ export function startComputeS3Standin(options: StandinOptions): ComputeS3Standin
         200,
       );
     }
+    if (isPolicy) {
+      const policy = policies.get(bucketName);
+      if (policy === undefined) {
+        entry.code = "NoSuchBucketPolicy";
+        return errorXml("NoSuchBucketPolicy", "the bucket has no policy", 404);
+      }
+      return new Response(policy, { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+
+    if (isVersionList) {
+      const prefix = url.searchParams.get("prefix") ?? "";
+      const max = Math.min(Number(url.searchParams.get("max-keys") ?? 1000) || 1000, 1000);
+      const delimiter = url.searchParams.get("delimiter") ?? "";
+      const marker = url.searchParams.get("key-marker") ?? "";
+      // In key order, as S3 lists: a version or marker, or, with a delimiter, the folder that rolls up every key
+      // with the delimiter after the prefix (counted once toward `max-keys`). A key marker skips every key up to it,
+      // and every key of the folder it names.
+      type Entry = { folder: string } | { version: StandinVersion };
+      const entries: Entry[] = [];
+      for (const v of await listVersions(bucketName, bucket, prefix)) {
+        if (
+          marker !== "" &&
+          (v.key <= marker ||
+            (delimiter !== "" && marker.endsWith(delimiter) && v.key.startsWith(marker)))
+        )
+          continue;
+        const at = delimiter === "" ? -1 : v.key.indexOf(delimiter, prefix.length);
+        if (at < 0) {
+          entries.push({ version: v });
+          continue;
+        }
+        const folder = v.key.slice(0, at + delimiter.length);
+        const last = entries[entries.length - 1];
+        if (last === undefined || !("folder" in last) || last.folder !== folder)
+          entries.push({ folder });
+      }
+      const page = entries.slice(0, max);
+      const truncated = entries.length > max;
+      const tail = page[page.length - 1];
+      const nextKeyMarker =
+        !truncated || tail === undefined ? "" : "folder" in tail ? tail.folder : tail.version.key;
+      const body = page
+        .filter((e): e is { version: StandinVersion } => "version" in e)
+        .map(({ version: v }) =>
+          v.deleteMarker
+            ? `<DeleteMarker><Key>${escapeXml(v.key)}</Key><VersionId>${v.versionId}</VersionId><IsLatest>${v.isLatest}</IsLatest></DeleteMarker>`
+            : `<Version><Key>${escapeXml(v.key)}</Key><VersionId>${v.versionId}</VersionId><IsLatest>${v.isLatest}</IsLatest><Size>${v.size}</Size></Version>`,
+        )
+        .join("");
+      const folders = page
+        .filter((e): e is { folder: string } => "folder" in e)
+        .map((e) => `<CommonPrefixes><Prefix>${escapeXml(e.folder)}</Prefix></CommonPrefixes>`)
+        .join("");
+      return xml(
+        `<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult><Name>${escapeXml(bucketName)}</Name><Prefix>${escapeXml(prefix)}</Prefix><MaxKeys>${max}</MaxKeys><IsTruncated>${truncated}</IsTruncated>${
+          nextKeyMarker === "" ? "" : `<NextKeyMarker>${escapeXml(nextKeyMarker)}</NextKeyMarker>`
+        }${body}${folders}</ListVersionsResult>`,
+        200,
+      );
+    }
+
+    if (isMultiDelete) {
+      const text = await req.text();
+      const xmlText = (v: string) =>
+        v
+          .replace(/&lt;/g, "<")
+          .replace(/&gt;/g, ">")
+          .replace(/&quot;/g, '"')
+          .replace(/&apos;/g, "'")
+          .replace(/&amp;/g, "&");
+      const results: string[] = [];
+      for (const m of text.matchAll(/<Object>([\s\S]*?)<\/Object>/g)) {
+        const objectKey = xmlText(/<Key>([^<]*)<\/Key>/.exec(m[1] as string)?.[1] ?? "");
+        const versionId = /<VersionId>([^<]*)<\/VersionId>/.exec(m[1] as string)?.[1];
+        if (versionId !== undefined && versioned.has(bucketName)) {
+          const held = await heldOf(bucketName, bucket, objectKey);
+          const at = held.findIndex((v) => v.versionId === versionId);
+          if (at === 0) await keepCurrent(bucket, objectKey, held);
+          if (at >= 0) held.splice(at, 1);
+          await syncCurrent(bucket, objectKey, held);
+          results.push(
+            `<Deleted><Key>${escapeXml(objectKey)}</Key><VersionId>${versionId}</VersionId></Deleted>`,
+          );
+        } else if (versioned.has(bucketName)) {
+          const held = await heldOf(bucketName, bucket, objectKey);
+          await keepCurrent(bucket, objectKey, held);
+          held.unshift({
+            versionId: newVersionId(),
+            deleteMarker: true,
+            bytes: null,
+            checksum: null,
+          });
+          await syncCurrent(bucket, objectKey, held);
+          results.push(`<Deleted><Key>${escapeXml(objectKey)}</Key></Deleted>`);
+        } else {
+          await bucket.delete(objectKey);
+          checksums.delete(slot(bucketName, objectKey));
+          results.push(`<Deleted><Key>${escapeXml(objectKey)}</Key></Deleted>`);
+        }
+      }
+      return xml(
+        `<?xml version="1.0" encoding="UTF-8"?><DeleteResult>${results.join("")}</DeleteResult>`,
+        200,
+      );
+    }
+
     if (key === null) {
       entry.code = "InvalidRequest";
       return errorXml("InvalidRequest", "this server serves objects and listings", 400);
@@ -449,6 +692,13 @@ export function startComputeS3Standin(options: StandinOptions): ComputeS3Standin
         entry.code = "PreconditionFailed";
         return errorXml("PreconditionFailed", "the key exists", 412);
       }
+      if (versioned.has(bucketName)) {
+        const held = await heldOf(bucketName, bucket, key);
+        await keepCurrent(bucket, key, held);
+        held.unshift({ versionId: newVersionId(), deleteMarker: false, bytes: null, checksum });
+      } else {
+        checksums.set(slot(bucketName, key), checksum);
+      }
       // The Workers overload inferred under Bun includes null even for this unconditional put.
       const put = (await bucket.put(key, body)) as R2Object;
       return new Response(null, { status: 200, headers: { ETag: `"${put.etag}"` } });
@@ -460,10 +710,16 @@ export function startComputeS3Standin(options: StandinOptions): ComputeS3Standin
         entry.code = "NoSuchKey";
         return new Response(null, { status: 404 });
       }
-      return new Response(null, {
-        status: 200,
-        headers: { "Content-Length": String(head.size), ETag: `"${head.etag}"` },
-      });
+      const headers: Record<string, string> = {
+        "Content-Length": String(head.size),
+        ETag: `"${head.etag}"`,
+      };
+      // Checksum mode: the digest S3 verified at upload, only when the object was uploaded with one.
+      const checksum = checksumOf(bucketName, key);
+      if (req.headers.get("x-amz-checksum-mode") === "ENABLED" && checksum !== null) {
+        headers["x-amz-checksum-sha256"] = checksum;
+      }
+      return new Response(null, { status: 200, headers });
     }
 
     if (entry.op === "GetObject") {
@@ -484,7 +740,20 @@ export function startComputeS3Standin(options: StandinOptions): ComputeS3Standin
     }
 
     if (entry.op === "DeleteObject") {
+      if (versioned.has(bucketName)) {
+        const held = await heldOf(bucketName, bucket, key);
+        await keepCurrent(bucket, key, held);
+        held.unshift({
+          versionId: newVersionId(),
+          deleteMarker: true,
+          bytes: null,
+          checksum: null,
+        });
+        await syncCurrent(bucket, key, held);
+        return new Response(null, { status: 204 });
+      }
       await bucket.delete(key);
+      checksums.delete(slot(bucketName, key));
       return new Response(null, { status: 204 });
     }
 
@@ -547,6 +816,32 @@ export function startComputeS3Standin(options: StandinOptions): ComputeS3Standin
     },
     clearFailures() {
       failures = [];
+    },
+    versionsOf(bucket, prefix) {
+      const out: StandinVersion[] = [];
+      for (const [k, held] of [...history.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+        const [b, key] = k.split("\u0000") as [string, string];
+        if (b !== bucket || !key.startsWith(prefix)) continue;
+        held.forEach((v, i) =>
+          out.push({
+            key,
+            versionId: v.versionId,
+            deleteMarker: v.deleteMarker,
+            isLatest: i === 0,
+            size: v.bytes?.length ?? 0,
+          }),
+        );
+      }
+      return out;
+    },
+    resetVersions() {
+      history.clear();
+      checksums.clear();
+      policies.clear();
+    },
+    setBucketPolicy(bucket, policy) {
+      if (policy === null) policies.delete(bucket);
+      else policies.set(bucket, JSON.stringify(policy));
     },
     stop() {
       server.stop(true);

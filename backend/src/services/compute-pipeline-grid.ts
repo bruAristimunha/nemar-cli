@@ -103,14 +103,13 @@ const gridSql = (eligible: string): string => `SELECT d.dataset_id AS dataset_id
             WHEN s.version = ${VERSION_TAG_SQL(`(${NEWEST_VERSION_SQL("d")})`)} THEN 1 ELSE 0 END
          AS current_version,
        j.state AS job_state, j.executor AS executor, j.runner_id AS runner_id, rn.name AS runner_name,
-       r.checkpoint AS checkpoint, r.reported_at AS reported_at, r.reports AS reports,
-       r.reconciled_at AS reconciled_at, r.outcome AS outcome, r.disagreement AS disagreement,
+       s.checkpoint AS checkpoint, s.reported_at AS reported_at, s.reports AS reports,
+       s.reconciled_at AS reconciled_at, s.outcome AS outcome, s.disagreement AS disagreement,
        ${PIPELINE_RUN_STATUS_SQL} AS status
   FROM datasets d
   LEFT JOIN compute_pipeline_stamps s ON s.id = (${NEWEST_STAMP_SQL})
   LEFT JOIN compute_jobs j ON j.id = s.job_id
   LEFT JOIN compute_runners rn ON rn.id = j.runner_id
-  LEFT JOIN compute_pipeline_progress_runs r ON r.stamp_id = s.id
  WHERE ${eligible}
    AND (?2 IS NULL OR d.dataset_id = ?2)`;
 
@@ -210,7 +209,7 @@ export const TREND_SQL = `SELECT date(s.updated_at) AS day,
 /** D1's clock: the answer's `as_of` and today's date, so the trend's days are D1's, never the Worker's. */
 const CLOCK_SQL = `SELECT datetime('now') AS now, date('now') AS today`;
 
-/** One run with its job, runner and run row, and what it shows; `?1` stamp id. */
+/** One run (its stamp carries its run) with its job and runner, and what it shows; `?1` stamp id. */
 export const RUN_DETAIL_SQL = `SELECT s.id AS stamp_id, s.dataset_id AS dataset_id, s.recipe AS recipe,
        s.version AS version, s.recipe_version AS recipe_version, s.engine AS engine, s.input AS input,
        s.attempt AS attempt, s.state AS stamp_state, s.refusal_code AS code, s.job_id AS job_id,
@@ -219,14 +218,13 @@ export const RUN_DETAIL_SQL = `SELECT s.id AS stamp_id, s.dataset_id AS dataset_
        CASE WHEN s.version = ${VERSION_TAG_SQL(`(${NEWEST_VERSION_SQL("s")})`)} THEN 1 ELSE 0 END
          AS current_version,
        j.state AS job_state, j.executor AS executor, j.runner_id AS runner_id, rn.name AS runner_name,
-       r.checkpoint AS checkpoint, r.reported_at AS reported_at, r.reports AS reports,
-       r.reconciled_at AS reconciled_at, r.outcome AS outcome, r.disagreement AS disagreement,
-       r.declared AS declared,
+       s.checkpoint AS checkpoint, s.reported_at AS reported_at, s.reports AS reports,
+       s.reconciled_at AS reconciled_at, s.outcome AS outcome, s.disagreement AS disagreement,
+       s.declared AS declared,
        ${PIPELINE_RUN_STATUS_SQL} AS status
   FROM compute_pipeline_stamps s
   LEFT JOIN compute_jobs j ON j.id = s.job_id
   LEFT JOIN compute_runners rn ON rn.id = j.runner_id
-  LEFT JOIN compute_pipeline_progress_runs r ON r.stamp_id = s.id
  WHERE s.id = ?1`;
 
 /** A run's progress rows; `?1` stamp id. */

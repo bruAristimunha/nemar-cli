@@ -408,11 +408,10 @@ describe("only a stored, in-date derivative of the run is read", () => {
       );
       follows = id;
       if (skip !== null) {
-        db.run("INSERT INTO compute_derivative_skips (stamp_id, word, held_by) VALUES (?, ?, ?)", [
-          id,
-          skip.word,
-          skip.heldBy,
-        ]);
+        db.run(
+          "UPDATE compute_pipeline_stamps SET derivative_skip = ?, derivative_skip_at = datetime('now'), derivative_held_by = ? WHERE id = ?",
+          [skip.word, skip.heldBy, id],
+        );
       }
       return id;
     };

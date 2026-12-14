@@ -19,6 +19,11 @@
  * for `nemar-ica`, in that order; each pre-check at `preprocess`. A `steps.py` that declares `CHECKPOINTS`
  * must declare `PRE_CHECKS` too, and its `CHECKPOINTS` must be the registry's map, step for step.
  *
+ * The floor on the Zarr input has steps of its own after `STEP_ORDER`'s (`RECIPE_ZARR_STEPS`: `signal`, from
+ * `1.0.0-b6`, ADR 0176), declared as `ZARR_STEPS` beside `STEP_ORDER`, which the archive input and nemar-ica share
+ * and which does not list them: the floor's map is `STEP_ORDER` then its `ZARR_STEPS`, and a map that counts one
+ * needs the `steps.py` to declare them, equal to the map's, so a Zarr-only step is never counted unseen.
+ *
  * A recipe's quality plugins (ADR 0134 decisions 6 and 7) are steps of the map too, all at `quality` (ADR 0137
  * removed the `figures` checkpoint), declared in nemar-process as `PLUGINS = (("name", "version"), ...)` beside
  * `STEP_ORDER`, which does not list them. Until a `steps.py` declares `PLUGINS` (nemar-process
@@ -56,6 +61,7 @@ import {
   NEMAR_ICA_GATED_EXITS,
   RECIPE_PLUGIN_STEPS,
   RECIPE_PRE_CHECKS,
+  RECIPE_ZARR_STEPS,
   findRecipe,
 } from "../shared/compute-recipes";
 
@@ -293,6 +299,8 @@ describe("the parsing of the nemar-process sources", () => {
     ]);
     expect(stepOrderOf('# STEP_ORDER = ("x",)\n')).toBeNull();
     expect(stepOrderOf('PRE_CHECKS = ("a", "b")\n', "PRE_CHECKS")).toEqual(["a", "b"]);
+    expect(stepOrderOf('ZARR_STEPS = ("signal",)\n', "ZARR_STEPS")).toEqual(["signal"]);
+    expect(stepOrderOf('# ZARR_STEPS = ("signal",)\n', "ZARR_STEPS")).toBeNull();
   });
 
   test("CHECKPOINTS is read as name and step pairs across lines, comments ignored, or null", () => {
@@ -485,7 +493,7 @@ describe("the registry matches the nemar-process sources", () => {
   );
 
   test.skipIf(!required && !present)(
-    "every recipe's checkpoint map is its STEP_ORDER plus its PRE_CHECKS, and its CHECKPOINTS (ADR 0134)",
+    "every recipe's checkpoint map is its STEP_ORDER plus its ZARR_STEPS and PRE_CHECKS, and its CHECKPOINTS (ADR 0134)",
     () => {
       const dir = DIR as string;
       const read = (f: string) => readFileSync(join(dir, f), "utf8");
@@ -493,15 +501,25 @@ describe("the registry matches the nemar-process sources", () => {
       const icaOwn = stepOrderOf(read(STEPS["nemar-ica"] as string));
       expect(floorOrder, "nemar_floor/steps.py has no STEP_ORDER").not.toBeNull();
       expect(icaOwn, "nemar_ica/steps.py has no STEP_ORDER").not.toBeNull();
+      // the floor's Zarr-only steps follow its STEP_ORDER; nemar-ica's map holds none (ADR 0176 decision 2)
+      const floorZarr = stepOrderOf(read(STEPS["nemar-floor"] as string), "ZARR_STEPS") ?? [];
       const expected: Record<string, string[]> = {
-        "nemar-floor": floorOrder as string[],
+        "nemar-floor": [...(floorOrder as string[]), ...floorZarr],
         "nemar-ica": [...(floorOrder as string[]), ...(icaOwn as string[])],
       };
       const pre: readonly string[] = RECIPE_PRE_CHECKS;
       const plugins: readonly string[] = RECIPE_PLUGIN_STEPS;
+      const zarrOnly: readonly string[] = RECIPE_ZARR_STEPS;
       for (const recipe of COMPUTE_RECIPES) {
         const map = findRecipe(recipe.name)?.checkpoints ?? [];
         const mapped = map.flatMap((c) => [...c.steps]);
+        // a map that counts a Zarr-only step: its steps.py declares ZARR_STEPS, the map's, in order, and the
+        // registry's list holds every one it declares
+        const declaredZarr = stepOrderOf(read(STEPS[recipe.name] as string), "ZARR_STEPS");
+        const mappedZarr = mapped.filter((s) => zarrOnly.includes(s));
+        if (mappedZarr.length > 0 || declaredZarr !== null) {
+          expect(declaredZarr, `${recipe.name} ZARR_STEPS`).toEqual(mappedZarr);
+        }
         // the pre-checks are step ids of the table, not of the record, and the plugins are listed apart:
         // STEP_ORDER lists neither
         expect(

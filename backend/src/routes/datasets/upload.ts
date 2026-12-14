@@ -17,6 +17,7 @@ import {
   POLICY_FULL_TAG,
   hasHeadroomForNewDataset,
 } from "../../services/bucket-policy";
+import { centralCheckDispatchOn } from "../../services/central-check-dispatch";
 import { generateDatasetId, isSandboxDatasetId, isValidDatasetId } from "../../services/datasetId";
 import { isNonProductionEnv, testS3EndpointOverride } from "../../services/environment";
 import {
@@ -38,6 +39,7 @@ import {
   alertIfPolicyFull,
   notifyIfPolicyNearCap,
   notifyStoragePolicyAlert,
+  policyWriteContext,
 } from "../../services/storage-policy-alert";
 import {
   generateDownloadPolicy,
@@ -557,6 +559,7 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
               endpointUrl: testS3EndpointOverride(c.env),
             },
             datasetId,
+            policyWriteContext(c.env),
           );
           await notifyIfPolicyNearCap(c.env, written);
         } catch (s3Error) {
@@ -835,7 +838,10 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
       // S3 permission and the claimed row, so a refused create leaves no
       // orphan. No upload URL is ever issued on this path.
       try {
-        await notifyIfPolicyNearCap(c.env, await markDatasetPrivate(createS3Options, datasetId));
+        await notifyIfPolicyNearCap(
+          c.env,
+          await markDatasetPrivate(createS3Options, datasetId, policyWriteContext(c.env)),
+        );
       } catch (s3Error) {
         await alertIfPolicyFull(c.env, s3Error);
         const s3Msg = s3Error instanceof Error ? s3Error.message : String(s3Error);
@@ -1407,20 +1413,22 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
       // templates; in the steady state this is a single Contents API list call).
       let workflowDeployed: string[] = [];
       let workflowAlreadyPresent: string[] = [];
-      try {
-        const workflowResult = await ensureWorkflowsDeployed(datasetId, "main", pat);
-        workflowDeployed = workflowResult.deployed;
-        workflowAlreadyPresent = workflowResult.alreadyPresent;
-        if (workflowResult.errors.length > 0) {
-          console.error("Failed to deploy some workflows:", workflowResult.errors);
-          warnings.push(
-            `Some GitHub workflows could not be deployed: ${workflowResult.errors.join("; ")}`,
-          );
+      if (!centralCheckDispatchOn(c.env, datasetId)) {
+        try {
+          const workflowResult = await ensureWorkflowsDeployed(datasetId, "main", pat);
+          workflowDeployed = workflowResult.deployed;
+          workflowAlreadyPresent = workflowResult.alreadyPresent;
+          if (workflowResult.errors.length > 0) {
+            console.error("Failed to deploy some workflows:", workflowResult.errors);
+            warnings.push(
+              `Some GitHub workflows could not be deployed: ${workflowResult.errors.join("; ")}`,
+            );
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          console.error("Failed to deploy workflows:", error);
+          warnings.push(`GitHub workflow deployment failed: ${msg}`);
         }
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        console.error("Failed to deploy workflows:", error);
-        warnings.push(`GitHub workflow deployment failed: ${msg}`);
       }
 
       // No branch protection here (epic #713): a newly finalized dataset is

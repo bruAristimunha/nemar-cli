@@ -158,6 +158,8 @@ async function results(c: ComputeCtx): Promise<Response> {
       total: made.total,
       truncated: made.truncated,
       next_after: made.next_after,
+      // A direct job's product went to the derivative store and is not linked (card D2 decision 13).
+      ...(made.product_location === undefined ? {} : { product_location: made.product_location }),
       bearer_links: true,
       notice: COMPUTE_BEARER_NOTICE,
     },

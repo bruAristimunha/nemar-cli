@@ -294,8 +294,13 @@ describe("status", () => {
       environment: "production",
       compute_enabled: false,
       pipelines_dispatch_enabled: false,
+      product_direct: false,
     });
     expect(r.stderr.trim()).toBe("");
+    // The human form says the direct store's switch too (card D2 decision 14).
+    expect((await runCli("admin", ["status"])).stdout).toContain(
+      "direct derivative store switch: off",
+    );
   });
 
   test("a configured Worker prints the strategy and both steps as fixed words, and no secret", async () => {

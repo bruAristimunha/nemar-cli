@@ -15,10 +15,20 @@
  */
 
 import { licenseTier } from "../lib/license.js";
+import type { Bindings } from "../types/bindings.js";
 import { ANONYMOUS_AUTHORS_LABEL } from "./anonymity.js";
 import { countSubjectDirs, extractTasks, parseParticipantsTsv } from "./bids-tree.js";
+import { isDerivativeCarveOutTier } from "./bucket-policy.js";
 import { detectModalitiesFromTree } from "./datacite.js";
+import { testS3EndpointOverride } from "./environment.js";
 import type { DatasetVersionIntegrityResult } from "./import-integrity.js";
+import { BucketPolicyFullError, rewriteDerivativeCarveOuts } from "./s3.js";
+import {
+  alertIfPolicyFull,
+  notifyIfPolicyNearCap,
+  notifyStoragePolicyAlert,
+  policyWriteContext,
+} from "./storage-policy-alert.js";
 
 export interface DatasetMetadataColumns {
   subject_count: number | null;
@@ -544,10 +554,63 @@ export interface DatasetCatalogFields {
   sessions_count?: number | null;
 }
 
+/** Stable log tag for a derivative carve-out rewrite that failed after a tier change. */
+export const DERIVATIVE_REWRITE_FAILED_TAG = "[bucket-policy:derivatives]";
+
+/**
+ * After a license-tier change that crosses into or out of `noderiv`/`unknown`,
+ * rewrite the bucket policy's derivative carve-outs in the same request (ADR
+ * 0145, amendment of 2026-12-10). Never throws: a failure is logged with
+ * {@link DERIVATIVE_REWRITE_FAILED_TAG}, a refusal at the cap sends the
+ * `derivatives_full` alert, any other failure (S3, D1, a lost update, no
+ * policy) the `derivatives_rewrite_failed` alert (naming the first dataset of
+ * the day, one daily stamp), and the
+ * next policy write (any visibility transition, or the administrator's
+ * rewrite) corrects the entries, since every write rebuilds them from D1.
+ */
+async function rewriteCarveOutsAfterTierChange(env: Bindings, datasetId: string): Promise<void> {
+  try {
+    const result = await rewriteDerivativeCarveOuts(
+      {
+        bucket: env.S3_BUCKET,
+        region: env.AWS_REGION,
+        accessKeyId: env.AWS_ACCESS_KEY_ID,
+        secretAccessKey: env.AWS_SECRET_ACCESS_KEY,
+        endpointUrl: testS3EndpointOverride(env),
+      },
+      policyWriteContext(env),
+    );
+    await notifyIfPolicyNearCap(env, result.written ? result.bytesAfter : null);
+  } catch (err) {
+    console.error(
+      `${DERIVATIVE_REWRITE_FAILED_TAG} rewrite after the license-tier change of ${datasetId} failed; the next policy write corrects it:`,
+      err instanceof Error ? err.message : err,
+    );
+    if (err instanceof BucketPolicyFullError) {
+      await alertIfPolicyFull(env, err);
+    } else {
+      await notifyStoragePolicyAlert(env, {
+        condition: "derivatives_rewrite_failed",
+        datasetId,
+        reason: (err instanceof Error ? err.message : String(err)).slice(0, 300),
+      });
+    }
+  }
+}
+
+/**
+ * Write the catalog fact columns. With `env`, a license whose tier crosses
+ * into or out of `noderiv`/`unknown` also rewrites the bucket policy's
+ * derivative carve-outs, whatever the dataset's visibility, after the D1
+ * write (see
+ * {@link rewriteCarveOutsAfterTierChange}); the enrichment path, the only one
+ * that writes a license, passes it.
+ */
 export async function writeDatasetCatalogFields(
   db: D1Database,
   datasetId: string,
   fields: DatasetCatalogFields,
+  env?: Bindings,
 ): Promise<{ changes: number }> {
   const readme = fields.readme != null ? fields.readme.slice(0, README_MAX) : null;
   // Derive the license tier from the same value being written so license and
@@ -555,6 +618,18 @@ export async function writeDatasetCatalogFields(
   // so the COALESCE preserves the existing tier rather than clobbering it to
   // 'unknown' on a license-less update.
   const licenseTierValue = fields.license != null ? licenseTier(fields.license) : null;
+  // The tier before this write, read only when a tier is written and the
+  // policy can be rewritten, to tell whether the derivative carve-out changes.
+  // Not filtered by D1 visibility: the policy, not D1, says what is public at
+  // the moment of the write, and the rewrite writes nothing when the entries
+  // do not change (a private dataset's prefix is already carved out).
+  const previous =
+    env && licenseTierValue !== null
+      ? await db
+          .prepare("SELECT license_tier FROM datasets WHERE dataset_id = ?")
+          .bind(datasetId)
+          .first<{ license_tier: string }>()
+      : null;
   const result = await db
     .prepare(
       // `authors` is withheld for an anonymous deposit HERE, in the single
@@ -597,6 +672,15 @@ export async function writeDatasetCatalogFields(
     console.warn(
       `[catalog-fields] No rows updated for ${datasetId} - dataset may have been deleted or renamed`,
     );
+  }
+  if (
+    env &&
+    changes > 0 &&
+    previous != null &&
+    licenseTierValue !== null &&
+    isDerivativeCarveOutTier(previous.license_tier) !== isDerivativeCarveOutTier(licenseTierValue)
+  ) {
+    await rewriteCarveOutsAfterTierChange(env, datasetId);
   }
   return { changes };
 }

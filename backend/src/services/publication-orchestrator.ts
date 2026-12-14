@@ -63,6 +63,7 @@ import {
   checkApprovalDispatchToken,
   resolveApprover,
 } from "./approval-dispatch";
+import { centralCheckDispatchOn } from "./central-check-dispatch";
 import {
   isCentralManifestWorkflowEnabled,
   publishEzidVersionDoiViaCentral,
@@ -95,6 +96,7 @@ import {
   getMainBranchSha,
   getTreeAtRef,
   getWorkflowRuns,
+  readCentralBidsRun,
   setRepoVisibility,
 } from "./github";
 import { getDatasetsToken } from "./github-auth";
@@ -106,6 +108,7 @@ import {
   importDataUnverified,
 } from "./import-release";
 import { generateManifest } from "./manifest";
+import { bidsValidationGatesPublication } from "./mirror-bids-validation";
 import { scheduleNeurobagelSync } from "./neurobagel-hooks.js";
 import { readReviewIntent } from "./pr-review-eligibility.js";
 import { addPublicationLicense } from "./publication-license";
@@ -126,7 +129,7 @@ import {
   waitForPublicPropagation,
 } from "./s3";
 import { INSERT_DATASET_VERSION_SQL, columnsFromDescription } from "./source-snapshot";
-import { alertIfPolicyFull } from "./storage-policy-alert.js";
+import { alertIfPolicyFull, policyWriteContext } from "./storage-policy-alert.js";
 import { ZARR_REQUEUE_AT_PATH } from "./sweep-stamps";
 import {
   OWNER_NAME_MISSING_MESSAGE,
@@ -561,42 +564,67 @@ async function stepCiCheck(c: ApproveStepContext): Promise<RespondOutcome | unde
         );
       }
       await updateProgress("ci_check");
+    } else if (!bidsValidationGatesPublication(c.dataset)) {
+      // An OpenNeuro mirror skips BIDS validation (ADR 0179): OpenNeuro validated the snapshot
+      // upstream, so the step passes without reading the run or touching the repository's
+      // workflows, and a GitHub that cannot answer does not stop the approval. Not an
+      // administrator's skip, so no `publication_ci_check_skipped` row: it is the rule.
+      await startStep("ci_check");
+      console.log(`[publish] ci_check for ${datasetId}: OpenNeuro mirror, BIDS validation skipped`);
+      await updateProgress("ci_check");
     } else {
       try {
         await startStep("ci_check");
 
-        const bidsExists = await checkWorkflowExists(
-          repoName,
-          ".github/workflows/bids-validation.yml",
-          pat,
-        );
-        if (!bidsExists) {
-          const deployResult = await deployWorkflows(repoName, pat);
-          if (!deployResult.success) {
-            throw new Error(
-              `Failed to deploy CI workflows to ${repoName}: ${deployResult.errors.join("; ")}`,
-            );
+        const central = centralCheckDispatchOn(c.env, repoName);
+        if (!central) {
+          const bidsExists = await checkWorkflowExists(
+            repoName,
+            ".github/workflows/bids-validation.yml",
+            pat,
+          );
+          if (!bidsExists) {
+            const deployResult = await deployWorkflows(repoName, pat);
+            if (!deployResult.success) {
+              throw new Error(
+                `Failed to deploy CI workflows to ${repoName}: ${deployResult.errors.join("; ")}`,
+              );
+            }
           }
         }
 
-        // Check latest run status (if workflow existed, verify it passes)
-        // Freshly deployed workflows have no runs yet, which is acceptable
-        const runs = await getWorkflowRuns(repoName, "bids-validation.yml", pat);
-        if (runs.length > 0) {
-          const latest = runs[0];
-          if (latest.conclusion === "failure") {
-            await updateProgress("ci_check", "BIDS validation CI is failing");
-            return c.json(
-              {
-                error: "CI check failed: BIDS validation is failing",
-                dataset_id: datasetId,
-                step: "ci_check",
-                steps_completed: completed,
-                step_results: stepResults,
-              },
-              422,
-            );
-          }
+        const latest = central
+          ? await readCentralBidsRun(repoName, pat)
+          : (await getWorkflowRuns(repoName, "bids-validation.yml", pat))[0];
+        if (latest?.conclusion === "failure") {
+          await updateProgress("ci_check", "BIDS validation CI is failing");
+          return c.json(
+            {
+              error: "CI check failed: BIDS validation is failing",
+              dataset_id: datasetId,
+              step: "ci_check",
+              steps_completed: completed,
+              step_results: stepResults,
+            },
+            422,
+          );
+        }
+        // The central check passes only as a completed success at main's head, the table the
+        // publish request and the blocked sweep apply. Absent, running, cancelled, timed out,
+        // neutral, skipped or stale is not a verdict yet.
+        if (central && latest?.conclusion !== "success") {
+          const state = latest ? (latest.conclusion ?? latest.status) : "absent";
+          await updateProgress("ci_check", `BIDS validation has not passed (${state})`);
+          return c.json(
+            {
+              error: `CI check failed: BIDS validation has not passed on main (${state})`,
+              dataset_id: datasetId,
+              step: "ci_check",
+              steps_completed: completed,
+              step_results: stepResults,
+            },
+            422,
+          );
         }
 
         await updateProgress("ci_check");
@@ -672,7 +700,7 @@ async function stepS3PublicRead(c: ApproveStepContext): Promise<RespondOutcome |
       await startStep("s3_public_read");
 
       const { attempts: s3PublicAttempts } = await withRetry(
-        () => markDatasetPublic(getS3Config(c.env), datasetId),
+        () => markDatasetPublic(getS3Config(c.env), datasetId, policyWriteContext(c.env)),
         "s3_public_read",
       );
 
@@ -1015,6 +1043,8 @@ async function stepRepoPublic(c: ApproveStepContext): Promise<RespondOutcome | u
           // PR-only rule has not bitten yet. It applied silently: a successful
           // ruleset is not logged, and the depositor would have found out at
           // acceptance time.
+          bidsGatesRuleset: bidsValidationGatesPublication(c.dataset),
+          installShims: !centralCheckDispatchOn(c.env, repoName),
           visibility: repoShouldBePrivate ? "private" : "public",
           // Read after the visibility update and the stamp above, so a published dataset is given
           // the required review and an anonymous release, which is not reviewed, is not (ADR 0107).

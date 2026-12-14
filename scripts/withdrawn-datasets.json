@@ -22,21 +22,21 @@
   },
   {
     "dataset_id": "on008014",
-    "reason": "upstream_403",
-    "withdrawn": true,
-    "data_keys_missing": 1095,
+    "reason": "recovered",
+    "withdrawn": false,
+    "data_keys_missing": 0,
     "data_keys_total": 1107,
-    "data_available": 0.0108,
-    "note": "Objects listed anonymously at their correct sizes; anonymous GetObject returns 403 for every one. 1,095 of 1,107 data keys, 98.9% of its data."
+    "data_available": 1.0,
+    "note": "Restored and recovered in full 2026-12-11 (#2869, ADR 0164): the 1,095 keys refused upstream in 2026-09 copied (120.8 GiB), 1,107 of 1,107 data keys present."
   },
   {
     "dataset_id": "on008017",
-    "reason": "upstream_403",
-    "withdrawn": true,
-    "data_keys_missing": 37,
+    "reason": "recovered",
+    "withdrawn": false,
+    "data_keys_missing": 2,
     "data_keys_total": 171,
-    "data_available": 0.7836,
-    "note": "Objects listed anonymously; anonymous GetObject returns 403. 37 of 171 data keys, 21.6% of its data."
+    "data_available": 0.9883,
+    "note": "Restored 2026-12-11 (#2869, ADR 0164): 35 of the 37 refused keys copied (1.9 GiB); 2 keys (42 MiB) are still refused upstream and shown as missing. 169 of 171 data keys present."
   },
   {
     "dataset_id": "on008065",
@@ -48,29 +48,29 @@
   {
     "dataset_id": "on008092",
     "reason": "upstream_403",
-    "withdrawn": true,
+    "withdrawn": false,
     "data_keys_missing": 155,
     "data_keys_total": 155,
     "data_available": 0.0,
-    "note": "Every data key refused: 155 of 155, 100% of its data."
+    "note": "Restored 2026-12-11 under ADR 0164 (#2869): listed with its availability shown. Every data key is still refused upstream (155 of 155, re-measured 2026-12-11), so its page shows all of its data as missing."
   },
   {
     "dataset_id": "on008099",
-    "reason": "upstream_403",
-    "withdrawn": true,
-    "data_keys_missing": 30,
+    "reason": "recovered",
+    "withdrawn": false,
+    "data_keys_missing": 0,
     "data_keys_total": 30,
-    "data_available": 0.0,
-    "note": "Every data key refused: 30 of 30, 100% of its data."
+    "data_available": 1.0,
+    "note": "Restored and recovered in full 2026-12-11 (#2869, ADR 0164): all 30 keys refused upstream in 2026-09 copied."
   },
   {
     "dataset_id": "on008115",
-    "reason": "upstream_403",
-    "withdrawn": true,
-    "data_keys_missing": 180,
+    "reason": "recovered",
+    "withdrawn": false,
+    "data_keys_missing": 0,
     "data_keys_total": 180,
-    "data_available": 0.0,
-    "note": "Every data key refused: 180 of 180, 100% of its data."
+    "data_available": 1.0,
+    "note": "Restored and recovered in full 2026-12-11 (#2869, ADR 0164): all 180 keys refused upstream in 2026-09 copied (0.1 GiB)."
   },
   {
     "dataset_id": "on005279",

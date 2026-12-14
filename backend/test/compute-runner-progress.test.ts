@@ -33,6 +33,8 @@ import {
   type GithubCompareStandin,
   startGithubCompareStandin,
 } from "./helpers/github-compare-standin";
+import { sizedServingIndex } from "./helpers/serving-index-fixture";
+import { HAS_RUN, RUN_COLUMNS } from "./helpers/stamp-run";
 
 let fx: LifecycleFixture;
 let ids: Record<keyof typeof COMPUTE_KEYS, number>;
@@ -89,7 +91,7 @@ async function dataset(): Promise<string> {
   const id = `nm${String(5000 + ++seq).padStart(6, "0")}`;
   await seedEegDataset(env, id);
   github.tag(id, "v1.0.0", COMMIT);
-  github.index(id, { source_commit: COMMIT, store_count: 3 });
+  github.index(id, sizedServingIndex(COMMIT));
   await env.DB.prepare(
     "UPDATE datasets SET zarr_source_commit = ?1, zarr_status = 'ready', zarr_store_count = 3 WHERE dataset_id = ?2",
   )
@@ -198,7 +200,7 @@ const rows = (stampId: number) =>
     .all<Loose>()
     .then((r) => r.results);
 const run = (stampId: number) =>
-  env.DB.prepare("SELECT * FROM compute_pipeline_progress_runs WHERE stamp_id = ?1")
+  env.DB.prepare(`SELECT ${RUN_COLUMNS} FROM compute_pipeline_stamps WHERE id = ?1 AND ${HAS_RUN}`)
     .bind(stampId)
     .first<Loose>();
 const leaseOf = (jobId: string) =>
@@ -214,7 +216,7 @@ const ageLease = (jobId: string) =>
     .run();
 const ageReport = (stampId: number, seconds: number) =>
   env.DB.prepare(
-    `UPDATE compute_pipeline_progress_runs SET reported_at = datetime('now', '-${seconds} seconds') WHERE stamp_id = ?1`,
+    `UPDATE compute_pipeline_stamps SET reported_at = datetime('now', '-${seconds} seconds') WHERE id = ?1`,
   )
     .bind(stampId)
     .run();

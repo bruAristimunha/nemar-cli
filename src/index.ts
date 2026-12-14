@@ -30,6 +30,7 @@ import {
 import { completionCommand } from "./commands/completion.js";
 import { computeCommand } from "./commands/compute.js";
 import { createDownloadCommand, createUploadCommand, datasetCommand } from "./commands/dataset.js";
+import { derivativesCommand } from "./commands/derivatives.js";
 import { doctorCommand } from "./commands/doctor.js";
 import { engineCommand } from "./commands/engine.js";
 import { sandboxCommand } from "./commands/sandbox.js";
@@ -230,6 +231,7 @@ program.addCommand(adminCommand);
 program.addCommand(doctorCommand);
 program.addCommand(completionCommand);
 program.addCommand(zarrCommand);
+program.addCommand(derivativesCommand);
 program.addCommand(engineCommand);
 
 // ============================================================================

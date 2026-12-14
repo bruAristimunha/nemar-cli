@@ -2,7 +2,8 @@
  * Bucket-policy transitions and alerts over real policy documents (#2497,
  * ADR 0145).
  *
- * `markDatasetPublic` / `markDatasetPrivate` run unchanged through
+ * `markDatasetPublic` / `markDatasetPrivate` (given the env they rebuild the
+ * derivative carve-outs from, ADR 0145 amendment of 2026-12-10) run through
  * `transitionDatasetVisibility` against the local S3 stand-in (reached through
  * `endpointUrl`), so every assertion reads the policy the stand-in actually
  * stored. The alerts run unchanged against bun:sqlite behind realD1 and the
@@ -33,6 +34,7 @@ import {
   alertIfPolicyFull,
   notifyIfPolicyNearCap,
   notifyStoragePolicyAlert,
+  policyWriteContext,
 } from "../src/services/storage-policy-alert";
 import type { Bindings } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
@@ -109,7 +111,7 @@ afterEach(() => {
 describe("transitions over a wildcard policy, through the S3 stand-in", () => {
   test("making one id of a covered decade public leaves the other nine private", async () => {
     s3.setBucketPolicy(rawPolicy([STAGING_PREFIX, "nm00054?", "nm000111"]));
-    await markDatasetPublic(opts(), "nm000543");
+    await markDatasetPublic(opts(), "nm000543", policyWriteContext(env()));
     const after = stored();
     expect(isDatasetPrivate(after, BUCKET, "nm000543")).toBe(false);
     for (const id of decade("nm00054").filter((i) => i !== "nm000543")) {
@@ -123,12 +125,12 @@ describe("transitions over a wildcard policy, through the S3 stand-in", () => {
 
   test("making it private again recompacts the decade and returns the written size", async () => {
     s3.setBucketPolicy(rawPolicy([STAGING_PREFIX, ...decade("nm00054").slice(0, 9)]));
-    const bytes = await markDatasetPrivate(opts(), "nm000549");
+    const bytes = await markDatasetPrivate(opts(), "nm000549", policyWriteContext(env()));
     const arns = stored().Statement.find((s) => s.Sid === PUBLIC_ACCESS_SID)?.NotResource;
     expect(arns).toEqual([prefixArn(BUCKET, STAGING_PREFIX), prefixArn(BUCKET, "nm00054?")]);
     expect(bytes).toBe(policyByteSize(stored()));
     // Idempotent: nothing to write, so no size.
-    expect(await markDatasetPrivate(opts(), "nm000545")).toBeNull();
+    expect(await markDatasetPrivate(opts(), "nm000545", policyWriteContext(env()))).toBeNull();
   });
 
   test("a removal that would expand a hundred past the cap is refused before any write", async () => {
@@ -146,7 +148,7 @@ describe("transitions over a wildcard policy, through the S3 stand-in", () => {
     const before = JSON.stringify(stored());
     let caught: unknown;
     try {
-      await markDatasetPublic(opts(), "nm000543");
+      await markDatasetPublic(opts(), "nm000543", policyWriteContext(env()));
     } catch (err) {
       caught = err;
     }

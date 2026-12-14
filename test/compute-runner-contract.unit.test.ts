@@ -625,7 +625,14 @@ describe("the JSON Schema is the contract the runner copies", () => {
     expect(Object.keys(jobDef.properties).sort()).toEqual(
       Object.keys(RunnerClaimedJobSchema.shape).sort(),
     );
-    expect([...jobDef.required].sort()).toEqual(Object.keys(RunnerClaimedJobSchema.shape).sort());
+    // The one optional key of a claimed job: its disk need, stated only to a claim that stated its disk (card NP4).
+    const jobShape = RunnerClaimedJobSchema.shape as Record<string, z.ZodTypeAny>;
+    expect([...jobDef.required].sort()).toEqual(
+      Object.keys(jobShape)
+        .filter((k) => !jobShape[k]?.isOptional())
+        .sort(),
+    );
+    expect(jobDef.required).not.toContain("disk_bytes");
   });
 
   test("every enumeration and constant is read from the constants", () => {
@@ -654,6 +661,13 @@ describe("the JSON Schema is the contract the runner copies", () => {
       minimum: 1,
       maximum: RUNNER_MAX_FREE_SLOTS,
     });
+    // Optional: a claim without it is handed jobs as before.
+    expect(claim.free_disk_bytes).toEqual({
+      type: "integer",
+      minimum: 0,
+      maximum: Number.MAX_SAFE_INTEGER,
+    });
+    expect((DEFS.RunnerClaimRequest as Json).required).not.toContain("free_disk_bytes");
     const answer = (DEFS.RunnerClaimResponse as Json).properties;
     expect(answer.jobs.maxItems).toBe(RUNNER_MAX_FREE_SLOTS);
     expect(answer.jobs.items.properties.launch_spec_env.maxLength).toBe(LAUNCH_SPEC_ENV_MAX_CHARS);
@@ -755,6 +769,10 @@ function generate(): Case[] {
   };
   bound(claim, ["free_slots"], RUNNER_MAX_FREE_SLOTS, RUNNER_MAX_FREE_SLOTS + 1);
   bound(claim, ["free_slots"], 1, 0);
+  // The runner's free disk (card SIG1c): optional, whole, zero or more, at most a safe integer.
+  bound(claim, ["free_disk_bytes"], 0, -1);
+  bound(claim, ["free_disk_bytes"], Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1);
+  bound(claim, ["free_disk_bytes"], 10 * 1024 ** 3, 1.5);
   bound(
     claim,
     ["runner_version"],
@@ -793,6 +811,10 @@ function generate(): Case[] {
   bound(answer, ["jobs", 0, "cores"], 256, 257);
   bound(answer, ["jobs", 0, "gpus"], 8, 9);
   bound(answer, ["jobs", 0, "minutes"], 1, 0);
+  // A claimed job's disk need (card NP4): optional, whole, zero or more, at most a safe integer.
+  bound(answer, ["jobs", 0, "disk_bytes"], 0, -1);
+  bound(answer, ["jobs", 0, "disk_bytes"], Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1);
+  bound(answer, ["jobs", 0, "disk_bytes"], 55 * 1024 ** 3, 1.5);
   bound(answer, ["jobs", 0, "memory_mb"], null, 0);
   bound(
     answer,

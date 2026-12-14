@@ -25,6 +25,7 @@
 
 import { label, productPath } from "../../../shared/compute-naming.js";
 import { findRecipe } from "../../../shared/compute-recipes.js";
+import { isPrivate } from "../../../shared/contract/derivative-public-view.js";
 import {
   QUALITY_FILE_MAX_BYTES,
   QUALITY_RECORD_FORMAT,
@@ -33,11 +34,17 @@ import {
   qualityFileHeaders,
 } from "../../../shared/contract/quality-route.js";
 import { sha256HexOfBytes } from "../../../shared/contract/view-digest.js";
-import { DERIVATIVE_OBJECT_PREFIX } from "./compute-derivative-constants.js";
+import {
+  type LocatedDerivative,
+  type StoreEnv,
+  type StoreRef,
+  derivativeFileRef,
+  readStoreObject,
+} from "./compute-product-location.js";
 import { recordingViews } from "./quality-views.js";
 
-/** The derivative row a route has decided may be read: the fields the steps read. */
-export interface ServedDerivative {
+/** The derivative row a route has decided may be read: the fields the steps read, and where its files are. */
+export interface ServedDerivative extends LocatedDerivative {
   key: string;
   /** The ROW's dataset: the record must say it is of this dataset. */
   dataset_id: string;
@@ -72,22 +79,23 @@ export function pluginsOf(text: string | null): string[] | null {
   return Array.isArray(value) && value.every((v) => typeof v === "string") ? value : null;
 }
 
-/** Read an object of at most `max` bytes, or say why not; a larger one is never read into memory. */
+/**
+ * Read a derivative's object of at most `max` bytes through the location module, or say why not; a larger one is
+ * never read into memory, and the size the store stated is checked against the bytes read. A store that is not
+ * bound throws, as a store that fails does: the route answers both as unavailable.
+ */
 export async function readBounded(
-  bucket: R2Bucket,
-  key: string,
+  env: StoreEnv,
+  ref: StoreRef,
   max: number,
 ): Promise<
   { kind: "ok"; bytes: Uint8Array } | { kind: "missing" } | { kind: "too_large"; size: number }
 > {
-  const object = await bucket.get(key);
-  if (object === null) return { kind: "missing" };
-  // A larger object's body is never read: it is left unconsumed, and the runtime releases it.
-  if (object.size > max) return { kind: "too_large", size: object.size };
-  const bytes = new Uint8Array(await object.arrayBuffer());
-  // The size the store stated is the size read, or the object changed under the read.
-  if (bytes.byteLength > max) return { kind: "too_large", size: bytes.byteLength };
-  return { kind: "ok", bytes };
+  const read = await readStoreObject(env, ref, max);
+  if (read.kind === "later") throw new Error(`the ${ref.store} store is not bound`);
+  if (read.kind === "absent") return { kind: "missing" };
+  if (read.kind === "too_large") return read;
+  return { kind: "ok", bytes: read.bytes };
 }
 
 const refused = (word: QualityRouteWord): Served => ({ ok: false, word });
@@ -97,7 +105,7 @@ const refused = (word: QualityRouteWord): Served => ({ ok: false, word });
  * (`quality` or `quality-admin`) and the context it leads with (the admin mount's `stamp=<id>`, or none).
  */
 export async function serveRecordingViews(
-  bucket: R2Bucket,
+  env: StoreEnv,
   row: ServedDerivative,
   asked: ViewAsk,
   log: { tag: string; context?: string },
@@ -119,8 +127,8 @@ export async function serveRecordingViews(
   }
   const recordPath = productPath(asked.recording, label(recipe.name), "signalJourney", "json");
   const record = await readBounded(
-    bucket,
-    `${DERIVATIVE_OBJECT_PREFIX}${row.key}/${recordPath}`,
+    env,
+    derivativeFileRef(row, recordPath, isPrivate),
     QUALITY_RECORD_MAX_BYTES,
   );
   if (record.kind === "missing") return refused("quality_not_found");
@@ -170,10 +178,11 @@ export async function serveRecordingViews(
 
   // 5. A declared file, read again and hashed.
   const declared = views.files.get(asked.sha256);
-  if (declared === undefined) return refused("view_not_declared");
+  // The private runner file (D6's `isPrivate`) is never served, whatever a view declares (card D2).
+  if (declared === undefined || isPrivate(declared.location)) return refused("view_not_declared");
   const file = await readBounded(
-    bucket,
-    `${DERIVATIVE_OBJECT_PREFIX}${row.key}/${declared.location}`,
+    env,
+    derivativeFileRef(row, declared.location, isPrivate),
     QUALITY_FILE_MAX_BYTES,
   );
   if (file.kind === "missing") return refused("view_data_missing");

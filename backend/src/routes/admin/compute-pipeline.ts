@@ -131,6 +131,8 @@ const SENTENCES = {
   too_many_files: "That version has more files than a job can stage.",
   zarr_version_not_newest:
     "That recipe reads the dataset's one Zarr copy, which describes only the newest version.",
+  index_unsized:
+    "That dataset's serving index does not state the size of every EEG store, so a job that writes signals cannot be bounded.",
   zarr_copy_not_ready: "That dataset has no ready Zarr copy to read.",
   zarr_source_mismatch:
     "That dataset's Zarr copy could not be shown to be the tagged version's data; the reason says what was not shown.",

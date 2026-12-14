@@ -342,6 +342,24 @@ describe("the repo's own test workflow routes changes to jobs", () => {
   });
 });
 
+describe("the repo's own test workflow runs on every integration branch", () => {
+  const workflow = parse(
+    readFileSync(new URL("../.github/workflows/test.yml", import.meta.url), "utf8"),
+  ) as { on: Record<"push" | "pull_request", { branches: string[] }> };
+
+  for (const event of ["push", "pull_request"] as const) {
+    test(`${event} covers both epic branch patterns`, () => {
+      const { branches } = workflow.on[event];
+      expect(branches).toEqual(["main", "dev", "feature/issue-*-epic-*", "feature/epic-*"]);
+
+      const matches = (ref: string) => branches.some((pattern) => new Bun.Glob(pattern).match(ref));
+      expect(matches("feature/epic-0.10.75")).toBe(true);
+      expect(matches("feature/issue-2998-epic-0.10.74-closeout")).toBe(true);
+      expect(matches("fix/epic-075-ci-red")).toBe(false);
+    });
+  }
+});
+
 describe("a change to the validator pin alone", () => {
   /**
    * `validator-version.json` is read by the CLI (`src/lib/bids-validator.ts`) and bundled into

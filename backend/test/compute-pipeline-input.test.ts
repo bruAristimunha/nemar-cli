@@ -77,6 +77,17 @@ import {
   startGithubCompareStandin,
 } from "./helpers/github-compare-standin";
 import { logged } from "./helpers/logs";
+import { sizedServingIndex } from "./helpers/serving-index-fixture";
+
+/**
+ * The floor's registry entry with its signals off, for the queue's candidate statement only: a signal recipe is not
+ * queued over the Zarr input (card SIG1c), and nemar-floor declares signals from 1.0.0-b6 on (card B6), so a case
+ * about how the queue reads the input reads it for the same name and version without them.
+ */
+const queuedFloor = () => ({
+  ...(findRecipe("nemar-floor") as NonNullable<ReturnType<typeof findRecipe>>),
+  signals: false,
+});
 
 let fx: LifecycleFixture;
 const handle = makeComputeApp();
@@ -158,7 +169,7 @@ async function dataset(w: World, id = freshId()): Promise<string> {
   const owner = w.name === "bun:sqlite" ? undefined : await seedUser(w.d1, {});
   await seedEegDataset(env, id, owner === undefined ? {} : { owner });
   github.tag(id, "v1.0.0", COMMIT);
-  github.index(id, { source_commit: COMMIT, store_count: 3 });
+  github.index(id, sizedServingIndex(COMMIT));
   await w.d1
     .prepare(
       "UPDATE datasets SET zarr_source_commit = ?1, zarr_status = 'ready', zarr_store_count = 3 WHERE dataset_id = ?2",
@@ -649,8 +660,10 @@ describe("an input the executor does not run is refused before anything is writt
     // Its pool is the GPU allocation: a job of 6 cores and a GPU for 12 hours is held against it.
     await fundPipelines(w.env(), 100_000_000, true);
     const env = w.env();
-    // The world's index names the tag's commit but lists no stores, which the recipe could not use.
+    // An index that names the tag's commit but lists no stores, which the recipe could not use (the world's own
+    // lists sized stores, for the floor's signals).
     const id = await dataset(w);
+    github.index(id, { source_commit: COMMIT, store_count: 3 });
     const dry = await pipelineDryRun(env, { recipe: "nemar-ica", datasetId: id });
     expect(dry).toMatchObject({
       ok: true,
@@ -804,10 +817,11 @@ describe("an input the executor does not run is refused before anything is writt
 // --- (c) The queue and the dry run -----------------------------------------------------------------------------
 
 describe("the queue and the dry run read the input", () => {
+  // The queue's rule of the input is read for the floor's entry with its signals off: nemar-floor writes signals from
+  // 1.0.0-b6 on, and a signal recipe is never queued over the Zarr input (card SIG1c, the case below), so the Zarr
+  // side of the rule is held with the same name and version and no signals.
   const candidates = async (env: Bindings, input?: "bids" | "zarr") =>
-    (await pipelineCandidates(env, findRecipe("nemar-floor") as never, 50, "", input)).map(
-      (c) => c.dataset_id,
-    );
+    (await pipelineCandidates(env, queuedFloor() as never, 50, "", input)).map((c) => c.dataset_id);
 
   test("a dataset a Zarr run has stamped is still a BIDS candidate, and the other way round (MUTATION: drop input from the candidate statement)", async () => {
     const [w] = worlds() as [World];
@@ -882,6 +896,44 @@ describe("the queue and the dry run read the input", () => {
     const run = await dispatchEligible(env, { recipe: "nemar-floor", limit: 50, actor: ADMIN });
     expect(run.results.filter((r) => r.ok && r.datasetId === id)).toHaveLength(1);
     expect((await stampsOf(w.d1, id)).map((s) => s.input).sort()).toEqual(["bids", "zarr"]);
+  });
+
+  test("with signals declared, the daily queue spends nothing on an unsized index: it reads bids, which writes no signals, so the dataset is dispatched and no index_unsized stamp is written, nor is the dataset after it held up; a Zarr queue of a signal recipe is refused (card SIG1c; MUTATION: size the bids input)", async () => {
+    const [w] = worlds() as [World];
+    await ready(w);
+    const env = w.env();
+    const signalSeam = globalThis as { NEMAR_SIGNAL_RECIPES?: unknown };
+    const unsized = await dataset(w);
+    const sized = await dataset(w);
+    github.index(unsized, {
+      source_commit: COMMIT,
+      store_count: 1,
+      stores: [
+        {
+          path: "sub-0/eeg/sub-0_task-rest_eeg.set",
+          zarr: "sub-0/eeg/sub-0_task-rest_eeg.zarr",
+          groups: [{ name: "eeg", modality: "EEG", rate: 250, n_channels: 32, n_samples: null }],
+        },
+      ],
+    });
+    signalSeam.NEMAR_SIGNAL_RECIPES = ["nemar-floor"];
+    try {
+      expect(await candidates(env)).toEqual(expect.arrayContaining([unsized, sized]));
+      await expect(candidates(env, "zarr")).rejects.toThrow(/not queued over the Zarr input/);
+      const run = await dispatchEligible(env, { recipe: "nemar-floor", limit: 50, actor: ADMIN });
+      for (const id of [unsized, sized]) {
+        expect(run.results.filter((r) => r.datasetId === id).map((r) => r.ok)).toEqual([true]);
+      }
+      expect(run.results.some((r) => !r.ok && r.code === "index_unsized")).toBe(false);
+    } finally {
+      signalSeam.NEMAR_SIGNAL_RECIPES = undefined;
+    }
+    for (const id of [unsized, sized]) {
+      expect((await stampsOf(w.d1, id)).map((s) => [s.input, s.state, s.refusal_code])).toEqual([
+        ["bids", "dispatched", null],
+      ]);
+    }
+    expect(await count(w.d1, "compute_pipeline_stamps", "refusal_code = 'index_unsized'")).toBe(0);
   });
 
   test("a dry run is blocked only by a live stamp of its own input (MUTATION: drop input from the live-stamp read)", async () => {
@@ -1261,7 +1313,7 @@ describe("a record whose input kind disagrees ends the stamp failed and holds th
       await count(w.d1, "compute_pipeline_stamps", "state IN ('dispatched', 'succeeded')"),
     ).toBe(0);
     for (const input of RECIPE_INPUTS) {
-      const listed = await pipelineCandidates(w.env(), floor, 50, "", input);
+      const listed = await pipelineCandidates(w.env(), queuedFloor(), 50, "", input);
       expect([input, listed.map((c) => c.dataset_id).includes(id)]).toEqual([input, true]);
     }
     // A second sync meets nothing of it.

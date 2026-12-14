@@ -30,11 +30,15 @@ import {
   type BucketPolicy,
   MAX_BUCKET_POLICY_BYTES,
   PUBLIC_ACCESS_SID,
+  areDerivativesClosed,
   buildPublicAccessPolicy,
   isDatasetPrivate,
+  isDerivativesPrivate,
+  listDerivativeCarveOuts,
   policyByteSize,
   prefixArn,
   removePrivateDataset,
+  withExactDerivativeCarveOuts,
 } from "../src/services/bucket-policy";
 import { hashApiKey } from "../src/services/token";
 import type { Bindings, Variables } from "../src/types/bindings";
@@ -229,6 +233,44 @@ describe("POST /datasets: bucket-policy headroom (#2497)", () => {
     expect(datasetRows()).toBe(0);
     expect(githubLog).toEqual([]);
     expect(s3.log.some((r) => r.method === "PUT")).toBe(false);
+  });
+
+  test("exact derivative entries that fit, but not beside one more id, do not refuse a create: it writes the closed entry", async () => {
+    // Five public datasets whose tier keeps their derivatives private (ADR 0145,
+    // amendment of 2026-12-10), each with its exact entry on the live policy.
+    const derivatives = ["on000001", "on000002", "on000003", "on000004", "on000005"];
+    for (const id of derivatives) {
+      db.query(
+        `INSERT INTO datasets (dataset_id, name, owner_user_id, github_repo, is_sandbox, visibility, license_tier)
+         VALUES (?, 'Public ND Fixture', ?, ?, 0, 'public', 'noderiv')`,
+      ).run(id, userId, `nemarDatasets/${id}`);
+    }
+    let n = 1;
+    const withOneMore = (k: number) =>
+      buildPublicAccessPolicy(BUCKET, [
+        ...Array.from({ length: k }, (_, i) => `nm${String(i * 10).padStart(6, "0")}`),
+        "xx099998",
+      ]);
+    while (
+      policyByteSize(withExactDerivativeCarveOuts(withOneMore(n), BUCKET, derivatives)) <=
+      MAX_BUCKET_POLICY_BYTES
+    ) {
+      n++;
+    }
+    const live = withExactDerivativeCarveOuts(sparsePolicy(n), BUCKET, derivatives);
+    expect(policyByteSize(live)).toBeLessThanOrEqual(MAX_BUCKET_POLICY_BYTES);
+    expect(listDerivativeCarveOuts(live, BUCKET)).toEqual(derivatives);
+    s3.setBucketPolicy(live);
+
+    const res = await create();
+    expect(res.status).toBeLessThan(300);
+    const id = ((await res.json()) as { dataset?: { dataset_id?: string } }).dataset?.dataset_id;
+    const written = s3.getBucketPolicy() as BucketPolicy;
+    expect(isDatasetPrivate(written, BUCKET, id as string)).toBe(true);
+    expect(areDerivativesClosed(written, BUCKET)).toBe(true);
+    for (const d of derivatives) expect(isDerivativesPrivate(written, BUCKET, d)).toBe(true);
+    expect(policyByteSize(written)).toBeLessThanOrEqual(MAX_BUCKET_POLICY_BYTES);
+    expect(datasetRows()).toBe(1);
   });
 });
 
@@ -447,9 +489,11 @@ function overCapWith(id: string): BucketPolicy {
 describe("a make-private refused at the cap fails closed and alerts (#2497)", () => {
   test("publish revert: the carve-out cannot be restored, s3_reverted is false, admins are mailed", async () => {
     const id = "nm000280";
+    // An attribution license, so publishing writes no derivative carve-out
+    // (ADR 0145, amendment of 2026-12-10) and fits with one entry fewer.
     db.query(
-      `INSERT INTO datasets (dataset_id, name, owner_user_id, github_repo, is_sandbox, visibility, status)
-       VALUES (?, 'Revert Fixture', ?, ?, 0, 'private', 'active')`,
+      `INSERT INTO datasets (dataset_id, name, owner_user_id, github_repo, is_sandbox, visibility, status, license_tier)
+       VALUES (?, 'Revert Fixture', ?, ?, 0, 'private', 'active', 'attribution')`,
     ).run(id, userId, `nemarDatasets/${id}`);
     const policy = overCapWith(id);
     // Publishing fits (one entry fewer); the revert's re-add does not.

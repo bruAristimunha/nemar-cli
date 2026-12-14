@@ -1,0 +1,208 @@
+{
+  "format": "nemar.derivative-location-vectors.v1",
+  "note": "Test vectors for a direct derivative's folder and its two prefixes (derivative-store-direct, card D1): the folder is {recipe}_{recipe_version}_v{version}_{input}_{job_id}, the public prefix {dataset}/nemar-derivatives/{folder}/ in the public bucket, the records prefix derivative-records/{dataset}/{folder}/ in the private records bucket. Each field is held to the derivative key validator's own rule (input zarr or bids, job_id job_ and 24 lowercase hexadecimal digits), and a folder is at most 229 bytes. The grammar writes its own _v, so one leading v of the version is dropped first: the tag v1.0.3 and the bare 1.0.3 give the same folder, and a version that is v alone, or still starts with v after that (vv1), is refused, so the version part of a folder never starts with vv. In refused, derivativeFolder alone skips dataset (it names no dataset), so a dataset refusal is the two prefixes' only. Computed from the definition, not measured on any NEMAR data. Never change a vector to make code pass: the maintainer decides whether the vector or the code is wrong. In refused, field is the DerivativeContractError field, the first field to fail in the order dataset, recipe, recipe_version, version, input, job_id.",
+  "folders": [
+    {
+      "name": "the example of the grammar",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "v1.0.3",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "folder": "nemar-floor_1.0.0-b5_v1.0.3_zarr_job_543ac4c8887db96b46e0f5e2",
+      "public_prefix": "nm000999/nemar-derivatives/nemar-floor_1.0.0-b5_v1.0.3_zarr_job_543ac4c8887db96b46e0f5e2/",
+      "records_prefix": "derivative-records/nm000999/nemar-floor_1.0.0-b5_v1.0.3_zarr_job_543ac4c8887db96b46e0f5e2/"
+    },
+    {
+      "name": "a bare version, the same folder as its tag",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "1.0.3",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "folder": "nemar-floor_1.0.0-b5_v1.0.3_zarr_job_543ac4c8887db96b46e0f5e2",
+      "public_prefix": "nm000999/nemar-derivatives/nemar-floor_1.0.0-b5_v1.0.3_zarr_job_543ac4c8887db96b46e0f5e2/",
+      "records_prefix": "derivative-records/nm000999/nemar-floor_1.0.0-b5_v1.0.3_zarr_job_543ac4c8887db96b46e0f5e2/"
+    },
+    {
+      "name": "a version and a recipe version with +",
+      "fields": {
+        "dataset": "ds000117",
+        "recipe": "nemar-ica",
+        "recipe_version": "0.3.1+build.7",
+        "version": "1.0.0+meta",
+        "input": "bids",
+        "job_id": "job_000000000000000000000001"
+      },
+      "folder": "nemar-ica_0.3.1+build.7_v1.0.0+meta_bids_job_000000000000000000000001",
+      "public_prefix": "ds000117/nemar-derivatives/nemar-ica_0.3.1+build.7_v1.0.0+meta_bids_job_000000000000000000000001/",
+      "records_prefix": "derivative-records/ds000117/nemar-ica_0.3.1+build.7_v1.0.0+meta_bids_job_000000000000000000000001/"
+    },
+    {
+      "name": "the longest legal fields, 229 bytes",
+      "fields": {
+        "dataset": "xx099999",
+        "recipe": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-",
+        "recipe_version": "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ._+-._+-._+-._+-._+-._+-._+-._+-",
+        "version": "999999999999999999999999999999999999999999999999999999999999999+",
+        "input": "bids",
+        "job_id": "job_ffffffffffffffffffffffff"
+      },
+      "folder": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ._+-._+-._+-._+-._+-._+-._+-._+-_v999999999999999999999999999999999999999999999999999999999999999+_bids_job_ffffffffffffffffffffffff",
+      "public_prefix": "xx099999/nemar-derivatives/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ._+-._+-._+-._+-._+-._+-._+-._+-_v999999999999999999999999999999999999999999999999999999999999999+_bids_job_ffffffffffffffffffffffff/",
+      "records_prefix": "derivative-records/xx099999/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ._+-._+-._+-._+-._+-._+-._+-._+-_v999999999999999999999999999999999999999999999999999999999999999+_bids_job_ffffffffffffffffffffffff/"
+    }
+  ],
+  "refused": [
+    {
+      "name": "an empty recipe",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "",
+        "recipe_version": "1.0.0-b5",
+        "version": "1.0.3",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "field": "recipe"
+    },
+    {
+      "name": "an empty version",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "field": "version"
+    },
+    {
+      "name": "an empty dataset",
+      "fields": {
+        "dataset": "",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "1.0.3",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "field": "dataset"
+    },
+    {
+      "name": "a slash in the recipe version",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0/b5",
+        "version": "1.0.3",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "field": "recipe_version"
+    },
+    {
+      "name": "a slash in the dataset",
+      "fields": {
+        "dataset": "nm/00999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "1.0.3",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "field": "dataset"
+    },
+    {
+      "name": "a slash in the version",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "../1.0.3",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "field": "version"
+    },
+    {
+      "name": "a job id with an uppercase digit",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "1.0.3",
+        "input": "zarr",
+        "job_id": "job_543AC4C8887DB96B46E0F5E2"
+      },
+      "field": "job_id"
+    },
+    {
+      "name": "a job id a digit short",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "1.0.3",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e"
+      },
+      "field": "job_id"
+    },
+    {
+      "name": "an input that is not zarr or bids",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "1.0.3",
+        "input": "edf",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "field": "input"
+    },
+    {
+      "name": "a recipe one character over its rule",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "recipe_version": "1.0.0-b5",
+        "version": "1.0.3",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "field": "recipe"
+    },
+    {
+      "name": "a version that is v alone",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "v",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "field": "version"
+    },
+    {
+      "name": "a version that starts with vv",
+      "fields": {
+        "dataset": "nm000999",
+        "recipe": "nemar-floor",
+        "recipe_version": "1.0.0-b5",
+        "version": "vv1",
+        "input": "zarr",
+        "job_id": "job_543ac4c8887db96b46e0f5e2"
+      },
+      "field": "version"
+    }
+  ]
+}

@@ -18,6 +18,7 @@ import { secureHeaders } from "hono/secure-headers";
 // keeps both in lockstep and asserts equality post-bump, so drift between
 // the two manifests fails the bump rather than silently shipping.
 import pkg from "../../package.json" with { type: "json" };
+import { DERIVATIVE_HOST_PROXY_MOUNT } from "../../shared/contract/derivative-host.js";
 import { guardD1Handlers, guardD1Requests } from "./lib/d1-guard";
 import { notFoundResponse } from "./lib/not-found";
 import { optionalAuthMiddleware } from "./middleware/auth";
@@ -49,6 +50,7 @@ import {
   exposeHeaders,
 } from "./routes/data";
 import { datasetRoutes } from "./routes/datasets";
+import { derivativesHostRoutes } from "./routes/derivatives-host";
 import { mailRoutes } from "./routes/mail";
 import { mcpRoutes } from "./routes/mcp";
 import { meshRoutes } from "./routes/mesh";
@@ -110,7 +112,7 @@ import { isNonProductionEnv } from "./services/environment";
 import { performOwedGithubRemovals } from "./services/github-removals-owed";
 import { beat, errorDetail, heartbeatHandlers } from "./services/heartbeat";
 import { canRunHeartbeatCheck, runHeartbeatCheckCron } from "./services/heartbeat-check";
-import { resolveHostRoute } from "./services/host-routing";
+import { isDerivativesHost, resolveHostRoute } from "./services/host-routing";
 import { sweepIdentifierScreens } from "./services/identifier-screen";
 import {
   runIdentifierSweepTick,
@@ -141,9 +143,13 @@ import {
 import { getActiveNotices } from "./services/notices";
 import { logoutTickLogLine, runOidcLogoutRetryTick } from "./services/oidc-logout";
 import { sweepStalePrReviews } from "./services/pr-review";
+import type { GateDefer } from "./services/public-gate";
 import { resumeCappedDenials, sendAutoDenyDigest } from "./services/publication-auto-deny";
 import { sweepPublicationReviews } from "./services/publication-review";
-import { sweepBlockedBidsValidationRequests } from "./services/publication-sweep";
+import {
+  type BlockedSweepResult,
+  sweepBlockedBidsValidationRequests,
+} from "./services/publication-sweep";
 import { dispatchQueueBatch } from "./services/queue-dispatch";
 import { runRecordingStatsSweepCron } from "./services/recording-stats-sweep";
 import { runSignalDefaultsSweepCron } from "./services/signal-defaults-sweep";
@@ -487,12 +493,30 @@ app.use("*", async (c, next) => {
   if (route === "mcp") {
     return mcpRoutes.fetch(c.req.raw, c.env, c.executionCtx);
   }
+  // derivatives.nemar.org (derivatives-test.nemar.org in staging) is the public derivative host.
+  // See ADR "The public derivative host is the Zarr host's twin, and lists only stored derivatives".
+  // It has its own sub-app like the Zarr fork. resolveHostRoute calls it `api` (see isDerivativesHost).
+  // The path is rewritten under the sub-app's one mount, so the sub-app and the rate limiter see the same
+  // path shape on every host; the sub-app answers 404 to everything until DERIVATIVES_HOSTNAME is set.
+  if (isDerivativesHost(new URL(c.req.url).hostname, c.env)) {
+    const url = new URL(c.req.url);
+    url.pathname = `${DERIVATIVE_HOST_PROXY_MOUNT}${url.pathname}`;
+    return derivativesHostRoutes.fetch(new Request(url, c.req.raw), c.env, c.executionCtx);
+  }
   return next();
 });
 
 // Dev / workers.dev access to the zarr proxy (prod uses the zarr.nemar.org host
 // fork above). Must precede the catch-all api mount.
 app.route("/zarrproxy", zarrDataRoutes);
+// Dev / workers.dev access to the derivative host (its host fork above rewrites to this same mount). Must
+// precede the catch-all api mount.
+app.all(DERIVATIVE_HOST_PROXY_MOUNT, (c) =>
+  derivativesHostRoutes.fetch(c.req.raw, c.env, c.executionCtx),
+);
+app.all(`${DERIVATIVE_HOST_PROXY_MOUNT}/*`, (c) =>
+  derivativesHostRoutes.fetch(c.req.raw, c.env, c.executionCtx),
+);
 // Dev / workers.dev access to the MCP server (prod uses the mcp.nemar.org host
 // fork above). A single-path forward (not a `.route()` sub-tree mount, unlike
 // /zarrproxy above): mcpRoutes' own routing then sees the request at exactly
@@ -524,8 +548,17 @@ setWorkerRouteSource(() => app.routes);
  *   warning runway (30/14/7/2/1 days) and, at the deadline, asks admins to
  *   delete manually via `nemar admin dataset delete`. Real archive data is only
  *   ever removed by a deliberate human action.
+ *
+ * Every cascade delete and import rollback here is handed `defer`, which collects the gate purge's
+ * delayed second attempt (ADR 0173); the run awaits them all before it returns, so they finish
+ * inside this job's own `beat` instead of a second `ctx.waitUntil`, which `scheduled()` does not
+ * allow (test/scheduled-heartbeat-wiring.unit.test.ts). Each is bounded by `WAIT_UNTIL_CEILING_MS`.
  */
 async function scheduledCleanup(env: Bindings): Promise<void> {
+  const deferred: Promise<unknown>[] = [];
+  const defer: GateDefer = (work) => {
+    deferred.push(work);
+  };
   const db = env.DB;
   const now = new Date();
   const results: Array<{
@@ -589,7 +622,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   async function deleteRows(rows: Array<{ dataset_id: string }>): Promise<void> {
     for (const row of rows) {
       try {
-        const result = await deleteDatasetCascade(db, env, row.dataset_id, {});
+        const result = await deleteDatasetCascade(db, env, row.dataset_id, { defer });
         results.push({
           dataset_id: row.dataset_id,
           success: result.deleted,
@@ -909,7 +942,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
             .bind(row.dataset_id)
             .run();
           if (upd.meta.changes > 0) {
-            await runImportRecovery(db, env, row.dataset_id);
+            await runImportRecovery(db, env, row.dataset_id, { defer });
             importsSwept++;
           }
         } catch (err) {
@@ -925,7 +958,9 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   //    request blocked while CI was pending/running never re-checked itself when
   //    CI later went green, so requests sat in 'blocked' indefinitely. Re-read
   //    the latest run for each and transition: green -> 'requested', failing ->
-  //    'bids_validation_failed'. Defense-in-depth; never throws.
+  //    'bids_validation_failed'. An OpenNeuro mirror skips BIDS validation (ADR 0179):
+  //    its request is released without its run being read, never re-blocked.
+  //    Defense-in-depth; never throws.
   //
   //    Outside production this self-narrows to the dev range (xx09NNNN) inside
   //    the service, because its unrestricted candidate query would otherwise
@@ -934,7 +969,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   //    and rewrite their status. Narrowed rather than skipped: staging needs
   //    this sweep, since an exemplar published while BIDS validation is still
   //    running lands in 'blocked' and would otherwise stay stuck.
-  let blockedSweep = {
+  let blockedSweep: BlockedSweepResult = {
     scanned: 0,
     unblocked: 0,
     reblocked: 0,
@@ -942,6 +977,10 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
     deferred: 0,
     skipped: 0,
     gateReads: 0,
+    redispatched: 0,
+    stuck: 0,
+    redispatchCapped: 0,
+    redispatchDeferred: 0,
   };
   try {
     blockedSweep = await sweepBlockedBidsValidationRequests(env);
@@ -997,6 +1036,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   } catch (err) {
     console.error("Scheduled cleanup: failed to write audit log:", err);
   }
+  await Promise.allSettled(deferred);
   console.log(
     `Scheduled cleanup: ${deleted} deleted, ${failed} failed; staleness warned=${staleness.warned} adminNotified=${staleness.adminNotified} reset=${staleness.reset}; importsSwept=${importsSwept}; blockedSweep unblocked=${blockedSweep.unblocked} reblocked=${blockedSweep.reblocked} errors=${blockedSweep.errors} deferred=${blockedSweep.deferred} skipped=${blockedSweep.skipped}; testAccountSweep ran=${testAccountSweep.ran} tombstoned=${testAccountSweep.tombstoned} skipped=${testAccountSweep.skipped} errors=${testAccountSweep.errors}`,
   );
@@ -1048,10 +1088,10 @@ const workerHandlers = recordHandlerFailures({
     }
     // ADR 0156: held OpenNeuro mirror imports, on their own invocation (production's
     // "15,45 * * * *", HELD_IMPORT_SWEEP_CRON), off the auto-import tick so the sweep's releases
-    // (up to RELEASE_SWEEP_LIMIT, each with an automatic acknowledgment's reads), CI re-checks
-    // (CI_RECHECK_LIMIT) and re-dispatches (REDISPATCH_SWEEP_LIMIT) do not share the tick's
-    // subrequest and D1 allowances. It re-checks a mirror request blocked while BIDS validation was
-    // pending, publishes held imports whose gates are now clear through the approve-dispatch path,
+    // (up to RELEASE_SWEEP_LIMIT, each with an automatic acknowledgment's reads), BIDS releases
+    // (BIDS_RELEASE_LIMIT) and re-dispatches (REDISPATCH_SWEEP_LIMIT) do not share the tick's
+    // subrequest and D1 allowances. It releases a mirror request blocked on BIDS validation (a
+    // mirror skips it, ADR 0179), publishes held imports whose gates are now clear through the approve-dispatch path,
     // and re-dispatches a server run whose lease lapsed on an error. It returns here, before the
     // daily section. PRODUCTION-ONLY, by AGENTS.md's default for a new cron job: it dispatches
     // approvals against the shared nemarDatasets org, whose dev id pattern accepts `on` ids; so it
@@ -1062,9 +1102,9 @@ const workerHandlers = recordHandlerFailures({
         ctx.waitUntil(
           beat("import-release-sweep", () => sweepHeldImports(env))
             .then((r) => {
-              const line = `[import-release-sweep] ciChecked=${r.ci.checked} ciUnblocked=${r.ci.unblocked} ciFailed=${r.ci.failed} tried=${r.tried} released=${r.released} redispatched=${r.redispatched} errors=${r.errors + r.ci.errors}`;
-              if (r.errors + r.ci.errors > 0) console.error(line);
-              else if (r.released + r.redispatched + r.ci.unblocked + r.ci.failed > 0) {
+              const line = `[import-release-sweep] bidsChecked=${r.bids.checked} bidsReleased=${r.bids.unblocked} tried=${r.tried} released=${r.released} redispatched=${r.redispatched} errors=${r.errors + r.bids.errors}`;
+              if (r.errors + r.bids.errors > 0) console.error(line);
+              else if (r.released + r.redispatched + r.bids.unblocked > 0) {
                 console.log(line);
               }
             })
@@ -1378,9 +1418,11 @@ const workerHandlers = recordHandlerFailures({
         // every 30 minutes, at most 300 subrequests (`derivativeTickWorstCase`, which also counts this whole
         // tick's worst against the allowance); expiry and the cleanup of ended rows stay the daily pass's.
         // PRODUCTION-ONLY, and deliberately NOT in DEV_CRON_ALLOWLIST, for the daily pass's reason: it writes to
-        // and deletes from a private bucket. It also refuses outside exact production on its own, is dark
-        // wherever the derivatives bucket is not bound, reads no compute switch, makes no DOI and sends no mail.
-        // One line, only when it did something.
+        // and deletes from a private bucket. It also refuses outside exact production on its own and is dark
+        // wherever the derivatives bucket is not bound. It runs only when the owner's COMPUTE_DERIVATIVES_CRON is
+        // exactly "1" (ADR 0123 amendment 2026-12-10); off, it does nothing, production advances storing through
+        // POST /admin/compute/derivatives/sync, and a child recipe waits for its parent's manual sync. It makes
+        // no DOI and sends no mail. One line, only when it did something.
         ctx.waitUntil(
           beat("compute-derivatives-tick", () => runComputeDerivativesTickCron(env))
             .then((r) => {
@@ -1707,14 +1749,18 @@ const workerHandlers = recordHandlerFailures({
             ),
           ),
       );
-      // Portable compute (card V1b, ADR 0123): the derivative store's one daily pass. It frees the
-      // `canary` and `catalog` derivatives that are due (the rows stay; a `published` one is never
-      // touched by code), keys the succeeded stamps that have no derivative, and copies at most 100
-      // objects server side from the results bucket into the derivatives bucket. PRODUCTION-ONLY, NOT in
-      // DEV_CRON_ALLOWLIST (it deletes from, and writes to, a private bucket), self-fenced to exact
-      // production, and dark wherever the derivatives bucket is not bound: with no binding it does
-      // nothing and writes nothing. It reads no compute switch, makes no DOI and sends no mail; staging
-      // and the local stack advance the store through the admin route. One line, only when it did something.
+      // Portable compute (card V1b, ADR 0123): the derivative store's one daily pass. Retention is
+      // always automatic: it frees the `canary` and `catalog` derivatives that are due and cleans the
+      // objects of ended rows, a deleted dataset's included (the rows stay; a `published` one is never
+      // touched by code). Keying the succeeded stamps that have no derivative and copying at most 100
+      // objects server side from the results bucket into the derivatives bucket happen only when the
+      // owner's COMPUTE_DERIVATIVES_CRON is exactly "1" (ADR 0123 amendment 2026-12-10); off, production
+      // advances storing through POST /admin/compute/derivatives/sync, and a child recipe waits for its
+      // parent's manual sync. PRODUCTION-ONLY, NOT in DEV_CRON_ALLOWLIST (it deletes from, and writes to,
+      // a private bucket), self-fenced to exact production, and dark wherever the derivatives bucket is
+      // not bound: with no binding it does nothing and writes nothing. It makes no DOI and sends no mail;
+      // staging and the local stack advance the store through the admin route. One line, only when it
+      // did something.
       ctx.waitUntil(
         beat("compute-derivatives-sweep", () => runComputeDerivativesCron(env))
           .then((r) => {

@@ -36,9 +36,10 @@ import { COMPUTE_PIPELINE_REFUSAL_STATUS } from "../../shared/contract/compute-a
 import {
   SERVING_INDEX_CONTAINER_PATH,
   decodeLaunchSpecEnv,
+  launchStagedBytes,
 } from "../../shared/contract/compute-launch";
 import { createJob } from "../src/services/compute-jobs";
-import { buildLaunch } from "../src/services/compute-lifecycle";
+import { LAUNCH_DATASET_LIMITS, buildLaunch } from "../src/services/compute-lifecycle";
 import {
   SERVING_INDEX_DEFERRED_WORD,
   SOURCE_COMMIT_DEFERRED_WORD,
@@ -1876,6 +1877,34 @@ describe("the launch specification and the serving index route", () => {
     const fetched = new Uint8Array(await (await fetch(reply.body.url as string)).arrayBuffer());
     expect(sha(fetched)).toBe(staged.sha256);
     expect(fetched.length).toBe(staged.size);
+  });
+
+  /** The launch built for a job, and the bytes it says it stages. */
+  async function stagedOf(env: Bindings, jobId: string) {
+    const built = await buildLaunch(env, await reread(env, jobId));
+    if (!built.ok) throw new Error(`unbuildable: ${built.why}`);
+    const decoded = decodeLaunchSpecEnv(built.launch.launchSpecEnv);
+    if (!decoded.ok) throw new Error(decoded.reason);
+    const launch = JSON.parse(decoded.text);
+    expect(launch.datasets).toHaveLength(1);
+    expect(built.launch.stagedBytes).toBe(launchStagedBytes(launch));
+    return built.launch.stagedBytes;
+  }
+
+  test("the built launch states what it stages: the staged index's size and the dataset selection's cap (card NP4; MUTATION: state 0, or leave out the index)", async () => {
+    const env = devEnv();
+    github.tag(ID, TAG, T);
+    github.index(ID, indexText(T));
+    const staged = await stageServingIndex(env, ID, T);
+    if (!staged.staged) throw new Error(staged.reason);
+    const job = await icaJob(env, staged);
+    expect(await stagedOf(env, job.id)).toBe(staged.size + LAUNCH_DATASET_LIMITS.maxTotalBytes);
+  });
+
+  test("a launch with no staged index states the dataset selection's cap alone (card NP4)", async () => {
+    const env = devEnv();
+    const job = await icaJob(env, { staged: false, reason: "no_index" });
+    expect(await stagedOf(env, job.id)).toBe(LAUNCH_DATASET_LIMITS.maxTotalBytes);
   });
 
   test("none staged: nothing of it is in the launch, and the route gives the door's one refusal (MUTATION: put the word in the launch; sign without a recorded digest)", async () => {

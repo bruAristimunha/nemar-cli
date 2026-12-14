@@ -30,6 +30,7 @@ import {
   createUploadCommand,
   datasetCommand,
 } from "../src/commands/dataset";
+import { derivativesCommand } from "../src/commands/derivatives";
 import { doctorCommand } from "../src/commands/doctor";
 import { engineCommand } from "../src/commands/engine";
 import { sandboxCommand } from "../src/commands/sandbox";
@@ -55,6 +56,7 @@ const SHARED_GROUPS = [
   completionCommand,
   computeCommand,
   datasetCommand,
+  derivativesCommand,
   doctorCommand,
   engineCommand,
   sandboxCommand,

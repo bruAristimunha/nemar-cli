@@ -1,0 +1,338 @@
+{
+  "level": "dataset",
+  "recipes": {
+    "nemar-ica": {
+      "counts": {
+        "failed": 0,
+        "passed": 1,
+        "skipped": 0,
+        "total": 1
+      },
+      "dataset_version": "v1.0.0",
+      "distributions": {
+        "asrBurstFraction": {
+          "description": "Share of the samples artifact subspace reconstruction repaired.",
+          "histogram": {
+            "counts": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              0,
+              0
+            ],
+            "edges": [
+              0.0,
+              0.01,
+              0.02,
+              0.05,
+              0.1,
+              0.2,
+              0.3,
+              0.5,
+              1.0
+            ],
+            "missing": 0,
+            "overflow": 0,
+            "underflow": 0
+          },
+          "max": 0.274521,
+          "median": 0.274521,
+          "min": 0.274521,
+          "n": 1,
+          "unit": "fraction"
+        },
+        "icaIterations": {
+          "description": "Iterations the decomposition ran.",
+          "histogram": {
+            "counts": [
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "edges": [
+              0,
+              50,
+              100,
+              250,
+              500,
+              1000,
+              2000,
+              4000
+            ],
+            "missing": 0,
+            "overflow": 0,
+            "underflow": 0
+          },
+          "max": 5,
+          "median": 5.0,
+          "min": 5,
+          "n": 1,
+          "unit": "count"
+        },
+        "icaRank": {
+          "description": "Rank of the decomposition: one less than the good channels, for the average reference.",
+          "histogram": {
+            "counts": [
+              0,
+              0,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "edges": [
+              0,
+              8,
+              16,
+              24,
+              32,
+              40,
+              48,
+              56,
+              64
+            ],
+            "missing": 0,
+            "overflow": 0,
+            "underflow": 0
+          },
+          "max": 20,
+          "median": 20.0,
+          "min": 20,
+          "n": 1,
+          "unit": "count"
+        },
+        "lineNoiseBeforeDb": {
+          "description": "Line-noise excess at the dataset's mains frequency, before the line-noise step.",
+          "histogram": {
+            "counts": [
+              0,
+              0,
+              0,
+              1,
+              0,
+              0,
+              0,
+              0
+            ],
+            "edges": [
+              -10,
+              -5,
+              0,
+              5,
+              10,
+              15,
+              20,
+              30,
+              40
+            ],
+            "missing": 0,
+            "overflow": 0,
+            "underflow": 0
+          },
+          "max": 7.48,
+          "median": 7.48,
+          "min": 7.48,
+          "n": 1,
+          "unit": "dB"
+        },
+        "nemar-quality:mutualInformationReduction": {
+          "description": "Mutual information reduction of the decomposition: the mutual information its unmixing removes from the sphered data, log|det W| + sum h(x_i) - sum h(y_i), each entropy over 256 fixed bins (eegprep's eeg_mir). Not comparable with Delorme et al. 2012 or the legacy NEMAR report, whose MIR includes the reduction sphering achieves.",
+          "histogram": {
+            "counts": [
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "edges": [
+              0.0,
+              0.25,
+              0.5,
+              1.0,
+              2.0,
+              4.0,
+              8.0,
+              16.0,
+              32.0
+            ],
+            "missing": 0,
+            "overflow": 0,
+            "underflow": 0
+          },
+          "max": 0.023719,
+          "median": 0.023719,
+          "min": 0.023719,
+          "n": 1,
+          "unit": "nat"
+        },
+        "nemar-quality:percentBrainComponents": {
+          "description": "Share of components whose most probable ICLabel class is Brain.",
+          "histogram": {
+            "counts": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              0,
+              0,
+              0,
+              0
+            ],
+            "edges": [
+              0,
+              10,
+              20,
+              30,
+              40,
+              50,
+              60,
+              70,
+              80,
+              90,
+              100
+            ],
+            "missing": 0,
+            "overflow": 0,
+            "underflow": 0
+          },
+          "max": 55.0,
+          "median": 55.0,
+          "min": 55.0,
+          "n": 1,
+          "unit": "%"
+        },
+        "percentGoodChannels": {
+          "description": "Share of the EEG channels the floor judged good.",
+          "histogram": {
+            "counts": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1
+            ],
+            "edges": [
+              0,
+              10,
+              20,
+              30,
+              40,
+              50,
+              60,
+              70,
+              80,
+              90,
+              100
+            ],
+            "missing": 0,
+            "overflow": 0,
+            "underflow": 0
+          },
+          "max": 100.0,
+          "median": 100.0,
+          "min": 100.0,
+          "n": 1,
+          "unit": "%"
+        },
+        "percentGoodSamples": {
+          "description": "Share of the samples outside the bad segments the floor found.",
+          "histogram": {
+            "counts": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              0,
+              0,
+              0
+            ],
+            "edges": [
+              0,
+              10,
+              20,
+              30,
+              40,
+              50,
+              60,
+              70,
+              80,
+              90,
+              100
+            ],
+            "missing": 0,
+            "overflow": 0,
+            "underflow": 0
+          },
+          "max": 61.0709,
+          "median": 61.0709,
+          "min": 61.0709,
+          "n": 1,
+          "unit": "%"
+        }
+      },
+      "input_kind": "bids",
+      "not_processed": [],
+      "not_processed_truncated": 0,
+      "observed_range": {
+        "asrBurstFraction": {
+          "max": 0.274521,
+          "min": 0.274521
+        },
+        "icaIterations": {
+          "max": 5,
+          "min": 5
+        },
+        "icaRank": {
+          "max": 20,
+          "min": 20
+        },
+        "lineNoiseBeforeDb": {
+          "max": 7.48,
+          "min": 7.48
+        },
+        "nemar-quality:mutualInformationReduction": {
+          "max": 0.023719,
+          "min": 0.023719
+        },
+        "nemar-quality:percentBrainComponents": {
+          "max": 55.0,
+          "min": 55.0
+        },
+        "percentGoodChannels": {
+          "max": 100.0,
+          "min": 100.0
+        },
+        "percentGoodSamples": {
+          "max": 61.0709,
+          "min": 61.0709
+        }
+      },
+      "profile": "archive",
+      "recipe_version": "1.0.0-b5",
+      "record_sha256": "2ac022c2967fcf4b2ab72e991780a026f3c91aa14f6e520ff4c8c85d542f08ea"
+    }
+  }
+}

@@ -5,7 +5,6 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { MIN_DATA_AVAILABILITY } from "../src/lib/s3-server-copy";
 import {
   type WithdrawnDatasetEntry,
   parseWithdrawnDatasets,
@@ -66,52 +65,59 @@ describe("parseWithdrawnDatasets", () => {
     // The filed split was 9 `upstream_403` and 2 `no_source`, and it was never
     // measured per dataset. #1396 tried every key against both routes OpenNeuro
     // publishes: six of the eleven were fetchable by the advertised route the
-    // whole time they sat private with tombstoned DOIs. Those now read
-    // `recovered`, and 5 are still genuinely refused upstream.
+    // whole time they sat private with tombstoned DOIs. Those read `recovered`.
+    // On 2026-12-11 (#2869, ADR 0164) the last five were restored and
+    // re-measured: four copied back and now read `recovered`, and on008092 is
+    // still refused upstream and stays `upstream_403`, restored with its
+    // availability shown.
     const byReason = (reason: string) => entries.filter((e) => e.reason === reason);
-    expect(byReason("upstream_403").length).toBe(5);
-    expect(byReason("recovered").length).toBe(6);
+    expect(byReason("upstream_403").length).toBe(1);
+    expect(byReason("recovered").length).toBe(10);
     expect(byReason("no_source").length).toBe(0);
 
     expect(new Set(byReason("upstream_403").map((e) => e.dataset_id))).toEqual(
-      new Set(["on008014", "on008017", "on008092", "on008099", "on008115"]),
+      new Set(["on008092"]),
     );
     expect(new Set(byReason("recovered").map((e) => e.dataset_id))).toEqual(
-      new Set(["on004148", "on007816", "on007987", "on008065", "on005279", "on005516"]),
+      new Set([
+        "on004148",
+        "on007816",
+        "on007987",
+        "on008065",
+        "on005279",
+        "on005516",
+        "on008014",
+        "on008017",
+        "on008099",
+        "on008115",
+      ]),
     );
   });
 
-  test("every still-withdrawn entry is under the 90% availability threshold", async () => {
-    // The two halves have to agree: an entry that is still down must be one the
-    // policy would take down (ADR 0064), or the list and the rule disagree about
-    // the same dataset.
+  test("every entry is reinstated and records how much of its data is available", async () => {
+    // For OpenNeuro mirrors, ADR 0164 replaced ADR 0064's 90% withdrawal rule
+    // for availability (the rule still holds for every other dataset): a
+    // mirror stays listed whatever share of its data keys is available, and
+    // shows that share. Every entry here is such a mirror. So a reinstated entry need not clear the threshold
+    // (on008092 is at 0%), but it must say how much is there.
     const raw = await Bun.file(`${import.meta.dir}/../scripts/withdrawn-datasets.json`).json();
-    for (const entry of parseWithdrawnDatasets(raw)) {
-      if (entry.withdrawn === false) continue;
-      expect(entry.data_available).toBeDefined();
-      expect(entry.data_available as number).toBeLessThan(MIN_DATA_AVAILABILITY);
-    }
-  });
-
-  test("a reinstated entry records how much of its data is available", async () => {
-    const raw = await Bun.file(`${import.meta.dir}/../scripts/withdrawn-datasets.json`).json();
-    const reinstated = parseWithdrawnDatasets(raw).filter((e) => e.withdrawn === false);
-    expect(reinstated.length).toBe(6);
+    const entries = parseWithdrawnDatasets(raw);
+    const reinstated = entries.filter((e) => e.withdrawn === false);
+    expect(reinstated.length).toBe(entries.length);
+    expect(entries.every((e) => e.dataset_id.startsWith("on"))).toBe(true);
     for (const entry of reinstated) {
-      // Reinstated means it cleared the threshold, not necessarily that it is
-      // whole: on005279 is at 97.6% because 30 anatomical images are gone.
-      expect(entry.data_available as number).toBeGreaterThanOrEqual(MIN_DATA_AVAILABILITY);
+      expect(entry.data_available).toBeDefined();
     }
+    const available = new Map(reinstated.map((e) => [e.dataset_id, e.data_available]));
+    expect(available.get("on008092")).toBe(0);
+    expect(available.get("on008017") as number).toBeLessThan(1);
   });
 
   test("stillWithdrawn is what --all acts on, and it excludes the reinstated", async () => {
     const raw = await Bun.file(`${import.meta.dir}/../scripts/withdrawn-datasets.json`).json();
     const entries = parseWithdrawnDatasets(raw);
-    const targets = stillWithdrawn(entries);
-    expect(targets.length).toBe(5);
-    expect(targets.every((e) => e.withdrawn !== false)).toBe(true);
-    // The guard that matters: a dataset we restored must not be a withdraw target.
-    expect(targets.map((e) => e.dataset_id)).not.toContain("on008065");
+    // Every entry is reinstated, so `--all` has nothing to withdraw or restore.
+    expect(stillWithdrawn(entries)).toHaveLength(0);
   });
 
   test("an entry with no `withdrawn` field counts as still withdrawn", () => {
@@ -128,8 +134,10 @@ describe("parseWithdrawnDatasets", () => {
   test("refuses `recovered` on an entry that is still marked withdrawn", () => {
     // A contradiction the type permits: `recovered` says the content came back,
     // so the dataset cannot still be down. The converse is legitimate and is
-    // deliberately not checked -- `upstream_403` with `withdrawn: false` is
-    // "upstream fixed it".
+    // deliberately not checked -- `upstream_403` with `withdrawn: false` is a
+    // dataset reinstated while upstream still refuses it, either because
+    // upstream fixed it later or because ADR 0164 keeps an OpenNeuro mirror
+    // listed with its availability shown (on008092).
     expect(() =>
       parseWithdrawnDatasets([
         { dataset_id: "on008065", reason: "recovered", note: "came back", withdrawn: true },

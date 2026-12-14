@@ -231,7 +231,7 @@ describe("what a row and its cells show", () => {
     const a = await reporting("nm000104");
     const b = await reporting("nm000105");
     await env.DB.prepare(
-      "UPDATE compute_pipeline_progress_runs SET reported_at = datetime('now', '-600 seconds') WHERE stamp_id = ?1",
+      "UPDATE compute_pipeline_stamps SET reported_at = datetime('now', '-600 seconds') WHERE id = ?1",
     )
       .bind(a.stampId)
       .run();
@@ -373,7 +373,7 @@ describe("what a row and its cells show", () => {
       recipe: "nemar-floor",
     });
     await env.DB.prepare(
-      "INSERT INTO compute_derivative_skips (stamp_id, word) VALUES (?1, 'duplicate_key')",
+      "UPDATE compute_pipeline_stamps SET derivative_skip = 'duplicate_key', derivative_skip_at = datetime('now') WHERE id = ?1",
     )
       .bind(rerun.stampId)
       .run();
@@ -407,7 +407,7 @@ describe("filters and paging", () => {
     await finished("nm000104");
     const live = await reporting("nm000105");
     await env.DB.prepare(
-      "UPDATE compute_pipeline_progress_runs SET reported_at = datetime('now', '-600 seconds') WHERE stamp_id = ?1",
+      "UPDATE compute_pipeline_stamps SET reported_at = datetime('now', '-600 seconds') WHERE id = ?1",
     )
       .bind(live.stampId)
       .run();
@@ -497,8 +497,7 @@ describe("read only unless asked", () => {
     const snapshot = async () =>
       JSON.stringify(
         await env.DB.prepare(
-          `SELECT (SELECT json_group_array(json_object('s', state, 'u', updated_at)) FROM compute_pipeline_stamps) AS stamps,
-                  (SELECT COUNT(*) FROM compute_pipeline_progress_runs) AS runs,
+          `SELECT (SELECT json_group_array(json_object('s', state, 'u', updated_at, 'r', reports, 'w', write_id)) FROM compute_pipeline_stamps) AS stamps,
                   (SELECT COUNT(*) FROM compute_pipeline_progress) AS rows`,
         ).first(),
       );
@@ -529,14 +528,14 @@ describe("the statements", () => {
 
   test("PIPELINE_RUN_STATUS_SQL equals pipelineRunStatus over every stamp state, job state and report age", () => {
     const db = new Database(":memory:");
-    // The stamp, its job and its run row stand alone: one row each, joined on nothing, so every
-    // combination (no stamp, no job, no run row) is a row the expression reads, as the grid's LEFT JOINs give it.
+    // The stamp (which carries its run's last report, migration 0197) and its job stand alone: one row each,
+    // joined on nothing, so every combination (no stamp, no job, no report) is a row the expression reads, as the
+    // grid's LEFT JOINs give it.
     const sql = `SELECT ${PIPELINE_RUN_STATUS_SQL} AS status
       FROM (SELECT 1 AS one) x
-      LEFT JOIN (SELECT ?1 AS id, ?2 AS state) s ON ?1 IS NOT NULL
-      LEFT JOIN (SELECT ?3 AS state) j ON ?3 IS NOT NULL
-      LEFT JOIN (SELECT CASE WHEN ?4 IS NULL THEN NULL
-                   ELSE datetime('now', '-' || ?4 || ' seconds') END AS reported_at) r ON 1`;
+      LEFT JOIN (SELECT ?1 AS id, ?2 AS state, CASE WHEN ?4 IS NULL THEN NULL
+                   ELSE datetime('now', '-' || ?4 || ' seconds') END AS reported_at) s ON ?1 IS NOT NULL
+      LEFT JOIN (SELECT ?3 AS state) j ON ?3 IS NOT NULL`;
     const stmt = db.prepare(sql);
     let checked = 0;
     const jobs: (ComputeState | null)[] = [null, ...COMPUTE_STATES];

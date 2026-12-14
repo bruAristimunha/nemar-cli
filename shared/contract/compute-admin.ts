@@ -286,6 +286,12 @@ export const ComputeStatusResponseSchema = z
         environment: z.string(),
         compute_enabled: z.boolean(),
         pipelines_dispatch_enabled: z.boolean(),
+        /**
+         * The owner's `COMPUTE_PRODUCT_DIRECT` is exactly "1" (plan derivative-store-direct, card D2): a
+         * pipeline job's product may go straight into the derivative store. Optional, so a CLI that reads an
+         * older Worker still parses its answer.
+         */
+        product_direct: z.boolean().optional(),
       })
       .passthrough(),
     tapis: z
@@ -423,6 +429,11 @@ export const ComputeJobViewSchema = z
     tapis_synced_at: nullableString,
     outputs_completed: z.boolean(),
     results_verified: z.boolean(),
+    /**
+     * The bytes the job's outputs request claimed against the results quota: only what sits in the results bucket
+     * (the launcher's four files and every output uploaded there). A job whose product went straight into the
+     * derivative store shows its launcher's files and none of its product (ADR 0175, amendment of 2026-12-10).
+     */
     results_bytes: z.number().int().nullable(),
     records_copied: z.boolean(),
     /**
@@ -630,6 +641,12 @@ export const COMPUTE_PIPELINE_ONLY_REFUSAL_STATUS = {
   daily_cap_reached: 409,
   create_failed: 502,
   run_failed: 500,
+  /**
+   * A recipe that writes derivative signals over a dataset whose serving index does not state every EEG store's
+   * channels and samples (card SIG1c; ADR 0176 decision 11): its job's byte bound cannot be sized, so nothing is
+   * dispatched and a `refused` stamp records the word.
+   */
+  index_unsized: 409,
 } as const;
 
 /** Every word a pipeline run can be refused with. */
@@ -876,8 +893,9 @@ export const ComputePipelineCountsSchema = z
   .passthrough();
 
 /**
- * The run a row shows: its stamp (the newest of the recipe for the dataset), its job and its run row. Times
- * are D1's own (`YYYY-MM-DD HH:MM:SS`, UTC). No identity: a runner is named by its id and its fixed name.
+ * The run a row shows: its stamp (the newest of the recipe for the dataset), its job and the run its stamp
+ * carries. Times are D1's own (`YYYY-MM-DD HH:MM:SS`, UTC). No identity: a runner is named by its id and its fixed
+ * name.
  */
 export const ComputePipelineRunViewSchema = z
   .object({
@@ -1070,8 +1088,8 @@ export type ComputePipelineRunDetailResponse = z.infer<
  *    `duplicate_key` means an earlier run with the same inputs holds the derivative under that key);
  *  - `awaiting_derivative`: it succeeded and the store has not decided yet;
  *  - `failed`: the copy could not be trusted (`derivative.failure` names why);
- *  - `expired`: the row expired, or its date has passed (a canary 30 days after it was stored), so its
- *    files are deleted or about to be;
+ *  - `expired`: the row expired, or its date has passed (outside production, a canary 30 days after it was
+ *    stored; in production, a row its dataset's deletion dated), so its files are deleted or about to be;
  *  - `copying`: its files are being copied;
  *  - `canary`: stored, and seen by administrators only;
  *  - `current`: stored, and the row public pages read while the dataset is public (`dataset_public`
@@ -1137,7 +1155,7 @@ export const ComputeRunQualityResponseSchema = z
     dataset_public: z.boolean(),
     /** One of {@link COMPUTE_RUN_QUALITY_STATES}; a string so a word the Worker grows never breaks a CLI. */
     quality: z.string(),
-    /** The skip log's word when the store decided to make no derivative, or null. */
+    /** The stamp's skip word (`derivative_skip`) when the store decided to make no derivative, or null. */
     skip: nullableString,
     derivative: z
       .object({
@@ -1508,3 +1526,153 @@ export const ComputeMoveChargeResponseSchema = z
   .passthrough();
 
 export type ComputeMoveChargeResponse = z.infer<typeof ComputeMoveChargeResponseSchema>;
+
+// `POST /admin/compute/derivatives/:key/takedown` (the owner; plan derivative-store-direct card K2, ADR 0174
+// amendment of 2026-12-10): end one stored derivative. The body is `{ "category": <word>, "reference"?: <id> }`
+// and holds no free text: a takedown may answer a request under the General Data Protection Regulation (GDPR),
+// and its audit row is long-lived. The answer is the row, dated now.
+
+/** Why a derivative is taken down, one word; the full reason lives where `reference` points. */
+export const DERIVATIVE_TAKEDOWN_CATEGORIES = [
+  "gdpr",
+  "license",
+  "defect",
+  "superseded",
+  "other",
+] as const;
+
+export type DerivativeTakedownCategory = (typeof DERIVATIVE_TAKEDOWN_CATEGORIES)[number];
+
+/** A pointer to where the full reason lives (an issue or a ticket id), never prose: no space, 1 to 100 characters. */
+export const DERIVATIVE_TAKEDOWN_REFERENCE_RE = /^[A-Za-z0-9#:/._-]{1,100}$/;
+
+/**
+ * The answer to a takedown: the derivative's row, dated now (`expires_at`) and marked (`taken_down_at`), still
+ * `copying` or `stored` until the next daily pass marks it `expired` and deletes its objects. Open, so a column
+ * the Worker adds is kept.
+ */
+export const DerivativeTakedownResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    derivative: z
+      .object({
+        key: z.string(),
+        dataset_id: z.string(),
+        state: z.string(),
+        retention: z.string(),
+        expires_at: z.string().nullable(),
+        doi: z.string().nullable(),
+        location: z.string().nullable().optional(),
+        taken_down_at: z.string().nullable().optional(),
+        /** `legacy` or `folder` (`derivativeLayout`); absent from a Worker older than the field. */
+        layout: z.string().optional(),
+      })
+      .passthrough(),
+  })
+  .passthrough();
+
+export type DerivativeTakedownResponse = z.infer<typeof DerivativeTakedownResponseSchema>;
+
+// The layout of a derivative's files, as an administrator's view of a row names it (plan
+// derivative-store-direct, card D3): `legacy` while the row's `location` column is set (its files are under
+// `d/{key}/` in the R2 derivative bucket, and it is never promoted), `folder` once it is NULL (its files are in
+// its own job's folder of the public store, and its private files under the records prefix). Derived, never
+// stored: the view's `location` member is where the files are, whichever layout holds them.
+
+/** The two layouts of a derivative's files. */
+export const DERIVATIVE_LAYOUTS = ["legacy", "folder"] as const;
+
+export type DerivativeLayout = (typeof DERIVATIVE_LAYOUTS)[number];
+
+/** A row's layout, from its raw `location` column: `legacy` while it is set, `folder` once it is NULL. */
+export function derivativeLayout(location: string | null): DerivativeLayout {
+  return location === null ? "folder" : "legacy";
+}
+
+// `POST /admin/compute/derivatives/:key/relocate` (admin; plan derivative-store-direct card D3, ADR 0175
+// decision 5): move one stored `legacy` derivative into the public store, a bounded step a call. The body is
+// empty. Each call answers the step it took, in this order over the calls of one relocation:
+//  - `copying`: it copied some files to their targets, and some are still to copy;
+//  - `switched`: every file was at its target, both descriptions were written and the row now names its folder;
+//  - `cleaning`: it deleted some of the old `d/{key}/` objects, and some are left;
+//  - `done`: nothing is left under `d/{key}/`.
+// A refusal is `{ error, code }`; a call that changed nothing says so by its word.
+
+/** The steps of a relocation, in the order its calls take them. */
+export const DERIVATIVE_RELOCATE_STEPS = ["copying", "switched", "cleaning", "done"] as const;
+
+export type DerivativeRelocateStep = (typeof DERIVATIVE_RELOCATE_STEPS)[number];
+
+/**
+ * The answer to one relocation call: its step, the counts of this call (`copied` files written, `skipped` files
+ * found already at their targets, `deleted` old objects), how many files the derivative has and how many stand at
+ * their targets after the call, and the row as it now stands. Open, so a member the Worker adds is kept; `step`
+ * is a string here, since a released command must not break on a step it does not know.
+ */
+export const DerivativeRelocateResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    step: z.string(),
+    files: z.number().int(),
+    at_target: z.number().int(),
+    copied: z.number().int(),
+    skipped: z.number().int(),
+    deleted: z.number().int(),
+    derivative: z
+      .object({
+        key: z.string(),
+        dataset_id: z.string(),
+        state: z.string(),
+        retention: z.string(),
+        location: z.string().nullable(),
+        layout: z.string(),
+      })
+      .passthrough(),
+  })
+  .passthrough();
+
+export type DerivativeRelocateResponse = z.infer<typeof DerivativeRelocateResponseSchema>;
+
+// `POST /admin/compute/derivatives/sync` (admin; portable compute card V1b, ADR 0123): one bounded pass of the
+// derivative store, answered as its counts. The counts of the direct store (card D2) and of the orphan sweep (card
+// D4: folders of direct products that never became a stored derivative, swept 7 days after their job ended) are
+// optional, so a released command reads a Worker from before them.
+
+/**
+ * The answer to a sync: what the pass did, counts only, never a key or a path. Open, so a count the Worker adds is
+ * kept; `derivative_unkeyable` maps a fixed word to how many stamps it skipped, and a value that is not a number is
+ * kept too (a reader prints the numbers).
+ */
+export const DerivativeSyncResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    examined: z.number(),
+    created: z.number(),
+    duplicate: z.number(),
+    derivative_unkeyable: z.record(z.string(), z.unknown()),
+    copied: z.number(),
+    stored: z.number(),
+    failed: z.number(),
+    expired: z.number(),
+    deleted: z.number(),
+    later: z.number(),
+    errored: z.number(),
+    /** The direct store's counts (card D2); absent from an older Worker. */
+    awaiting_addresses: z.number().optional(),
+    verified: z.number().optional(),
+    /** Orphaned folders swept this pass (card D4); absent from an older Worker. */
+    orphans_deleted: z.number().optional(),
+    /** Orphaned folders decided and not yet swept, the whole backlog (card D4); absent from an older Worker. */
+    orphans_waiting: z.number().optional(),
+    /** Of those, the folders whose job ended 7 days ago or more that a pass has not finished (card D4). */
+    orphans_overdue: z.number().optional(),
+    /** Finished products ended 7 days ago that no sync has decided, never deleted (card D4). */
+    orphans_undecided: z.number().optional(),
+    /** Deleted datasets that still owe a purge of their derivatives after this pass (card D8); absent from an older Worker. */
+    datasets_purging: z.number().optional(),
+    /** Object versions, delete markers and records objects of deleted datasets purged this pass (card D8). */
+    objects_purged: z.number().optional(),
+  })
+  .passthrough();
+
+export type DerivativeSyncResponse = z.infer<typeof DerivativeSyncResponseSchema>;

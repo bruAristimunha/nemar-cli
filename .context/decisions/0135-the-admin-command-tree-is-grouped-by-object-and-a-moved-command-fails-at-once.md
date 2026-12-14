@@ -92,6 +92,11 @@ It joins the exceptions of the amendment of 2026-11-23, and `test/admin-write-fl
 `heartbeats`, the ledger of scheduled jobs (#2804), is the sixteenth top-level entry.
 Its read command is `nemar admin heartbeats list`.
 
+## Amendment 2026-12-10
+
+`storage`, the public S3 bucket, is the seventeenth top-level entry.
+Its one command is `nemar admin storage policy rewrite`, which rebuilds the bucket policy's derivative carve-outs (ADR 0145, amendment of 2026-12-10).
+
 ## Receipts
 
 - Owner decisions of 2026-11-21 on the admin tree.

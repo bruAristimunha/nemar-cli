@@ -70,6 +70,7 @@ import {
   type GithubCompareStandin,
   startGithubCompareStandin,
 } from "./helpers/github-compare-standin";
+import { sizedServingIndex } from "./helpers/serving-index-fixture";
 
 // --- The world ---------------------------------------------------------------------------------------
 
@@ -150,7 +151,7 @@ async function zarrDataset(): Promise<string> {
   const id = `nm${String(1000 + ++seq).padStart(6, "0")}`;
   await seedEegDataset(env, id);
   github.tag(id, "v1.0.0", COMMIT);
-  github.index(id, { source_commit: COMMIT, store_count: 3 });
+  github.index(id, sizedServingIndex(COMMIT));
   await env.DB.prepare(
     "UPDATE datasets SET zarr_source_commit = ?1, zarr_status = 'ready', zarr_store_count = 3 WHERE dataset_id = ?2",
   )

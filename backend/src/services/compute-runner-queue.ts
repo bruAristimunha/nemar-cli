@@ -20,6 +20,25 @@
  * `runnerAccess` before a revoke and commits after it therefore wins nothing. `meta.changes = 1` is the
  * winner test, and each winner has its own lease id.
  *
+ * A RUNNER'S DISK (card SIG1c; ADR 0176 decision 11). A job holds its whole product on the runner's disk before it
+ * uploads it. A claim may state `free_disk_bytes`, the runner's disk for products (its capacity, not what is free
+ * after the jobs it holds); such a claim runs {@link CLAIM_RUNNER_JOB_DISK_SQL}, which admits a job only while its byte
+ * bound (the policy's `maxJobBytes` plus the signal bytes its stamp keeps, `jobByteBound`) and the bounds of every job
+ * the runner already holds fit in that figure, as cores and memory are held against the registration. A claim that
+ * states none runs {@link CLAIM_RUNNER_JOB_SQL}, the statement it ran before.
+ *
+ * A JOB'S DISK NEED (card NP4): `disk_bytes`, its byte bound plus what its launch stages on the runner's disk before
+ * the entry runs ({@link jobDiskBytes}), stated for each job a claim that states its disk is handed. The staged part
+ * is read from the launch specification, which lives in the records bucket and not in `compute_jobs` (its columns are
+ * frozen), so the claim statement cannot read a held job's: it counts each job's byte bound alone. That is the whole
+ * need while a runner job stages nothing, and every runner job today is a Zarr job, which names no bundle, serving
+ * index, derivative input or dataset; a test fails the day one stages bytes, and the statement must then count them.
+ * Until it does, a claim that states its disk FAILS CLOSED on such a job: the claim is given back uncounted
+ * (`claim_disk_staged_uncounted`) and no further job is handed in that answer, since the statement admitted it on a
+ * need it could not see. A staged job at the head of the queue is then claimed and given back on every poll that
+ * states its disk, blocking the jobs behind it for such runners; no runner job can reach this today, and the guard
+ * test holds that.
+ *
  * LEASES. A claim's lease lasts `RUNNER_LEASE_SECONDS` on D1's clock; a heartbeat renews it. An unstarted
  * expired lease RELEASES the claim (the count stays counted: at the third the job fails `runner_lost`
  * `claims_exhausted`). A started job whose lease expires is `unreported`, KEEPING its lease id, so a runner
@@ -48,6 +67,7 @@ import {
   type RecipeInput,
   type ZarrCommitAttestation,
   findRecipe,
+  jobByteBound,
 } from "../../../shared/compute-recipes.js";
 import {
   type ComputeFailureCode,
@@ -97,6 +117,7 @@ import {
 } from "./compute-pipeline-eligibility.js";
 import { recordHeartbeatProgress } from "./compute-pipeline-progress.js";
 import { recipeJobSpec } from "./compute-pipeline.js";
+import { getPolicy } from "./compute-policy.js";
 import { sha256Hex } from "./compute-records.js";
 import {
   OWNER_STANDING_SQL,
@@ -139,6 +160,45 @@ const held = (column: string): string =>
      WHERE l.runner_id = ?1 AND l.executor = 'runner' AND l.state IN (${LIVE_STATES_SQL}))`;
 
 /**
+ * The signal bytes a pipeline job's stamp keeps (migration 0201; ADR 0176 decision 11), `?1` the job: the largest
+ * over the stamps that name it (a tuple hold names a job too, with none), NULL when none keeps any.
+ */
+export const JOB_SIGNAL_BYTES_SQL =
+  "SELECT MAX(signal_bytes) AS signal_bytes FROM compute_pipeline_stamps WHERE job_id = ?1";
+
+/**
+ * The signal bytes a job's byte bound adds to the policy's `maxJobBytes` (`jobByteBound`): its stamp's, for a
+ * pipeline job of a recipe that writes signals; null for every other job, which reads nothing.
+ */
+export async function jobSignalBytes(
+  db: D1Database,
+  job: Pick<ComputeJobRow, "id" | "source">,
+): Promise<number | null> {
+  if (job.source !== "pipeline") return null;
+  const row = await db
+    .prepare(JOB_SIGNAL_BYTES_SQL)
+    .bind(job.id)
+    .first<{ signal_bytes: number | null }>();
+  return row?.signal_bytes ?? null;
+}
+
+/** A job's byte bound in SQL, over the alias `j` of `compute_jobs`: the policy's `maxJobBytes` (`?11`) plus its stamp's signal bytes. */
+const boundOf = (
+  j: string,
+): string => `?11 + COALESCE((SELECT MAX(b.signal_bytes) FROM compute_pipeline_stamps b
+                           WHERE b.job_id = ${j}.id), 0)`;
+
+/**
+ * The free-disk term of a claim that states `free_disk_bytes` (`?10`, the runner's disk for products), over the
+ * alias `a`: the byte bounds of every job the runner already holds (as {@link held} sums cores and memory: a claimed
+ * job that is not over, an `unreported` one included) plus this job's fit in it. So a job running on the runner,
+ * and a job an earlier claim of the same answer or a claim sent at the same time won, uses its bound up.
+ */
+const diskTerm = (a: string): string => `
+      AND (SELECT COALESCE(SUM(${boundOf("l")}), 0) FROM compute_jobs l
+     WHERE l.runner_id = ?1 AND l.executor = 'runner' AND l.state IN (${LIVE_STATES_SQL})) + ${boundOf(a)} <= ?10`;
+
+/**
  * The terms that make a job claimable, over the alias `a` of `compute_jobs`: a waiting runner job
  * (`created`, unclaimed, records landed, no cancel recorded, claims left) of the runner's pool that fits what
  * the runner has left (`?6` pool, `?7` cores, `?8` memory, `?9` GPUs, each beside what it already holds) and
@@ -150,6 +210,7 @@ const held = (column: string): string =>
 const claimable = (
   a: string,
   eligible: string,
+  disk = false,
 ): string => `${a}.executor = 'runner' AND ${a}.accounting = 'none'
       AND ${a}.state = 'created' AND ${a}.runner_claimed_at IS NULL
       AND ${a}.records_written_at IS NOT NULL AND ${a}.cancel_requested_at IS NULL
@@ -159,7 +220,7 @@ const claimable = (
       AND ${held("COALESCE(l.memory_mb, 0)")} + COALESCE(${a}.memory_mb, 0) <= ?8
       AND ${held("l.gpus")} + ${a}.gpus <= ?9
       AND EXISTS (SELECT 1 FROM compute_pipeline_stamps s JOIN datasets d ON d.dataset_id = s.dataset_id
-                   WHERE s.job_id = ${a}.id AND ${eligible})`;
+                   WHERE s.job_id = ${a}.id AND ${eligible})${disk ? diskTerm(a) : ""}`;
 
 /**
  * One job's claim. `?1` the runner id, `?2` the runner's backend, `?3` the new lease id, `?4` a fresh
@@ -173,7 +234,7 @@ const claimable = (
  * deleted, and commits after, changes no row. `meta.changes = 1` is the winner test: D1 serialises two
  * statements, and the second finds the row claimed. A lease lasts `RUNNER_LEASE_SECONDS` on D1's clock.
  */
-const claimSql = (eligible: string): string => `UPDATE compute_jobs SET
+const claimSql = (eligible: string, disk = false): string => `UPDATE compute_jobs SET
     runner_claimed_at = datetime('now'),
     runner_id = ?1,
     runner_backend = ?2,
@@ -182,9 +243,9 @@ const claimSql = (eligible: string): string => `UPDATE compute_jobs SET
     claim_attempts = claim_attempts + 1,
     webhook_nonce = COALESCE(webhook_nonce, ?4)
   WHERE id = (SELECT j.id FROM compute_jobs j
-               WHERE ${claimable("j", eligible)}
+               WHERE ${claimable("j", eligible, disk)}
                ORDER BY j.created_at ASC, j.id ASC LIMIT 1)
-    AND ${claimable("compute_jobs", eligible)}
+    AND ${claimable("compute_jobs", eligible, disk)}
     AND EXISTS (SELECT 1 FROM compute_runners r JOIN users u ON u.id = r.registered_by
                  WHERE r.id = ?1 AND r.revoked_at IS NULL AND ${OWNER_STANDING_SQL})`;
 
@@ -198,11 +259,23 @@ export const CLAIM_RUNNER_JOB_SQL = claimSql(PIPELINE_ELIGIBLE_SQL);
 export const CLAIM_RUNNER_JOB_SQL_NONPROD = claimSql(PIPELINE_ELIGIBLE_SQL_NONPROD);
 
 /**
+ * The claim of a runner that states its disk: {@link CLAIM_RUNNER_JOB_SQL} with the free-disk term, `?10` the stated
+ * bytes and `?11` the policy's `maxJobBytes` (card SIG1c).
+ */
+export const CLAIM_RUNNER_JOB_DISK_SQL = claimSql(PIPELINE_ELIGIBLE_SQL, true);
+
+/** {@link CLAIM_RUNNER_JOB_DISK_SQL} over the widened predicate, for a recognized non-production environment. */
+export const CLAIM_RUNNER_JOB_DISK_SQL_NONPROD = claimSql(PIPELINE_ELIGIBLE_SQL_NONPROD, true);
+
+/**
  * The claim an environment runs: the widened text only when `ENVIRONMENT` is recognized as not production
  * (`isNonProductionEnv`); an unset, empty or misspelled value is production, so a production claim can never
- * admit the fixture.
+ * admit the fixture. `disk`: the claim states its free disk, and the free-disk text is run.
  */
-export function claimRunnerJobSql(env: Pick<Bindings, "ENVIRONMENT">): string {
+export function claimRunnerJobSql(env: Pick<Bindings, "ENVIRONMENT">, disk = false): string {
+  if (disk) {
+    return isNonProductionEnv(env) ? CLAIM_RUNNER_JOB_DISK_SQL_NONPROD : CLAIM_RUNNER_JOB_DISK_SQL;
+  }
   return isNonProductionEnv(env) ? CLAIM_RUNNER_JOB_SQL_NONPROD : CLAIM_RUNNER_JOB_SQL;
 }
 
@@ -286,6 +359,19 @@ export interface ClaimResult {
   jobs: RunnerClaimedJob[];
 }
 
+/**
+ * A job's disk need on the runner (card NP4): its byte bound (`jobByteBound`, the policy's `maxJobBytes` plus its
+ * signal bytes), which its product may fill before it is uploaded, plus `stagedBytes`, what its launch stages there
+ * first (`launchStagedBytes`).
+ */
+export function jobDiskBytes(
+  policyMaxJobBytes: number,
+  signalBytes: number | null,
+  stagedBytes: number,
+): number {
+  return jobByteBound(policyMaxJobBytes, signalBytes) + stagedBytes;
+}
+
 const TERMINAL_FAILED = (
   code: ComputeFailureCode,
   detail: ComputeFailureDetail | null,
@@ -315,11 +401,17 @@ const TERMINAL_FAILED = (
  * specification cannot be built for want of configuration is given back uncounted; one whose build THROWS is
  * given back counted and the next job is tried; one that can never be built ends failed. Never throws: a
  * claim that changes no row, or whose statement fails, ends the loop and the jobs already built are answered.
+ *
+ * `freeDiskBytes`, when the claim states it: a job is handed out only while its byte bound and those of every job the
+ * runner holds fit in it ({@link CLAIM_RUNNER_JOB_DISK_SQL}); a policy that cannot be read then hands out nothing.
+ * Each job such a claim is handed states its `disk_bytes` ({@link jobDiskBytes}); a claim without it is answered as
+ * before, with none.
  */
 export async function claimRunnerJobs(
   env: Bindings,
   runner: RunnerPrincipal,
   freeSlots: number,
+  freeDiskBytes?: number,
 ): Promise<ClaimResult> {
   const db = env.DB;
   const jobs: RunnerClaimedJob[] = [];
@@ -327,8 +419,19 @@ export async function claimRunnerJobs(
     console.error("[compute-runner-queue] launch_unconfigured");
     return { jobs };
   }
+  // The runner's disk for products, and the policy's bound a job adds its signal bytes to: read once a claim.
+  let disk: { bytes: number; policyMaxJobBytes: number } | null = null;
+  if (freeDiskBytes !== undefined) {
+    try {
+      const { policy } = await getPolicy(db);
+      disk = { bytes: freeDiskBytes, policyMaxJobBytes: policy.resultLimits.maxJobBytes };
+    } catch (err) {
+      console.error(`[compute-runner-queue] claim_policy_unreadable class=${errorClassName(err)}`);
+      return { jobs };
+    }
+  }
   // The environment's own text: the production predicate unless ENVIRONMENT is recognized as not production.
-  const claimStatement = claimRunnerJobSql(env);
+  const claimStatement = claimRunnerJobSql(env, disk !== null);
   for (let i = 0; i < freeSlots; i++) {
     const leaseId = randomHex(16);
     let won: Awaited<ReturnType<D1PreparedStatement["run"]>>;
@@ -345,6 +448,7 @@ export async function claimRunnerJobs(
           runner.cores,
           runner.memory_mb,
           runner.gpus,
+          ...(disk === null ? [] : [disk.bytes, disk.policyMaxJobBytes]),
         )
         .run();
     } catch (err) {
@@ -381,6 +485,23 @@ export async function claimRunnerJobs(
         await endRunnerJob(env, job, { kind: "launch_unbuildable" });
         continue;
       }
+      // A launch that stages bytes on the runner's disk, for a claim that states its disk: the statement admitted it
+      // on its bound alone and counts no staged bytes for the jobs held, so the job is given back uncounted and
+      // nothing more is handed in this answer (card NP4, fail closed).
+      if (disk !== null && built.launch.stagedBytes > 0) {
+        await db.prepare(RELEASE_CLAIM_SQL).bind(job.id, leaseId).run();
+        console.error("[compute-runner-queue] claim_disk_staged_uncounted");
+        break;
+      }
+      // Read before the launch's digest is written, so a read that throws leaves no launch recorded.
+      const diskBytes =
+        disk === null
+          ? null
+          : jobDiskBytes(
+              disk.policyMaxJobBytes,
+              await jobSignalBytes(db, job),
+              built.launch.stagedBytes,
+            );
       const wrote = await db
         .prepare(LAUNCH_DIGEST_UNDER_LEASE_SQL)
         .bind(job.id, leaseId, runner.id, built.launch.digest)
@@ -396,6 +517,7 @@ export async function claimRunnerJobs(
         memory_mb: job.memory_mb,
         gpus: job.gpus,
         minutes: job.minutes,
+        ...(diskBytes === null ? {} : { disk_bytes: diskBytes }),
       });
     } catch (err) {
       // A store that threw (the records bucket) after the claim committed: the claim goes back, COUNTED, so
@@ -602,6 +724,8 @@ async function verifiedPlan(
     job,
     runnerRecord(exit),
     await launcherDocumentLimit(env, job),
+    // A direct job's product is listed in the public bucket through these bindings (card D2 decision 5).
+    env,
   );
   if (verdict.ok) {
     return {

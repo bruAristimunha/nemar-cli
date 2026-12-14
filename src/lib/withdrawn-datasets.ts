@@ -1,11 +1,12 @@
 /**
  * Checked-in target list for dataset withdrawal (epic #967 phase 4, #971).
  *
- * scripts/withdrawn-datasets.json enumerates the 11 datasets published with
- * 0-byte content whose source cannot currently be recovered (see the epic #967
+ * scripts/withdrawn-datasets.json is the record of the 11 datasets withdrawn
+ * in 2026-09 after being published with 0-byte content (see the epic #967
  * incident: real user data was never copied because the copy step didn't
  * verify per-key size, so the publish gate happily minted DOIs for empty
- * uploads). The list is NOT derivable from a live D1 query -- see the phase 4
+ * uploads). All 11 were reinstated by 2026-12-11 (#1396, #2869); the entries
+ * stay as the record. The list is NOT derivable from a live D1 query -- see the phase 4
  * plan -- so it is a checked-in, forensically-sourced constant, mirroring
  * `scripts/exemplar-fleet.json` / `parseExemplarFleet` in exemplar-clone.ts.
  *
@@ -21,11 +22,11 @@ import { readFileSync } from "node:fs";
  *
  * `recovered` is the outcome, not a cause: the content was copied back and the
  * dataset reinstated, and the entry stays as the record of a withdrawal that
- * should not have happened. Six of the original eleven turned out to be this
- * (#1396). Their filed reason was never measured per dataset -- nine said
- * `upstream_403` and two `no_source` -- and for those six the content was
- * fetchable by OpenNeuro's own advertised route the whole time they sat private
- * with tombstoned DOIs.
+ * should not have happened. Ten of the original eleven turned out to be this:
+ * six in #1396 and four in #2869. Their filed reason was never measured per
+ * dataset -- nine said `upstream_403` and two `no_source` -- and for the first
+ * six the content was fetchable by OpenNeuro's own advertised route the whole
+ * time they sat private with tombstoned DOIs.
  */
 export type WithdrawalReason = "upstream_403" | "no_source" | "recovered";
 
@@ -49,7 +50,9 @@ export interface WithdrawnDatasetEntry {
    */
   withdrawn: boolean;
   /**
-   * Share of its DATA keys NEMAR can serve, 0 to 1 (ADR 0064).
+   * Share of its DATA keys NEMAR can serve, 0 to 1 (ADR 0064). For a
+   * reinstated OpenNeuro mirror it is the availability its page shows, at any
+   * share (ADR 0164).
    *
    * Optional, and `undefined` genuinely means NEVER MEASURED, which is the
    * state the original eleven entries were filed in. Not zero (ADR 0054).
@@ -109,7 +112,9 @@ export function parseWithdrawnDatasets(raw: unknown): WithdrawnDatasetEntry[] {
     // A contradiction the type permits and the doc comment denies. This holds
     // unconditionally in one direction only: a dataset whose content came back
     // cannot still be down. The converse is legitimate -- `upstream_403` with
-    // `withdrawn: false` is "upstream fixed it" -- so it is not checked.
+    // `withdrawn: false` is a dataset reinstated while still refused upstream,
+    // because upstream fixed it later or because ADR 0164 keeps an OpenNeuro
+    // mirror listed with its availability shown -- so it is not checked.
     if (reason === "recovered" && stillDown) {
       throw new Error(
         `Withdrawn-datasets entry ${i} (${dataset_id}): reason "recovered" means the content came back, so withdrawn must be false`,

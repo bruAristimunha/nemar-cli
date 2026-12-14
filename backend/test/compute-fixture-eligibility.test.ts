@@ -95,6 +95,7 @@ import {
   startGithubCompareStandin,
 } from "./helpers/github-compare-standin";
 import { seedDatasetRow } from "./helpers/neurobagel-harness";
+import { sizedServingIndex } from "./helpers/serving-index-fixture";
 
 // --- The environments ----------------------------------------------------------------------------------
 
@@ -494,7 +495,7 @@ describe("a real dispatch, listing and claim", () => {
   async function dataset(id: string, over: { sandbox?: boolean; exemplar?: boolean } = {}) {
     await seedEegDataset(env, id);
     github.tag(id, "v1.0.0", COMMIT);
-    github.index(id, { source_commit: COMMIT, store_count: 3 });
+    github.index(id, sizedServingIndex(COMMIT));
     await env.DB.prepare(
       `UPDATE datasets SET zarr_source_commit = ?1, zarr_status = 'ready', zarr_store_count = 3,
               is_sandbox = ?3, is_exemplar = ?4 WHERE dataset_id = ?2`,

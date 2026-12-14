@@ -1,11 +1,11 @@
 # ADR 0166: The release workflow signs the processing host's deploy tag
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-06
 **Owner:** Seyed Yahya Shirazi
 **Amends:** ADR 0154 (who signs `deploy/vX.Y.Z` for a release: a key held by CI, where 0154 had the owner sign each one by hand; what the host checks is unchanged)
 
-The owner asked for CI signing on 2026-12-06; acceptance waits on the owner's review of this record and on the one-time setup.
+The owner asked for CI signing on 2026-12-06 and accepted it on 2026-12-11: approving the merge of a release to `main` is the approval of its deploy, with no further step per release.
 Until the owner has stored the key and listed its public half in the host's anchor, nothing here takes effect and every release is signed by hand, as before.
 
 ## Context

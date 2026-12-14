@@ -68,6 +68,7 @@ import {
   type LaunchSpecEnvValue,
   encodeLaunchSpec,
   encodeLaunchSpecEnv,
+  launchStagedBytes,
   resultsLauncherKey,
 } from "../../../shared/contract/compute-launch.js";
 import {
@@ -1001,6 +1002,8 @@ async function planFromTapis(
     job,
     rec,
     await launcherDocumentLimit(env, job),
+    // A direct job's product is listed in the public bucket through these bindings (card D2 decision 5).
+    env,
   );
   if (verdict.ok) return { ...base, to: "finished", verified: true };
   // A Worker-recorded refusal is the reason a launcher that was refused did not complete.
@@ -1330,6 +1333,8 @@ const refused = (outcome: Exclude<SubmitOutcome, "submitted" | "bound" | "alread
 export interface BuiltLaunch {
   launchSpecEnv: LaunchSpecEnvValue;
   digest: string;
+  /** What the launch stages on its host's disk before the entry runs (`launchStagedBytes`; card NP4). */
+  stagedBytes: number;
   imageDigest: string;
   /** The image the specification names, as a runner is told it (ADR 0121): reference, digest and SIF file name. */
   image: { uri: string; digest: string; sif: string };
@@ -1384,7 +1389,7 @@ export async function buildLaunch(env: Bindings, job: ComputeJobRow): Promise<Bu
   }));
   const token = await signComputeToken("job", { jobId: job.id, nonce: job.webhook_nonce }, secret);
   try {
-    const text = encodeLaunchSpec({
+    const document = {
       job_id: job.id,
       runtime: spec.runtime === "image" ? "image" : "python",
       ...(spec.entry === undefined ? {} : { entry: spec.entry }),
@@ -1408,12 +1413,14 @@ export async function buildLaunch(env: Bindings, job: ComputeJobRow): Promise<Bu
         max_total_bytes: LAUNCH_DATASET_LIMITS.maxTotalBytes,
       },
       job_token: token,
-    });
+    };
+    const text = encodeLaunchSpec(document);
     return {
       ok: true,
       launch: {
         launchSpecEnv: encodeLaunchSpecEnv(text),
         digest: await sha256Hex(new TextEncoder().encode(text)),
+        stagedBytes: launchStagedBytes(document),
         imageDigest: digest,
         image: { uri: imageRef, digest, sif },
       },
@@ -2554,6 +2561,7 @@ export function jobView(job: ComputeJobRow): ComputeJobView {
     tapis_synced_at: job.tapis_synced_at,
     outputs_completed: job.outputs_completed_at !== null,
     results_verified: job.results_verified_at !== null,
+    // The claim against the results quota: a direct product's files are not in it (ADR 0175, amendment of 2026-12-10).
     results_bytes: job.results_bytes,
     records_copied: job.result_records_at !== null,
     partner_state: job.partner_state,

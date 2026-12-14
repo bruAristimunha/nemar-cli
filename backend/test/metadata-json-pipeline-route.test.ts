@@ -113,15 +113,16 @@ async function endedRun(
     version: `v1.0.${runs}`,
     recipe: "nemar-floor",
   });
+  // The run reconciled on its stamp (migration 0197); a run's recipe version is its stamp's.
   db.run(
-    `INSERT INTO compute_pipeline_progress_runs (stamp_id, job_id, reports, reconciled_at, outcome,
-       recipe_version, declared, link)
-     VALUES (?, ?, 0, datetime('now'), 'reconciled', '1.0.0', ?, ?)`,
+    `UPDATE compute_pipeline_stamps SET recipe_version = '1.0.0', reports = 0, disagreement = 0,
+       reconciled_at = datetime('now'), outcome = 'reconciled', declared = ?, link = ?
+     WHERE id = ? AND job_id = ?`,
     [
-      stampId,
-      jobId,
       JSON.stringify(DECLARED),
       over.link === undefined ? JSON.stringify(linkFor("a")) : over.link,
+      stampId,
+      jobId,
     ],
   );
   for (const [checkpoint, [p, f, s, t]] of Object.entries(over.counts ?? COUNTS)) {
@@ -153,7 +154,7 @@ async function endedRun(
   return stampId;
 }
 
-/** A run of nemar-floor dispatched and reporting now: its job running, its run row not reconciled. */
+/** A run of nemar-floor dispatched and reporting now: its job running, its run not reconciled. */
 function reporting(id: string): void {
   db.run(
     `INSERT INTO compute_jobs (id, account_id, source, kind, app_id, app_version, spec_digest,
@@ -171,7 +172,7 @@ function reporting(id: string): void {
     db.query("SELECT MAX(id) AS id FROM compute_pipeline_stamps").get() as { id: number }
   ).id;
   db.run(
-    "INSERT INTO compute_pipeline_progress_runs (stamp_id, job_id, reports, reported_at) VALUES (?, 'job_0123456789abcdef01234567', 1, datetime('now'))",
+    "UPDATE compute_pipeline_stamps SET reports = 1, disagreement = 0, reported_at = datetime('now') WHERE id = ?",
     [stamp],
   );
 }

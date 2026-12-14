@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { Miniflare } from "miniflare";
 import {
   RECIPE_SOURCE_COMMIT_FLAG,
+  checkpointMapAt,
   findRecipe,
   recipeArguments,
   recipeInputStoresPath,
@@ -35,6 +36,7 @@ import {
   SERVING_PROFILE_SENTENCE,
   derivativeKey,
   derivativeKeyText,
+  derivativePublicPrefix,
   inputDigest,
   inputDigestV2,
   inputDigestV3,
@@ -49,16 +51,18 @@ import {
   DERIVATIVE_TICK_SUBREQUEST_CEILING,
   INSERT_DERIVATIVE_SQL,
   PROMOTE_CATALOG_SQL,
+  PROMOTE_PUBLISHED_SQL,
   RESTORE_KEY_SQL,
   SKIP_STAMP_SQL,
-  STORE_ROW_SQL,
-  SUPERSEDE_CATALOG_SQL,
+  STORE_ROW_DATED_SQL,
+  SUPERSEDE_CATALOG_DATED_SQL,
   UNKEYABLE_WORDS,
   derivativeTickWorstCase,
   derivativeTickWorstCaseD1,
   derivativesLogLine,
   partialGuardSql,
   promoteDerivative,
+  raiseAncestorSql,
   runComputeDerivativesCron,
   runComputeDerivativesTickCron,
   syncDerivatives,
@@ -71,6 +75,7 @@ import {
   sourceCommitForRun,
   syncPipelineStamps,
 } from "../src/services/compute-pipeline";
+import { pipelineEligibleSql } from "../src/services/compute-pipeline-eligibility";
 import { recordKey, sha256Hex } from "../src/services/compute-records";
 import {
   ComputeS3Error,
@@ -96,7 +101,9 @@ import {
 } from "./helpers/compute-lifecycle-fixture";
 import {
   FLOOR_TUPLE,
+  GRANDFATHERED_FLOOR_VERSION,
   fundPipelines,
+  pinGrandfatheredFloor,
   recipeRecord,
   seedEegDataset,
   seedPipelinesAccount,
@@ -116,10 +123,16 @@ import {
 import { logged } from "./helpers/logs";
 import { keepMiniflareForFile, startMiniflare } from "./helpers/miniflare-lifecycle";
 import { retryInfrastructure } from "./helpers/neurobagel-harness";
+import { sizedServingIndex } from "./helpers/serving-index-fixture";
 
 // --- The world -------------------------------------------------------------------------------------------------
 
 const DERIVATIVES_BUCKET = "nemar-compute-derivatives";
+/**
+ * The public bucket (versioned, as `nemar` is), where a relocation (card D3) moves a stored row's files: a row
+ * whose files are still under `d/{key}/` is never promoted, so every promotion here is of a relocated row.
+ */
+const PUBLIC_BUCKET = "nemar-dev";
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 const SOURCE = "fedcba9876543210fedcba9876543210fedcba98";
 const READER = "eegprep-lean@0.3.1+89abcdef0123456789abcdef0123456789abcdef";
@@ -130,6 +143,7 @@ const ADMIN = { kind: "admin", userId: 1 } as const;
 
 let fx: LifecycleFixture;
 let derivatives: R2Bucket;
+let publicBucket: R2Bucket;
 let standin: ComputeS3Standin;
 let github: GithubCompareStandin;
 const handle = makeComputeApp();
@@ -196,6 +210,7 @@ async function emptyBucket(bucket: R2Bucket): Promise<void> {
 const emptyDerivatives = async (): Promise<void> => {
   await emptyBucket(derivatives);
   await emptyBucket(elsewhere);
+  await emptyBucket(publicBucket);
 };
 
 // The derivatives buckets' own instance, replaced before a test when an abandoned one took workerd down.
@@ -208,14 +223,16 @@ const derivativesHost = keepMiniflareForFile({
             modules: true,
             script: "export default { fetch() { return new Response('ok') } }",
             compatibilityDate: "2024-12-01",
-            r2Buckets: ["COMPUTE_DERIVATIVES", "COMPUTE_ELSEWHERE"],
+            r2Buckets: ["COMPUTE_DERIVATIVES", "COMPUTE_ELSEWHERE", "PUBLIC"],
           }),
         async (mf) => {
           const bucket = (await mf.getR2Bucket("COMPUTE_DERIVATIVES")) as unknown as R2Bucket;
           const other = (await mf.getR2Bucket("COMPUTE_ELSEWHERE")) as unknown as R2Bucket;
+          const pub = (await mf.getR2Bucket("PUBLIC")) as unknown as R2Bucket;
           await bucket.list({ limit: 1 });
           await other.list({ limit: 1 });
-          return { bucket, other };
+          await pub.list({ limit: 1 });
+          return { bucket, other, pub };
         },
       ),
     ),
@@ -228,6 +245,8 @@ const standinBuckets: Record<string, R2Bucket> = {};
 function useLiveBuckets(): void {
   derivatives = derivativesHost.current.bucket;
   elsewhere = derivativesHost.current.other;
+  publicBucket = derivativesHost.current.pub;
+  standinBuckets[PUBLIC_BUCKET] = publicBucket;
   standinBuckets[HARNESS_BUCKETS.records] = fx.harness.records;
   standinBuckets[HARNESS_BUCKETS.results] = fx.harness.results;
   standinBuckets[DERIVATIVES_BUCKET] = lossyBucket(derivatives);
@@ -245,6 +264,7 @@ beforeAll(async () => {
     accessKeyId: fx.harness.standin.accessKeyId,
     secretAccessKey: fx.harness.standin.secretAccessKey,
     buckets: standinBuckets,
+    versioned: [PUBLIC_BUCKET],
   });
   seams.NEMAR_COMPUTE_S3_URL = standin.url;
 }, 120_000);
@@ -256,6 +276,7 @@ beforeEach(async () => {
   await emptyDerivatives();
   standin.log.length = 0;
   standin.clearFailures();
+  standin.resetVersions();
   resetLossy();
   await seedComputeUsers(fx.harness.db);
 }, COMPUTE_RESET_BUDGET_MS);
@@ -269,13 +290,35 @@ afterAll(async () => {
   await fx?.dispose();
 }, 30_000);
 
-/** Development: compute runs there; the store is bound unless a case says it is not. */
+/**
+ * No public bucket configured: what a production-shaped Worker gets here. Production drops the test endpoint, so
+ * with the bucket configured its requests would go to a real S3 host; without it nothing can.
+ */
+const NO_PUBLIC_STORE: Partial<Bindings> = {
+  S3_BUCKET: undefined,
+  AWS_REGION: undefined,
+  AWS_ACCESS_KEY_ID: undefined,
+  AWS_SECRET_ACCESS_KEY: undefined,
+  S3_ENDPOINT_URL: undefined,
+};
+
+/**
+ * Development: compute runs there; the store is bound unless a case says it is not, and the public bucket is
+ * configured through its test endpoint (a relocation writes there, and a relocated row's cleanup deletes there). A
+ * production-shaped environment gets no public bucket (`NO_PUBLIC_STORE`).
+ */
 const envOf = (over: Partial<Bindings> = {}): Bindings =>
   fx.env({
     ENVIRONMENT: "development",
     COMPUTE_RUNNERS_ENABLED: "1",
     COMPUTE_DERIVATIVES: derivatives,
     COMPUTE_DERIVATIVES_BUCKET_NAME: DERIVATIVES_BUCKET,
+    S3_BUCKET: PUBLIC_BUCKET,
+    AWS_REGION: "auto",
+    AWS_ACCESS_KEY_ID: standin.accessKeyId,
+    AWS_SECRET_ACCESS_KEY: standin.secretAccessKey,
+    S3_ENDPOINT_URL: `${standin.url}/${PUBLIC_BUCKET}`,
+    ...(over.ENVIRONMENT === "production" ? NO_PUBLIC_STORE : {}),
     ...over,
   });
 
@@ -288,7 +331,7 @@ async function dataset(id = freshId()): Promise<string> {
   // A real owner: the cascade refuses a dataset the catalog sentinel owns.
   await seedEegDataset(env, id, { owner: await seedUser(env.DB, {}) });
   github.tag(id, "v1.0.0", COMMIT);
-  github.index(id, { source_commit: COMMIT, store_count: 3 });
+  github.index(id, sizedServingIndex(COMMIT));
   await env.DB.prepare(
     "UPDATE datasets SET zarr_source_commit = ?1, zarr_status = 'ready', zarr_store_count = 3 WHERE dataset_id = ?2",
   )
@@ -427,6 +470,7 @@ async function zarrJob(o: ZarrJobOptions = {}): Promise<Made> {
   const id = o.id ?? (await dataset());
   const r = await dispatch(env, id, { executor: "runner", rerun: o.rerun === true });
   if (!r.ok) throw new Error(`not dispatched: ${r.code}`);
+  await pinGrandfatheredFloor(env.DB, r.stampId, { rerun: o.rerun === true });
   const version = r.version;
   const rows = o.rows ?? rowsOf(STORES);
   const v3 = o.unreadRows !== undefined || o.scheme !== undefined;
@@ -462,6 +506,7 @@ async function zarrJob(o: ZarrJobOptions = {}): Promise<Made> {
     else if (o.storesFile !== "omit") more.push([path, text]);
   }
   const record = recipeRecord({
+    recipe: { id: "nemar-floor", version: GRANDFATHERED_FLOOR_VERSION },
     dataset: { id, version, source_commit: COMMIT },
     reader: READER,
     process:
@@ -528,7 +573,16 @@ async function zarrJob(o: ZarrJobOptions = {}): Promise<Made> {
  * writes it; null is a record that states none.
  */
 async function bidsJob(
-  over: { id?: string; sourceCommit?: string | null; stampDigest?: string } = {},
+  over: {
+    id?: string;
+    sourceCommit?: string | null;
+    stampDigest?: string;
+    /**
+     * Keep the registry's current version instead of pinning the grandfathered one: only for a case that reads the
+     * coverage card, which counts the registry's current version alone (a pinned run is never in it).
+     */
+    atRegistryVersion?: boolean;
+  } = {},
 ): Promise<Made> {
   const env = envOf();
   await seedPipelinesAccount(env, { reuse: true });
@@ -536,7 +590,11 @@ async function bidsJob(
   const id = over.id ?? (await dataset());
   const r = await dispatch(env, id);
   if (!r.ok) throw new Error(`not dispatched: ${r.code}`);
+  if (over.atRegistryVersion !== true) await pinGrandfatheredFloor(env.DB, r.stampId);
   const record = recipeRecord({
+    ...(over.atRegistryVersion === true
+      ? {}
+      : { recipe: { id: "nemar-floor", version: GRANDFATHERED_FLOOR_VERSION } }),
     dataset: {
       id,
       version: r.version,
@@ -589,6 +647,10 @@ interface Der {
   key: string;
   dataset_id: string;
   version: string;
+  recipe: string;
+  recipe_version: string;
+  input: string;
+  location: string | null;
   state: string;
   retention: string;
   failure: string | null;
@@ -702,6 +764,41 @@ async function call(
 const retention = (key: string, who: ComputeWho, klass: unknown, env?: Bindings) =>
   call("POST", `/compute/derivatives/${key}/retention`, who, { class: klass }, env);
 
+/**
+ * Relocate a stored row through the real admin route until it is done (card D3): its files move from `d/{key}/`
+ * into its folder of the public bucket, and its old objects are deleted. Its dataset is given an open license
+ * first, as a relocation without a carve-out requires (ADR 0175 decision 8). The row as it then stands.
+ */
+async function relocated(key: string, env: Bindings = envOf()): Promise<Der> {
+  await sql(
+    env,
+    `UPDATE datasets SET license_tier = 'attribution'
+      WHERE dataset_id = (SELECT dataset_id FROM compute_derivatives WHERE key = ?1)`,
+    key,
+  );
+  for (let call_ = 0; call_ < 10; call_++) {
+    const r = await call("POST", `/compute/derivatives/${key}/relocate`, "admin", {}, env);
+    expect([r.status, r.body.code]).toEqual([200, undefined]);
+    if (r.body.step === "done") return one(env, `key = '${key}'`);
+  }
+  throw new Error("the relocation did not finish");
+}
+
+/** The keys of a relocated row's public folder. */
+const publicKeysUnder = async (row: Der): Promise<string[]> => {
+  const listed = await publicBucket.list({
+    prefix: derivativePublicPrefix({
+      dataset: row.dataset_id,
+      recipe: row.recipe,
+      recipe_version: row.recipe_version,
+      version: row.version,
+      input: row.input,
+      job_id: row.job_id,
+    }),
+  });
+  return listed.objects.map((o) => o.key).sort();
+};
+
 // --- A first derivative -------------------------------------------------------------------------------------------
 
 describe("a finished Zarr job becomes a stored derivative", () => {
@@ -763,7 +860,7 @@ describe("a finished Zarr job becomes a stored derivative", () => {
         dataset: made.id,
         version: "v1.0.0",
         recipe: "nemar-floor",
-        recipe_version: FLOOR_TUPLE.version,
+        recipe_version: GRANDFATHERED_FLOOR_VERSION,
         engine: FLOOR_TUPLE.engine,
         input: "zarr",
         profile: "serving",
@@ -772,18 +869,29 @@ describe("a finished Zarr job becomes a stored derivative", () => {
     );
     expect(description.GeneratedBy).toMatchObject({
       recipe: "nemar-floor",
-      recipe_version: FLOOR_TUPLE.version,
+      recipe_version: GRANDFATHERED_FLOOR_VERSION,
       image_digest: row.image_digest,
       job_id: made.jobId,
       process: { build: "nemar-process-test", image_tag: "test" },
     });
+    // The source's license and tier, and who made it (card D2 decision 11): this dataset states none.
     expect(description.SourceDatasets).toEqual([
-      { id: made.id, version: "v1.0.0", doi: `10.82901/nemar.${made.id}.v1.0.0` },
+      {
+        id: made.id,
+        version: "v1.0.0",
+        doi: `10.82901/nemar.${made.id}.v1.0.0`,
+        license: null,
+        license_tier: "unknown",
+      },
     ]);
+    expect(description.location).toBe(`d/${row.key}/`);
+    expect(description.Attribution).toBe(
+      `Dataset ${made.id}, ${made.id} version v1.0.0, DOI 10.82901/nemar.${made.id}.v1.0.0, licensed under an unknown license.`,
+    );
     expect(description.Profile).toBe("serving");
     expect(description.Description).toBe(SERVING_PROFILE_SENTENCE);
     expect(description.Citation).toBe(
-      `Derived from ${made.id} version v1.0.0 (DOI 10.82901/nemar.${made.id}.v1.0.0) by NEMAR's nemar-floor ${FLOOR_TUPLE.version}.`,
+      `Derived from ${made.id} version v1.0.0 (DOI 10.82901/nemar.${made.id}.v1.0.0) by NEMAR's nemar-floor ${GRANDFATHERED_FLOOR_VERSION}.`,
     );
     expect(description.files).toHaveLength(5);
     // It never states an archived recording's rate.
@@ -851,7 +959,7 @@ describe("a finished Zarr job becomes a stored derivative", () => {
     expect(copiesMade()).toBe(copies);
     // The decision is remembered, so the second stamp is not examined again.
     const skip = await env.DB.prepare(
-      "SELECT word FROM compute_derivative_skips WHERE stamp_id = ?1",
+      "SELECT derivative_skip AS word FROM compute_pipeline_stamps WHERE id = ?1 AND derivative_skip IS NOT NULL",
     )
       .bind(second.stampId)
       .first<{ word: string }>();
@@ -892,7 +1000,7 @@ describe("a finished Zarr job becomes a stored derivative", () => {
     expect(await keysUnder(row.key)).toEqual(stored);
     expect(copiesMade()).toBe(copies);
     const skip = await env.DB.prepare(
-      "SELECT word, held_by FROM compute_derivative_skips WHERE stamp_id = ?1",
+      "SELECT derivative_skip AS word, derivative_held_by AS held_by FROM compute_pipeline_stamps WHERE id = ?1 AND derivative_skip IS NOT NULL",
     )
       .bind(second.stampId)
       .first<{ word: string; held_by: number | null }>();
@@ -1042,6 +1150,9 @@ describe("retention", () => {
     const rowB = await one(env, `stamp_id = ${b.stampId}`);
     expect(rowB.version).toBe("v1.1.0");
     expect(rowB.state).toBe("stored");
+    // Only a relocated row is promoted (card D3).
+    const relocatedA = await relocated(a.row.key);
+    await relocated(rowB.key);
 
     const promotedA = await retention(a.row.key, "admin", "catalog");
     expect(promotedA.status).toBe(200);
@@ -1082,7 +1193,8 @@ describe("retention", () => {
 
     // A promoted row cannot be promoted to the same class again, and a copying row cannot be promoted.
     expect((await retention(rowB.key, "admin", "catalog")).status).toBe(409);
-    // Superseded A expires 30 days after, and then only its objects go.
+    // Superseded A expires 30 days after, and then only its objects go, from its folder.
+    expect(await publicKeysUnder(relocatedA)).toHaveLength(6);
     await sql(
       env,
       "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 days') WHERE key = ?1",
@@ -1090,6 +1202,7 @@ describe("retention", () => {
     );
     expect(await syncAll(env)).toMatchObject({ expired: 1 });
     expect(await keysUnder(a.row.key)).toEqual([]);
+    expect(await publicKeysUnder(relocatedA)).toEqual([]);
     expect((await one(env, `key = '${rowB.key}'`)).state).toBe("stored");
   });
 
@@ -1100,6 +1213,8 @@ describe("retention", () => {
     const b = await zarrJob({ id: a.made.id });
     await syncAll(env);
     const rowB = await one(env, `stamp_id = ${b.stampId}`);
+    await relocated(a.row.key);
+    await relocated(rowB.key);
     expect((await retention(a.row.key, "admin", "catalog")).status).toBe(200);
     expect((await retention(rowB.key, "admin", "catalog")).status).toBe(200);
     // A is now superseded and B is the catalog row. Replay A's promotion at the statement level, as a racing
@@ -1109,7 +1224,7 @@ describe("retention", () => {
     await env.DB.batch([
       env.DB.prepare(PROMOTE_CATALOG_SQL).bind(a.row.key),
       audit,
-      env.DB.prepare(SUPERSEDE_CATALOG_SQL).bind(
+      env.DB.prepare(SUPERSEDE_CATALOG_DATED_SQL).bind(
         a.made.id,
         "nemar-floor",
         "zarr",
@@ -1130,6 +1245,7 @@ describe("retention", () => {
   test("an administrator's published request is refused and the owner's is accepted (MUTATION: remove the owner-only check)", async () => {
     const env = envOf();
     const { row } = await stored();
+    await relocated(row.key);
     expect((await retention(row.key, "admin", "catalog")).status).toBe(200);
 
     const refused = await retention(row.key, "admin", "published");
@@ -1157,19 +1273,20 @@ describe("retention", () => {
   test("a published row past any date is untouched by every sync (MUTATION: remove the published guard from the expiry)", async () => {
     const env = envOf();
     const { row } = await stored();
-    await retention(row.key, "admin", "catalog");
-    await retention(row.key, "owner", "published");
+    const moved = await relocated(row.key);
+    expect((await retention(row.key, "admin", "catalog")).status).toBe(200);
+    expect((await retention(row.key, "owner", "published")).status).toBe(200);
     // The code never gives a published row a date, but a database can: the guard is what holds.
     await sql(
       env,
       "UPDATE compute_derivatives SET expires_at = datetime('now', '-10 years'), stored_at = datetime('now', '-11 years') WHERE key = ?1",
       row.key,
     );
-    const before = await keysUnder(row.key);
+    const before = await publicKeysUnder(moved);
     const result = await syncAll(env);
     expect(result).toMatchObject({ expired: 0, deleted: 0 });
     expect(await one(env)).toMatchObject({ state: "stored", retention: "published" });
-    expect(await keysUnder(row.key)).toEqual(before);
+    expect(await publicKeysUnder(moved)).toEqual(before);
     expect(before).toHaveLength(6);
   });
 
@@ -1183,10 +1300,12 @@ describe("retention", () => {
     await syncAll(env);
     const rowB = await one(env, `stamp_id = ${b.stampId}`);
     const rowC = await one(env, `stamp_id = ${c.stampId}`);
-    // A stays canary, B is catalog, C is published.
-    await retention(rowB.key, "admin", "catalog");
-    await retention(rowC.key, "admin", "catalog");
-    await retention(rowC.key, "owner", "published");
+    // A stays canary under d/{key}/; B is catalog and C published, each relocated first (card D3).
+    const movedB = await relocated(rowB.key);
+    const movedC = await relocated(rowC.key);
+    expect((await retention(rowB.key, "admin", "catalog")).status).toBe(200);
+    expect((await retention(rowC.key, "admin", "catalog")).status).toBe(200);
+    expect((await retention(rowC.key, "owner", "published")).status).toBe(200);
     // The earlier catalog row B was superseded by C's promotion; it is catalog still.
     const result = await deleteDatasetCascade(
       env.DB,
@@ -1218,8 +1337,8 @@ describe("retention", () => {
     const sync = await syncAll(env);
     expect(sync).toMatchObject({ expired: 2 });
     expect(await keysUnder(a.row.key)).toEqual([]);
-    expect(await keysUnder(rowB.key)).toEqual([]);
-    expect(await keysUnder(rowC.key)).toHaveLength(6);
+    expect(await publicKeysUnder(movedB)).toEqual([]);
+    expect(await publicKeysUnder(movedC)).toHaveLength(6);
     expect((await one(env, `key = '${rowC.key}'`)).state).toBe("stored");
   });
 
@@ -1269,11 +1388,20 @@ describe("dark until bound", () => {
       const made = await zarrJob();
       const env = envOf(over);
       expect(await syncDerivatives(env)).toEqual({ available: false });
-      expect(await runComputeDerivativesCron({ ...env, ENVIRONMENT: "production" })).toBeNull();
+      expect(
+        await runComputeDerivativesCron({
+          ...env,
+          ...NO_PUBLIC_STORE,
+          ENVIRONMENT: "production",
+          COMPUTE_DERIVATIVES_CRON: "1",
+        }),
+      ).toBeNull();
       expect(await all(full)).toHaveLength(0);
       expect(
         (
-          await full.DB.prepare("SELECT COUNT(*) AS n FROM compute_derivative_skips").first<{
+          await full.DB.prepare(
+            "SELECT COUNT(*) AS n FROM compute_pipeline_stamps WHERE derivative_skip IS NOT NULL",
+          ).first<{
             n: number;
           }>()
         )?.n,
@@ -1365,14 +1493,107 @@ describe("dark until bound", () => {
     expect(await runComputeDerivativesCron(envOf({ ENVIRONMENT: "development" }))).toBeNull();
     expect(await runComputeDerivativesCron(envOf({ ENVIRONMENT: "staging" }))).toBeNull();
     expect(await all(envOf())).toHaveLength(0);
-    const ran = await runComputeDerivativesCron(envOf({ ENVIRONMENT: "production" }));
+    const ran = await runComputeDerivativesCron(
+      envOf({ ENVIRONMENT: "production", COMPUTE_DERIVATIVES_CRON: "1" }),
+    );
     expect(ran).toMatchObject({ available: true, created: 1, stored: 1 });
     const line = derivativesLogLine(ran as NonNullable<typeof ran>, "daily");
     expect(line?.line).toContain("pass=daily");
     expect(line?.line).toContain("created=1");
     expect(line?.line).not.toMatch(/[0-9a-f]{40}|nm[0-9]{6}|jobs\//);
-    const idle = await runComputeDerivativesCron(envOf({ ENVIRONMENT: "production" }));
+    const idle = await runComputeDerivativesCron(
+      envOf({ ENVIRONMENT: "production", COMPUTE_DERIVATIVES_CRON: "1" }),
+    );
     expect(derivativesLogLine(idle as NonNullable<typeof idle>, "daily")).toBeNull();
+  });
+
+  test("in production the tick stays off and the daily pass keys and copies nothing unless COMPUTE_DERIVATIVES_CRON is exactly 1 (MUTATION: drop the switch from either cron)", async () => {
+    await zarrJob();
+    for (const value of [undefined, "", "0", "true", " 1", "1 "]) {
+      const env = envOf({ ENVIRONMENT: "production", COMPUTE_DERIVATIVES_CRON: value });
+      expect(await runComputeDerivativesTickCron(env)).toBeNull();
+      expect(await runComputeDerivativesCron(env)).toMatchObject({
+        available: true,
+        examined: 0,
+        created: 0,
+        copied: 0,
+        stored: 0,
+      });
+    }
+    // Nothing was keyed or copied, and storing by hand (the admin route's `syncDerivatives`) still works.
+    expect(await all(envOf())).toHaveLength(0);
+    expect(copiesMade()).toBe(0);
+    const byHand = await syncDerivatives(envOf({ ENVIRONMENT: "production" }));
+    expect(byHand).toMatchObject({ available: true, created: 1, stored: 1 });
+  });
+
+  test("with the switch off the daily pass still expires a deleted dataset's canary row and deletes its objects, and keys no pending stamp; with it on it stores as before (MUTATION: return null from the daily pass when off)", async () => {
+    const env = envOf();
+    const gone = await zarrJob();
+    await syncAll(env);
+    const row = await one(env, `stamp_id = ${gone.stampId}`);
+    expect(row).toMatchObject({ state: "stored", retention: "canary" });
+    expect(await keysUnder(row.key)).toHaveLength(6);
+    await deleteDatasetCascade(env.DB, { ...env, ENVIRONMENT: "production" }, gone.id, {
+      skipS3: true,
+    });
+    // A finished stamp of another dataset waits to be keyed.
+    const pending = await zarrJob();
+    const copiesBefore = copiesMade();
+
+    const off = await runComputeDerivativesCron(envOf({ ENVIRONMENT: "production" }));
+    expect(off).toMatchObject({
+      available: true,
+      expired: 1,
+      deleted: 6,
+      examined: 0,
+      created: 0,
+      restored: 0,
+      copied: 0,
+      stored: 0,
+    });
+    expect(derivativesLogLine(off as NonNullable<typeof off>, "daily")?.line).toContain(
+      "expired=1",
+    );
+    expect(await one(env, `key = '${row.key}'`)).toMatchObject({ state: "expired" });
+    expect(await keysUnder(row.key)).toEqual([]);
+    expect(await all(env, `stamp_id = ${pending.stampId}`)).toHaveLength(0);
+    expect(copiesMade()).toBe(copiesBefore);
+
+    const on = await runComputeDerivativesCron(
+      envOf({ ENVIRONMENT: "production", COMPUTE_DERIVATIVES_CRON: "1" }),
+    );
+    expect(on).toMatchObject({ available: true, expired: 0, created: 1, stored: 1 });
+    expect((await one(env, `stamp_id = ${pending.stampId}`)).state).toBe("stored");
+  });
+
+  test("with the switch off the daily pass restores no expired key, and with it on the same pass restores it (MUTATION: key stamps in the retention-only pass)", async () => {
+    const env = envOf();
+    const first = await zarrJob();
+    await syncAll(env);
+    const row = await one(env);
+    await sql(
+      env,
+      "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 days') WHERE key = ?1",
+      row.key,
+    );
+    const off = envOf({ ENVIRONMENT: "production" });
+    expect(await runComputeDerivativesCron(off)).toMatchObject({ expired: 1, deleted: 6 });
+    // A later run of the same key, and a day passes over the ended row.
+    const later = await zarrJob({ id: first.id, rerun: true });
+    await settle(env, row.key);
+    expect(await runComputeDerivativesCron(off)).toMatchObject({
+      examined: 0,
+      restored: 0,
+      copied: 0,
+    });
+    expect(await one(env)).toMatchObject({ state: "expired", stamp_id: first.stampId });
+    expect(
+      await runComputeDerivativesCron(
+        envOf({ ENVIRONMENT: "production", COMPUTE_DERIVATIVES_CRON: "1" }),
+      ),
+    ).toMatchObject({ restored: 1, copied: 5, stored: 1 });
+    expect(await one(env)).toMatchObject({ state: "stored", stamp_id: later.stampId });
   });
 });
 
@@ -1400,7 +1621,9 @@ describe("every keying check of the ADR, each failed alone", () => {
     if (field !== undefined) expect(line).toContain(`word=${word} field=${field}`);
     else expect(line).not.toContain("field=");
     expect(copiesMade()).toBe(0);
-    const skip = await env.DB.prepare("SELECT word FROM compute_derivative_skips").first<{
+    const skip = await env.DB.prepare(
+      "SELECT derivative_skip AS word FROM compute_pipeline_stamps WHERE derivative_skip IS NOT NULL",
+    ).first<{
       word: string;
     }>();
     expect(skip?.word).toBe(word);
@@ -1565,7 +1788,9 @@ describe("every keying check of the ADR, each failed alone", () => {
     expect(description.Profile).toBe("archive");
     expect(description.Description).toBeUndefined();
     expect(JSON.stringify(description)).not.toContain(SERVING_PROFILE_SENTENCE);
-    expect(description.Citation).toContain(`by NEMAR's nemar-floor ${FLOOR_TUPLE.version}.`);
+    expect(description.Citation).toContain(
+      `by NEMAR's nemar-floor ${GRANDFATHERED_FLOOR_VERSION}.`,
+    );
   });
 
   test("a row whose content_sha256 has 63 digits is undigestable, not stores_differ or digest_mismatch, and a keyable stamp after it is still stored (MUTATION: remove the catch that turns an inputDigestV2 throw into undigestable)", async () => {
@@ -1680,7 +1905,9 @@ describe("every keying check of the ADR, each failed alone", () => {
     expect(await all(env)).toHaveLength(0);
     expect(
       (
-        await env.DB.prepare("SELECT COUNT(*) AS n FROM compute_derivative_skips").first<{
+        await env.DB.prepare(
+          "SELECT COUNT(*) AS n FROM compute_pipeline_stamps WHERE derivative_skip IS NOT NULL",
+        ).first<{
           n: number;
         }>()
       )?.n,
@@ -1723,6 +1950,14 @@ describe("every keying check of the ADR, each failed alone", () => {
         "later",
         "restored",
         "stored",
+        "awaiting_addresses",
+        "verified",
+        "orphans_deleted",
+        "orphans_waiting",
+        "orphans_overdue",
+        "orphans_undecided",
+        "datasets_purging",
+        "objects_purged",
       ].sort(),
     );
     expect(Object.keys(r.derivative_unkeyable).sort()).toEqual([
@@ -1763,8 +1998,11 @@ describe("a version 3 run that left stores unread is keyed, and marked partial (
     const line = lines.find((l) => l.includes("derivative_unkeyable")) as string;
     expect(line).toContain(field === undefined ? `word=${word}` : `word=${word} field=${field}`);
     expect(
-      (await env.DB.prepare("SELECT word FROM compute_derivative_skips").first<{ word: string }>())
-        ?.word,
+      (
+        await env.DB.prepare(
+          "SELECT derivative_skip AS word FROM compute_pipeline_stamps WHERE derivative_skip IS NOT NULL",
+        ).first<{ word: string }>()
+      )?.word,
     ).toBe(word);
   }
 
@@ -1916,11 +2154,12 @@ describe("a version 3 run that left stores unread is keyed, and marked partial (
     const env = envOf();
     const whole = await zarrJob({ stores: IN_SCOPE, rows: rowsOf(IN_SCOPE), unreadRows: [] });
     await syncAll(env);
-    const wholeRow = await one(env);
+    const wholeRow = await relocated((await one(env)).key);
     expect((await retention(wholeRow.key, "admin", "catalog")).status).toBe(200);
     await partial({ id: whole.id, rerun: true });
     await syncAll(env);
-    const partialRow = (await all(env)).find((r) => r.key !== wholeRow.key) as Der;
+    const partialKey = ((await all(env)).find((r) => r.key !== wholeRow.key) as Der).key;
+    const partialRow = await relocated(partialKey);
     expect(partialRow.unread_stores).toBe(1);
 
     const refused = await retention(partialRow.key, "admin", "catalog");
@@ -1952,17 +2191,19 @@ describe("a version 3 run that left stores unread is keyed, and marked partial (
     const env = envOf();
     const whole = await zarrJob({ stores: IN_SCOPE, rows: rowsOf(IN_SCOPE), unreadRows: [] });
     await syncAll(env);
-    const wholeRow = await one(env);
+    const wholeRow = await relocated((await one(env)).key);
     await partial({ id: whole.id, rerun: true });
     await syncAll(env);
-    const partialRow = (await all(env)).find((r) => r.key !== wholeRow.key) as Der;
+    const partialRow = await relocated(
+      ((await all(env)).find((r) => r.key !== wholeRow.key) as Der).key,
+    );
     // Meanwhile (after a pre-read that found no whole catalog row), the whole row is promoted.
     await sql(env, PROMOTE_CATALOG_SQL, wholeRow.key);
     const batch = (guard: boolean) => [
       env.DB.prepare(
         `${PROMOTE_CATALOG_SQL} ${guard ? `AND ${partialGuardSql("compute_derivatives")}` : ""}`,
       ).bind(partialRow.key),
-      env.DB.prepare(SUPERSEDE_CATALOG_SQL).bind(
+      env.DB.prepare(SUPERSEDE_CATALOG_DATED_SQL).bind(
         partialRow.dataset_id,
         partialRow.recipe,
         partialRow.input,
@@ -1985,7 +2226,7 @@ describe("a version 3 run that left stores unread is keyed, and marked partial (
     const env = envOf();
     await partial();
     await syncAll(env);
-    const row = await one(env);
+    const row = await relocated((await one(env)).key);
     expect((await retention(row.key, "admin", "catalog")).status).toBe(200);
   });
 
@@ -2118,8 +2359,12 @@ describe("a run of a retired recipe version keyed after the registry moved on (n
     expect(row.recipe_version).toBe("1.0.0-b3");
     const floor = findRecipe("nemar-floor") as NonNullable<ReturnType<typeof findRecipe>>;
     expect(floor.version).not.toBe("1.0.0-b3");
+    // b3's own map, which is not the current one since 1.0.0-b6 counts the Zarr input's signal step
     expect(JSON.parse(row.checkpoint_map as string)).toEqual(
-      floor.checkpoints.map((c) => ({ checkpoint: c.checkpoint, steps: [...c.steps] })),
+      (checkpointMapAt(floor, "1.0.0-b3") ?? []).map((c) => ({
+        checkpoint: c.checkpoint,
+        steps: [...c.steps],
+      })),
     );
     expect(row.quality_plugins).toBe("[]");
   });
@@ -2364,7 +2609,8 @@ describe("a derivative that is going is never kept by a promotion", () => {
     const env = envOf();
     const a = await storedOne();
     const b = await storedOne();
-    // B is a catalog row, A a canary; the dataset of A is deleted, which dates A to now.
+    // B is a catalog row (relocated first, card D3), A a canary; the dataset of A is deleted, which dates A to now.
+    const movedB = await relocated(b.row.key);
     expect((await retention(b.row.key, "admin", "catalog")).status).toBe(200);
     await deleteDatasetCascade(env.DB, { ...env, ENVIRONMENT: "production" }, a.made.id, {
       skipS3: true,
@@ -2383,6 +2629,7 @@ describe("a derivative that is going is never kept by a promotion", () => {
     expect(await syncAll(env)).toMatchObject({ expired: 2 });
     expect(await keysUnder(a.row.key)).toEqual([]);
     expect(await keysUnder(b.row.key)).toEqual([]);
+    expect(await publicKeysUnder(movedB)).toEqual([]);
   });
 
   test("a dataset row that is gone alone is enough to refuse a promotion", async () => {
@@ -2415,8 +2662,10 @@ describe("a derivative that is going is never kept by a promotion", () => {
     const b = await zarrJob({ id: a.made.id });
     await syncAll(env);
     const rowB = await one(env, `stamp_id = ${b.stampId}`);
-    await retention(a.row.key, "admin", "catalog");
-    await retention(rowB.key, "admin", "catalog");
+    await relocated(a.row.key);
+    await relocated(rowB.key);
+    expect((await retention(a.row.key, "admin", "catalog")).status).toBe(200);
+    expect((await retention(rowB.key, "admin", "catalog")).status).toBe(200);
     // A is superseded by B and has 30 days left: the owner may still publish it.
     expect((await one(env, `key = '${a.row.key}'`)).expires_at).not.toBeNull();
     await sql(
@@ -2669,11 +2918,11 @@ describe("what the world does while a copy is in flight", () => {
     );
     expect((await sql(env, ADVANCE_COPIED_SQL, row.key, 1)).meta.changes).toBe(0);
     await sql(env, "UPDATE compute_derivatives SET copied = object_count WHERE key = ?1", row.key);
-    expect((await sql(env, STORE_ROW_SQL, row.key)).meta.changes).toBe(0);
+    expect((await sql(env, STORE_ROW_DATED_SQL, row.key)).meta.changes).toBe(0);
     expect(await one(env)).toMatchObject({ state: "copying", stored_at: null });
     // Undated, the same statements work: the guards are what they are for.
     await sql(env, "UPDATE compute_derivatives SET expires_at = NULL WHERE key = ?1", row.key);
-    expect((await sql(env, STORE_ROW_SQL, row.key)).meta.changes).toBe(1);
+    expect((await sql(env, STORE_ROW_DATED_SQL, row.key)).meta.changes).toBe(1);
     expect(await one(env)).toMatchObject({ state: "stored" });
   });
 
@@ -2733,15 +2982,26 @@ describe("what the world does while a copy is in flight", () => {
     );
     expect(
       (
-        await env.DB.prepare("SELECT COUNT(*) AS n FROM compute_derivative_skips").first<{
+        await env.DB.prepare(
+          "SELECT COUNT(*) AS n FROM compute_pipeline_stamps WHERE derivative_skip IS NOT NULL",
+        ).first<{
           n: number;
         }>()
       )?.n,
     ).toBe(0);
-    // A stamp with no row of its own is remembered.
+    // A stamp with no row of its own is remembered, once: its first word stands.
+    const other = await zarrJob();
+    // Any change: D1 counts the old skip row a mirror trigger writes too (ADR 0177 decision 4).
     expect(
-      (await sql(env, SKIP_STAMP_SQL, made.stampId + 1000, "key_invalid", null)).meta.changes,
-    ).toBe(1);
+      (await sql(env, SKIP_STAMP_SQL, other.stampId, "key_invalid", null)).meta.changes,
+    ).toBeGreaterThan(0);
+    expect(
+      (await sql(env, SKIP_STAMP_SQL, other.stampId, "duplicate_key", made.stampId)).meta.changes,
+    ).toBe(0);
+    // A stamp that does not exist is not remembered: there is no row to hold the word.
+    expect(
+      (await sql(env, SKIP_STAMP_SQL, other.stampId + 1000, "key_invalid", null)).meta.changes,
+    ).toBe(0);
   });
 });
 
@@ -2750,9 +3010,9 @@ describe("the database holds what the code cannot undo", () => {
     const env = envOf();
     await zarrJob();
     await syncAll(env);
-    const row = await one(env);
-    await retention(row.key, "admin", "catalog");
-    await retention(row.key, "owner", "published");
+    const row = await relocated((await one(env)).key);
+    expect((await retention(row.key, "admin", "catalog")).status).toBe(200);
+    expect((await retention(row.key, "owner", "published")).status).toBe(200);
     const message = async (statement: string): Promise<string> => {
       try {
         await sql(env, statement, row.key);
@@ -2782,7 +3042,7 @@ describe("the database holds what the code cannot undo", () => {
       ),
     ).toBe("");
     expect(await one(env)).toMatchObject({ retention: "published", state: "stored", doi: null });
-    expect(await keysUnder(row.key)).toHaveLength(6);
+    expect(await publicKeysUnder(row)).toHaveLength(6);
   });
 
   test("a row that is not published can still be deleted by an owner's SQL (the guard is for what cannot be undone)", async () => {
@@ -2877,7 +3137,9 @@ describe("a derivative the store decided not to keep reads the same in the grid,
     const env = envOf();
     // Every recording passed, but the record states another commit than the dispatcher handed the run: the store
     // can never key it, whatever later passes find.
-    const made = await bidsJob({ sourceCommit: SOURCE });
+    // The coverage card counts the registry's current version: this run is of it (an archive run, copied from the
+    // results bucket, which no direct rule decides).
+    const made = await bidsJob({ sourceCommit: SOURCE, atRegistryVersion: true });
     const before = await views(env, made.id, made.stampId);
     expect([before.cell.mark, before.stored.mark]).toEqual(["pending", "pending"]);
     // Undecided, the run is complete by its last checkpoint: the store may still keep it.
@@ -2898,7 +3160,7 @@ describe("a derivative the store decided not to keep reads the same in the grid,
 
   test("a run whose derivative is stored stays complete, and its stored cell reads passed at once", async () => {
     const env = envOf();
-    const made = await bidsJob();
+    const made = await bidsJob({ atRegistryVersion: true });
     expect(await syncAll(env)).toMatchObject({ created: 1, stored: 1, errored: 0 });
     const after = await views(env, made.id, made.stampId);
     const kept = { passed: 2, failed: 0, skipped: 0, total: 2 };
@@ -2970,6 +3232,7 @@ describe("a dataset that is no longer eligible after its job finished", () => {
           row.checkpoint_map,
           null,
           null,
+          0,
         )
         .run();
     expect((await insert("a".repeat(64))).meta.changes).toBe(0);
@@ -2982,7 +3245,7 @@ describe("a dataset that is no longer eligible after its job finished", () => {
     const env = envOf();
     const made = await zarrJob();
     await syncAll(env);
-    const row = await one(env);
+    const row = await relocated((await one(env)).key);
     await unpublish(made.id);
     expect((await retention(row.key, "admin", "catalog")).status).toBe(409);
     expect(await one(env)).toMatchObject({ retention: "canary" });
@@ -3023,7 +3286,7 @@ describe("a dataset that is no longer eligible after its job finished", () => {
     expect(fired).toBe(true);
     expect(await all(env)).toHaveLength(0);
     const skips = await env.DB.prepare(
-      "SELECT COUNT(*) AS n FROM compute_derivative_skips WHERE stamp_id = ?1",
+      "SELECT COUNT(*) AS n FROM compute_pipeline_stamps WHERE id = ?1 AND derivative_skip IS NOT NULL",
     )
       .bind(made.stampId)
       .first<{ n: number }>();
@@ -3181,7 +3444,7 @@ describe("nemar-ica on the archive input: the key names the serving index (ADR 0
       expect(await syncAll(env)).toMatchObject({ created: 0, errored: 0 });
       expect(await all(env)).toHaveLength(0);
       const skip = await env.DB.prepare(
-        "SELECT word FROM compute_derivative_skips WHERE stamp_id = ?1",
+        "SELECT derivative_skip AS word FROM compute_pipeline_stamps WHERE id = ?1 AND derivative_skip IS NOT NULL",
       )
         .bind(made.stampId)
         .first<{ word: string }>();
@@ -3202,7 +3465,9 @@ describe("nemar-ica on the archive input: the key names the serving index (ADR 0
   ];
   const skipWord = async (env: Bindings, stampId: number) =>
     (
-      await env.DB.prepare("SELECT word FROM compute_derivative_skips WHERE stamp_id = ?1")
+      await env.DB.prepare(
+        "SELECT derivative_skip AS word FROM compute_pipeline_stamps WHERE id = ?1 AND derivative_skip IS NOT NULL",
+      )
         .bind(stampId)
         .first<{ word: string }>()
     )?.word;
@@ -3557,11 +3822,20 @@ describe("nemar-ica on the archive input: the key names the serving index (ADR 0
     );
     await syncAll(env);
     expect(await mapOf()).toBeNull();
-    // Of the version the registry holds: that version's map.
-    const floor = findRecipe("nemar-floor");
-    await sql(env, "UPDATE compute_derivatives SET recipe_version = ?1", floor?.version);
+    // Of the version the registry holds: that version's map (the row was made at the pinned 1.0.0-b5, whose map
+    // the row recorded; the current one counts the Zarr input's signal step too).
+    const floor = findRecipe("nemar-floor") as NonNullable<ReturnType<typeof findRecipe>>;
+    await sql(env, "UPDATE compute_derivatives SET recipe_version = ?1", floor.version);
     await syncAll(env);
-    expect(await mapOf()).toBe(registry);
+    expect(JSON.parse((await mapOf()) as string)).toEqual(
+      floor.checkpoints.map((c) => ({ checkpoint: c.checkpoint, steps: [...c.steps] })),
+    );
+    expect(JSON.parse(registry as string)).toEqual(
+      (checkpointMapAt(floor, GRANDFATHERED_FLOOR_VERSION) ?? []).map((c) => ({
+        checkpoint: c.checkpoint,
+        steps: [...c.steps],
+      })),
+    );
     // A recorded map is the row's own, never replaced.
     const own = JSON.stringify([{ checkpoint: "import", steps: ["load"] }]);
     await sql(env, "UPDATE compute_derivatives SET checkpoint_map = ?1", own);
@@ -3615,7 +3889,7 @@ describe("nemar-ica on the archive input: the key names the serving index (ADR 0
  * subrequests the pass makes, measured on NEMAR's real code.
  */
 function countedEnv(): { env: Bindings; count(): number; d1(): number } {
-  const base = envOf({ ENVIRONMENT: "production" });
+  const base = envOf({ ENVIRONMENT: "production", COMPUTE_DERIVATIVES_CRON: "1" });
   let n = 0;
   let queries = 0;
   const wrapped = wrapD1(base.DB, () => {
@@ -3656,7 +3930,7 @@ function countedEnv(): { env: Bindings; count(): number; d1(): number } {
 }
 
 describe("the storing tick (card C2, ADR 0148 decision 9)", () => {
-  const prod = () => envOf({ ENVIRONMENT: "production" });
+  const prod = () => envOf({ ENVIRONMENT: "production", COMPUTE_DERIVATIVES_CRON: "1" });
 
   test("the tick refuses anywhere but exact production and writes nothing there, runs there, and says which pass it was", async () => {
     await zarrJob();
@@ -3673,7 +3947,7 @@ describe("the storing tick (card C2, ADR 0148 decision 9)", () => {
 
   test(`the tick's bounds cost at most ${DERIVATIVE_TICK_SUBREQUEST_CEILING} subrequests and 100 D1 queries by its own count (MUTATION: raise a bound)`, () => {
     expect(derivativeTickWorstCase()).toBeLessThanOrEqual(DERIVATIVE_TICK_SUBREQUEST_CEILING);
-    expect(derivativeTickWorstCase()).toBe(280);
+    expect(derivativeTickWorstCase()).toBe(283);
     expect(derivativeTickWorstCaseD1()).toBeLessThanOrEqual(100);
     expect({
       stamps: DERIVATIVE_TICK_STAMPS,
@@ -3823,7 +4097,9 @@ describe("the storing tick (card C2, ADR 0148 decision 9)", () => {
 
 describe("a key whose canary row failed or expired is stored again by a later run (card C2b, ADR 0148 decision 10)", () => {
   const skipOf = (env: Bindings, stampId: number) =>
-    env.DB.prepare("SELECT word, held_by FROM compute_derivative_skips WHERE stamp_id = ?1")
+    env.DB.prepare(
+      "SELECT derivative_skip AS word, derivative_held_by AS held_by FROM compute_pipeline_stamps WHERE id = ?1 AND derivative_skip IS NOT NULL",
+    )
       .bind(stampId)
       .first<{ word: string; held_by: number | null }>();
   const unpublish = (id: string) =>
@@ -3941,13 +4217,27 @@ describe("a key whose canary row failed or expired is stored again by a later ru
       } as unknown as R2Bucket,
     });
     const tick = await logged(async () => {
-      await runComputeDerivativesTickCron({ ...failing, ENVIRONMENT: "production" } as Bindings);
+      await runComputeDerivativesTickCron({
+        ...failing,
+        ...NO_PUBLIC_STORE,
+        ENVIRONMENT: "production",
+        COMPUTE_DERIVATIVES_CRON: "1",
+      } as Bindings);
     });
     expect(tick.some((l) => l.includes("restore_waiting"))).toBe(false);
     const daily = await logged(async () => {
       await syncDerivatives(failing);
     });
     expect(daily).toContain("[compute-derivatives] restore_waiting stamps=1 oldest_days=4");
+    // The daily cron says it with its keying switch off too: retention, and its warning, stay automatic.
+    const dailyOff = await logged(async () => {
+      await runComputeDerivativesCron({
+        ...failing,
+        ...NO_PUBLIC_STORE,
+        ENVIRONMENT: "production",
+      } as Bindings);
+    });
+    expect(dailyOff).toContain("[compute-derivatives] restore_waiting stamps=1 oldest_days=4");
   });
 
   test("stamps waiting on a cleanup do not fill the tick's window: a stamp behind them is keyed (MUTATION: drop the waiting term of the scan)", async () => {
@@ -3965,7 +4255,9 @@ describe("a key whose canary row failed or expired is stored again by a later ru
     await sql(env, "UPDATE compute_derivatives SET copied = object_count WHERE key = ?1", row.key);
     await zarrJob({ id: first.id, rerun: true });
     const other = await zarrJob();
-    const r = await runComputeDerivativesTickCron(envOf({ ENVIRONMENT: "production" }));
+    const r = await runComputeDerivativesTickCron(
+      envOf({ ENVIRONMENT: "production", COMPUTE_DERIVATIVES_CRON: "1" }),
+    );
     expect(r).toMatchObject({ examined: 1, created: 1, later: 0, restored: 0 });
     expect((await one(env, `stamp_id = ${other.stampId}`)).state).toBe("stored");
   });
@@ -3994,6 +4286,7 @@ describe("a key whose canary row failed or expired is stored again by a later ru
         null,
         null,
         first.stampId,
+        0,
       )
       .run();
     expect(restore.meta.changes).toBe(0);
@@ -4007,7 +4300,7 @@ describe("a key whose canary row failed or expired is stored again by a later ru
     const env = envOf();
     const first = await zarrJob();
     await syncAll(env);
-    const row = await one(env);
+    const row = await relocated((await one(env)).key);
     expect((await retention(row.key, "admin", "catalog")).status).toBe(200);
     await sql(
       env,
@@ -4046,6 +4339,7 @@ describe("a key whose canary row failed or expired is stored again by a later ru
           null,
           null,
           heldBy,
+          0,
         )
         .run();
     const set = (text: string) =>
@@ -4094,6 +4388,7 @@ describe("a key whose canary row failed or expired is stored again by a later ru
           null,
           null,
           made.stampId,
+          0,
         )
         .run();
     // Copying: never.
@@ -4116,8 +4411,12 @@ describe("a key whose canary row failed or expired is stored again by a later ru
 // --- ADR 0148: the parent a derivative names -----------------------------------------------------------------------------
 
 describe("the parent a derivative names (ADR 0148 decisions 5 and 11)", () => {
-  /** Stored rows whose stamps name each one's predecessor as its parent: [grandparent, parent, child]. */
-  async function chain(length: number): Promise<Der[]> {
+  /**
+   * Stored rows whose stamps name each one's predecessor as its parent: [grandparent, parent, child]. Each is
+   * relocated into its folder (card D3), as a row must be before it is promoted, unless `legacy` keeps them all
+   * under `d/{key}/`.
+   */
+  async function chain(length: number, legacy = false): Promise<Der[]> {
     const env = envOf();
     const rows: Der[] = [];
     for (let i = 0; i < length; i++) {
@@ -4131,7 +4430,8 @@ describe("the parent a derivative names (ADR 0148 decisions 5 and 11)", () => {
         );
       }
       await syncAll(env);
-      rows.push(await one(env, `stamp_id = ${made.stampId}`));
+      const row = await one(env, `stamp_id = ${made.stampId}`);
+      rows.push(legacy ? row : await relocated(row.key));
     }
     return rows;
   }
@@ -4380,7 +4680,7 @@ describe("the parent a derivative names (ADR 0148 decisions 5 and 11)", () => {
     await newerVersion(f1.dataset_id, "1.1.0");
     const f2Made = await zarrJob({ id: f1.dataset_id });
     await syncAll(env);
-    const f2 = await one(env, `stamp_id = ${f2Made.stampId}`);
+    const f2 = await relocated((await one(env, `stamp_id = ${f2Made.stampId}`)).key);
     // A newer child of C1's dataset, made from F2.
     await newerVersion(c1.dataset_id, "1.1.0");
     const c2Made = await zarrJob({ id: c1.dataset_id });
@@ -4391,7 +4691,7 @@ describe("the parent a derivative names (ADR 0148 decisions 5 and 11)", () => {
       c2Made.stampId,
     );
     await syncAll(env);
-    const c2 = await one(env, `stamp_id = ${c2Made.stampId}`);
+    const c2 = await relocated((await one(env, `stamp_id = ${c2Made.stampId}`)).key);
     expect(c2.parent_key).toBe(f2.key);
     // Promoting C2 raises F2, supersedes C1, and only then F1, which no kept row names any more.
     const r = await retention(c2.key, "admin", "catalog");
@@ -4413,13 +4713,84 @@ describe("the parent a derivative names (ADR 0148 decisions 5 and 11)", () => {
     await newerVersion(f1.dataset_id, "1.1.0");
     const f2Made = await zarrJob({ id: f1.dataset_id });
     await syncAll(env);
-    const f2 = await one(env, `stamp_id = ${f2Made.stampId}`);
+    const f2 = await relocated((await one(env, `stamp_id = ${f2Made.stampId}`)).key);
     expect((await retention(f2.key, "admin", "catalog")).status).toBe(200);
     expect(await rowOf(f1.key)).toMatchObject({
       retention: "catalog",
       superseded_at: null,
       expires_at: null,
     });
+  });
+
+  test("a row under d/{key}/ is never promoted: refused legacy_location, and the catalog and published statements carry the condition (card D3; MUTATION: drop NOT_LEGACY_SQL from promoteCatalogSql or promotePublishedSql)", async () => {
+    const env = envOf();
+    const [only] = (await chain(1, true)) as [Der];
+    expect(only.location).toBe(`d/${only.key}/`);
+    const refused = await retention(only.key, "admin", "catalog");
+    expect(refused).toMatchObject({ status: 409, body: { code: "legacy_location" } });
+    expect(await rowOf(only.key)).toMatchObject({
+      retention: "canary",
+      location: `d/${only.key}/`,
+    });
+    // The statements alone refuse it too, whatever a caller read before: the row is not changed.
+    await sql(env, PROMOTE_CATALOG_SQL, only.key);
+    expect((await rowOf(only.key)).retention).toBe("canary");
+    await sql(env, "UPDATE compute_derivatives SET retention = 'catalog' WHERE key = ?1", only.key);
+    await sql(env, PROMOTE_PUBLISHED_SQL, only.key);
+    expect((await rowOf(only.key)).retention).toBe("catalog");
+    expect(
+      await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM audit_log WHERE action = 'compute.derivative.promoted'",
+      ).first<{ n: number }>(),
+    ).toEqual({ n: 0 });
+    // Relocated, the same row is raised.
+    await relocated(only.key);
+    expect((await retention(only.key, "owner", "published")).status).toBe(200);
+  });
+
+  test("each legacy term of an ancestor's raise refuses on its own, replayed at statement level (card D3; MUTATION: drop NOT_LEGACY_SQL from raiseAncestorSql, or from the child or the ancestor term of promotionHoldsSql)", async () => {
+    const env = envOf();
+    const [parent, child] = (await chain(2)) as [Der, Der];
+    const [other] = (await chain(1)) as [Der];
+    const raise = raiseAncestorSql(1, "catalog", pipelineEligibleSql(env));
+    const toLegacy = (key: string) =>
+      sql(env, "UPDATE compute_derivatives SET location = 'd/' || key || '/' WHERE key = ?1", key);
+    const toFolder = (key: string) =>
+      sql(env, "UPDATE compute_derivatives SET location = NULL WHERE key = ?1", key);
+    // The raised row itself under d/{key}/, every other row in its folder: only the raise's own term refuses it.
+    await toLegacy(parent.key);
+    await sql(env, raise, parent.key, child.key, other.key);
+    expect((await rowOf(parent.key)).retention).toBe("canary");
+    // An ancestor the promotion names under d/{key}/, the raised row in its folder: only the holds' ancestor term.
+    await sql(env, raise, other.key, child.key, parent.key);
+    expect((await rowOf(other.key)).retention).toBe("canary");
+    await toFolder(parent.key);
+    // The child under d/{key}/: only the holds' child term.
+    await toLegacy(child.key);
+    await sql(env, raise, parent.key, child.key, parent.key);
+    expect((await rowOf(parent.key)).retention).toBe("canary");
+    await toFolder(child.key);
+    // Every row in its folder: the same statement raises.
+    await sql(env, raise, parent.key, child.key, parent.key);
+    expect((await rowOf(parent.key)).retention).toBe("catalog");
+  });
+
+  test("a parent still under d/{key}/ refuses its relocated child with parent_legacy_location, and nothing is raised (MUTATION: drop the ancestor's check)", async () => {
+    const [parent, child] = (await chain(2, true)) as [Der, Der];
+    await relocated(child.key);
+    const r = await retention(child.key, "admin", "catalog");
+    expect(r).toMatchObject({
+      status: 409,
+      body: {
+        code: "parent_not_promotable",
+        reason: "parent_legacy_location",
+        parent_key: parent.key,
+      },
+    });
+    expect((await rowOf(child.key)).retention).toBe("canary");
+    expect((await rowOf(parent.key)).retention).toBe("canary");
+    await relocated(parent.key);
+    expect((await retention(child.key, "admin", "catalog")).body.parents).toEqual([parent.key]);
   });
 
   test("a row with no parent is promoted as before, naming none", async () => {

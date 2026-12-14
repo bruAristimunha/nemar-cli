@@ -454,3 +454,33 @@ The owner rules that it no longer does by default: NEMAR denies it when the 24-h
 
 Production's `PUBLICATION_AUTO_DENY_DAILY_CAP` is 400 (it was 100 from 2026-11-28), within `AUTO_DENY_MAX_DAILY_CAP` (1,000), so the Opus re-review of the queue is decided in one night; a request over it still waits as `capped` and is resumed when the window has room.
 The owner changes it in a reviewed change that edits `backend/test/auto-deny-switch-flag.test.ts`, as before.
+
+## Amendment 2026-12-12 (owner, 0.10.75): a rights statement beside a license, and an OSF component
+
+Resolver `license-lineage/8` (the DOI cache key stays `doi4:`), carried by the first of the two contributor changes to merge, with a "version 8" entry in the `RESOLVER_VERSION` docblock; both ship in the same release, so `/8` means both.
+The bump keeps a source record cached under `/7` in the last 24 hours (`CACHE_TTL_SECONDS`) from being served; the lineage itself is computed on every read.
+A stored review verdict changes only when the request is reviewed again.
+
+- **`InC/1.0` beside a license that rests on copyright is a statement, not a license.**
+  Zenodo exports its free-text `Copyright` field to DataCite as a second `rightsList` entry whose `rightsUri` is `http://rightsstatements.org/vocab/InC/1.0/` ("In Copyright"), beside the record's SPDX license (`10.5281/zenodo.22911602`: `cc-by-4.0` and "Copyright (C) 2026 The Authors.").
+  Every recognized license other than a waiver or dedication (`cc0`, `pddl`) is granted by the copyright holder (CC BY and its variants, ODC-By, ODbL, a permissive attribution license), so the notice names the holder and grants nothing; beside such a license it is dropped, and the license is judged exactly as it would be alone (an `-ND` or `-NC` license stays as restrictive as it is; the notice never makes it more permissive).
+  Beside a waiver or dedication (`cc0`, `pddl`) it is kept: a record that both waives copyright and asserts it contradicts itself, and the lineage stays `other`, for an administrator, since nothing is guessed (amendment of 2026-11-28).
+  Alone, `InC/1.0` reads as `other`, never as open.
+- **An OSF component resolves like an OSF project**, narrowing the 2026-11-27 rule that every other `Text` record stays a publication.
+  An OSF DOI (`10.17605/osf.io/<node>`) whose DataCite resourceType is `ProjectComponent` is a child node that holds data, as a `Project` is; it is read from OSF's API by the same rule (the node's license and each direct child's, the tree not walked), never classed `source_is_publication`.
+
+## Amendment 2026-12-14 (lead, on the owner's request; #3021): the note question needs a denial NEMAR can find
+
+Decision 5 asked the note question whenever a request carried a note, while the review was told of a previous denial only when the stored link (`previous_request_id`) named one.
+A note on a request that answers no denial was therefore judged against nothing and held the request as `resubmission_note_unaddressed`, whose cure sends the administrator to a denial no surface named; a rerun gave the same answer (#3021).
+The denial a request answers is now resolved by one read-only function, `resolvePreviousDenial` (`backend/src/services/previous-denial.ts`), among the dataset's own requests only:
+- **Linked.** The recorded link names a request of the same dataset that is a denial (denied, not withdrawn, not closed for license evidence), or the request records no link and the dataset's most recent request before it is such a denial (this decision's own rule, applied to the same history, for a request filed before the link was recorded).
+  The review is told of it and asks the note question as before, and the administrator's review detail names it in `previous_request_id`.
+- **None.** No link and no such denial: the note question does not apply.
+  The note is not sent to the reviewer (its input reads `absent`), an earlier review's answer about such a note is not a reason, and the stored verdict is derived again without it, as it is for a license permission.
+- **Unresolved.** The recorded link names no request of this dataset (`link_missing`) or one that is not a denial (`link_not_a_denial`).
+  That is a gap in NEMAR's record, not the depositor's to fix: the note is still sent so the record shows the request carried one, its answer is not used, and the reason `previous_denial_unresolved` (class `unknown`, cleared by an administrator's override) says so.
+  It is never sent to a reviewer as a previous denial's code and is never a ground for an automatic denial.
+The detail's `previous_denial` gives the state and the request it resolved to, only ever a request of the same dataset, so an id recorded against another dataset is never shown.
+The resolution is read when the review's inputs are served, and again whenever a review whose report shows the note was sent is derived, so the list, the detail, the mail and the approval gate read one answer.
+The prompt, every other gate and the automatic denial, which reads only the report's own reasons, are unchanged; nothing is released or denied on this ambiguity.

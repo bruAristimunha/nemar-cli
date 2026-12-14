@@ -10,23 +10,42 @@
  * the defense-in-depth re-evaluation the issue asks for: it re-reads the latest
  * BIDS validation run for each blocked request and transitions it.
  *
- * It reuses the exact readiness evaluation from the publish-request path
- * (`getWorkflowRuns(..., "bids-validation.yml")` -> latest run conclusion), so
- * the cron and the interactive path can never disagree. A request that CI would
+ * The sweep and the publish-request path use the same source for the verdict:
+ * the workflow run, or the App's check run on main when central dispatch is on.
+ * A request that CI would
  * release is also put through the submission minimums and the anonymity blind
  * check (`checkSubmissionGate`, the function the request route calls), because
  * a request made while CI was still running is nearly always released HERE and
  * would otherwise skip both.
+ *
+ * An OpenNeuro mirror skips BIDS validation (ADR 0179): a mirror request blocked
+ * on any validation reason is released without its run being read, and is never
+ * re-blocked as failing. The release sweep (`import-release.ts`) does the same
+ * every 30 minutes; both writes are guarded on the row as read, so one wins.
  */
 
 import { CI_PENDING_BLOCK_REASONS } from "../../../shared/contract/publication.js";
+import { applyEditWithAudit } from "../db/audit-log.js";
 import type { Bindings } from "../types/bindings.js";
+import { centralCheckDispatchOn } from "./central-check-dispatch.js";
 import { DEV_OWNED_FIXTURE_IDS } from "./datasetId.js";
+import {
+  getAdminEmailsForCategory,
+  resolveEmailConfig,
+  sendBidsRedispatchCappedEmail,
+} from "./email.js";
 import { isNonProductionEnv } from "./environment.js";
 import { getDatasetsToken } from "./github-auth.js";
-import { getWorkflowRuns } from "./github.js";
+import {
+  getMainBranchSha,
+  getWorkflowRuns,
+  readCentralBidsRun,
+  triggerBidsValidation,
+} from "./github.js";
 import { RESET_SCREEN_COLUMNS_SQL, startScreenAndNotify } from "./identifier-screen.js";
+import { bidsValidationGatesPublication } from "./mirror-bids-validation.js";
 import { type GateReadBudget, checkSubmissionGate } from "./submission-gate.js";
+import { BIDS_CHECK_SEEN_PATH, BIDS_REDISPATCH_PATH } from "./sweep-stamps.js";
 
 /**
  * Requests one sweep may unblock, and therefore screen (epic #1610 phase 4).
@@ -81,6 +100,309 @@ export function evaluateBlockedBidsValidation(args: {
   return { kind: "keep" };
 }
 
+/** At most one central BIDS redispatch per publication request in this window. */
+export const BIDS_REDISPATCH_BACKOFF_MS = 60 * 60 * 1000;
+
+/** GitHub's hosted-job ceiling and three times the central workflow's timeout. */
+export const CENTRAL_BIDS_STUCK_AFTER_MS = 6 * 60 * 60 * 1000;
+/** Bound repeated failures at the same commit, regardless of the reason or request id. */
+export const MAX_BIDS_REDISPATCHES_PER_HEAD = 3;
+/** Bound a fleet-wide burst of central runs and dispatch subrequests. */
+export const MAX_BIDS_REDISPATCHES_PER_SWEEP = 10;
+
+type CentralBidsRun = Awaited<ReturnType<typeof readCentralBidsRun>>;
+type BidsCheckSeen = { check_id: number; at: string };
+type BidsRedispatchReason = "absent" | "cancelled" | "timed_out" | "stale" | "stuck";
+type BidsRedispatchOutcome = "sent" | "failed" | "backed_off" | "capped" | "deferred";
+
+function checkStartedAt(latest: NonNullable<CentralBidsRun>, seen: BidsCheckSeen | null): number {
+  const startedAt = Date.parse(latest.started_at ?? "");
+  if (Number.isFinite(startedAt)) return startedAt;
+  return seen?.check_id === latest.check_run_id ? Date.parse(seen.at) : Number.NaN;
+}
+
+export function centralBidsRedispatchReason(
+  latest: CentralBidsRun,
+  seen: BidsCheckSeen | null,
+  now: number,
+): BidsRedispatchReason | null {
+  if (!latest) return "absent";
+  if (latest.status === "completed") {
+    const conclusion = latest.conclusion;
+    return conclusion === "cancelled" || conclusion === "timed_out" || conclusion === "stale"
+      ? conclusion
+      : null;
+  }
+  return now - checkStartedAt(latest, seen) >= CENTRAL_BIDS_STUCK_AFTER_MS ? "stuck" : null;
+}
+
+type CappedBidsRedispatch = Parameters<typeof sendBidsRedispatchCappedEmail>[1][number];
+
+interface BidsRedispatchState {
+  budget: number;
+  sent: number;
+  errors: number;
+  datasets: Set<string>;
+  newlyCapped: CappedBidsRedispatch[];
+}
+
+/** Remember when an unfinished check was first seen if GitHub supplied no usable start. */
+async function readBidsCheckSighting(
+  db: D1Database,
+  row: Candidate,
+  head: string,
+  latest: CentralBidsRun,
+  now: number,
+): Promise<BidsCheckSeen | null> {
+  if (latest?.status !== "in_progress" || Number.isFinite(Date.parse(latest.started_at ?? ""))) {
+    return null;
+  }
+  const id = latest.check_run_id;
+  if (id === null || !Number.isFinite(id)) {
+    console.warn(
+      `[publish-sweep] Cannot age BIDS check for ${row.dataset_id} at ${head} (no start or check id, check ${latest.html_url ?? "unknown"})`,
+    );
+    return null;
+  }
+  const seen = await db
+    .prepare(
+      `SELECT json_extract(sweep_stamps, '${BIDS_CHECK_SEEN_PATH}.check_id') AS check_id,
+              json_extract(sweep_stamps, '${BIDS_CHECK_SEEN_PATH}.at') AS at
+         FROM datasets WHERE dataset_id = ?`,
+    )
+    .bind(row.dataset_id)
+    .first<{ check_id: number | null; at: string | null }>();
+  if (seen?.check_id === id && seen.at !== null && Number.isFinite(Date.parse(seen.at))) {
+    return { check_id: id, at: seen.at };
+  }
+  await db
+    .prepare(
+      `UPDATE datasets
+          SET sweep_stamps = json_set(COALESCE(sweep_stamps, '{}'), '${BIDS_CHECK_SEEN_PATH}',
+                                      json_object('check_id', ?, 'at', ?))
+        WHERE dataset_id = ?`,
+    )
+    .bind(id, new Date(now).toISOString(), row.dataset_id)
+    .run();
+  return null;
+}
+
+/**
+ * Retry central BIDS validation at the checked main head, recording every attempt.
+ */
+async function redispatchCentralBids(
+  db: D1Database,
+  row: Candidate,
+  repoName: string,
+  pat: string,
+  {
+    headSha: head,
+    reason,
+    checkUrl,
+    now,
+    startedAt,
+  }: {
+    headSha: string;
+    reason: BidsRedispatchReason;
+    checkUrl: string | null;
+    now: number;
+    startedAt: number;
+  },
+  state: BidsRedispatchState,
+): Promise<BidsRedispatchOutcome> {
+  const last = await db
+    .prepare(
+      `SELECT json_extract(sweep_stamps, '${BIDS_REDISPATCH_PATH}.request_id') AS request_id,
+              json_extract(sweep_stamps, '${BIDS_REDISPATCH_PATH}.at') AS at,
+              json_extract(sweep_stamps, '${BIDS_REDISPATCH_PATH}.head_sha') AS head_sha,
+              json_extract(sweep_stamps, '${BIDS_REDISPATCH_PATH}.count') AS count,
+              json_extract(sweep_stamps, '${BIDS_REDISPATCH_PATH}') AS raw
+         FROM datasets WHERE dataset_id = ?`,
+    )
+    .bind(row.dataset_id)
+    .first<{
+      request_id: number | null;
+      at: string | null;
+      head_sha: string | null;
+      count: number | null;
+      raw: string | null;
+    }>();
+  const prior = last?.head_sha === head ? (last.count ?? 0) : 0;
+  if (prior >= MAX_BIDS_REDISPATCHES_PER_HEAD) {
+    const context = `${row.dataset_id} at ${head} (${reason})`;
+    try {
+      const update = db
+        .prepare(
+          `UPDATE datasets
+              SET sweep_stamps = json_set(COALESCE(sweep_stamps, '{}'), '${BIDS_REDISPATCH_PATH}.capped_at', ?)
+            WHERE dataset_id = ?
+              AND json_extract(sweep_stamps, '${BIDS_REDISPATCH_PATH}.head_sha') = ?
+              AND json_extract(sweep_stamps, '${BIDS_REDISPATCH_PATH}.capped_at') IS NULL`,
+        )
+        .bind(new Date(now).toISOString(), row.dataset_id, head);
+      const applied = await applyEditWithAudit(db, update, {
+        userId: null,
+        action: "bids_redispatch_capped",
+        resourceType: "dataset",
+        resourceId: row.dataset_id,
+        details: JSON.stringify({
+          request_id: row.id,
+          head_sha: head,
+          reason,
+          check_url: checkUrl,
+          attempts: prior,
+        }),
+      });
+      if (applied) {
+        state.newlyCapped.push({
+          datasetId: row.dataset_id,
+          requestId: row.id,
+          headSha: head,
+          reason,
+          checkUrl,
+        });
+        console.error(
+          `[publish-sweep] BIDS redispatch capped for ${context}; after addressing the cause, run nemar admin fleet revalidate ${row.dataset_id}`,
+        );
+      } else {
+        console.warn(`[publish-sweep] BIDS redispatch remains capped for ${context}`);
+      }
+    } catch (err) {
+      state.errors++;
+      console.error(
+        `[publish-sweep] Could not record BIDS redispatch cap for ${context}: ${errMsg(err)}`,
+      );
+    }
+    return "capped";
+  }
+  const lastAt = last?.at ? Date.parse(last.at) : Number.NaN;
+  if (
+    state.datasets.has(row.dataset_id) ||
+    (last?.request_id === row.id && now - lastAt < BIDS_REDISPATCH_BACKOFF_MS)
+  ) {
+    return "backed_off";
+  }
+  if (state.sent >= state.budget) return "deferred";
+
+  const attempt = prior + 1;
+  try {
+    const claim = await db
+      .prepare(
+        `UPDATE datasets
+            SET sweep_stamps = json_set(COALESCE(sweep_stamps, '{}'), '${BIDS_REDISPATCH_PATH}',
+                                        json_object('request_id', ?, 'at', ?, 'head_sha', ?, 'count', ?))
+          WHERE dataset_id = ?
+            AND json_extract(sweep_stamps, '${BIDS_REDISPATCH_PATH}') IS ?`,
+      )
+      .bind(row.id, new Date(now).toISOString(), head, attempt, row.dataset_id, last?.raw ?? null)
+      .run();
+    if (claim.meta.changes !== 1) {
+      console.warn(
+        `[publish-sweep] BIDS redispatch for ${row.dataset_id} at ${head} claimed elsewhere`,
+      );
+      return "backed_off";
+    }
+  } catch (err) {
+    console.error(
+      `[publish-sweep] Could not claim BIDS redispatch for ${row.dataset_id} at ${head} (request ${row.id}): ${errMsg(err)}`,
+    );
+    return "failed";
+  }
+
+  state.sent++;
+  state.datasets.add(row.dataset_id);
+  if (reason === "stuck") {
+    console.warn(
+      `[publish-sweep] Redispatching stuck BIDS check for ${row.dataset_id} at ${head} (start ${new Date(startedAt).toISOString()}, check ${checkUrl ?? "unknown"}, attempt ${attempt} of ${MAX_BIDS_REDISPATCHES_PER_HEAD})`,
+    );
+  }
+  try {
+    // "Dataset repositories run no Actions jobs; the App webhook dispatches every check":
+    // past six hours no hosted job is running. The check has no workflow run id, and
+    // cancelling would add an Actions write to the sweep. Concurrency per dataset and
+    // commit waits for any live run and replaces older pending runs. Each run completes
+    // only its own check, and readers take the newest start (then id), so a late finish
+    // cannot replace the verdict of a newer run.
+    await triggerBidsValidation(repoName, head, pat);
+    return "sent";
+  } catch (err) {
+    console.error(
+      `[publish-sweep] BIDS redispatch failed for ${row.dataset_id} at ${head} (request ${row.id}): ${errMsg(err)}`,
+    );
+    return "failed";
+  }
+}
+
+/** The latest run of the repository's BIDS validation, decided by {@link evaluateBlockedBidsValidation}. */
+async function readBlockedBidsAction(
+  env: Bindings,
+  row: Candidate,
+  repoName: string,
+  pat: string,
+  state: BidsRedispatchState,
+): Promise<{
+  action: BlockedBidsAction;
+  redispatch: BidsRedispatchOutcome | null;
+  stuck: boolean;
+}> {
+  let latest: { conclusion: string | null } | undefined;
+  let redispatch: BidsRedispatchOutcome | null = null;
+  let stuck = false;
+  if (centralCheckDispatchOn(env, repoName)) {
+    const head = await getMainBranchSha(repoName, "main", pat);
+    const check = await readCentralBidsRun(repoName, pat, head);
+    latest = check;
+    const now = Date.now();
+    const seen = await readBidsCheckSighting(env.DB, row, head, check, now);
+    const reason = centralBidsRedispatchReason(check, seen, now);
+    stuck = reason === "stuck";
+    if (reason) {
+      redispatch = await redispatchCentralBids(
+        env.DB,
+        row,
+        repoName,
+        pat,
+        {
+          headSha: head,
+          reason,
+          checkUrl: check?.html_url ?? null,
+          now,
+          startedAt: check && stuck ? checkStartedAt(check, seen) : Number.NaN,
+        },
+        state,
+      );
+    }
+  } else {
+    latest = (await getWorkflowRuns(repoName, "bids-validation.yml", pat))[0];
+  }
+  const action = evaluateBlockedBidsValidation({
+    hasRuns: latest !== undefined,
+    latestConclusion: latest?.conclusion ?? null,
+  });
+  return { action, redispatch, stuck };
+}
+
+/** The cap audit is durable. A failure to deliver this alert does not re-arm it. */
+async function notifyBidsRedispatchCapped(
+  env: Bindings,
+  rows: CappedBidsRedispatch[],
+): Promise<void> {
+  if (!env.RESEND_API_KEY) throw new Error("RESEND_API_KEY is unset");
+  const adminEmails = await getAdminEmailsForCategory(env.DB, "publication_request", env);
+  if (adminEmails.length === 0) return;
+  const { fromEmail, replyTo, isDev } = resolveEmailConfig(env);
+  const delivered = await sendBidsRedispatchCappedEmail(
+    adminEmails,
+    rows,
+    env.RESEND_API_KEY,
+    fromEmail,
+    replyTo,
+    isDev,
+    env,
+  );
+  if (delivered === 0) throw new Error("no alert was delivered");
+}
+
 /** A blocked request as the candidate query returns it. */
 interface Candidate {
   id: number;
@@ -125,6 +447,10 @@ export interface BlockedSweepResult {
   skipped: number;
   /** GitHub reads the submission gate made. */
   gateReads: number;
+  redispatched: number;
+  stuck: number;
+  redispatchCapped: number;
+  redispatchDeferred: number;
 }
 
 function errMsg(err: unknown): string {
@@ -199,6 +525,7 @@ export async function sweepBlockedBidsValidationRequests(
   env: Bindings,
   limit = 50,
   gateReadBudget = MAX_GATE_READS_PER_SWEEP,
+  redispatchBudget = MAX_BIDS_REDISPATCHES_PER_SWEEP,
 ): Promise<BlockedSweepResult> {
   const db = env.DB;
   const result: BlockedSweepResult = {
@@ -209,8 +536,19 @@ export async function sweepBlockedBidsValidationRequests(
     deferred: 0,
     skipped: 0,
     gateReads: 0,
+    redispatched: 0,
+    stuck: 0,
+    redispatchCapped: 0,
+    redispatchDeferred: 0,
   };
   const budget: GateReadBudget = { remaining: gateReadBudget };
+  const redispatchState: BidsRedispatchState = {
+    budget: redispatchBudget,
+    sent: 0,
+    errors: 0,
+    datasets: new Set(),
+    newlyCapped: [],
+  };
   // Candidates are taken oldest `updated_at` first, `limit` at a time. A row
   // that is looked at and left as it is (CI still running, a file that could
   // not be read) keeps its old `updated_at` and so stays first in line: enough
@@ -297,11 +635,23 @@ export async function sweepBlockedBidsValidationRequests(
 
     let action: BlockedBidsAction;
     try {
-      const runs = await getWorkflowRuns(repoName, "bids-validation.yml", pat);
-      action = evaluateBlockedBidsValidation({
-        hasRuns: runs.length > 0,
-        latestConclusion: runs[0]?.conclusion ?? null,
-      });
+      // An OpenNeuro mirror skips BIDS validation (ADR 0179): its run is not read, and a request
+      // blocked on any validation reason, failed included, is released through the same gate and
+      // screen as a green one. A mirror is never re-blocked here.
+      if (bidsValidationGatesPublication(row)) {
+        const read = await readBlockedBidsAction(env, row, repoName, pat, redispatchState);
+        action = read.action;
+        if (read.stuck) result.stuck++;
+        if (read.redispatch === "sent") result.redispatched++;
+        if (read.redispatch === "failed") result.errors++;
+        if (read.redispatch === "capped") result.redispatchCapped++;
+        if (read.redispatch === "deferred") {
+          result.redispatchDeferred++;
+          continue;
+        }
+      } else {
+        action = { kind: "unblock" };
+      }
     } catch (err) {
       result.errors++;
       console.error(`[publish-sweep] CI lookup failed for ${row.dataset_id}: ${errMsg(err)}`);
@@ -391,7 +741,7 @@ export async function sweepBlockedBidsValidationRequests(
           unblocks++;
           result.unblocked++;
           console.log(
-            `[publish-sweep] ${row.dataset_id}: BIDS validation now green; request ${row.id} unblocked -> requested`,
+            `[publish-sweep] ${row.dataset_id}: ${bidsValidationGatesPublication(row) ? "BIDS validation now green" : "OpenNeuro mirror, BIDS validation skipped"}; request ${row.id} unblocked -> requested`,
           );
           // Its own failure is its own: startScreenAndNotify never throws, and
           // mails the admins itself when the screen cannot start.
@@ -436,6 +786,16 @@ export async function sweepBlockedBidsValidationRequests(
     }
   }
 
+  result.errors += redispatchState.errors;
+  if (redispatchState.newlyCapped.length > 0) {
+    try {
+      await notifyBidsRedispatchCapped(env, redispatchState.newlyCapped);
+    } catch (err) {
+      result.errors++;
+      const ids = redispatchState.newlyCapped.map((row) => row.datasetId).join(", ");
+      console.error(`[publish-sweep] BIDS redispatch cap alert failed for ${ids}: ${errMsg(err)}`);
+    }
+  }
   result.gateReads = gateReadBudget - budget.remaining;
   if (result.deferred > 0) {
     console.warn(

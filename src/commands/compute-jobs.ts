@@ -273,6 +273,11 @@ export const resultsCommand = new Command("results")
           );
         }
         console.log(chalk.dim(plain(results.notice)));
+        if (results.product_location !== undefined) {
+          console.log(
+            `  Its product went to the derivative store at ${plain(results.product_location)} and is not listed here.`,
+          );
+        }
       }
       if (o.download === undefined) {
         if (!o.json && results.files.length > 0) {

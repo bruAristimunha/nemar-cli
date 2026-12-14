@@ -50,6 +50,7 @@ import {
 } from "../backend/test/helpers/github-compare-standin";
 import { keepMiniflareForFile } from "../backend/test/helpers/miniflare-lifecycle";
 import { newJobId, seedDerivative, seedIcaStamp } from "../backend/test/helpers/quality-fixture";
+import { sizedServingIndex } from "../backend/test/helpers/serving-index-fixture";
 import { DEFAULT_COMPUTE_POLICY } from "../shared/contract/compute";
 import {
   ComputePipelineGridResponseSchema,
@@ -948,7 +949,7 @@ describe("run --executor runner (portable compute, ADR 0121)", () => {
     await seedEegDataset(env, "nm000104");
     github.reset();
     github.tag("nm000104", "v1.0.0", COMMIT);
-    github.index("nm000104", { source_commit: COMMIT, store_count: 3 });
+    github.index("nm000104", sizedServingIndex(COMMIT));
     await env.DB.prepare(
       "UPDATE datasets SET zarr_source_commit = ?1, zarr_status = 'ready', zarr_store_count = 3 WHERE dataset_id = 'nm000104'",
     )
@@ -1012,8 +1013,9 @@ describe("run --executor runner (portable compute, ADR 0121)", () => {
       executor: "runner",
       runner_room: { live_left: 64 },
     });
-    // The world's index lists no stores: the job would be granted the registry's figure, and the line says so.
-    expect(r.stdout).toContain("nm000104 v1.0.0, memory 16384 MiB (the registry's figure)");
+    // The world's index sizes its stores (the floor writes signals from 1.0.0-b6, so an unsized index is refused
+    // `index_unsized`); they reach the 16384 MiB ceiling, and the line says the figure was sized.
+    expect(r.stdout).toContain("nm000104 v1.0.0, memory 16384 MiB (sized from the serving index)");
   });
 
   test("a runner dry run prints the memory sized from the serving index (ADR 0163; MUTATION: drop the memory from the dataset line)", async () => {
@@ -1130,7 +1132,7 @@ describe("run --executor runner (portable compute, ADR 0121)", () => {
     const env = await zarrWorld();
     // The index was built from another commit and GitHub's compare says the copy is behind the tag.
     const other = "89abcdef0123456789abcdef0123456789abcdef";
-    github.index("nm000104", { source_commit: other, store_count: 3 });
+    github.index("nm000104", sizedServingIndex(other));
     github.compare("nm000104", COMMIT, other, { status: "behind", behind_by: 1, files: [] });
     const args = ["run", "nemar-floor", "--dataset", "nm000104", "--executor", "runner"];
     const live = await runCli("admin", args);

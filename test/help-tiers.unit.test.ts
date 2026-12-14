@@ -48,13 +48,14 @@ describe("common-command tiering", () => {
 
   // ADR 0135, “The admin command tree is grouped by object, three levels deep at most,
   // and a moved command fails at once”, adds `mesh` in its 2026-12-03 amendment and
-  // `heartbeats` in its 2026-12-08 amendment.
-  test("nemar admin --help lists all sixteen groups and folds nothing (ADR 0135)", async () => {
+  // `heartbeats` in its 2026-12-08 amendment, and `storage` in its 2026-12-10 amendment.
+  test("nemar admin --help lists all seventeen groups and folds nothing (ADR 0135)", async () => {
     const out = await help(["admin", "--help"]);
     const commands = describedCommands(out);
     expect(out).not.toContain("More commands");
     expect(commands).toContain("heartbeats");
-    expect(commands.filter((name) => name !== "help")).toHaveLength(16);
+    expect(commands.filter((name) => name !== "help")).toHaveLength(17);
+    expect(commands).toContain("storage");
     expect(commands).toContain("rework");
     expect(commands).toContain("fleet");
     expect(commands).toContain("mesh");

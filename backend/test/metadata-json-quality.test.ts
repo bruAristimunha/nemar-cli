@@ -85,7 +85,8 @@ async function run(
     state?: "copying" | "stored" | "failed" | "expired";
     storedAt?: string;
     key?: string;
-    summaryDataset?: string;
+    /** The dataset the run's stamp names, when it is not its derivative's. */
+    stampDataset?: string;
     recipe?: string;
     supersededAt?: string | null;
     expiresAt?: string | null;
@@ -118,17 +119,18 @@ async function run(
     expiresAt: over.expiresAt,
   });
   const entry = over.entry === undefined ? ENTRY : over.entry;
+  // The summary is kept on the run's stamp (migration 0197).
   if (entry !== null) {
     db.run(
-      "INSERT INTO compute_quality_documents (stamp_id, dataset_id, recipe, entry, record_sha256) VALUES (?, ?, ?, ?, ?)",
-      [
-        stampId,
-        over.summaryDataset ?? datasetId,
-        over.recipe ?? "nemar-ica",
-        JSON.stringify(entry),
-        "4".repeat(64),
-      ],
+      "UPDATE compute_pipeline_stamps SET quality_entry = ?, quality_record_sha256 = ? WHERE id = ?",
+      [JSON.stringify(entry), "4".repeat(64), stampId],
     );
+  }
+  if (over.stampDataset !== undefined) {
+    db.run("UPDATE compute_pipeline_stamps SET dataset_id = ? WHERE id = ?", [
+      over.stampDataset,
+      stampId,
+    ]);
   }
   return { stampId, key, jobId };
 }
@@ -173,16 +175,16 @@ const LINK = {
 };
 
 /**
- * The run row and reconciled counts reconciliation leaves for a run (one recording that passed every
- * checkpoint of `declared`, `stored` last and still pending), with its link: rows the tables accept, as
- * `compute-progress-reconcile.test.ts` drives the writer.
+ * The run and reconciled counts reconciliation leaves for a run (one recording that passed every checkpoint of
+ * `declared`, `stored` last and still pending), with its link, on its stamp (migration 0197; a run's recipe version
+ * is its stamp's): rows the tables accept, as `compute-progress-reconcile.test.ts` drives the writer.
  */
 function promotedRun(r: { stampId: number; jobId: string }, declared: string[]): void {
   db.run(
-    `INSERT INTO compute_pipeline_progress_runs (stamp_id, job_id, reports, reconciled_at, outcome,
-       recipe_version, declared, link)
-     VALUES (?, ?, 0, datetime('now'), 'reconciled', '1.0.0-b2', ?, ?)`,
-    [r.stampId, r.jobId, JSON.stringify(declared), JSON.stringify(LINK)],
+    `UPDATE compute_pipeline_stamps SET recipe_version = '1.0.0-b2', reports = 0, disagreement = 0,
+       reconciled_at = datetime('now'), outcome = 'reconciled', declared = ?, link = ?
+     WHERE id = ? AND job_id = ?`,
+    [JSON.stringify(declared), JSON.stringify(LINK), r.stampId, r.jobId],
   );
   for (const checkpoint of declared.slice(0, -1)) {
     db.run(
@@ -294,8 +296,8 @@ describe("which derivative's summary a page shows", () => {
   test("a summary kept for another dataset never shows (MUTATION: drop the dataset bind on the summary)", async () => {
     seedDataset("nm000910");
     seedDataset("nm000911");
-    // A summary row that names nm000911 for a stamp whose derivative is nm000910's.
-    await run("nm000910", { summaryDataset: "nm000911" });
+    // A summary kept on a stamp that names nm000911, whose derivative is nm000910's.
+    await run("nm000910", { stampDataset: "nm000911" });
     expect(await quality("nm000910")).toBeUndefined();
     expect(await quality("nm000911")).toBeUndefined();
   });
@@ -309,7 +311,9 @@ describe("which derivative's summary a page shows", () => {
       "nemar-floor",
       "nemar-ica",
     ]);
-    db.run("UPDATE compute_quality_documents SET entry = '{not json' WHERE recipe = 'nemar-floor'");
+    db.run(
+      "UPDATE compute_pipeline_stamps SET quality_entry = '{not json' WHERE recipe = 'nemar-floor'",
+    );
     expect(Object.keys((await quality("nm000912"))?.recipes ?? {})).toEqual(["nemar-ica"]);
   });
 });
@@ -388,7 +392,7 @@ describe("the page bundle when the pipeline read fails (#2375 review)", () => {
     );
     await run("nm000924");
     // A real failure of the read: the table it reads is gone.
-    db.run("DROP TABLE compute_quality_documents");
+    db.run("DROP TABLE compute_pipeline_progress");
     const bundle = await bundleMetadata("nm000924");
     expect(bundle.status).toBe(200);
     expect(bundle.data?.name).toBe("nm000924");
@@ -446,7 +450,7 @@ describe("metadata.json and the page bundle agree (#2331)", () => {
       db.query("SELECT MAX(id) AS id FROM compute_pipeline_stamps").get() as { id: number }
     ).id;
     db.run(
-      "INSERT INTO compute_pipeline_progress_runs (stamp_id, job_id, reports, reported_at) VALUES (?, 'job_00000000000000000000beef', 1, datetime('now'))",
+      "UPDATE compute_pipeline_stamps SET reports = 1, disagreement = 0, reported_at = datetime('now') WHERE id = ?",
       [floorStamp],
     );
 

@@ -1349,15 +1349,22 @@ export async function enrichDataset(
       // failure here is a real error, so we deliberately let it propagate to the
       // outer catch (-> metadataColumnsError, persisted on the row and surfaced
       // in the response) rather than swallow it.
-      await writeDatasetCatalogFields(env.DB, datasetId, {
-        name: enrichedTitle,
-        description: enrichedDescription,
-        authors: enrichedAuthors,
-        license,
-        readme: readmeContent || null, // empty README -> preserve existing
-        bids_version: bidsVersion,
-        sessions_count: sessionsCount,
-      });
+      await writeDatasetCatalogFields(
+        env.DB,
+        datasetId,
+        {
+          name: enrichedTitle,
+          description: enrichedDescription,
+          authors: enrichedAuthors,
+          license,
+          readme: readmeContent || null, // empty README -> preserve existing
+          bids_version: bidsVersion,
+          sessions_count: sessionsCount,
+        },
+        // With env, a tier change into or out of noderiv/unknown rewrites the
+        // bucket policy's derivative carve-outs (ADR 0145, amendment of 2026-12-10).
+        env,
+      );
 
       // Best-effort re-embed (internally guarded, never throws).
       await reembedDatasetVector(env.DB, env.AI, env.VECTORIZE, datasetId, embedsNonPublic(env));

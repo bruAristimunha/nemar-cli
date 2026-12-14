@@ -144,18 +144,34 @@ describe("onboard-openneuro runs datasets in parallel, never one dataset twice (
   test("the group reads the ids from where parse-ids reads them", () => {
     const parseEnv = doc.jobs["parse-ids"]?.steps.find((step) => step.id === "parse")?.env;
     expect(doc.concurrency.group).toBe(`onboard-openneuro-${parseEnv?.INPUT_IDS}`);
+    expect(doc.concurrency.group).toBe(
+      "onboard-openneuro-${{ github.event.client_payload.openneuro_ids || inputs.openneuro_ids }}",
+    );
   });
 });
 
-describe("onboard-openneuro pins the upstream tag", () => {
-  type Step = { name?: string; id?: string; run?: string; env?: Record<string, string> };
+describe("onboard-openneuro prepare inputs", () => {
+  type Step = {
+    name?: string;
+    id?: string;
+    run?: string;
+    if?: string;
+    env?: Record<string, string>;
+  };
   const raw = readFileSync(
     join(import.meta.dir, "..", ".github/dataset-workflows/onboard-openneuro.yml"),
     "utf-8",
   );
   const doc = parse(raw) as {
-    on: { workflow_dispatch: { inputs: Record<string, { required?: boolean }> } };
-    jobs: Record<string, { outputs?: Record<string, string>; steps: Step[] }>;
+    on: {
+      workflow_dispatch: {
+        inputs: Record<string, { required?: boolean; type?: string; default?: string }>;
+      };
+    };
+    jobs: Record<
+      string,
+      { outputs?: Record<string, string>; steps: Step[]; "timeout-minutes"?: string }
+    >;
   };
   const parseStep = doc.jobs["parse-ids"].steps.find((s) => s.id === "parse") as Step;
   const prepareStep = doc.jobs.prepare.steps.find((s) => s.name === "Prepare import") as Step;
@@ -163,6 +179,7 @@ describe("onboard-openneuro pins the upstream tag", () => {
   async function runParse(
     ids: string,
     tag: string,
+    bound = "",
   ): Promise<{ code: number; out: string; outputs: Record<string, string> }> {
     const dir = mkdtempSync(join(tmpdir(), "parse-ids-"));
     try {
@@ -176,6 +193,7 @@ describe("onboard-openneuro pins the upstream tag", () => {
           PATH: process.env.PATH ?? "",
           INPUT_IDS: ids,
           INPUT_TAG: tag,
+          INPUT_NORMALIZE_MAX_GB: bound,
           SHARDS: "8",
           GITHUB_OUTPUT: outputs,
         },
@@ -205,6 +223,70 @@ describe("onboard-openneuro pins the upstream tag", () => {
       "${{ github.event.client_payload.openneuro_tag || inputs.openneuro_tag }}",
     );
     expect(prepareStep.env?.OPENNEURO_TAG).toBe("${{ needs.parse-ids.outputs.tag }}");
+  });
+
+  test("only a manual workflow input can raise the scrub bound", () => {
+    expect(doc.on.workflow_dispatch.inputs.normalize_max_gb).toMatchObject({
+      required: false,
+      type: "string",
+      default: "",
+    });
+    expect(parseStep.env?.INPUT_NORMALIZE_MAX_GB).toBe("${{ inputs.normalize_max_gb }}");
+    expect(doc.jobs["parse-ids"].outputs?.normalize_max_gb).toBe(
+      "${{ steps.parse.outputs.normalize_max_gb }}",
+    );
+    expect(doc.jobs["parse-ids"].outputs?.prepare_timeout).toBe(
+      "${{ steps.parse.outputs.prepare_timeout }}",
+    );
+    expect(doc.jobs.prepare["timeout-minutes"]).toBe(
+      "${{ fromJSON(needs.parse-ids.outputs.prepare_timeout) }}",
+    );
+  });
+
+  test("prepare frees and checks runner disk before installing git-annex for a raised bound", () => {
+    const steps = doc.jobs.prepare.steps;
+    const free = steps.findIndex((step) => step.name === "Free runner disk");
+    const check = steps.findIndex((step) => step.name === "Check disk for the bound");
+    const install = steps.findIndex((step) => step.name === "Install git-annex");
+    expect(free).toBeGreaterThanOrEqual(0);
+    expect(check).toBeGreaterThan(free);
+    expect(install).toBeGreaterThan(check);
+    const guard = "${{ needs.parse-ids.outputs.normalize_max_gb != '' }}";
+    expect(steps[free].if).toBe(guard);
+    expect(steps[check].if).toBe(guard);
+    expect(steps[check].env?.NORMALIZE_MAX_GB).toBe(
+      "${{ needs.parse-ids.outputs.normalize_max_gb }}",
+    );
+    expect(prepareStep.env?.NORMALIZE_MAX_GB).toBe(
+      "${{ needs.parse-ids.outputs.normalize_max_gb }}",
+    );
+    expect(prepareStep.env?.PREPARE_TMPDIR).toBe(`\${{ steps.${steps[check].id}.outputs.tmpdir }}`);
+    expect(prepareStep.run?.split("\n").find((line) => line.startsWith("nemar admin "))).toContain(
+      '"${bound_args[@]}"',
+    );
+  });
+
+  test("one dataset with a scrub bound gets 240 minutes, without it 60", async () => {
+    const bounded = await runParse("ds009152", "", "20");
+    expect(bounded.code).toBe(0);
+    expect(bounded.outputs.normalize_max_gb).toBe("20");
+    expect(bounded.outputs.prepare_timeout).toBe("240");
+
+    const ordinary = await runParse("ds009152,ds004362", "");
+    expect(ordinary.code).toBe(0);
+    expect(ordinary.outputs.normalize_max_gb).toBe("");
+    expect(ordinary.outputs.prepare_timeout).toBe("60");
+  });
+
+  test("bad scrub bounds and a bound on a batch are refused", async () => {
+    for (const bound of ["0", "41", "2.5", "abc", "5;rm"]) {
+      const result = await runParse("ds009152", "", bound);
+      expect(result.code).not.toBe(0);
+      expect(result.out).toContain("::error::Invalid normalize_max_gb");
+    }
+    const batch = await runParse("ds009152,ds004362", "", "20");
+    expect(batch.code).not.toBe(0);
+    expect(batch.out).toContain("::error::normalize_max_gb applies to a single dataset");
   });
 
   test("a valid tag for one dataset is passed on", async () => {
@@ -270,7 +352,7 @@ describe("onboard-openneuro pins the upstream tag", () => {
       const script = join(dir, "prepare.sh");
       writeFileSync(
         script,
-        `${body.slice(0, cut)}for a in "\${tag_args[@]}"; do printf 'ARG:%s\\n' "$a"; done\n`,
+        `${body.slice(0, cut)}for a in "\${tag_args[@]}" "\${bound_args[@]}"; do printf 'ARG:%s\\n' "$a"; done\nprintf 'TMPDIR:%s\\n' "$TMPDIR"\n`,
       );
       const args = (text: string) =>
         text
@@ -307,7 +389,7 @@ describe("onboard-openneuro pins the upstream tag", () => {
         expect(args(out)).toEqual(["--tag", "1.0.1"]);
       } else {
         expect(args(out)).toEqual([]);
-        expect(out + err).toContain("has no --tag");
+        expect(out + err).toContain("prepare-cli-tag-unsupported");
       }
 
       // Colored help is stripped before it is matched, so FORCE_COLOR changes nothing.
@@ -342,74 +424,24 @@ describe("onboard-openneuro pins the upstream tag", () => {
       ]);
       expect(await without.exited).toBe(0);
       expect(args(none)).toEqual([]);
-      expect(none).not.toContain("has no --tag");
+      expect(none).not.toContain("prepare-cli-tag-unsupported");
+
+      const bounded = Bun.spawn(["bash", "-e", script], {
+        env: { ...env, OPENNEURO_TAG: "", NORMALIZE_MAX_GB: "20", PREPARE_TMPDIR: dir },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [boundedOut] = await Promise.all([
+        new Response(bounded.stdout).text(),
+        new Response(bounded.stderr).text(),
+      ]);
+      expect(await bounded.exited).toBe(0);
+      expect(args(boundedOut)).toEqual(["--normalize-max-gb", "20"]);
+      expect(boundedOut).toContain(`TMPDIR:${dir}`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
-
-  test("an empty help capture with a tag requested fails the step; with no tag it proceeds", async () => {
-    // A `nemar` that prints nothing and fails, as a broken install would: the capture is empty
-    // and says nothing about --tag, so a requested tag must not be dropped silently.
-    const dir = mkdtempSync(join(tmpdir(), "prepare-empty-help-"));
-    try {
-      const bin = join(dir, "bin");
-      mkdirSync(bin);
-      writeFileSync(join(bin, "nemar"), "#!/bin/sh\nexit 1\n");
-      chmodSync(join(bin, "nemar"), 0o755);
-      const body = prepareStep.run as string;
-      const cut = body.indexOf('nemar admin import openneuro "$DATASET_ID"');
-      expect(cut).toBeGreaterThan(0);
-      // The step logs to /tmp; this run logs to its own directory instead.
-      // The step's own log path, as the workflow spells it; `dir` may itself sit under /tmp (it does
-      // on a Linux runner), so check for this literal rather than for any "/tmp/.
-      const stepLog = '"/tmp/prepare-${DATASET_ID}';
-      const original = body.slice(0, cut);
-      expect(original).toContain(stepLog);
-      const head = original.replaceAll('"/tmp/', `"${dir}/`);
-      expect(head).not.toContain(stepLog);
-      expect(head).toContain(`"${dir}/prepare-\${DATASET_ID}`);
-      const script = join(dir, "prepare.sh");
-      writeFileSync(
-        script,
-        `${head}for a in "\${tag_args[@]}"; do printf 'ARG:%s\\n' "$a"; done\necho REACHED_IMPORT\n`,
-      );
-      const run = async (tag: string) => {
-        const proc = Bun.spawn(["bash", "-e", script], {
-          env: {
-            PATH: `${bin}:${process.env.PATH ?? ""}`,
-            HOME: dir,
-            DATASET_ID: "ds004362",
-            OPENNEURO_TAG: tag,
-          },
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const [out, err] = await Promise.all([
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-        ]);
-        return { code: await proc.exited, out: out + err };
-      };
-
-      const tagged = await run("1.0.1");
-      expect(tagged.code).not.toBe(0);
-      expect(tagged.out).toContain("::error::The installed nemar CLI printed no help");
-      expect(tagged.out).not.toContain("REACHED_IMPORT");
-      expect(tagged.out).not.toContain("has no --tag");
-      // The reason is in the log as a CLI failure line, where the prepare reporter reads it.
-      const log = readFileSync(join(dir, "prepare-ds004362.log"), "utf-8");
-      expect(log).toStartWith("✖ nemar admin import openneuro --help printed nothing");
-
-      const untagged = await run("");
-      expect(untagged.code).toBe(0);
-      expect(untagged.out).toContain("REACHED_IMPORT");
-      expect(untagged.out).not.toContain("ARG:");
-      expect(untagged.out).not.toContain("::error::");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 30_000);
 });
 
 // ADR 0135, phase P4: `admin import-openneuro` moved to `admin import openneuro` (0.10.40), and the

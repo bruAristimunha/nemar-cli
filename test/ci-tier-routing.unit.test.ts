@@ -28,6 +28,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { basename } from "node:path";
 import { parse } from "yaml";
+import { SEPARATED_RECIPES } from "../shared/contract/derivative-public-view";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 
@@ -456,5 +457,39 @@ describe("every scrub suite has a measured duration in test/scrub/timings.json",
       Object.keys(table.files).filter((p) => !scrub.includes(p)),
       `remove these from ${TABLE}`,
     ).toEqual([]);
+  });
+});
+
+/**
+ * Card B6: the drift tests' nemar-process checkout is pinned to a commit on `feature/recipes-b6` while the registry is
+ * at 1.0.0-b6 and nemar-process `dev` is not. The pin must not outlive the move: once SEPARATED_RECIPES lists
+ * nemar-floor 1.0.0-b6 (card B6's PR 2, after the image release), the checkout reads nemar-process `dev` again.
+ */
+describe("the nemar-process checkout reads dev again once floor b6 is separated (card B6)", () => {
+  const STEP = "Check out nemar-process's observation schema and fixtures";
+  const steps = (
+    workflow.jobs as Record<string, { steps?: { name?: string; with?: { ref?: string } }[] }>
+  )["unit-pure-shard"]?.steps;
+
+  /** Whether the step pins a ref that is not `dev` while the given list separates nemar-floor 1.0.0-b6. */
+  const stale = (separated: readonly { recipe: string; recipe_version: string }[], ref: string) =>
+    separated.some((s) => s.recipe === "nemar-floor" && s.recipe_version === "1.0.0-b6") &&
+    ref !== "dev";
+
+  test("the step is there and names its ref", () => {
+    const step = steps?.find((s) => s.name === STEP);
+    expect(typeof step?.with?.ref).toBe("string");
+  });
+
+  test("SEPARATED_RECIPES does not list nemar-floor 1.0.0-b6 while the checkout's ref is not dev (MUTATION: add floor b6 to SEPARATED_RECIPES)", () => {
+    const ref = steps?.find((s) => s.name === STEP)?.with?.ref as string;
+    expect([ref, stale(SEPARATED_RECIPES, ref)]).toEqual([ref, false]);
+  });
+
+  test("the rule itself: floor b6 with a pinned ref is stale, with dev or without b6 it is not", () => {
+    const b6 = [{ recipe: "nemar-floor", recipe_version: "1.0.0-b6" }];
+    expect(stale(b6, "0".repeat(40))).toBe(true);
+    expect(stale(b6, "dev")).toBe(false);
+    expect(stale([], "0".repeat(40))).toBe(false);
   });
 });

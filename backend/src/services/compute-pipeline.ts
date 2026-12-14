@@ -71,6 +71,7 @@ import {
   recipeRunsOn,
   recipeServingIndexArguments,
   recipeServingIndexAttestationArguments,
+  recipeSignalBytes,
   recipeSourceCommitArguments,
   recipeZarrArguments,
   recipeZarrBase,
@@ -81,10 +82,7 @@ import {
   COMPUTE_PIPELINE_RUN_PER_INVOCATION,
   type ComputePipelineLimitedBy,
 } from "../../../shared/contract/compute-admin.js";
-import {
-  SERVING_INDEX_CONTAINER_PATH,
-  resultsOutputKey,
-} from "../../../shared/contract/compute-launch.js";
+import { SERVING_INDEX_CONTAINER_PATH } from "../../../shared/contract/compute-launch.js";
 import {
   type ComputePolicy,
   type ComputePool,
@@ -97,6 +95,7 @@ import {
   estimateSuMilli,
   runnersPolicyOf,
 } from "../../../shared/contract/compute.js";
+import { isPrivate } from "../../../shared/contract/derivative-public-view.js";
 import type { Bindings } from "../types/bindings.js";
 import { type FloorStoreSize, recipeMemory } from "./compute-floor-memory.js";
 import { readInputStores } from "./compute-input-stores.js";
@@ -132,6 +131,12 @@ import {
 } from "./compute-pipeline-eligibility.js";
 import { reconcilePipelineProgress } from "./compute-pipeline-progress.js";
 import { getPolicy } from "./compute-policy.js";
+import {
+  headStoreObject,
+  jobOutputRef,
+  readJobProduct,
+  readStoreObject,
+} from "./compute-product-location.js";
 import { sha256Hex } from "./compute-records.js";
 import { readRuntimeImage } from "./compute-runtime-image.js";
 import { computeEnabled, computeRunnersEnabled } from "./compute-switches.js";
@@ -258,6 +263,7 @@ export type PipelineRefusal =
   | "daily_cap_reached"
   | "run_failed"
   | "create_failed"
+  | "index_unsized"
   // A pipeline job asks for no compute access (a service account, a platform pool).
   | Exclude<CreateJobRefusal, "no_compute_access">;
 
@@ -407,6 +413,43 @@ export const rerunOfView = (rerunOf: number): number | null => (rerunOf === 0 ? 
 const claimSql = (rerun: boolean): string => (rerun ? RERUN_CLAIM_STAMP_SQL : CLAIM_STAMP_SQL);
 
 const STAMP_BY_ID_SQL = `SELECT ${STAMP_COLUMNS} FROM compute_pipeline_stamps WHERE id = ?1`;
+
+/**
+ * Keep a signal recipe's bytes on the stamp it claimed (`?1` the stamp, `?2` the bytes; migration 0201): only while
+ * the stamp is open and has no job yet, so the job never exists, and is never claimable, without its bound.
+ * `updated_at` is not touched (the open-stamp queues are ordered by it).
+ */
+export const STAMP_SIGNAL_BYTES_SQL = `UPDATE compute_pipeline_stamps SET signal_bytes = ?2
+ WHERE id = ?1 AND state = 'dispatched' AND job_id IS NULL`;
+
+/** The word of a signal recipe's run whose serving index does not size every EEG store (card SIG1c). */
+export const INDEX_UNSIZED_WORD = "index_unsized";
+
+/**
+ * What a run of `recipe` over `input` keeps for its signals (ADR 0176 decision 11): `none` for a recipe that writes
+ * none or another input, `sized` with the bytes, or `unsized` when the index does not size every store, which no
+ * run goes ahead with. The dispatch and the dry run read this one decision.
+ */
+export function signalSizing(
+  recipe: ComputeRecipe,
+  input: RecipeInput,
+  storeSizes: readonly FloorStoreSize[] | null,
+): { kind: "none" } | { kind: "sized"; bytes: number } | { kind: "unsized" } {
+  const writes = recipeWritesSignals(recipe);
+  if (!writes || input !== "zarr") return { kind: "none" };
+  const bytes = recipeSignalBytes(recipe, input, storeSizes, writes);
+  return bytes === null ? { kind: "unsized" } : { kind: "sized", bytes };
+}
+
+/**
+ * Whether a recipe writes derivative signals: its entry's `signals`, or in a test also a name in the global
+ * `NEMAR_SIGNAL_RECIPES` (the `NEMAR_CHECKSUM_RUNNER_VERSION` pattern: a deployed Worker cannot set a global). No
+ * entry declares signals before nemar-floor `1.0.0-b6` (card B6), and a test must still drive that path.
+ */
+export function recipeWritesSignals(recipe: Pick<ComputeRecipe, "name" | "signals">): boolean {
+  const extra = (globalThis as { NEMAR_SIGNAL_RECIPES?: unknown }).NEMAR_SIGNAL_RECIPES;
+  return recipe.signals === true || (Array.isArray(extra) && extra.includes(recipe.name));
+}
 
 /** Link the job a claimed stamp made: only while the stamp is still open and has none. */
 export const LINK_STAMP_SQL = `UPDATE compute_pipeline_stamps
@@ -1187,6 +1230,33 @@ export async function dispatchPipelineJob(
   }
   const key = await pipelineKey(stamp);
 
+  // A signal recipe's job on the Zarr input is bounded by the policy's `maxJobBytes` plus its dataset's EEG stores
+  // as `int16` (ADR 0176 decision 11), read from the same index its memory was sized from (ADR 0163). The dataset's
+  // part is kept on the stamp BEFORE the job exists, so no runner can claim the job without its bound. An index that
+  // does not size every store cannot bound the job, so it is not dispatched: fails closed (`index_unsized`).
+  const sizing = signalSizing(recipe, recipeInput, resolved.storeSizes);
+  if (sizing.kind === "unsized") {
+    await finishStamp(db, stampId, "refused", INDEX_UNSIZED_WORD);
+    console.warn(`[compute-pipeline] index_unsized dataset=${datasetId} stamp=${stampId}`);
+    return fail(INDEX_UNSIZED_WORD, datasetId, { version: tag, stampId });
+  }
+  if (sizing.kind === "sized") {
+    let written = 0;
+    try {
+      const wrote = await db.prepare(STAMP_SIGNAL_BYTES_SQL).bind(stampId, sizing.bytes).run();
+      written = wrote.meta?.changes ?? 0;
+    } catch (err) {
+      console.error(
+        `[compute-pipeline] signal_bytes_unwritten stamp=${stampId} error=${err instanceof Error ? err.name : "unknown"}`,
+      );
+    }
+    // Thrown, or no row written (the stamp ended or was linked in between): no job without its bound.
+    if (written < 1) {
+      await finishStamp(db, stampId, "failed", "create_failed");
+      return fail("create_failed", datasetId, { version: tag, stampId });
+    }
+  }
+
   // The job, from the specification built above. The stamp is ended whatever happens next.
   let created: Awaited<ReturnType<typeof createJob>>;
   try {
@@ -1407,16 +1477,27 @@ async function readFinishedRecord(
   const bucket = env.COMPUTE_RESULTS;
   if (!bucket) return { kind: "later", reason: "results_unbound" };
   const wanted = recipeRequiredOutputs(recipe);
+  // Where the job left its outputs: the results bucket, or for a direct job (card D2) the public and records
+  // prefixes its declaration names, read once here.
+  const job = { id: jobId };
   try {
-    const table = await bucket.head(resultsOutputKey(jobId, wanted.table));
-    const head = await bucket.head(resultsOutputKey(jobId, wanted.record));
-    if (!table || !head) return { kind: "failed", word: "outputs_missing" };
-    if (head.size > RECORD_READ_MAX_BYTES) return { kind: "failed", word: "record_unreadable" };
-    const object = await bucket.get(resultsOutputKey(jobId, wanted.record));
-    if (!object) return { kind: "failed", word: "outputs_missing" };
+    const product = await readJobProduct(env, jobId);
+    const table = await headStoreObject(env, jobOutputRef(job, product, wanted.table, isPrivate));
+    const read = await readStoreObject(
+      env,
+      jobOutputRef(job, product, wanted.record, isPrivate),
+      RECORD_READ_MAX_BYTES,
+    );
+    if (table.kind === "later" || read.kind === "later") {
+      return { kind: "later", reason: "results_unbound" };
+    }
+    if (table.kind === "absent" || read.kind === "absent") {
+      return { kind: "failed", word: "outputs_missing" };
+    }
+    if (read.kind === "too_large") return { kind: "failed", word: "record_unreadable" };
     let value: unknown;
     try {
-      value = JSON.parse(await object.text());
+      value = JSON.parse(new TextDecoder().decode(read.bytes));
     } catch {
       return { kind: "failed", word: "record_unreadable" };
     }
@@ -1431,7 +1512,10 @@ async function readFinishedRecord(
       input === "zarr" &&
       inputBlock !== null &&
       inputBlock.input_digest_scheme === INPUT_DIGEST_SCHEME_V3
-        ? await readInputStores(bucket, recipe, jobId, inputBlock)
+        ? await readInputStores(bucket, recipe, jobId, inputBlock, undefined, {
+            product,
+            stores: env,
+          })
         : undefined;
     return {
       kind: "ok",
@@ -1753,6 +1837,13 @@ export function pipelineCandidatesSql(env: Pick<Bindings, "ENVIRONMENT">): strin
  * Which predicate is the environment's: the production one unless `env.ENVIRONMENT` is recognized as not
  * production, where the compute fixture is let through as well (plan S1); the statement and the re-check
  * take the same decision.
+ *
+ * A SIGNAL RECIPE IS NEVER QUEUED OVER THE ZARR INPUT (card SIG1c). Its run there is sized from each dataset's
+ * serving index (`signalSizing`), and one the index does not size is refused `index_unsized` only after its stamp
+ * is claimed: a queue over that input would claim a refused stamp for such a dataset on every run and spend a try of
+ * {@link PIPELINE_RUN_EXTRA_TRIES} on it. No queue reads that input today (the Tapis queue reads `bids`, which writes
+ * no signals, and a runner run names one dataset), so asking for those candidates is a programming error and throws;
+ * a queue that wants them reads each index and skips the unsized ones first.
  */
 export async function pipelineCandidates(
   env: Pick<Bindings, "DB" | "ENVIRONMENT">,
@@ -1761,6 +1852,9 @@ export async function pipelineCandidates(
   after = "",
   input: RecipeInput = defaultInput("tapis"),
 ): Promise<Candidate[]> {
+  if (input === "zarr" && recipeWritesSignals(recipe)) {
+    throw new RangeError("a signal recipe is not queued over the Zarr input");
+  }
   const out: Candidate[] = [];
   let cursor = after;
   const statement = pipelineCandidatesSql(env);
@@ -1946,6 +2040,10 @@ async function runnerDryRun(
     return blocked("live_attempt_exists");
   }
   if (room.live_left <= 0) return blocked("over_concurrency");
+  // A signal recipe over an index that does not size every store is refused by the run (card SIG1c).
+  if (signalSizing(recipe, base.input, resolved.storeSizes).kind === "unsized") {
+    return blocked(INDEX_UNSIZED_WORD);
+  }
   // The memory the job would be granted and held against a registration: the run's own figure (ADR 0163).
   const memory = recipeMemory(recipe, base.input, resolved.storeSizes);
   return {

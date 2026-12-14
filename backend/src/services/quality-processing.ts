@@ -46,6 +46,7 @@ import {
   recipeCheckpointMap,
   recipeRequiredOutputs,
 } from "../../../shared/compute-recipes.js";
+import { isPrivate } from "../../../shared/contract/derivative-public-view.js";
 import bundle from "../../../shared/contract/neuroschema/dataset.bundle.json" with { type: "json" };
 import {
   QUALITY_PROCESSING_FORMAT,
@@ -55,7 +56,13 @@ import {
 } from "../../../shared/contract/quality-route.js";
 import { SchemaSet, schemasReachableFrom } from "../../../shared/contract/schema-check.js";
 import { readIJson, sha256HexOfBytes } from "../../../shared/contract/view-digest.js";
-import { DERIVATIVE_OBJECT_PREFIX } from "./compute-derivative-constants.js";
+import {
+  type StoreEnv,
+  type StoreRef,
+  derivativeFileRef,
+  headStoreObject,
+  readStoreObject,
+} from "./compute-product-location.js";
 import { type Served, type ServedDerivative, readBounded } from "./quality-serve.js";
 
 /** The derivative row the processing endpoint reads: the served fields and the map the row recorded. */
@@ -160,13 +167,10 @@ export const TABLE_PART_BYTES = 4 * 1024 * 1024;
  * cell is `recording` refuses the table (`duplicate_path`), as reconciliation refuses it. A derivative's
  * objects never change, and a part whose etag is not the object's refuses the scan (`table_changed`).
  */
-async function scanRecordingRow(
-  bucket: R2Bucket,
-  key: string,
-  recording: string,
-): Promise<RowScan> {
-  const head = await bucket.head(key);
-  if (head === null) return { kind: "missing" };
+async function scanRecordingRow(env: StoreEnv, ref: StoreRef, recording: string): Promise<RowScan> {
+  const head = await headStoreObject(env, ref);
+  if (head.kind === "later") throw new Error(`the ${ref.store} store is not bound`);
+  if (head.kind === "absent") return { kind: "missing" };
   if (head.size > QUALITY_TABLE_MAX_BYTES) return { kind: "unreadable", reason: "table_too_large" };
   const decoder = new TextDecoder();
   let header: RecordingsHeader | null = null;
@@ -204,12 +208,15 @@ async function scanRecordingRow(
       : null;
   };
   for (let offset = 0; offset < head.size; ) {
-    const part = await bucket.get(key, {
-      range: { offset, length: Math.min(TABLE_PART_BYTES, head.size - offset) },
-    });
-    if (part === null) return { kind: "missing" };
-    if (part.etag !== head.etag) return { kind: "unreadable", reason: "table_changed" };
-    const bytes = new Uint8Array(await part.arrayBuffer());
+    const length = Math.min(TABLE_PART_BYTES, head.size - offset);
+    const part = await readStoreObject(env, ref, length, { offset, length });
+    if (part.kind === "later") throw new Error(`the ${ref.store} store is not bound`);
+    if (part.kind === "absent") return { kind: "missing" };
+    // A part is never more than it asked for, unless the store answered another object.
+    if (part.kind === "too_large" || part.etag !== head.etag) {
+      return { kind: "unreadable", reason: "table_changed" };
+    }
+    const bytes = part.bytes;
     if (bytes.byteLength === 0) return { kind: "unreadable", reason: "table_changed" };
     offset += bytes.byteLength;
     pending += decoder.decode(bytes, { stream: true });
@@ -274,7 +281,7 @@ export type ProcessingServed = Served | { ok: false; word: "quality_not_found"; 
  * `log` is the log line's tag and the context it leads with.
  */
 export async function serveRecordingProcessing(
-  bucket: R2Bucket,
+  env: StoreEnv,
   row: ProcessingDerivative,
   recording: string,
   log: { tag: string; context?: string },
@@ -300,8 +307,12 @@ export async function serveRecordingProcessing(
   }
 
   // 2. The recording's row.
-  const tableKey = `${DERIVATIVE_OBJECT_PREFIX}${row.key}/${recipeRequiredOutputs(recipe).table.slice(RECIPE_PRODUCT_OUTPUT_PREFIX.length)}`;
-  const scan = await scanRecordingRow(bucket, tableKey, recording);
+  const table = derivativeFileRef(
+    row,
+    recipeRequiredOutputs(recipe).table.slice(RECIPE_PRODUCT_OUTPUT_PREFIX.length),
+    isPrivate,
+  );
+  const scan = await scanRecordingRow(env, table, recording);
   if (scan.kind === "absent") return { ok: false, word: "quality_not_found", absent: true };
   if (scan.kind === "missing") return refused("record_unreadable", "table_missing");
   if (scan.kind === "unreadable") return refused("record_unreadable", scan.reason);
@@ -320,9 +331,13 @@ export async function serveRecordingProcessing(
   const location = productPath(recording, label(recipe.name), "signalJourney", "json");
   let link: ReturnType<typeof signalJourneyLink>;
   if (scan.row.status === "succeeded") {
+    // The private runner file (D6's `isPrivate`) is never read for a public answer (card D2). Defence in depth: it
+    // cannot fire today, because `location` is built above and always ends in `_signalJourney.json`; it keeps
+    // holding if that construction ever changes.
+    if (isPrivate(location)) return refused("record_unreadable", "record_private");
     const record = await readBounded(
-      bucket,
-      `${DERIVATIVE_OBJECT_PREFIX}${row.key}/${location}`,
+      env,
+      derivativeFileRef(row, location, isPrivate),
       QUALITY_RECORD_MAX_BYTES,
     );
     if (record.kind === "missing") return refused("record_unreadable", "record_missing");

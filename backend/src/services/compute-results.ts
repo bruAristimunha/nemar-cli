@@ -15,16 +15,23 @@
  * never logged, never mailed and never stored. Every link is signed with `response-content-disposition:
  * attachment` and the output's own file name (#2095), so a browser saves a result rather than rendering it
  * (an HTML result opened inline would run in the store's origin).
+ *
+ * A DIRECT JOB'S PRODUCT IS NOT LINKED (plan derivative-store-direct, card D2 decision 13). A job whose
+ * `declared.json` names a `product_location` uploaded its `product/` files into the derivative store, never the
+ * results bucket: its links leave those files out and the answer carries `product_location` (the public prefix)
+ * instead. No read address into the public bucket or the records bucket is ever signed for a result link.
  */
 
+import { RECIPE_PRODUCT_OUTPUT_PREFIX } from "../../../shared/compute-recipes.js";
 import { COMPUTE_REFUSAL_STATUS } from "../../../shared/compute-state.js";
-import { resultsOutputKey } from "../../../shared/contract/compute-launch.js";
+import { isPrivate } from "../../../shared/contract/derivative-public-view.js";
 import { escapeHtml } from "../lib/escape.js";
 import type { Bindings } from "../types/bindings.js";
 import type { ComputeJobRow } from "./compute-jobs.js";
 import { getPolicy } from "./compute-policy.js";
+import { headStoreObject, jobOutputRef, resultsKeyOf } from "./compute-product-location.js";
 import { COMPUTE_PRESIGN_MAX_SECONDS, computeS3, presignGet } from "./compute-s3.js";
-import { readDeclared } from "./compute-verify.js";
+import { declaredProduct, readDeclared } from "./compute-verify.js";
 import { buildContentDisposition } from "./data-router.js";
 import { resolveEmailConfig, sendEmail } from "./email.js";
 import { appBase } from "./environment.js";
@@ -139,6 +146,8 @@ export type LinksResult =
       truncated: boolean;
       /** Pass as `after` to get the next page; null when this page is the last. */
       next_after: string | null;
+      /** A direct job's public prefix, where its product went (its files are not linked); absent otherwise. */
+      product_location?: string;
     }
   | { ok: false; code: "bad_state" | "results_expired" | "compute_disabled"; status: number };
 
@@ -214,19 +223,25 @@ export async function mintResultLinks(
   if (!bucket || !s3) return linkRefusal("compute_disabled");
   const declared = await readDeclared(bucket, job.id);
   if (declared.kind !== "ok") return linkRefusal("results_expired");
-  const outputs = [...declared.value.outputs].sort((a, b) =>
-    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
-  );
+  // A direct job's product is in the derivative store: only what the results bucket holds is linked.
+  const product = declaredProduct(declared.value);
+  const outputs = declared.value.outputs
+    .filter((o) => product === null || !o.path.startsWith(RECIPE_PRODUCT_OUTPUT_PREFIX))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const remaining = after === null ? outputs : outputs.filter((o) => o.path > after);
   const first = remaining[0];
-  if (first !== undefined && (await bucket.head(resultsOutputKey(job.id, first.path))) === null) {
-    return linkRefusal("results_expired");
+  if (first !== undefined) {
+    const head = await headStoreObject(env, jobOutputRef(job, product, first.path, isPrivate));
+    if (head.kind === "later") return linkRefusal("compute_disabled");
+    if (head.kind === "absent") return linkRefusal("results_expired");
   }
   const chosen = remaining.slice(0, RESULT_LINKS_MAX);
   const links: ResultLink[] = [];
   let expires = "";
   for (const o of chosen) {
-    const signed = await presignGet(s3, "results", resultsOutputKey(job.id, o.path), {
+    // A link is signed into the results bucket only (`resultsKeyOf` throws for any other store).
+    const ref = jobOutputRef(job, product, o.path, isPrivate);
+    const signed = await presignGet(s3, "results", resultsKeyOf(ref), {
       expiresIn: RESULT_LINK_SECONDS,
       // A download, never a page: the output's own file name, made safe for the header.
       contentDisposition: buildContentDisposition(o.path.slice(o.path.lastIndexOf("/") + 1)),
@@ -244,5 +259,6 @@ export async function mintResultLinks(
     total: outputs.length,
     truncated: remaining.length > chosen.length,
     next_after: remaining.length > chosen.length ? (chosen[chosen.length - 1]?.path ?? null) : null,
+    ...(product === null ? {} : { product_location: product.product_location }),
   };
 }

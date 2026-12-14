@@ -317,7 +317,7 @@ describe("metadata.json: edge policy when whole, no-store when degraded", () => 
       // A real failure of the pipeline read: the table it reads is gone, as in
       // metadata-json-quality.test.ts. The manifest is still readable here, so the pipeline
       // alone makes this answer degraded; a 503 set earlier would mask that.
-      db.run("DROP TABLE compute_quality_documents");
+      db.run("DROP TABLE compute_pipeline_progress");
       const pipeline = await call(`${BASE}/metadata.json`);
       expect(pipeline.status).toBe(200);
       expect(pipeline.headers.get("Cache-Control")).toBe("no-store");

@@ -6,18 +6,30 @@
  * download URLs. Uses aws4fetch for Cloudflare Workers compatibility.
  */
 
+import { createHash } from "node:crypto";
 import { AwsClient } from "aws4fetch";
+import { DERIVATIVE_FOLDER_RE } from "../../../shared/contract/derivatives.js";
 import { escapeXml, unescapeXml } from "../lib/escape.js";
 import type { Bindings } from "../types/bindings.js";
 import {
   type BucketPolicy,
+  BucketPolicyFullError,
+  DERIVATIVE_CARVE_OUT_TIERS,
   MAX_BUCKET_POLICY_BYTES,
+  POLICY_DERIVATIVES_CLOSED_TAG,
   POLICY_NEAR_CAP_TAG,
+  type PolicyWriteContext,
   addPrivateDataset,
+  areDerivativesClosed,
+  derivativeStateKey,
   isDatasetPrivate,
+  isDerivativesPrivate,
   isPolicyNearCap,
+  listDerivativeCarveOuts,
   policyByteSize,
   removePrivateDataset,
+  withDerivativeCarveOuts,
+  withExactDerivativeCarveOuts,
 } from "./bucket-policy.js";
 import { type FloorStoreSize, floorStoreSizes } from "./compute-floor-memory.js";
 import { isValidDatasetId } from "./datasetId.js";
@@ -619,7 +631,7 @@ export async function listObjectSizesBounded(
  *
  * Exported for that test only.
  */
-export async function fetchSignedNoStore(signed: Request): Promise<Response> {
+export async function fetchSignedNoStore(signed: Request, signal?: AbortSignal): Promise<Response> {
   if (signed.method !== "GET" && signed.method !== "HEAD") {
     throw new Error(
       `fetchSignedNoStore sends only GET and HEAD, not ${signed.method}: the Cache-Control header no-store adds would be stored with an object`,
@@ -627,7 +639,10 @@ export async function fetchSignedNoStore(signed: Request): Promise<Response> {
   }
   // The workers-types entrypoint this backend compiles against predates the
   // `cache` field, so the init declares it.
-  const noStore: RequestInit & { cache: "no-store" } = { cache: "no-store" };
+  const noStore: RequestInit & { cache: "no-store" } = {
+    cache: "no-store",
+    ...(signal === undefined ? {} : { signal }),
+  };
   return fetch(new Request(signed, noStore));
 }
 
@@ -1821,17 +1836,10 @@ export async function getBucketPolicy(options: PresignedUrlOptions): Promise<Buc
  * AWS's cap (#2497, ADR 0145). Making one id of a wildcard-covered decade or
  * hundred public expands the wildcard into explicit entries (up to about 17
  * for a hundred), so a removal can grow the policy too. Callers with an env
- * pass it to `alertIfPolicyFull` (storage-policy-alert.ts).
+ * pass it to `alertIfPolicyFull` (storage-policy-alert.ts). Declared in
+ * bucket-policy.ts, so the alert module needs no import of this one.
  */
-export class BucketPolicyFullError extends Error {
-  constructor(
-    message: string,
-    readonly bytes: number,
-  ) {
-    super(message);
-    this.name = "BucketPolicyFullError";
-  }
-}
+export { BucketPolicyFullError, type PolicyWriteContext };
 
 /** Overwrite the bucket policy; returns the written document's size in bytes. */
 async function putBucketPolicy(
@@ -1882,6 +1890,59 @@ async function putBucketPolicy(
 }
 
 /**
+ * The ids of every dataset whose license tier keeps its derivative folder
+ * private (`noderiv`, `unknown`), read from D1 at every policy write (ADR
+ * 0145, amendment of 2026-12-10). The policy builder drops the private ones
+ * (their whole prefix is carved out), so this is not filtered by visibility:
+ * the policy, not D1, is what says a dataset is public at the moment of the
+ * write, and a publication writes the policy before it flips the D1 row.
+ */
+export async function listDerivativeCarveOutCandidates(db: D1Database): Promise<string[]> {
+  const placeholders = DERIVATIVE_CARVE_OUT_TIERS.map(() => "?").join(", ");
+  const { results } = await db
+    .prepare(`SELECT dataset_id FROM datasets WHERE license_tier IN (${placeholders})`)
+    .bind(...DERIVATIVE_CARVE_OUT_TIERS)
+    .all<{ dataset_id: string }>();
+  return results.map((r) => r.dataset_id).filter(isValidDatasetId);
+}
+
+/**
+ * After a write of `written` bytes whose policy carries the closed derivative
+ * entry: log it with {@link POLICY_DERIVATIVES_CLOSED_TAG} every time, and tell
+ * the context's sink (`policyWriteContext` mails the admins at most once a
+ * day, `derivatives_closed` under `storage_alerts`). Never throws.
+ */
+async function reportDerivativesClosed(
+  ctx: PolicyWriteContext,
+  bucket: string,
+  written: number,
+  exactBytes: number,
+): Promise<void> {
+  console.error(
+    `${POLICY_DERIVATIVES_CLOSED_TAG} bucket ${bucket}: the exact derivative carve-outs would make the policy ` +
+      `${exactBytes} of ${MAX_BUCKET_POLICY_BYTES} bytes, so every derivative folder is kept private by one ` +
+      `closed entry (${written} bytes written) until a write fits (ADR 0145)`,
+  );
+  try {
+    await ctx.onDerivativesClosed({ bytes: written, exactBytes });
+  } catch (err) {
+    console.error(
+      `${POLICY_DERIVATIVES_CLOSED_TAG} could not tell the admins:`,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+/** The size `policy` would have with every exact derivative entry in place of the closed one. */
+function exactBytesOf(
+  policy: BucketPolicy,
+  bucket: string,
+  derivativeIds: readonly string[],
+): number {
+  return policyByteSize(withExactDerivativeCarveOuts(policy, bucket, derivativeIds));
+}
+
+/**
  * Apply a private/public transition to the bucket policy, then verify the
  * change persisted (read-after-write) and retry on a lost update.
  *
@@ -1889,34 +1950,51 @@ async function putBucketPolicy(
  * two concurrent transitions can clobber each other. The private direction is
  * leak-sensitive (a dropped carve-out makes objects publicly readable), so we
  * re-read and retry until the policy reflects the intended state.
+ *
+ * The derivative entries are rebuilt from D1 in the same write
+ * (`listDerivativeCarveOutCandidates`), so a dataset made public whose tier
+ * is `noderiv` or `unknown` keeps its derivative folder private from the first
+ * moment it is public, and the write is checked for that too. When the exact
+ * entries do not fit, the closed entry is written in their place and the
+ * admins are told through the context (ADR 0145, amendment of 2026-12-10). The
+ * context is required, so no caller can skip the D1 rebuild.
  */
 async function transitionDatasetVisibility(
   options: PresignedUrlOptions,
   datasetId: string,
   makePrivate: boolean,
+  ctx: PolicyWriteContext,
 ): Promise<number | null> {
   if (!isValidDatasetId(datasetId)) {
     throw new Error(`Invalid dataset ID for bucket policy: "${datasetId}"`);
   }
   const { bucket } = options;
+  const derivativeIds = await listDerivativeCarveOutCandidates(ctx.env.DB);
+  const keepsDerivativesPrivate = derivativeIds.includes(datasetId);
 
   const MAX_ATTEMPTS = 3;
   let lastSeen: boolean | null = null;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const current = await getBucketPolicy(options);
 
-    // Fast path: already in the desired state. Avoids a needless policy
-    // rewrite (and the concurrent-write race it would invite) on idempotent
-    // calls, e.g. deleting an already-public dataset.
-    if (isDatasetPrivate(current, bucket, datasetId) === makePrivate) {
+    const next = makePrivate
+      ? addPrivateDataset(current, bucket, datasetId, derivativeIds)
+      : removePrivateDataset(current, bucket, datasetId, derivativeIds);
+
+    // Fast path: already in the desired state, derivative entries included.
+    // Avoids a needless policy rewrite (and the concurrent-write race it would
+    // invite) on idempotent calls, e.g. deleting an already-public dataset.
+    if (
+      isDatasetPrivate(current, bucket, datasetId) === makePrivate &&
+      derivativeStateKey(current, bucket) === derivativeStateKey(next, bucket)
+    ) {
       return null;
     }
 
-    const next = makePrivate
-      ? addPrivateDataset(current, bucket, datasetId)
-      : removePrivateDataset(current, bucket, datasetId);
     // Price the write before making it: a removal from a covered decade or
-    // hundred expands the wildcard and can push the policy over the cap.
+    // hundred expands the wildcard and can push the policy over the cap. The
+    // derivative entries are already at their smallest form (the closed
+    // entry) when the exact ones did not fit.
     const nextBytes = policyByteSize(next);
     if (nextBytes > MAX_BUCKET_POLICY_BYTES) {
       const cause = makePrivate
@@ -1937,11 +2015,27 @@ async function transitionDatasetVisibility(
           `(attempt ${attempt}/${MAX_ATTEMPTS}): ${msg}`,
       );
     }
+    if (areDerivativesClosed(next, bucket)) {
+      await reportDerivativesClosed(
+        ctx,
+        bucket,
+        written,
+        exactBytesOf(next, bucket, derivativeIds),
+      );
+    }
 
-    // Read-after-write: confirm the carve-out reflects the intended state.
+    // Read-after-write: confirm the carve-out reflects the intended state, and
+    // that a dataset made public keeps its derivative folder private when its
+    // tier says so. No test drives the `derivativesHeld` arm: it needs a
+    // second writer to drop this dataset's derivative entry between our PUT
+    // and this GET, and the S3 stand-in serializes requests, so the race
+    // cannot be staged without replacing the policy store with a test double.
+    // The arm only adds a retry, the same one a lost visibility change gets.
     const verifyPolicy = await getBucketPolicy(options);
     lastSeen = isDatasetPrivate(verifyPolicy, bucket, datasetId);
-    if (lastSeen === makePrivate) {
+    const derivativesHeld =
+      !keepsDerivativesPrivate || isDerivativesPrivate(verifyPolicy, bucket, datasetId);
+    if (lastSeen === makePrivate && derivativesHeld) {
       return written;
     }
     console.warn(
@@ -1962,14 +2056,17 @@ async function transitionDatasetVisibility(
  * Used at dataset creation and when reverting a dataset to private. Adds the
  * dataset's prefix to the public-read statement's NotResource list; private
  * objects then remain readable only via the existing IAM identity policies.
+ * The context (`policyWriteContext(env)`) is required, so the derivative
+ * entries are always rebuilt from D1 in the same write (ADR 0145, amendment of 2026-12-10).
  */
 export async function markDatasetPrivate(
   options: PresignedUrlOptions,
   datasetId: string,
+  ctx: PolicyWriteContext,
 ): Promise<number | null> {
   // The written policy's size, or null when no write was needed; callers pass
   // it to `notifyIfPolicyNearCap` (storage-policy-alert.ts, #2497).
-  return await transitionDatasetVisibility(options, datasetId, true);
+  return await transitionDatasetVisibility(options, datasetId, true, ctx);
 }
 
 /**
@@ -1978,12 +2075,132 @@ export async function markDatasetPrivate(
  * Used when publishing / making a repo public. Removes the dataset's prefix
  * from the public-read statement's NotResource list so anonymous GetObject is
  * allowed. Idempotent. Also used by deletion cleanup to drop a stale carve-out.
+ * The context is required: a dataset made public whose tier is `noderiv` or
+ * `unknown` gets its derivative entry in the same write.
  */
 export async function markDatasetPublic(
   options: PresignedUrlOptions,
   datasetId: string,
+  ctx: PolicyWriteContext,
 ): Promise<void> {
-  await transitionDatasetVisibility(options, datasetId, false);
+  await transitionDatasetVisibility(options, datasetId, false, ctx);
+}
+
+/**
+ * A rewrite of the derivative carve-outs found no bucket policy. It writes
+ * nothing: creating the public-read statement would make a bucket public that
+ * was not, which is never a derivative rewrite's call.
+ */
+export class NoBucketPolicyError extends Error {
+  constructor(readonly bucket: string) {
+    super(
+      `Bucket ${bucket} has no bucket policy, so its derivative carve-outs were not rewritten (a rewrite never creates a policy)`,
+    );
+    this.name = "NoBucketPolicyError";
+  }
+}
+
+/** What a rewrite of the derivative entries would change, or changed. */
+export interface DerivativeCarveOutRewrite {
+  /** Ids whose exact derivative entry the rewrite adds, sorted. */
+  added: string[];
+  /** Ids whose exact derivative entry the rewrite removes, sorted. */
+  removed: string[];
+  /** Exact derivative entries the policy holds after the rewrite (0 when closed). */
+  entries: number;
+  /** Whether the policy after the rewrite carries the closed entry instead of exact ones. */
+  closed: boolean;
+  /** The live policy's size. */
+  bytesBefore: number;
+  /** The size of the policy the rewrite writes (or would write). */
+  bytesAfter: number;
+  /** Whether the rewritten policy is within `MAX_BUCKET_POLICY_BYTES`. */
+  fits: boolean;
+  /** Whether a policy was written (never on a dry run or when nothing changes). */
+  written: boolean;
+}
+
+/**
+ * Rebuild the derivative entries of the bucket policy from D1, keeping the
+ * private set as it is (ADR 0145, amendment of 2026-12-10). Called when a
+ * dataset's license tier crosses into or out of `noderiv`/`unknown`, and by
+ * the administrator's `POST /admin/storage/policy/rewrite`.
+ *
+ * When the exact entries do not fit beside the dataset carve-outs, the closed
+ * entry is written in their place (logged, and the admins told). Throws
+ * `BucketPolicyFullError` (nothing written) only when even that does not fit,
+ * and `NoBucketPolicyError` (nothing written, dry run or not) when the bucket
+ * has no policy.
+ * Writes nothing when the entries are already current, or on a dry run. A
+ * write is read back and retried on a lost update, like the transitions.
+ */
+export async function rewriteDerivativeCarveOuts(
+  options: PresignedUrlOptions,
+  ctx: PolicyWriteContext,
+  opts: { dryRun?: boolean } = {},
+): Promise<DerivativeCarveOutRewrite> {
+  const { bucket } = options;
+  const derivativeIds = await listDerivativeCarveOutCandidates(ctx.env.DB);
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const current = await getBucketPolicy(options);
+    // Never create a bucket policy from nothing: with no policy the bucket is
+    // not public at all, and a written statement would make it public.
+    if (current === null) throw new NoBucketPolicyError(bucket);
+    const next = withDerivativeCarveOuts(current, bucket, derivativeIds);
+    const before = listDerivativeCarveOuts(current, bucket);
+    const after = listDerivativeCarveOuts(next, bucket);
+    const beforeSet = new Set(before);
+    const afterSet = new Set(after);
+    const bytesAfter = policyByteSize(next);
+    const plan: DerivativeCarveOutRewrite = {
+      added: after.filter((id) => !beforeSet.has(id)),
+      removed: before.filter((id) => !afterSet.has(id)),
+      entries: after.length,
+      closed: areDerivativesClosed(next, bucket),
+      bytesBefore: policyByteSize(current),
+      bytesAfter,
+      fits: bytesAfter <= MAX_BUCKET_POLICY_BYTES,
+      written: false,
+    };
+    if (opts.dryRun || derivativeStateKey(current, bucket) === derivativeStateKey(next, bucket)) {
+      return plan;
+    }
+    if (!plan.fits) {
+      throw new BucketPolicyFullError(
+        `Bucket policy full: the dataset carve-outs with the closed derivative entry would write ${bytesAfter} of ${MAX_BUCKET_POLICY_BYTES} bytes; free space in the bucket policy first (ADR 0145)`,
+        bytesAfter,
+        "derivatives",
+      );
+    }
+    const written = await putBucketPolicy(options, next);
+    if (plan.closed) {
+      await reportDerivativesClosed(
+        ctx,
+        bucket,
+        written,
+        exactBytesOf(next, bucket, derivativeIds),
+      );
+    }
+
+    // Read-after-write: the derivative state the live policy holds must be the
+    // one its own private set calls for (a concurrent transition may have
+    // changed that set in between, which the next attempt takes in).
+    const verify = await getBucketPolicy(options);
+    const wanted = derivativeStateKey(
+      withDerivativeCarveOuts(verify, bucket, derivativeIds),
+      bucket,
+    );
+    if (derivativeStateKey(verify, bucket) === wanted) {
+      return { ...plan, bytesAfter: written, written: true };
+    }
+    console.warn(
+      `[s3] Bucket-policy derivative rewrite did not persist (attempt ${attempt}/${MAX_ATTEMPTS}); likely a concurrent update, retrying`,
+    );
+  }
+  throw new Error(
+    `Failed to rewrite the bucket policy's derivative carve-outs after ${MAX_ATTEMPTS} attempts; concurrent bucket-policy update suspected`,
+  );
 }
 
 /**
@@ -2215,12 +2432,11 @@ export interface DeleteResult {
 
 /**
  * Compute base64-encoded MD5 digest (required by S3 Multi-Object Delete).
- * Uses Web Crypto API available in Cloudflare Workers.
+ * Uses `node:crypto` (the Worker runs with `nodejs_compat`), which Bun provides too, so a delete can be
+ * driven against a stand-in in a test (the Web Crypto `MD5` is workerd's alone).
  */
 async function computeMd5Base64(data: Uint8Array): Promise<string> {
-  // The combined Bun and Workers declarations narrow the digest input's backing buffer.
-  const digest = await crypto.subtle.digest("MD5", data as Uint8Array<ArrayBuffer>);
-  return btoa(String.fromCharCode(...new Uint8Array(digest)));
+  return createHash("md5").update(data).digest("base64");
 }
 
 /**
@@ -2228,8 +2444,8 @@ async function computeMd5Base64(data: Uint8Array): Promise<string> {
  * Delete API into a deletion count and structured failures. Extracted as a
  * pure function -- mirroring `mergeObjectSizesPage` and
  * `firstObjectKeyFromListXml` above -- so it is testable directly against
- * synthetic XML without a live bucket; `deleteObjects` builds its URL from a
- * literal `<bucket>.s3.<region>.amazonaws.com` host with no override seam.
+ * synthetic XML without a live bucket (`deleteObjects` honors the test-only
+ * `endpointUrl`, so a stand-in can also be driven end to end).
  *
  * `deleteObjects` escapes every key with `escapeXml` before sending the
  * request, so S3 echoes escaped bytes back in `<Key>` (and `<Message>`, when
@@ -2309,7 +2525,6 @@ export async function deleteObjects(
     return { deleted: 0, failed: [] };
   }
 
-  const { bucket, region } = options;
   const aws = createS3Client(options);
   const result: DeleteResult = { deleted: 0, failed: [] };
 
@@ -2326,7 +2541,9 @@ export async function deleteObjects(
     const bodyBytes = new TextEncoder().encode(deleteXml);
     const contentMd5 = await computeMd5Base64(bodyBytes);
 
-    const url = `https://${bucket}.s3.${region}.amazonaws.com/?delete`;
+    // The test-only `endpointUrl` is honored, as every other request of this file does (unset in every
+    // deployment, where `s3OptionsFromEnv` drops it), so a dataset's deletion can be driven against a stand-in.
+    const url = `${derivativeOrigin(options)}/?delete`;
     const headers: Record<string, string> = {
       "Content-Type": "application/xml",
       "Content-MD5": contentMd5,
@@ -2371,19 +2588,40 @@ export async function deleteObjects(
  * Scans the entire `{datasetId}/` prefix rather than enumerating known
  * sub-paths, ensuring nothing is missed if the prefix structure evolves.
  *
+ * THE ONE EXCEPTION (ADR 0175 decision 8; card D2 decision 10): `keep` names
+ * the derivative folders of the dataset's `published` derivatives
+ * (`{id}/nemar-derivatives/{folder}/`, `publishedDerivativeFolders` in
+ * deletion.ts), which code never deletes; every key under one of them is
+ * left. It is required, so no caller deletes a published folder by default. A `keep` entry that is not one of this dataset's
+ * derivative folders is refused, so it can never spare anything else.
+ *
+ * A delete here is plain, so in the versioned `nemar` bucket it leaves each object's versions behind a delete marker.
+ * Under `{id}/nemar-derivatives/` that is deliberate: the delete makes the current objects unreadable at once, before
+ * a deletion drops the dataset's carve-out, and the purge a deletion records (`purgeDeletedDatasets` in
+ * compute-derivatives.ts, card D8) then deletes every version and delete marker there by version id, of every key in
+ * a folder or not, sparing only the `keep` folders. The rest of `{id}/` keeps its noncurrent versions.
+ *
  * Validates the dataset ID before proceeding to prevent accidental deletion
  * of unrelated S3 paths.
  */
 export async function deleteDatasetObjects(
   options: PresignedUrlOptions,
   datasetId: string,
-  bypassGovernance = false,
+  bypassGovernance: boolean,
+  keep: readonly string[],
 ): Promise<DeleteResult> {
   if (!isValidDatasetId(datasetId)) {
     throw new Error(`Invalid dataset ID for deletion: "${datasetId}"`);
   }
+  for (const prefix of keep) {
+    if (!isDerivativePrefix(prefix) || !prefix.startsWith(`${datasetId}/`)) {
+      throw new Error("a kept prefix is not one of the dataset's derivative folders");
+    }
+  }
 
-  const keys = await listObjectKeys(options, `${datasetId}/`);
+  const keys = (await listObjectKeys(options, `${datasetId}/`)).filter(
+    (key) => !keep.some((prefix) => key.startsWith(prefix)),
+  );
   if (keys.length === 0) {
     return { deleted: 0, failed: [] };
   }
@@ -2415,4 +2653,542 @@ export async function deleteStagingObjects(
   }
 
   return deleteObjects(options, keys);
+}
+
+// ---------------------------------------------------------------------------
+// The derivative store's prefix (plan derivative-store-direct, card D2; ADR 0175)
+// ---------------------------------------------------------------------------
+
+/**
+ * A direct derivative's public files live at `{dataset}/nemar-derivatives/{folder}/{path}` (ADR 0175 decision
+ * 2), beside the dataset's `zarr/`, `objects/`, `qa/` and `version/` prefixes. Every function below accepts a
+ * key or a prefix under exactly that shape, a valid dataset id and a folder `DERIVATIVE_FOLDER_RE` matches, and
+ * refuses anything else before anything is signed or sent: no address and no delete of this section can reach
+ * a dataset's own objects, its Zarr copy or another dataset.
+ *
+ * The bucket keeps object versions (ADR 0012), so a delete here is by version id: `listDerivativeVersions`
+ * names every version and delete marker under a folder and `deleteDerivativeVersions` removes each one, so a
+ * deleted derivative leaves no noncurrent copy behind (ADR 0175 decision 6).
+ *
+ * Each request honors the test-only `endpointUrl` (see {@link PresignedUrlOptions}), which
+ * `s3OptionsFromEnv` drops in production.
+ */
+
+const DERIVATIVE_SEGMENT = "nemar-derivatives";
+
+/** The longest key S3 takes, in bytes of UTF-8. */
+export const S3_KEY_MAX_BYTES = 1024;
+
+/** `{dataset}/nemar-derivatives/{folder}/` and the rest of a key, or null when the key is not one. */
+function derivativeKeyParts(
+  key: string,
+): { dataset: string; folder: string; prefix: string; rest: string } | null {
+  if (typeof key !== "string") return null;
+  const m = /^([^/]+)\/([^/]+)\/([^/]+)\/([\s\S]*)$/.exec(key);
+  if (!m) return null;
+  const [, dataset, segment, folder, rest] = m as unknown as [
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  if (!isValidDatasetId(dataset) || segment !== DERIVATIVE_SEGMENT) return null;
+  if (!DERIVATIVE_FOLDER_RE.test(folder)) return null;
+  return { dataset, folder, prefix: `${dataset}/${segment}/${folder}/`, rest };
+}
+
+/**
+ * Why `key` may not be a derivative file's key, or null when it may: the shape above with a non-empty path,
+ * `assertValidS3Key`, and at most `S3_KEY_MAX_BYTES` bytes of UTF-8.
+ */
+export function derivativeKeyProblem(key: string): string | null {
+  const parts = derivativeKeyParts(key);
+  if (parts === null || parts.rest === "") return "not_a_derivative_key";
+  try {
+    assertValidS3Key(key);
+  } catch {
+    return "unsafe";
+  }
+  if (new TextEncoder().encode(key).length > S3_KEY_MAX_BYTES) return "too_long";
+  return null;
+}
+
+/** Whether `prefix` is exactly one derivative folder's prefix, `{dataset}/nemar-derivatives/{folder}/`. */
+export function isDerivativePrefix(prefix: string): boolean {
+  const parts = derivativeKeyParts(prefix);
+  return parts !== null && parts.rest === "";
+}
+
+function assertDerivativePrefix(prefix: string): void {
+  if (!isDerivativePrefix(prefix)) throw new Error("not a derivative folder's prefix");
+}
+
+/** The bucket's origin: the real host, or the test-only override. */
+function derivativeOrigin(options: PresignedUrlOptions): string {
+  const { bucket, region, endpointUrl } = options;
+  return (endpointUrl ?? `https://${bucket}.s3.${region}.amazonaws.com`).replace(/\/+$/, "");
+}
+
+const encodeDerivativeKey = (key: string): string =>
+  key.split("/").map(encodeURIComponent).join("/");
+
+/** `YYYYMMDDTHHMMSSZ`, the form aws4fetch takes for a date it did not choose itself. */
+const amzDateOf = (when: Date): string => when.toISOString().replace(/[:-]|\.\d{3}/g, "");
+
+function hexDigestToBase64(hex: string): string {
+  let binary = "";
+  for (let i = 0; i < hex.length; i += 2) {
+    binary += String.fromCharCode(Number.parseInt(hex.slice(i, i + 2), 16));
+  }
+  return btoa(binary);
+}
+
+export interface DerivativePutOptions {
+  /** Whole seconds, 1 to 604,800. */
+  expiresIn: number;
+  /** The declared SHA-256 (64 lowercase hex digits): signed as `x-amz-checksum-sha256` when given. */
+  sha256Hex?: string;
+  /** The moment to sign as of, whole seconds (the caller dates the stamp from the same moment). */
+  now?: Date;
+  /**
+   * The declared length in bytes, SIGNED as `content-length` (not returned in `headers`: the client sends it
+   * itself), so S3 refuses a body of another length.
+   */
+  contentLength?: number;
+}
+
+export interface DerivativePut {
+  url: string;
+  /** The headers the address signs, which the PUT must send exactly. */
+  headers: Record<string, string>;
+  expires_at: string;
+}
+
+/**
+ * A presigned PUT of one derivative file into the public bucket (ADR 0175 decision 3): only a key
+ * `{dataset}/nemar-derivatives/{folder}/{path}` (`derivativeKeyProblem`), never a `zarr/`, `objects/` or any
+ * other key. With `sha256Hex` the address signs `x-amz-checksum-sha256`, so S3 refuses a body of another digest.
+ */
+export async function presignDerivativePut(
+  options: PresignedUrlOptions,
+  key: string,
+  put: DerivativePutOptions,
+): Promise<DerivativePut> {
+  if (derivativeKeyProblem(key) !== null) {
+    throw new Error("the key is not a derivative file's key");
+  }
+  if (!Number.isInteger(put.expiresIn) || put.expiresIn < 1 || put.expiresIn > 604_800) {
+    throw new Error("an expiry is a whole number of seconds from 1 to 604800");
+  }
+  const headers: Record<string, string> = {};
+  if (put.sha256Hex !== undefined) {
+    if (!/^[0-9a-f]{64}$/.test(put.sha256Hex))
+      throw new Error("a digest is 64 lowercase hex digits");
+    headers["x-amz-checksum-sha256"] = hexDigestToBase64(put.sha256Hex);
+  }
+  const signedOnly: Record<string, string> = {};
+  if (put.contentLength !== undefined) {
+    if (!Number.isSafeInteger(put.contentLength) || put.contentLength < 0) {
+      throw new Error("a length is a whole number of bytes");
+    }
+    signedOnly["content-length"] = String(put.contentLength);
+  }
+  const url = `${derivativeOrigin(options)}/${encodeDerivativeKey(key)}?X-Amz-Expires=${put.expiresIn}`;
+  const signed = await createS3Client(options).sign(url, {
+    method: "PUT",
+    headers: { ...headers, ...signedOnly },
+    aws: {
+      signQuery: true,
+      // aws4fetch leaves `content-length` out of the signature unless every header is signed.
+      ...(put.contentLength !== undefined ? { allHeaders: true } : {}),
+      ...(put.now ? { datetime: amzDateOf(put.now) } : {}),
+    },
+  });
+  const date = new URL(signed.url).searchParams.get("X-Amz-Date") ?? "";
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(date);
+  if (!m) throw new Error("a signed address carries no date");
+  const at = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  return {
+    url: signed.url,
+    headers,
+    expires_at: new Date(at + put.expiresIn * 1000).toISOString(),
+  };
+}
+
+/**
+ * The most one request into a derivative folder may take (a HEAD, a listing, a delete or a PUT), in milliseconds:
+ * it is abandoned after this, so a call that checked its lease before it sent the request cannot have the request
+ * land long after (derivative-store-direct card D3, advisor ruling; a relocation's lease leaves 90 seconds of
+ * headroom at every check). A test may shorten it with the global `NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS` (a deployed
+ * Worker cannot set a global).
+ */
+export const DERIVATIVE_REQUEST_TIMEOUT_MS = 60_000;
+
+/** A fresh abort signal for one derivative-folder request. */
+export function derivativeRequestSignal(): AbortSignal {
+  const shorter = (globalThis as { NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS?: unknown })
+    .NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS;
+  return AbortSignal.timeout(
+    typeof shorter === "number" && shorter > 0 && shorter < DERIVATIVE_REQUEST_TIMEOUT_MS
+      ? shorter
+      : DERIVATIVE_REQUEST_TIMEOUT_MS,
+  );
+}
+
+/** What a checksum-mode HEAD says of a derivative file. */
+export type DerivativeHead =
+  | { kind: "ok"; size: number; sha256: string | null }
+  | { kind: "absent" };
+
+const base64ToHex = (b64: string): string | null => {
+  try {
+    const bin = atob(b64);
+    if (bin.length !== 32) return null;
+    let out = "";
+    for (let i = 0; i < bin.length; i++) out += bin.charCodeAt(i).toString(16).padStart(2, "0");
+    return out;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * A signed HEAD of one derivative file in checksum mode (`x-amz-checksum-mode: ENABLED`): its size, and the
+ * SHA-256 S3 verified when the object was uploaded with a checksum (lowercase hex), else null. A refusal
+ * other than 404 throws.
+ */
+export async function headDerivativeChecksum(
+  options: PresignedUrlOptions,
+  key: string,
+): Promise<DerivativeHead> {
+  if (derivativeKeyProblem(key) !== null) throw new Error("the key is not a derivative file's key");
+  const signed = await createS3Client(options).sign(
+    `${derivativeOrigin(options)}/${encodeDerivativeKey(key)}`,
+    { method: "HEAD", headers: { "x-amz-checksum-mode": "ENABLED" } },
+  );
+  const response = await fetchSignedNoStore(signed, derivativeRequestSignal());
+  await response.body?.cancel().catch(() => undefined);
+  if (response.status === 404) return { kind: "absent" };
+  if (!response.ok) throw new Error(`a derivative HEAD answered HTTP ${response.status}`);
+  const length = response.headers.get("Content-Length");
+  if (length === null || !/^[0-9]+$/.test(length)) {
+    throw new Error("a derivative HEAD answered no length");
+  }
+  const checksum = response.headers.get("x-amz-checksum-sha256");
+  return {
+    kind: "ok",
+    size: Number(length),
+    sha256: checksum === null ? null : base64ToHex(checksum),
+  };
+}
+
+/** A tag's text, unescaped, or null when the block has none. */
+const tagOf = (block: string, tag: string): string | null => {
+  const m = new RegExp(`<${tag}>([^<]*)</${tag}>`).exec(block);
+  return m ? unescapeXml(m[1] as string) : null;
+};
+
+/** Every object under one derivative folder (signed `ListObjectsV2`, paged): its full key and size. */
+export async function listDerivativeObjects(
+  options: PresignedUrlOptions,
+  prefix: string,
+): Promise<Array<{ key: string; size: number }>> {
+  assertDerivativePrefix(prefix);
+  const aws = createS3Client(options);
+  const found: Array<{ key: string; size: number }> = [];
+  let token: string | undefined;
+  do {
+    const params = new URLSearchParams({
+      "list-type": "2",
+      prefix,
+      ...(token ? { "continuation-token": token } : {}),
+    });
+    const signed = await aws.sign(`${derivativeOrigin(options)}/?${params.toString()}`, {
+      method: "GET",
+    });
+    const res = await fetchSignedNoStore(signed, derivativeRequestSignal());
+    const xml = await res.text();
+    if (!res.ok || !xml.includes("<ListBucketResult")) {
+      throw new Error(`a derivative listing answered HTTP ${res.status}`);
+    }
+    for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+      const key = tagOf(m[1] as string, "Key");
+      const size = tagOf(m[1] as string, "Size");
+      if (key === null || size === null || !/^[0-9]+$/.test(size)) {
+        throw new Error("a derivative listing named an object without a key or a size");
+      }
+      if (key.startsWith(prefix)) found.push({ key, size: Number(size) });
+    }
+    token = xml.includes("<IsTruncated>true</IsTruncated>")
+      ? (tagOf(xml, "NextContinuationToken") ?? undefined)
+      : undefined;
+    if (xml.includes("<IsTruncated>true</IsTruncated>") && token === undefined) {
+      throw new Error("a truncated derivative listing gave no continuation token");
+    }
+  } while (token !== undefined);
+  return found;
+}
+
+/** One version or delete marker of a derivative object. */
+export interface DerivativeVersion {
+  key: string;
+  versionId: string;
+  deleteMarker: boolean;
+}
+
+/**
+ * The versions and delete markers under one derivative folder (`ListObjectVersions`), at most `maxKeys` (1 to
+ * 1,000), from the first: a caller that deletes what it lists asks again for the next batch.
+ */
+export async function listDerivativeVersions(
+  options: PresignedUrlOptions,
+  prefix: string,
+  maxKeys: number,
+): Promise<{ versions: DerivativeVersion[]; truncated: boolean }> {
+  assertDerivativePrefix(prefix);
+  const limit = Math.max(1, Math.min(1000, Math.floor(maxKeys)));
+  const params = new URLSearchParams({ versions: "", prefix, "max-keys": String(limit) });
+  const signed = await createS3Client(options).sign(
+    `${derivativeOrigin(options)}/?${params.toString()}`,
+    { method: "GET" },
+  );
+  const res = await fetchSignedNoStore(signed, derivativeRequestSignal());
+  const xml = await res.text();
+  if (!res.ok || !xml.includes("<ListVersionsResult")) {
+    throw new Error(`a derivative version listing answered HTTP ${res.status}`);
+  }
+  const versions: DerivativeVersion[] = [];
+  for (const m of xml.matchAll(/<(Version|DeleteMarker)>([\s\S]*?)<\/\1>/g)) {
+    const key = tagOf(m[2] as string, "Key");
+    const versionId = tagOf(m[2] as string, "VersionId");
+    if (key === null || versionId === null) {
+      throw new Error("a derivative version listing named an entry without a key or a version");
+    }
+    if (key.startsWith(prefix)) {
+      versions.push({ key, versionId, deleteMarker: m[1] === "DeleteMarker" });
+    }
+  }
+  return { versions, truncated: xml.includes("<IsTruncated>true</IsTruncated>") };
+}
+
+/** The most entries one page of a dataset's derivative prefix holds (S3's own cap). */
+export const DERIVATIVE_PAGE_MAX_KEYS = 1000;
+
+/**
+ * The entries a page of a dataset's derivative prefix asks for: `DERIVATIVE_PAGE_MAX_KEYS`, or fewer when a test sets
+ * the global `NEMAR_DERIVATIVE_PAGE_KEYS` (a deployed Worker cannot set a global), so a test reaches a second page
+ * without writing a thousand folders.
+ */
+export function derivativePageKeys(): number {
+  const fewer = (globalThis as { NEMAR_DERIVATIVE_PAGE_KEYS?: unknown }).NEMAR_DERIVATIVE_PAGE_KEYS;
+  return typeof fewer === "number" &&
+    Number.isInteger(fewer) &&
+    fewer >= 1 &&
+    fewer < DERIVATIVE_PAGE_MAX_KEYS
+    ? fewer
+    : DERIVATIVE_PAGE_MAX_KEYS;
+}
+
+/** One page of a dataset's derivative prefix (`listDerivativeFolders`). */
+export interface DerivativeFolderPage {
+  /**
+   * Every folder of the page (`{dataset}/nemar-derivatives/{name}/`): a derivative folder `isDerivativePrefix`
+   * accepts, or a folder of any other name, which no derivative ever wrote and the purge deletes as well.
+   */
+  folders: string[];
+  /** The versions and delete markers of keys straight under the prefix, which are in no folder. */
+  versions: DerivativeVersion[];
+  truncated: boolean;
+  /** Where the next page starts (`key-marker`), when the page is truncated. */
+  nextKeyMarker: string | null;
+}
+
+/** `{dataset}/nemar-derivatives/`, for a valid dataset id; anything else throws. */
+function datasetDerivativeRoot(datasetId: string): string {
+  if (!isValidDatasetId(datasetId)) throw new Error("not a dataset id");
+  return `${datasetId}/${DERIVATIVE_SEGMENT}/`;
+}
+
+/** The versions and delete markers an S3 version listing names, each with its key and version id. */
+function versionsIn(xml: string, under: string): DerivativeVersion[] {
+  const versions: DerivativeVersion[] = [];
+  for (const m of xml.matchAll(/<(Version|DeleteMarker)>([\s\S]*?)<\/\1>/g)) {
+    const key = tagOf(m[2] as string, "Key");
+    const versionId = tagOf(m[2] as string, "VersionId");
+    if (key === null || versionId === null) {
+      throw new Error("a derivative version listing named an entry without a key or a version");
+    }
+    if (key.startsWith(under))
+      versions.push({ key, versionId, deleteMarker: m[1] === "DeleteMarker" });
+  }
+  return versions;
+}
+
+/**
+ * One page of everything under `{dataset}/nemar-derivatives/` that holds any version or delete marker
+ * (`ListObjectVersions` with the delimiter `/`, so a folder whose objects are all noncurrent or deleted is named too):
+ * its folders, and the versions of the keys straight under the prefix. At most `derivativePageKeys()` entries, from
+ * `keyMarker` (null: the first page). A folder the marker names is not named again, so a store that repeats a
+ * rolled-up folder on the next page cannot make one page read as another. A refusal throws.
+ */
+export async function listDerivativeFolders(
+  options: PresignedUrlOptions,
+  datasetId: string,
+  keyMarker: string | null,
+): Promise<DerivativeFolderPage> {
+  const prefix = datasetDerivativeRoot(datasetId);
+  const params = new URLSearchParams({
+    versions: "",
+    prefix,
+    delimiter: "/",
+    "max-keys": String(derivativePageKeys()),
+  });
+  if (keyMarker !== null) params.set("key-marker", keyMarker);
+  const signed = await createS3Client(options).sign(
+    `${derivativeOrigin(options)}/?${params.toString()}`,
+    { method: "GET" },
+  );
+  const res = await fetchSignedNoStore(signed, derivativeRequestSignal());
+  const xml = await res.text();
+  if (!res.ok || !xml.includes("<ListVersionsResult")) {
+    throw new Error(`a derivative folder listing answered HTTP ${res.status}`);
+  }
+  const folders: string[] = [];
+  for (const m of xml.matchAll(/<CommonPrefixes>([\s\S]*?)<\/CommonPrefixes>/g)) {
+    const folder = tagOf(m[1] as string, "Prefix");
+    if (folder === null || folder === keyMarker || !folder.startsWith(prefix)) continue;
+    const name = folder.slice(prefix.length);
+    // Any name, the empty one too (`{id}/nemar-derivatives//`): a folder left out here would never be purged.
+    if (name.length >= 1 && name.indexOf("/") === name.length - 1) folders.push(folder);
+  }
+  const versions = versionsIn(xml, prefix).filter((v) => !v.key.slice(prefix.length).includes("/"));
+  const truncated = xml.includes("<IsTruncated>true</IsTruncated>");
+  const nextKeyMarker = truncated ? tagOf(xml, "NextKeyMarker") : null;
+  if (truncated && nextKeyMarker === null) {
+    throw new Error("a truncated derivative folder listing gave no key marker");
+  }
+  return { folders, versions, truncated, nextKeyMarker };
+}
+
+/**
+ * The versions and delete markers under `prefix`, any folder of `{dataset}/nemar-derivatives/` (a derivative folder or
+ * one of another name), at most `maxKeys` (1 to 1,000), from the first: the purge of a deleted dataset (card D8),
+ * which deletes what it lists and asks again. A prefix outside the dataset's derivative prefix throws.
+ */
+export async function listDatasetDerivativeVersions(
+  options: PresignedUrlOptions,
+  datasetId: string,
+  prefix: string,
+  maxKeys: number,
+): Promise<{ versions: DerivativeVersion[]; truncated: boolean }> {
+  const root = datasetDerivativeRoot(datasetId);
+  if (!prefix.startsWith(root) || prefix.length <= root.length || !prefix.endsWith("/")) {
+    throw new Error("not a folder of the dataset's derivative prefix");
+  }
+  const limit = Math.max(1, Math.min(1000, Math.floor(maxKeys)));
+  const params = new URLSearchParams({ versions: "", prefix, "max-keys": String(limit) });
+  const signed = await createS3Client(options).sign(
+    `${derivativeOrigin(options)}/?${params.toString()}`,
+    { method: "GET" },
+  );
+  const res = await fetchSignedNoStore(signed, derivativeRequestSignal());
+  const xml = await res.text();
+  if (!res.ok || !xml.includes("<ListVersionsResult")) {
+    throw new Error(`a derivative version listing answered HTTP ${res.status}`);
+  }
+  return {
+    versions: versionsIn(xml, prefix),
+    truncated: xml.includes("<IsTruncated>true</IsTruncated>"),
+  };
+}
+
+/**
+ * Delete versions under `{dataset}/nemar-derivatives/` by version id (`DeleteObjects`, at most 1,000 a call), delete
+ * markers included, whatever folder they are in: the purge of a deleted dataset (card D8), which decides what it
+ * spares before it calls this. A key outside the dataset's derivative prefix is refused before anything is sent.
+ */
+export async function deleteDatasetDerivativeVersions(
+  options: PresignedUrlOptions,
+  datasetId: string,
+  versions: readonly DerivativeVersion[],
+): Promise<DeleteResult> {
+  const root = datasetDerivativeRoot(datasetId);
+  if (versions.length === 0) return { deleted: 0, failed: [] };
+  if (versions.length > 1000) throw new Error("at most 1,000 versions a call");
+  for (const v of versions) {
+    if (!v.key.startsWith(root) || v.key.length <= root.length) {
+      throw new Error("not a key of the dataset's derivative prefix");
+    }
+  }
+  return deleteVersionsById(options, versions);
+}
+
+/** `DeleteObjects` by version id, for keys a caller has already checked. */
+async function deleteVersionsById(
+  options: PresignedUrlOptions,
+  versions: readonly DerivativeVersion[],
+): Promise<DeleteResult> {
+  const objects = versions
+    .map(
+      (v) =>
+        `<Object><Key>${escapeXml(v.key)}</Key><VersionId>${escapeXml(v.versionId)}</VersionId></Object>`,
+    )
+    .join("");
+  const body = `<?xml version="1.0" encoding="UTF-8"?><Delete><Quiet>false</Quiet>${objects}</Delete>`;
+  const bytes = new TextEncoder().encode(body);
+  const signed = await createS3Client(options).sign(`${derivativeOrigin(options)}/?delete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/xml", "Content-MD5": await computeMd5Base64(bytes) },
+    body,
+  });
+  const res = await fetch(new Request(signed, { signal: derivativeRequestSignal() }));
+  const xml = await res.text();
+  if (!res.ok) {
+    return {
+      deleted: 0,
+      failed: versions.map((v) => ({ key: v.key, error: `HTTP ${res.status}` })),
+    };
+  }
+  return parseDeleteObjectsResponse(
+    xml,
+    versions.map((v) => v.key),
+    0,
+  );
+}
+
+/**
+ * Delete derivative object versions by version id (`DeleteObjects`, at most 1,000 a call), delete markers
+ * included. Every key must be under one derivative folder; anything else is refused before anything is sent.
+ */
+export async function deleteDerivativeVersions(
+  options: PresignedUrlOptions,
+  versions: readonly DerivativeVersion[],
+): Promise<DeleteResult> {
+  if (versions.length === 0) return { deleted: 0, failed: [] };
+  if (versions.length > 1000) throw new Error("at most 1,000 versions a call");
+  for (const v of versions) {
+    if (derivativeKeyProblem(v.key) !== null) throw new Error("not a derivative file's key");
+  }
+  return deleteVersionsById(options, versions);
+}
+
+/**
+ * Write one object of a derivative folder with the Worker's own signed request (not an address): the store's
+ * public `derivative.json` (card D2 decision 7). Only a key `derivativeKeyProblem` accepts; a refusal throws.
+ */
+export async function putDerivativeObject(
+  options: PresignedUrlOptions,
+  key: string,
+  body: Uint8Array,
+  contentType: string,
+): Promise<void> {
+  if (derivativeKeyProblem(key) !== null) throw new Error("the key is not a derivative file's key");
+  const signed = await createS3Client(options).sign(
+    `${derivativeOrigin(options)}/${encodeDerivativeKey(key)}`,
+    { method: "PUT", headers: { "Content-Type": contentType }, body },
+  );
+  const res = await fetch(new Request(signed, { signal: derivativeRequestSignal() }));
+  await res.body?.cancel().catch(() => undefined);
+  if (!res.ok) throw new Error(`a derivative PUT answered HTTP ${res.status}`);
 }

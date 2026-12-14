@@ -26,7 +26,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MIXED_SHARD_PHRASE, isUpstreamObjectRefusal } from "../../shared/upstream-refusal";
-import { classifyImportFailure } from "../src/services/import-failure-cause";
+import {
+  classifyImportFailure,
+  isDeterministicScrubRefusal,
+} from "../src/services/import-failure-cause";
 import { classifyQuarantineCause, classifyRecovery } from "../src/services/import-recovery";
 import {
   FAST_FIRST_RETRY_QUERY,
@@ -92,20 +95,35 @@ describe("what the workflow captures is what the classifier can read", () => {
       message: "Failed to push: hint: Updates were rejected because the tip has diverging commits",
       cause: "git_divergence",
     },
+    { label: "fixed git auth failure", message: "git-auth-invalid", cause: "auth_invalid" },
+    {
+      label: "fixed branch protection failure",
+      message: "git-branch-protection",
+      cause: "branch_protection",
+    },
+    { label: "fixed git divergence", message: "git-divergence", cause: "git_divergence" },
+    { label: "fixed GitHub rate limit", message: "github-rate-limit", cause: "rate_limit" },
+    { label: "fixed Prepare timeout", message: "prepare-timeout", cause: "timeout" },
   ];
 
   for (const c of REAL_INCIDENT_CASES) {
     test(`${c.label} classifies as ${c.cause}`, () => {
       expect(classifyImportFailure({ stage: "prepare", lastError: c.message }).cause).toBe(c.cause);
+      expect(
+        classifyImportFailure({ stage: "prepare", lastError: `prepare-failure: ${c.message}` })
+          .cause,
+      ).toBe(c.cause);
     });
   }
 
-  test("the upstream marker the workflow forwards verbatim still matches", () => {
-    // The workflow sends this sentence unchanged rather than an extracted line,
-    // because the marker IS the signal and the wording tells triage to re-check with
-    // an anonymous ranged GET before believing it. So the literal must stay in step.
-    const sent =
-      "[openneuro-upstream-inaccessible] OpenNeuro objects not anonymously readable; NEMAR has no signed OpenNeuro login (see run log)";
+  test("a failed attestation post is retryable", () => {
+    expect(isDeterministicScrubRefusal("[nemar-identifier-scrub] refused: scrub-unrecorded")).toBe(
+      false,
+    );
+  });
+
+  test("the fixed upstream marker the workflow forwards still matches", () => {
+    const sent = "[openneuro-upstream-inaccessible]";
     expect(workflow()).toContain(sent);
     expect(classifyImportFailure({ stage: "prepare", lastError: sent }).cause).toBe(
       "upstream_inaccessible",
@@ -185,10 +203,6 @@ describe("the deployable copy keeps the properties capture depends on", () => {
     expect(src).not.toContain("gh run view");
     expect(src).not.toContain("--log |");
   });
-
-  test("the marker check uses grep -F, so the brackets are not a character class", () => {
-    expect(workflow()).toContain('grep -qF "[openneuro-upstream-inaccessible]"');
-  });
 });
 
 /**
@@ -249,7 +263,12 @@ describe("the reporters survive a log with no failure marker", () => {
     // parallel test (or a real /tmp file) cannot feed them.
     writeFileSync(script, reporterScript(stage).replaceAll('"/tmp/', `"${dir}/`));
     const proc = Bun.spawn(["bash", "-e", script], {
-      env: { ...process.env, DATASET_ID: datasetId, RUN_URL: "https://example/run/1" },
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: dir,
+        DATASET_ID: datasetId,
+        RUN_URL: "https://example/run/1",
+      },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -274,7 +293,10 @@ describe("the reporters survive a log with no failure marker", () => {
       expect(code).toBe(0);
       expect(out).toContain(`${stage} failed with no CLI failure line captured`);
     });
+  }
 
+  // The prepare instance pins the Prepare reporter of nemarDatasets/.github#181 and returns with it.
+  for (const stage of ["copy", "finalize"] as const) {
     test(`${stage}: a real CLI failure line still wins over the fallback`, async () => {
       // The fix must not have turned every report into the fallback.
       const { code, out } = await runReporter(
@@ -283,63 +305,13 @@ describe("the reporters survive a log with no failure marker", () => {
       );
       expect(code).toBe(0);
       expect(out).toContain("Failed to push");
+      expect(out).not.toContain("private/recording.fif");
       expect(out).not.toContain("no CLI failure line captured");
       // ANSI stripped, marker removed, collapsed to one line.
       expect(out).not.toContain("[");
       expect(out).not.toContain("✖");
     });
   }
-
-  test("a refusal the CLI really prints reaches the classifier with its marker first (ADR 0111)", async () => {
-    // The CLI's own `refuseImport`, run in a child process exactly as prepare reaches it, and its
-    // output, ANSI codes and all, fed to the workflow's own prepare reporter. The marker has to
-    // survive the ✖-window extraction at the start of the message, or the Worker classifies the
-    // refusal as unknown and the retry engine never sees a mirror lag.
-    const repo = join(import.meta.dir, "..", "..");
-    const dir = mkdtempSync(join(tmpdir(), "refusal-"));
-    const script = join(dir, "refuse.ts");
-    writeFileSync(
-      script,
-      [
-        `import { ImportRefused, OPENNEURO_MIRROR_LAG_MARKER } from ${JSON.stringify(join(repo, "src/lib/import-markers.ts"))};`,
-        `import { refuseImport } from ${JSON.stringify(join(repo, "src/lib/import-openneuro.ts"))};`,
-        'console.log("Cloning OpenNeuro dataset...");',
-        'await refuseImport(new ImportRefused(OPENNEURO_MIRROR_LAG_MARKER, "ds000001: upstream tag 1.0.2 is not on github.com/OpenNeuroDatasets/ds000001 yet. Nothing was created; the retry engine retries it."), "on000001", {});',
-      ].join("\n"),
-    );
-    let childOut: string;
-    let childErr: string;
-    try {
-      const child = Bun.spawn(["bun", script], {
-        env: { ...process.env, FORCE_COLOR: "1" },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      [childOut, childErr] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-      ]);
-      expect(await child.exited).toBe(1);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-    const { code, out } = await runReporter("prepare", childOut + childErr);
-    expect(code).toBe(0);
-    const msg = out.trim();
-    expect(msg.startsWith("[openneuro-mirror-lag] ds000001: upstream tag 1.0.2")).toBe(true);
-    expect(classifyImportFailure({ stage: "prepare", lastError: msg }).cause).toBe("mirror_lag");
-  });
-
-  test("prepare still prefers the upstream-inaccessible marker when present", async () => {
-    // Its own branch, and the one case whose wording the classifier keys on.
-    const { code, out } = await runReporter(
-      "prepare",
-      "[openneuro-upstream-inaccessible] some detail\n",
-    );
-    expect(code).toBe(0);
-    expect(out).toContain("[openneuro-upstream-inaccessible]");
-    expect(out).toContain("not anonymously readable");
-  });
 
   test("copyShard upstream 403 failure survives the copy reporter, classifies upstream_inaccessible, and quarantines instead of rolling back", async () => {
     // Run the real `copyShard` (with a real loopback HTTP 403 server and a PATH
@@ -417,6 +389,9 @@ describe("the reporters survive a log with no failure marker", () => {
     expect(msg.startsWith("[openneuro-upstream-inaccessible] [copy 0/1] 1 of 1 files failed")).toBe(
       true,
     );
+    expect(msg).toContain("copy-object-refused x1");
+    expect(msg).not.toContain("SHA256E-s100--a.snirf");
+    expect(msg).not.toContain("sub-01/nirs/a.snirf");
     expect(classifyImportFailure({ stage: "copy", lastError: msg }).cause).toBe(
       "upstream_inaccessible",
     );
@@ -459,11 +434,9 @@ describe("the reporters survive a log with no failure marker", () => {
     ]);
   });
 
-  test("a mixed shard whose visible objects are all refusals is not read as a refused copy", async () => {
-    // The real `copyShard` again: two objects OpenNeuro refuses (signed 403, anonymous 403), then
-    // four whose upload our own bucket denies. The CLI prints the first five failed objects and
-    // the reporter cuts at 600 characters, so what reaches the Worker shows refused objects only.
-    // The summary's mixed-shard words are what keep the text rule from calling it a refusal.
+  test("a mixed shard remains distinguishable without printing its per-object errors", async () => {
+    // Two upstream refusals and four destination errors travel through the real copy phase
+    // and reporter. Only aggregate diagnostics survive, including the mixed-shard marker.
     const repo = join(import.meta.dir, "..", "..");
     const dir = tempDir("copy-mixed-");
     const binDir = join(dir, "bin");
@@ -529,8 +502,8 @@ describe("the reporters survive a log with no failure marker", () => {
     } finally {
       server.stop(true);
     }
-    // The CLI saw the other failures, though the reporter's window will not show them.
-    expect(childOut + childErr).toContain("AccessDenied");
+    expect(childOut + childErr).not.toContain("AccessDenied");
+    expect(childOut + childErr).not.toContain("deny-dest");
 
     const { code, out } = await runReporter("copy", childOut + childErr);
     expect(code).toBe(0);
@@ -538,11 +511,8 @@ describe("the reporters survive a log with no failure marker", () => {
     expect(msg).toStartWith(
       `[copy 0/1] 6 of 6 files failed (2 of them refused by OpenNeuro with HTTP 403 or 404; ${MIXED_SHARD_PHRASE})`,
     );
-    // The premise: after the cut, the only object texts left are refusals.
-    expect(msg.length).toBe(600);
-    expect(msg).toContain(
-      "(403) when calling the HeadObject operation: Forbidden); fallback failed (",
-    );
+    expect(msg).not.toContain("HeadObject operation");
+    expect(msg).not.toContain("SHA256E");
     expect(msg).not.toContain("AccessDenied");
     expect(msg).not.toContain("[openneuro-upstream-inaccessible]");
 

@@ -658,8 +658,8 @@ describe("dataAvailability (ADR 0064)", () => {
   test("reproduces the measured ratios that set the threshold", () => {
     // The five public datasets ADR 0064 puts on NOTICE, from the 2026-09-15
     // sweep. Not withdrawn: the ADR opens a notice period to 15 October 2026
-    // rather than tombstoning on measurement day, and the five entries actually
-    // on scripts/withdrawn-datasets.json are a different five.
+    // rather than tombstoning on measurement day, and the datasets on
+    // scripts/withdrawn-datasets.json are a different set.
     //
     // on006159's denominator is its DISTINCT KEYS (480), re-measured against the
     // live dataset with `nemar admin rework annex key-registration on006159`, which

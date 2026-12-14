@@ -15,6 +15,8 @@ Where this text, that module and a vector disagree, one of them is wrong and the
 
 Refined by [ADR 0148](0148-a-recipe-may-start-from-a-stored-derivative-of-the-same-dataset-version.md) (2026-12-01), a pointer only, with no text below changed: the dispatcher becomes a second reader of this store, through the Worker's binding, when it copies the one file a recipe declares from a `stored` parent derivative into the records bucket; still no address into the derivatives bucket is ever signed; the stamp and the derivative row gain a nullable `parent_key`, and `derivative.json` gains `DerivedFrom`; no key changes.
 
+Partially superseded by [ADR 0175](0175-a-pipeline-product-is-uploaded-once-into-a-public-store-beside-its-datasets-zarr-copy.md) (accepted, 2026-12-11), for a product uploaded directly: it lives in the public S3 bucket `nemar` under `{dataset}/nemar-derivatives/{folder}/`, so decision 1's location and the amendment of 2026-11-17's "no address into the derivatives bucket is ever signed" hold for this R2 bucket only; the key and every other decision stand.
+
 ## Context
 
 A finished pipeline job's outputs sit in the results bucket, which expires them after 30 days by default (ADR 0118 decision 7).
@@ -30,6 +32,7 @@ The owner decided on 2026-11-14 that derivatives live in a keyed store with thre
 1. **Derivatives live in a private Cloudflare object store (R2) bucket of their own.**
    Objects are `d/`, the key, and the product's relative paths, and are immutable once stored.
    They are never written into the serving copy, never committed into the dataset repository, and never kept in the results bucket, because each of those has a different purpose and, for the results bucket, a lifetime that would delete a kept derivative.
+   A product uploaded directly under [ADR 0175](0175-a-pipeline-product-is-uploaded-once-into-a-public-store-beside-its-datasets-zarr-copy.md) lives instead at `{dataset}/nemar-derivatives/{folder}/` in the public S3 bucket `nemar`, its private runner file (from the signals release) in the records bucket, and this bucket keeps only legacy `d/` rows and rows copied from the results bucket.
 2. **The derivative key is the Secure Hash Algorithm 256 (SHA-256) of `nemar.derivative-key.v1` and eight lines.**
    The lines are `dataset`, `version`, `recipe`, `recipe_version`, `engine`, `input`, `profile` and `input_digest`, in that order, each `name`, a space, the value and a line feed (LF).
    The values are full-string matches, so a Python consumer must use `re.fullmatch` (its `$` also matches before a trailing LF): dataset `^[a-z]{2}[0-9]{6}$`; version and recipe version `^[0-9A-Za-z._+-]{1,64}$`; recipe `^[a-z0-9-]{1,64}$`; engine `^[0-9A-Za-z._+@-]{1,64}$`.
@@ -58,6 +61,7 @@ The owner decided on 2026-11-14 that derivatives live in a keyed store with thre
    `catalog` is kept until a later `catalog` derivative of the same dataset, recipe, input and profile is promoted, and then expires 30 days after that.
    `published` never expires and only the owner sets it.
    Every derivative starts as `canary`, and no code path mints a DOI: a future, separately reviewed, owner-only action does, for a `published` derivative only, because a DOI cannot be withdrawn.
+   In production the two expiry clauses above are superseded by [ADR 0174](0174-in-production-a-stored-derivative-is-kept.md): a stored derivative is kept, and only staging dates `canary` and superseded `catalog` rows.
 6. **Every derivative says what it is.**
    It carries `GeneratedBy` (recipe, version, image digest, job id and the nemar-process build) and `SourceDatasets` (dataset id, version, and the version DOI when there is one), and a citation string.
    For the `serving` profile it also carries one sentence, declared once in the module: "Computed on NEMAR's Zarr serving copy (EEG capped at 250 Hz, 16-bit), not on the archived recordings."
@@ -161,6 +165,8 @@ Each is private (no r2.dev access, no custom domain) and carries no lifecycle ru
 The copy from the results bucket is signed with the environment's existing compute key pair (`COMPUTE_R2_ACCESS_KEY_ID` and `COMPUTE_R2_SECRET_ACCESS_KEY`), whose token the owner extends to that environment's derivatives bucket and no other, so the store has no secret of its own, and no address into the derivatives bucket is ever signed: the copy is a request the Worker signs and sends itself.
 Reusing the pair has a cost: the token is Object Read & Write with no prefix scoping, so the pair that signs every records and results address can also overwrite or delete any derivative, a `published` one included; no lock or lifecycle rule protects a derivative, only the store's code and the pair staying in the Worker, Infisical and the owner's own commands, so a leak or a rotation of that pair is a derivatives event as well.
 Binding a bucket turns on no compute, though it starts the store's daily production pass, which reads no switch: that pass keys only a succeeded pipeline stamp, which only a job dispatched while `COMPUTE_ENABLED` is on can produce.
+The amendment of 2026-12-10 changes the last clause: that pass, and the storing tick, key and copy only when `COMPUTE_DERIVATIVES_CRON` is exactly "1".
+[ADR 0175](0175-a-pipeline-product-is-uploaded-once-into-a-public-store-beside-its-datasets-zarr-copy.md) decision 3 signs one-hour PUT addresses of a direct job's own product files into the store's two prefixes (`{dataset}/nemar-derivatives/` in S3 and `derivative-records/` in the records bucket), so "no address into the derivatives bucket is ever signed" now holds for this R2 bucket only, and no read address into either prefix is signed.
 
 ## Amendment 2026-12-04 (nemar-cli #2861): a Zarr run that left stores unread is keyed by `nemar.input-digest.v3` and marked partial
 
@@ -219,3 +225,22 @@ A version 2 record with a non-empty `stores_unread` stays unkeyable, and nothing
 **Why an amendment and not a new ADR.**
 The Consequences sentence "A change is therefore a new format name (`v2`) and a new ADR" and the 2026-11-16 amendment's "single exception" to it stay as written.
 This change keeps the first half, a new format name, and was decided as an amendment to decision 7 in nemar-cli #2861 because it widens one keying check and leaves the store, the key and every earlier definition as they are; it is therefore a second exception to that sentence, stated here so that a reader of the earlier text finds it.
+
+## Amendment 2026-12-10 (nemar-cli #3036): automatic keying and copying read `COMPUTE_DERIVATIVES_CRON`, and retention stays automatic
+
+The amendment of 2026-11-17 said that binding a bucket starts a daily pass that reads no switch.
+From this amendment on, the keying and copying of both storing crons, the daily pass and the 30-minute storing tick of ADR 0148 decision 9, read `COMPUTE_DERIVATIVES_CRON`, and are off unless it is exactly the string "1".
+It is the owner's switch: it is set in no table of `backend/wrangler-sccn.toml`, and `backend/test/compute-derivatives-cron-switch-flag.test.ts` fails a change that sets it there; only the owner turns it on, in a reviewed pull request that edits that test.
+
+While it is off, storing is manual: an administrator advances the store with `POST /admin/compute/derivatives/sync`, which runs one bounded pass and reads no switch, so a finished run's `stored` checkpoint resolves, and a child recipe of ADR 0148 can start, only after such a sync.
+The storing tick does nothing at all, since it never ran retention.
+Retention stays automatic: the daily pass still marks due `canary` and `catalog` rows `expired`, deletes the objects of failed and expired rows (a deleted dataset's rows included), and warns of stamps a cleanup holds back; it only skips the keying of stamps (a restore under ADR 0148 decision 10 included) and the copying of rows.
+In production a row is due only once its dataset's deletion dates it, since [ADR 0174](0174-in-production-a-stored-derivative-is-kept.md) dates no stored derivative there.
+Decisions 1 to 7 and every earlier amendment are unchanged: a key, a row and an object stored by hand are the same as one stored by a cron.
+
+**Why.**
+Copying every finished product into the store is the part the owner wants done by hand for now, while expiry and deletion cleanup must not wait on anyone.
+The store's copy step is to be replaced by a design in which the runner uploads a product directly and nothing is copied; that design gets its own ADR, and until it lands this switch stays off.
+
+**Why an amendment and not a new ADR.**
+The verdict of this ADR, what the store holds and how a key is made, is unchanged; the amendment changes only what starts a pass, which the amendment of 2026-11-17 had stated, and points from that sentence here.

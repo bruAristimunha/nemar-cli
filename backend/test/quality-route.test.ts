@@ -536,6 +536,20 @@ describe("only declared files, read again and hashed", () => {
     }
   });
 
+  test("a view that declares the private runner file is view_not_declared, and the file is never read (card D2; MUTATION: drop the isPrivate refusal)", async () => {
+    const key = await derivative();
+    const runner = ICCLASSES[1].replace(/_icclasses\.json$/, "_runner.json");
+    const copy = JSON.parse(RECORD_TEXT);
+    for (const view of copy.extensions.nemar.views) {
+      for (const d of view.data ?? []) if (d.location === ICCLASSES[1]) d.location = runner;
+    }
+    await putRecord(key, JSON.stringify(copy));
+    await bucket.put(`d/${key}/${runner}`, PRODUCT.get(ICCLASSES[1]) as Uint8Array);
+    const res = await get(fileUrl(key, ICCLASSES[0]));
+    expect(res.status).toBe(404);
+    expect(await word(res)).toBe("view_not_declared");
+  });
+
   test("a stored file whose bytes differ, at the declared size, is view_data_corrupt (MUTATION: drop the re-hash)", async () => {
     const key = await derivative();
     const good = PRODUCT.get(SPECTRUM[1]) as Uint8Array;

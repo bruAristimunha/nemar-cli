@@ -27,6 +27,7 @@ import {
   RECIPE_PLUGIN_STEPS,
   RECIPE_PRE_CHECKS,
   RECIPE_PRODUCT_DIR,
+  RECIPE_ZARR_STEPS,
   RECORD_STEP,
   type RecipeExecutor,
   type RecipeInput,
@@ -51,6 +52,14 @@ import {
   recipeRunsInput,
   recipeRunsOn,
   stampInputFields,
+} from "../shared/compute-recipes";
+import {
+  SIGNAL_FILE_SUFFIX,
+  SIGNAL_SAMPLE_BYTES,
+  isSignalFile,
+  jobByteBound,
+  recipeSignalBytes,
+  signalStoreBytes,
 } from "../shared/compute-recipes";
 import {
   COMPUTE_MAX_OUTPUT_FILES,
@@ -244,13 +253,36 @@ const IMAGE_VERSION = JSON.parse(
   };
 };
 
+/**
+ * The recipe versions the pinned image still prints while the registry has moved past them, or null when the
+ * registry and the image agree. Card B6 (plan derivative-store-direct) merges the registry's `1.0.0-b6` before the
+ * owner releases the image that carries it, and the fixture is that image's own output, never written by hand: until
+ * the release, the image prints each recipe's newest retired version, with that version's map. The owner's release
+ * regenerates the fixture from the new image and sets this back to null, in card B6's PR 2 (the one that adds both
+ * b6 versions to `SEPARATED_RECIPES`) at the latest; the test below fails until both are done together, so the
+ * allowance cannot outlive the move.
+ */
+const IMAGE_BEHIND_REGISTRY: Readonly<Record<string, string>> | null = Object.freeze({
+  "nemar-floor": "1.0.0-b5",
+  "nemar-ica": "1.0.0-b5",
+});
+
 describe("the registry's tuple is the image's (portable compute card Q1z)", () => {
   test("every recipe's version and engine equal the image's version output, and its inputs the image's (MUTATION: nemar-ica's version one step off)", () => {
     expect(Object.keys(IMAGE_VERSION.version.recipes).sort()).toEqual(
       COMPUTE_RECIPES.map((r) => r.name).sort(),
     );
     for (const recipe of COMPUTE_RECIPES) {
-      expect([recipe.name, recipe.version, recipe.engine, [...recipe.inputs]]).toEqual([
+      // while the image is behind, the version it prints is one the registry retired, never the current one
+      const printed = IMAGE_BEHIND_REGISTRY?.[recipe.name] ?? recipe.version;
+      if (IMAGE_BEHIND_REGISTRY !== null) {
+        expect([recipe.name, printed]).not.toEqual([recipe.name, recipe.version]);
+        expect([recipe.name, (recipe.retired ?? []).map((r) => r.version)]).toEqual([
+          recipe.name,
+          expect.arrayContaining([printed]),
+        ]);
+      }
+      expect([recipe.name, printed, recipe.engine, [...recipe.inputs]]).toEqual([
         recipe.name,
         IMAGE_VERSION.version.recipes[recipe.name],
         `eegprep@${IMAGE_VERSION.version.eegprep}`,
@@ -259,9 +291,13 @@ describe("the registry's tuple is the image's (portable compute card Q1z)", () =
     }
     // Each recipe's checkpoint map is the one the version output reports for the same recipe version.
     for (const recipe of COMPUTE_RECIPES) {
+      const printed = IMAGE_BEHIND_REGISTRY?.[recipe.name] ?? recipe.version;
       expect([
         recipe.name,
-        recipe.checkpoints.map((c) => ({ checkpoint: c.checkpoint, steps: [...c.steps] })),
+        (checkpointMapAt(recipe, printed) ?? []).map((c) => ({
+          checkpoint: c.checkpoint,
+          steps: [...c.steps],
+        })),
       ]).toEqual([recipe.name, IMAGE_VERSION.version.checkpoints[recipe.name]]);
     }
     // The version output is the CUDA image's: the one image every recipe runs on.
@@ -953,8 +989,10 @@ describe("checkpoint maps (ADR 0134)", () => {
     }
   });
 
-  test("nemar-floor maps exactly as the ADR says", () => {
+  test("nemar-floor maps exactly as the ADR says, its Zarr input's signal at quality after qc (ADR 0176; MUTATION: signal at preprocess)", () => {
     const floor = findRecipe("nemar-floor");
+    expect([...RECIPE_ZARR_STEPS]).toEqual(["signal"]);
+    expect(floor && checkpointOfStep(floor, "signal")).toBe("quality");
     expect(floor?.checkpoints.map((c) => [c.checkpoint, [...c.steps]])).toEqual([
       ["import", ["load", "signal_channels"]],
       [
@@ -969,8 +1007,23 @@ describe("checkpoint maps (ADR 0134)", () => {
           "bad_windows",
         ],
       ],
-      ["quality", ["qc"]],
+      ["quality", ["qc", "signal"]],
     ]);
+  });
+
+  test("a Zarr-only step is a step word, mapped only in nemar-floor and never in nemar-ica, which writes no signal (ADR 0176 decision 2)", () => {
+    const ica = findRecipe("nemar-ica");
+    const zarrOnly: readonly string[] = RECIPE_ZARR_STEPS;
+    for (const step of RECIPE_ZARR_STEPS) {
+      expect(PROGRESS_STEP_RE.test(step), step).toBe(true);
+      expect(ica ? checkpointOfStep(ica, step) : "no ica", step).toBeNull();
+    }
+    expect(ica?.checkpoints.flatMap((c) => c.steps).filter((s) => zarrOnly.includes(s))).toEqual(
+      [],
+    );
+    // the step is neither a pre-check nor a plugin
+    const others: readonly string[] = [...RECIPE_PRE_CHECKS, ...RECIPE_PLUGIN_STEPS];
+    expect(RECIPE_ZARR_STEPS.filter((s) => others.includes(s))).toEqual([]);
   });
 
   test("nemar-ica maps its re-run qc to preprocess, then ica, iclabel, and its quality plugins at quality", () => {
@@ -1043,7 +1096,7 @@ describe("checkpoint maps (ADR 0134)", () => {
   });
 
   test.each([
-    ["nemar-floor", FLOOR_STEP_ORDER],
+    ["nemar-floor", [...FLOOR_STEP_ORDER, ...RECIPE_ZARR_STEPS]],
     ["nemar-ica", ICA_STEP_ORDER],
   ])("every step of %s maps to exactly one checkpoint, in step order", (name, order) => {
     const recipe = findRecipe(name);
@@ -1139,29 +1192,114 @@ describe("a retired recipe version keeps its checkpoint map (nemar-cli #2864)", 
     expect(recipeCheckpointMap("no-such-recipe", "1.0.0")).toBeNull();
   });
 
-  test("1.0.0-b3 is retired with its map for nemar-floor and nemar-ica (MUTATION: drop either recipe's retired b3)", () => {
-    for (const name of ["nemar-floor", "nemar-ica"]) {
-      const recipe = COMPUTE_RECIPES.find(
-        (r) => r.name === name,
-      ) as (typeof COMPUTE_RECIPES)[number];
-      expect([name, recipe.version]).not.toEqual([name, "1.0.0-b3"]);
-      const b3 = recipeCheckpointMap(name, "1.0.0-b3");
-      expect([name, b3]).not.toEqual([name, null]);
-      // b3 declared the map the current version declares.
-      expect(b3).toEqual(recipe.checkpoints);
+  /**
+   * The map a version before 1.0.0-b6 declared: the current map without the Zarr input's own steps
+   * ({@link RECIPE_ZARR_STEPS}), which only nemar-floor's 1.0.0-b6 added. nemar-ica's map has none, so for it this
+   * is the current map.
+   */
+  const beforeSignals = (recipe: (typeof COMPUTE_RECIPES)[number]) => {
+    const zarrOnly: readonly string[] = RECIPE_ZARR_STEPS;
+    return recipe.checkpoints.map((c) => ({
+      checkpoint: c.checkpoint,
+      steps: c.steps.filter((s) => !zarrOnly.includes(s)),
+    }));
+  };
+
+  for (const old of ["1.0.0-b3", "1.0.0-b4", "1.0.0-b5"]) {
+    test(`${old} is retired with its map for nemar-floor and nemar-ica, which has no signal step (MUTATION: drop either recipe's retired ${old}; retire it with the current floor map)`, () => {
+      for (const name of ["nemar-floor", "nemar-ica"]) {
+        const recipe = COMPUTE_RECIPES.find(
+          (r) => r.name === name,
+        ) as (typeof COMPUTE_RECIPES)[number];
+        expect([name, recipe.version]).not.toEqual([name, old]);
+        const map = recipeCheckpointMap(name, old);
+        expect([name, map]).not.toEqual([name, null]);
+        // it declared the current map without `signal`, so a stamp of it never counts a step it did not have
+        expect([name, map]).toEqual([name, beforeSignals(recipe)]);
+        expect([name, map?.flatMap((c) => c.steps)]).not.toContain("signal");
+      }
+    });
+  }
+
+  test("1.0.0-b6 is the current version of both, and only the floor's map changed with it (MUTATION: signal in nemar-ica's map)", () => {
+    const floor = findRecipe("nemar-floor") as (typeof COMPUTE_RECIPES)[number];
+    const ica = findRecipe("nemar-ica") as (typeof COMPUTE_RECIPES)[number];
+    expect([floor.version, ica.version]).toEqual(["1.0.0-b6", "1.0.0-b6"]);
+    expect(recipeCheckpointMap("nemar-floor", "1.0.0-b5")).not.toEqual(floor.checkpoints);
+    expect(recipeCheckpointMap("nemar-ica", "1.0.0-b5")).toEqual(ica.checkpoints);
+    // a b5 floor recording that failed in qc counts where it did before the move, and b6 counts signal after it
+    const b5 = { checkpoints: recipeCheckpointMap("nemar-floor", "1.0.0-b5") ?? [] };
+    expect(checkpointOfStep(b5, "qc")).toBe("quality");
+    expect(checkpointOfStep(b5, "signal")).toBeNull();
+    expect(checkpointOfStep(floor, "signal")).toBe("quality");
+  });
+});
+
+describe("derivative signals (ADR 0176; card SIG1c)", () => {
+  const GIB = 1024 ** 3;
+  /** Three stores of 64 channels whose `int16` level 0 sums to exactly 30 GiB: 3 * 64 * 83,886,080 * 2 bytes. */
+  const THIRTY_GIB = Array.from({ length: 3 }, () => ({ channels: 64, samples: 83_886_080 }));
+
+  test("a signal is a .bzx, one int16 sample is 2 bytes", () => {
+    expect([SIGNAL_FILE_SUFFIX, SIGNAL_SAMPLE_BYTES]).toEqual([".bzx", 2]);
+    expect(isSignalFile("product/sub-01/eeg/sub-01_task-rest_desc-nemarfloor_eeg.bzx")).toBe(true);
+    for (const other of ["product/sub-01_qc.json", "product/a.bzx.json", "product/a.BZX"]) {
+      expect([other, isSignalFile(other)]).toEqual([other, false]);
     }
   });
 
-  test("1.0.0-b4 is retired with its map for nemar-floor and nemar-ica (MUTATION: drop either recipe's retired b4)", () => {
-    for (const name of ["nemar-floor", "nemar-ica"]) {
-      const recipe = COMPUTE_RECIPES.find(
-        (r) => r.name === name,
-      ) as (typeof COMPUTE_RECIPES)[number];
-      expect([name, recipe.version]).not.toEqual([name, "1.0.0-b4"]);
-      const b4 = recipeCheckpointMap(name, "1.0.0-b4");
-      expect([name, b4]).not.toEqual([name, null]);
-      // b4 declared the map the current version declares.
-      expect(b4).toEqual(recipe.checkpoints);
+  test("the EEG stores' int16 level-0 bytes are the sum of channels * samples * 2 (MUTATION: drop the 2; size by the largest store)", () => {
+    expect(signalStoreBytes(THIRTY_GIB)).toBe(30 * GIB);
+    expect(
+      signalStoreBytes([
+        { channels: 32, samples: 1000 },
+        { channels: 2, samples: 10 },
+      ]),
+    ).toBe(64_040);
+    expect(signalStoreBytes([])).toBe(0);
+  });
+
+  test("a store whose size is unknown, no list, or a sum past a safe integer bounds nothing (MUTATION: sum the known stores)", () => {
+    expect(signalStoreBytes([{ channels: 64, samples: 100 }, null])).toBeNull();
+    expect(signalStoreBytes(null)).toBeNull();
+    expect(signalStoreBytes(undefined)).toBeNull();
+    expect(signalStoreBytes([{ channels: 2 ** 26, samples: 2 ** 27 }])).toBeNull();
+  });
+
+  test("only a recipe that writes signals, on the Zarr input, adds them (MUTATION: any input; any recipe)", () => {
+    const floor = findRecipe("nemar-floor") as NonNullable<ReturnType<typeof findRecipe>>;
+    expect(recipeSignalBytes({ signals: true }, "zarr", THIRTY_GIB)).toBe(30 * GIB);
+    expect(recipeSignalBytes({ signals: true }, "bids", THIRTY_GIB)).toBeNull();
+    expect(recipeSignalBytes({}, "zarr", THIRTY_GIB)).toBeNull();
+    expect(recipeSignalBytes({ signals: true }, "zarr", [null])).toBeNull();
+    // The backend's test seam stands for the entry's own flag.
+    expect(recipeSignalBytes(floor, "zarr", THIRTY_GIB, true)).toBe(30 * GIB);
+  });
+
+  test("a job's bound is the policy's maxJobBytes plus its signal bytes: 20 GiB and 30 GiB are 50 GiB (MUTATION: the larger of the two)", () => {
+    expect(jobByteBound(20 * GIB, 30 * GIB)).toBe(50 * GIB);
+    expect(jobByteBound(20 * GIB, null)).toBe(20 * GIB);
+    expect(jobByteBound(20 * GIB, 0)).toBe(20 * GIB);
+  });
+
+  test("no 1.0.0-b5 entry declares signals, and nemar-ica never does (ADR 0176 decisions 1 and 2; B6 declares the floor's)", () => {
+    for (const recipe of COMPUTE_RECIPES) {
+      if (recipe.version === "1.0.0-b5" || recipe.name === "nemar-ica") {
+        expect([recipe.name, recipe.signals === true]).toEqual([recipe.name, false]);
+      }
     }
+  });
+
+  test("nemar-floor 1.0.0-b6 declares signals, and a recipe declares them exactly when its map counts a Zarr-only step (MUTATION: drop the floor's signals)", () => {
+    const floor = findRecipe("nemar-floor") as NonNullable<ReturnType<typeof findRecipe>>;
+    expect([floor.version, floor.signals]).toEqual(["1.0.0-b6", true]);
+    const zarrOnly: readonly string[] = RECIPE_ZARR_STEPS;
+    for (const recipe of COMPUTE_RECIPES) {
+      const counts = recipe.checkpoints.some((c) => c.steps.some((s) => zarrOnly.includes(s)));
+      expect([recipe.name, recipe.signals === true]).toEqual([recipe.name, counts]);
+    }
+    // the floor's Zarr job adds its stores' int16 level-0 bytes; its archive job adds none
+    expect(recipeSignalBytes(floor, "zarr", THIRTY_GIB)).toBe(30 * GIB);
+    expect(recipeSignalBytes(floor, "bids", THIRTY_GIB)).toBeNull();
   });
 });

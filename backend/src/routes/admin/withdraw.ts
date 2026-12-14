@@ -16,7 +16,8 @@
  * withdrawal candidate" case), not failures. An outright visibility-stage
  * failure maps to the status the visibility transition's stage names
  * (404/400/500; fleet.ts PATCH /visibility is refused with 409 and no longer uses them), and a completed transition with one or more failed DOI
- * steps returns 207 Multi-Status (mirrors ci/sync's convention) -- both keep
+ * steps, or a failed purge of the data plane's cached public answer (`gate_purge_error`, ADR 0173),
+ * returns 207 Multi-Status (mirrors ci/sync's convention) -- both keep
  * the full structured body (visibility detail + per-DOI status) in the
  * response, and 207 stays in the 2xx-family `response.ok` range so the CLI
  * client still gets it back as a normal result, not a thrown ApiError.
@@ -34,6 +35,7 @@
 
 import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
+import { deferFromContext } from "../../services/public-gate";
 import type { DatasetTransitionResult } from "../../services/withdraw";
 import { restoreDataset, withdrawDataset } from "../../services/withdraw";
 import type { AdminRouter } from "./shared";
@@ -57,7 +59,9 @@ function statusForResult(result: DatasetTransitionResult): 200 | 207 | 400 | 404
   if (result.visibility.status === "failed") {
     return statusForVisibilityStage(result.visibility.stage);
   }
-  return result.dois.some((d) => d.status === "failed") ? 207 : 200;
+  // A failed DOI step, or a failed purge of the data plane's cached public answer (ADR 0173): the
+  // change stands and one step failed.
+  return result.dois.some((d) => d.status === "failed") || result.gate_purge_error ? 207 : 200;
 }
 
 /** Add a top-level `error` field mirroring the visibility failure -- see the
@@ -93,6 +97,7 @@ export function registerWithdrawRoutes(admin: AdminRouter): void {
     }
 
     const result = await withdrawDataset(c.env, datasetId, body.reason ?? "", {
+      defer: deferFromContext(c),
       dryRun,
       actorUserId: adminUser.id,
     });

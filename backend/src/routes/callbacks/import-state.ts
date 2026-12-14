@@ -7,6 +7,10 @@
  */
 
 import { KEY_SET_DIGEST_RE } from "../../../../shared/content-recovery-report.js";
+import {
+  type ScrubUncheckedRecording,
+  validateScrubUnchecked,
+} from "../../../../shared/import-scrub-unchecked.js";
 import { applyEditWithAudit } from "../../db/audit-log.js";
 import { timingSafeEqual } from "../../lib/constant-time.js";
 import { isValidDatasetId } from "../../services/datasetId.js";
@@ -27,6 +31,7 @@ import {
 } from "../../services/import-recovery.js";
 import { DATA_UNVERIFIED, partialDataCheckAllowed } from "../../services/import-release.js";
 import { scheduleNeurobagelSync } from "../../services/neurobagel-hooks.js";
+import { deferFromContext } from "../../services/public-gate.js";
 import type { WebhookRouter } from "../webhooks/shared.js";
 
 // ============================================================================
@@ -42,6 +47,8 @@ export interface ImportStateBody {
   error_message?: string;
   workflow_run_url?: string;
   shards_total?: number;
+  scrub_unchecked?: ScrubUncheckedRecording[];
+  scrub_unchecked_total?: number;
   /**
    * Finalize's size-checked tree check (ADR 0156): the commit whose tree it read and how many
    * annexed keys it proved present in the bucket. Sent together or not at all. A Worker that
@@ -145,7 +152,7 @@ export function validateImportStateBody(body: unknown): string | null {
   ) {
     return "data_tree_digest must be a SHA-256 in lower-case hex";
   }
-  return null;
+  return validateScrubUnchecked(b);
 }
 
 export function registerImportStateRoutes(webhooks: WebhookRouter): void {
@@ -184,6 +191,27 @@ export function registerImportStateRoutes(webhooks: WebhookRouter): void {
     if (validationError) return c.json({ error: validationError }, 400);
     if (!isValidDatasetId(body.dataset_id)) {
       return c.json({ error: `Invalid dataset_id: ${body.dataset_id}` }, 400);
+    }
+
+    if (body.scrub_unchecked !== undefined && body.scrub_unchecked_total !== undefined) {
+      // The attestation belongs to the running prepare attempt. An ordinary preparing callback
+      // starts an attempt, which would reset this record and the job's other fields.
+      try {
+        const result = await c.env.DB.prepare(
+          `UPDATE import_jobs SET scrub_unchecked = ?, scrub_unchecked_total = ?
+           WHERE dataset_id = ? AND source = 'openneuro' AND attempt_started_at IS NOT NULL
+             AND (status = 'preparing' OR (status IN ('failed', 'incomplete')
+               AND (completed_at IS NULL OR attempt_started_at > completed_at)))`,
+        )
+          .bind(JSON.stringify(body.scrub_unchecked), body.scrub_unchecked_total, body.dataset_id)
+          .run();
+        if (result.meta.changes === 0) {
+          return c.json({ error: "No running OpenNeuro import attempt for this dataset" }, 409);
+        }
+        return c.json({ scrub_unchecked_recorded: true });
+      } catch {
+        return c.json({ error: "Could not record the scrub attestation" }, 500);
+      }
     }
 
     const status = body.status as ImportStatus;
@@ -446,7 +474,9 @@ export function registerImportStateRoutes(webhooks: WebhookRouter): void {
           (async () => {
             let landed: Awaited<ReturnType<typeof runImportRecovery>> | null = null;
             try {
-              landed = await runImportRecovery(c.env.DB, c.env, body.dataset_id);
+              landed = await runImportRecovery(c.env.DB, c.env, body.dataset_id, {
+                defer: deferFromContext(c),
+              });
             } catch (err) {
               console.error(`[import-state] recovery failed for ${body.dataset_id}:`, err);
             }

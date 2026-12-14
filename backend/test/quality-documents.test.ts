@@ -76,8 +76,16 @@ const derivativesHost = keepMiniflareForFile({
   probe: ({ bucket }) => bucket.list({ limit: 1 }),
 });
 
+/**
+ * A promotion raises only a row whose files are in its folder of the public store (plan derivative-store-direct
+ * card D3), and only a version D6's contract lists goes there: the rows these cases promote are seeded in that
+ * layout, of nemar-ica's registry version listed as a separated (`checked`) one through the contract's test seam.
+ */
+const seams = globalThis as { NEMAR_SEPARATED_RECIPES?: unknown };
+
 beforeAll(async () => {
   harness = await startComputeHarness();
+  seams.NEMAR_SEPARATED_RECIPES = [{ recipe: "nemar-ica", recipe_version: ICA.version }];
 }, 120_000);
 
 beforeEach(async () => {
@@ -90,6 +98,7 @@ beforeEach(async () => {
 }, COMPUTE_RESET_BUDGET_MS);
 
 afterAll(async () => {
+  seams.NEMAR_SEPARATED_RECIPES = undefined;
   await harness?.dispose();
 }, 30_000);
 
@@ -133,12 +142,17 @@ async function finishedRun(
   return { datasetId, jobId, stampId, files };
 }
 
+/** The summary kept on a stamp (migration 0197), under the names the summary row had, or null when none. */
 const kept = (stampId: number) =>
-  env.DB.prepare("SELECT * FROM compute_quality_documents WHERE stamp_id = ?1")
+  env.DB.prepare(
+    "SELECT id AS stamp_id, dataset_id, recipe, quality_entry AS entry, quality_record_sha256 AS record_sha256 FROM compute_pipeline_stamps WHERE id = ?1 AND quality_entry IS NOT NULL",
+  )
     .bind(stampId)
     .first<Loose>();
 const runRow = (stampId: number) =>
-  env.DB.prepare("SELECT outcome FROM compute_pipeline_progress_runs WHERE stamp_id = ?1")
+  env.DB.prepare(
+    "SELECT outcome FROM compute_pipeline_stamps WHERE id = ?1 AND reports IS NOT NULL",
+  )
     .bind(stampId)
     .first<{ outcome: string }>();
 
@@ -159,9 +173,7 @@ describe("a succeeded run's dataset summary", () => {
     expect(JSON.parse(row?.entry)).toEqual(fixtureEntry());
     const recordSha = await sha256Hex(run.files.get(DATASET_RECORD) as Uint8Array);
     expect(row?.record_sha256).toBe(recordSha);
-    const link = await env.DB.prepare(
-      "SELECT link FROM compute_pipeline_progress_runs WHERE stamp_id = ?1",
-    )
+    const link = await env.DB.prepare("SELECT link FROM compute_pipeline_stamps WHERE id = ?1")
       .bind(run.stampId)
       .first<{ link: string }>();
     expect(JSON.parse(link?.link as string).sha256).toBe(recordSha);
@@ -294,6 +306,7 @@ describe("a page shows a summary once its derivative is promoted", () => {
     expect(await readPipelineExtensions(env.DB, run.datasetId)).toEqual({});
 
     const key = await seedDerivative(env.DB, {
+      location: null,
       datasetId: run.datasetId,
       stampId: run.stampId,
       jobId: run.jobId,
@@ -343,12 +356,14 @@ describe("a page shows a summary once its derivative is promoted", () => {
     expect(await kept(a.stampId)).not.toBeNull();
     expect(await kept(b.stampId)).not.toBeNull();
     const keyA = await seedDerivative(env.DB, {
+      location: null,
       datasetId: a.datasetId,
       stampId: a.stampId,
       jobId: a.jobId,
       storedAt: "2026-11-21 10:00:00",
     });
     const keyB = await seedDerivative(env.DB, {
+      location: null,
       datasetId: a.datasetId,
       stampId: b.stampId,
       jobId: b.jobId,
@@ -387,12 +402,14 @@ describe("a page shows a summary once its derivative is promoted", () => {
     });
     await reconcilePipelineProgress(env);
     const keyA = await seedDerivative(env.DB, {
+      location: null,
       datasetId: a.datasetId,
       stampId: a.stampId,
       jobId: a.jobId,
       storedAt: "2026-11-21 10:00:00",
     });
     const keyB = await seedDerivative(env.DB, {
+      location: null,
       datasetId: a.datasetId,
       stampId: b.stampId,
       jobId: b.jobId,

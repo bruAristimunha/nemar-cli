@@ -173,7 +173,14 @@ export const RunnerTokenRequestSchema = z
   .object({ protocol: z.literal(RUNNER_PROTOCOL), runner_version: versionSchema })
   .strict();
 
-/** A claim: how many jobs the runner has room for, and what it can run them with. */
+/**
+ * A claim: how many jobs the runner has room for, and what it can run them with. `free_disk_bytes`, optional: the
+ * runner's disk for products, its CAPACITY and not what is free after the jobs it already holds, since a job holds
+ * its whole product on the runner's disk before it uploads it (ADR 0176 decision 11). The Worker counts the jobs the
+ * runner holds itself: a claim that states it is handed a job only while that job's byte bound and the bounds of
+ * every job the runner holds fit in it; a claim without it is handed jobs as before. A runner sends it only to a
+ * Worker that reads it: the request is closed, so an older Worker refuses the claim `invalid_body`.
+ */
 export const RunnerClaimRequestSchema = z
   .object({
     protocol: z.literal(RUNNER_PROTOCOL),
@@ -181,6 +188,7 @@ export const RunnerClaimRequestSchema = z
     runtimes: runtimesSchema,
     arch: z.enum(RUNNER_ARCHES),
     runner_version: versionSchema,
+    free_disk_bytes: safeInt(0, MAX_SAFE).optional(),
   })
   .strict();
 
@@ -238,7 +246,13 @@ export const RunnerTokenResponseSchema = z
   })
   .passthrough();
 
-/** One claimed job: its lease, the launch specification to run, the image and the size to run it at. */
+/**
+ * One claimed job: its lease, the launch specification to run, the image and the size to run it at. `disk_bytes`,
+ * only in the answer to a claim that stated `free_disk_bytes`: the job's disk need on the runner (card NP4), its byte
+ * bound plus what its launch stages there first. The Worker admits a claim on each job's byte bound; this equals
+ * `disk_bytes` while no runner job stages input (a guard test holds that, and a claim that states its disk is never
+ * handed a job whose launch stages bytes). A runner need not read it.
+ */
 export const RunnerClaimedJobSchema = z
   .object({
     id: jobIdSchema,
@@ -257,6 +271,7 @@ export const RunnerClaimedJobSchema = z
     memory_mb: safeInt(1, 16_777_216).nullable(),
     gpus: safeInt(0, 8),
     minutes: safeInt(1, MAX_SAFE),
+    disk_bytes: safeInt(0, MAX_SAFE).optional(),
   })
   .passthrough();
 
