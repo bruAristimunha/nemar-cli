@@ -16,6 +16,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
+import { PREPARE_STOPPED_WORDS } from "../src/lib/import-openneuro";
+import { IMPORT_SCRUB_REFUSALS } from "../src/lib/import-scrub";
 
 const wf = parse(
   readFileSync(
@@ -225,6 +227,28 @@ describe("onboard-openneuro prepare inputs", () => {
     expect(prepareStep.env?.OPENNEURO_TAG).toBe("${{ needs.parse-ids.outputs.tag }}");
   });
 
+  test("Prepare import can authenticate its scrub attestation", () => {
+    expect(prepareStep.env?.NEMAR_WEBHOOK_TOKEN).toBe("${{ secrets.NEMAR_WEBHOOK_TOKEN }}");
+  });
+
+  test("the Prepare reporter accepts exactly the closed CLI failure words and its runner classes", () => {
+    const reporter = doc.jobs.prepare.steps.find((s) => s.name === "Report prepare failure")?.run;
+    expect(reporter).toBeDefined();
+    const classCase = /case "\$class" in\n([\s\S]*?)\n\s*esac/.exec(reporter ?? "")?.[1] ?? "";
+    const fixed = [...classCase.matchAll(/^\s*([a-z|\-]+)\) msg="\$class" ;;/gm)].flatMap(
+      ([, words]) => words.split("|"),
+    );
+    expect(fixed.sort()).toEqual(
+      [
+        ...PREPARE_STOPPED_WORDS,
+        "prepare-cli-help-unavailable",
+        "prepare-disk-insufficient",
+      ].sort(),
+    );
+    const reasonCase = /case "\$reason" in\n\s*([a-z|\-]+)\)/.exec(classCase)?.[1] ?? "";
+    expect(reasonCase.split("|").sort()).toEqual([...IMPORT_SCRUB_REFUSALS].sort());
+  });
+
   test("only a manual workflow input can raise the scrub bound", () => {
     expect(doc.on.workflow_dispatch.inputs.normalize_max_gb).toMatchObject({
       required: false,
@@ -264,6 +288,124 @@ describe("onboard-openneuro prepare inputs", () => {
     expect(prepareStep.run?.split("\n").find((line) => line.startsWith("nemar admin "))).toContain(
       '"${bound_args[@]}"',
     );
+  });
+
+  test("the disk guard requires 45 GiB for a 20 GiB bound and reports both byte counts", () => {
+    const step = doc.jobs.prepare.steps.find((s) => s.name === "Check disk for the bound");
+    const body = step?.run ?? "";
+    // Exercise the guard using measured-space inputs without provisioning or cleaning a runner.
+    const guardStart = body.indexOf("required=$(( ");
+    expect(guardStart).toBeGreaterThan(0);
+    const dir = mkdtempSync(join(tmpdir(), "prepare-disk-"));
+    try {
+      const outputs = join(dir, "github-output");
+      const log = join(dir, "prepare.log");
+      const guard = body.slice(guardStart).replace('"/tmp/prepare-${DATASET_ID}.log"', '"$LOG"');
+      const run = (available: number) =>
+        Bun.spawnSync(["bash", "-ec", guard], {
+          env: {
+            PATH: process.env.PATH ?? "",
+            NORMALIZE_MAX_GB: "20",
+            available: String(available),
+            mount: "/mnt",
+            dir,
+            LOG: log,
+            GITHUB_OUTPUT: outputs,
+          },
+        });
+      const required = 45 * 1024 ** 3;
+      const insufficient = run(required - 1);
+      expect(insufficient.exitCode).toBe(1);
+      expect(insufficient.stdout.toString()).toContain(
+        `::error::prepare-disk-insufficient required-bytes=${required} available-bytes=${required - 1}`,
+      );
+      expect(readFileSync(log, "utf8")).toContain("✖ prepare-failure: prepare-disk-insufficient");
+      expect(existsSync(outputs)).toBe(false);
+      expect(run(required).exitCode).toBe(0);
+      expect(readFileSync(outputs, "utf8")).toBe(`tmpdir=${dir}\n`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the disk guard measures both candidate directories and uses the one with more space", () => {
+    const step = doc.jobs.prepare.steps.find((s) => s.id === "prepare-disk");
+    // Both scratch directories share one filesystem, so real df cannot tell them apart.
+    // A redefined free_bytes reports fixed per-path values for the two candidates and falls
+    // back to the step's real df for anything else: the probe on the created work directory.
+    const fixedFree = [
+      "free_bytes() {",
+      '  case "$1" in',
+      '    "$TEST_MNT") echo "$MNT_FREE" ;;',
+      '    "$TEST_ROOT") echo "$ROOT_FREE" ;;',
+      "    *) df -B1 --output=avail \"$1\" | awk 'NR == 2 { print $1 }' ;;",
+      "  esac",
+      "}",
+      "",
+    ].join("\n");
+    // Redirect the runner paths into scratch space and drop sudo: the work directory is made
+    // with plain mktemp under the selected directory, and the chown is skipped.
+    const body = (step?.run ?? "")
+      .replaceAll("/mnt", '"$TEST_MNT"')
+      .replaceAll("mount=/\n", `${fixedFree}mount="$TEST_ROOT"\n`)
+      .replace("free_bytes /)", 'free_bytes "$TEST_ROOT")')
+      .replace(/^dir=\$\(sudo mktemp /m, "dir=$(mktemp ")
+      .replace(/^sudo chown .+\n/m, "")
+      .replace('"/tmp/prepare-${DATASET_ID}.log"', '"$LOG"');
+    expect(body).not.toContain("sudo");
+    expect(body).toContain(fixedFree);
+    // Actions uses GNU df. On macOS coreutils installs the same command under gdf.
+    const gnuDf = process.platform === "darwin" ? "shopt -s expand_aliases\nalias df=gdf\n" : "";
+    // Force the refusal path to report the selected filesystem regardless of local free space.
+    const bound = 1_000_000;
+    const cases = [
+      { mntFree: 10, rootFree: 5, expected: "mnt" },
+      { mntFree: 5, rootFree: 10, expected: "root" },
+    ] as const;
+    for (const { mntFree, rootFree, expected } of cases) {
+      const dir = mkdtempSync(join(tmpdir(), "prepare-mounts-"));
+      try {
+        const root = join(dir, "root");
+        const mnt = join(dir, "mnt");
+        const log = join(dir, "prepare.log");
+        mkdirSync(root);
+        mkdirSync(mnt);
+        const selected = expected === "mnt" ? mnt : root;
+        const run = Bun.spawnSync(["bash", "-eux", "-o", "pipefail", "-c", gnuDf + body], {
+          env: {
+            PATH: process.env.PATH ?? "",
+            TEST_ROOT: root,
+            TEST_MNT: mnt,
+            MNT_FREE: String(mntFree),
+            ROOT_FREE: String(rootFree),
+            LOG: log,
+            NORMALIZE_MAX_GB: String(bound),
+            GITHUB_OUTPUT: join(dir, "github-output"),
+          },
+        });
+        const trace = run.stderr.toString();
+        // Both candidates are measured, mnt first, then root.
+        const measured = trace
+          .split("\n")
+          .filter((line) => /^\++ free_bytes /.test(line))
+          .map((line) => line.replace(/^\++ free_bytes /, ""));
+        expect(measured.slice(0, 2)).toEqual([mnt, root]);
+        // Exactly one real df probe, on the work directory created under the selected one.
+        const probes = trace.split("\n").filter((line) => line.includes("df -B1 --output=avail "));
+        expect(probes).toHaveLength(1);
+        expect(probes[0]).toContain(`${selected}/nemar-prepare.`);
+        const available = trace.match(/^\+ available=(\d+)$/m)?.[1];
+        expect(available).toBeDefined();
+        expect(Number(available)).toBeGreaterThan(rootFree + mntFree);
+        expect(run.exitCode).toBe(1);
+        expect(run.stdout.toString()).toContain(
+          `required-bytes=${(2 * bound + 5) * 1024 ** 3} available-bytes=${available}`,
+        );
+        expect(readFileSync(log, "utf8")).toBe("✖ prepare-failure: prepare-disk-insufficient\n");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 
   test("one dataset with a scrub bound gets 240 minutes, without it 60", async () => {
@@ -442,6 +584,69 @@ describe("onboard-openneuro prepare inputs", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test("an empty help capture with a tag requested fails the step; with no tag it proceeds", async () => {
+    // A `nemar` that prints nothing and fails, as a broken install would: the capture is empty
+    // and says nothing about --tag, so a requested tag must not be dropped silently.
+    const dir = mkdtempSync(join(tmpdir(), "prepare-empty-help-"));
+    try {
+      const bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "nemar"), "#!/bin/sh\nexit 1\n");
+      chmodSync(join(bin, "nemar"), 0o755);
+      const body = prepareStep.run as string;
+      const cut = body.indexOf('nemar admin import openneuro "$DATASET_ID"');
+      expect(cut).toBeGreaterThan(0);
+      // The step logs to /tmp; this run logs to its own directory instead.
+      // The step's own log path, as the workflow spells it; `dir` may itself sit under /tmp (it does
+      // on a Linux runner), so check for this literal rather than for any "/tmp/.
+      const stepLog = '"/tmp/prepare-${DATASET_ID}';
+      const original = body.slice(0, cut);
+      expect(original).toContain(stepLog);
+      const head = original.replaceAll('"/tmp/', `"${dir}/`);
+      expect(head).not.toContain(stepLog);
+      expect(head).toContain(`"${dir}/prepare-\${DATASET_ID}`);
+      const script = join(dir, "prepare.sh");
+      writeFileSync(
+        script,
+        `${head}for a in "\${tag_args[@]}"; do printf 'ARG:%s\\n' "$a"; done\necho REACHED_IMPORT\n`,
+      );
+      const run = async (tag: string) => {
+        const proc = Bun.spawn(["bash", "-e", script], {
+          env: {
+            PATH: `${bin}:${process.env.PATH ?? ""}`,
+            HOME: dir,
+            DATASET_ID: "ds004362",
+            OPENNEURO_TAG: tag,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [out, err] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+        ]);
+        return { code: await proc.exited, out: out + err };
+      };
+
+      const tagged = await run("1.0.1");
+      expect(tagged.code).not.toBe(0);
+      expect(tagged.out).toContain("::error::prepare-cli-help-unavailable");
+      expect(tagged.out).not.toContain("REACHED_IMPORT");
+      expect(tagged.out).not.toContain("prepare-cli-tag-unsupported");
+      // The reason is in the log as a CLI failure line, where the prepare reporter reads it.
+      const log = readFileSync(join(dir, "prepare-ds004362.log"), "utf-8");
+      expect(log).toStartWith("✖ prepare-failure: prepare-cli-help-unavailable");
+
+      const untagged = await run("");
+      expect(untagged.code).toBe(0);
+      expect(untagged.out).toContain("REACHED_IMPORT");
+      expect(untagged.out).not.toContain("ARG:");
+      expect(untagged.out).not.toContain("::error::");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 // ADR 0135, phase P4: `admin import-openneuro` moved to `admin import openneuro` (0.10.40), and the

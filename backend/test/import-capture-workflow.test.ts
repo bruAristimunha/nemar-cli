@@ -203,6 +203,10 @@ describe("the deployable copy keeps the properties capture depends on", () => {
     expect(src).not.toContain("gh run view");
     expect(src).not.toContain("--log |");
   });
+
+  test("Prepare looks up its literal failure prefix", () => {
+    expect(workflow()).toContain("grep -F '✖ prepare-failure: '");
+  });
 });
 
 /**
@@ -293,18 +297,17 @@ describe("the reporters survive a log with no failure marker", () => {
       expect(code).toBe(0);
       expect(out).toContain(`${stage} failed with no CLI failure line captured`);
     });
-  }
 
-  // The prepare instance pins the Prepare reporter of nemarDatasets/.github#181 and returns with it.
-  for (const stage of ["copy", "finalize"] as const) {
     test(`${stage}: a real CLI failure line still wins over the fallback`, async () => {
       // The fix must not have turned every report into the fallback.
       const { code, out } = await runReporter(
         stage,
-        "some output\n[31m✖[39m Failed to push: remote: Invalid username or token.\nmore\n",
+        stage === "prepare"
+          ? "some output\n✖ prepare-failure: git-auth-invalid\nprivate/recording.fif\n"
+          : "some output\n[31m✖[39m Failed to push: remote: Invalid username or token.\nmore\n",
       );
       expect(code).toBe(0);
-      expect(out).toContain("Failed to push");
+      expect(out).toContain(stage === "prepare" ? "git-auth-invalid" : "Failed to push");
       expect(out).not.toContain("private/recording.fif");
       expect(out).not.toContain("no CLI failure line captured");
       // ANSI stripped, marker removed, collapsed to one line.
@@ -312,6 +315,66 @@ describe("the reporters survive a log with no failure marker", () => {
       expect(out).not.toContain("✖");
     });
   }
+
+  test("a refusal the CLI really prints reaches the classifier with its marker first (ADR 0111)", async () => {
+    // The CLI's own `refuseImport`, run in a child process exactly as prepare reaches it, and its
+    // output fed to the workflow's prepare reporter. The marker must reach the Worker unchanged
+    // for the retry engine to recognize mirror lag.
+    const repo = join(import.meta.dir, "..", "..");
+    const dir = mkdtempSync(join(tmpdir(), "refusal-"));
+    const script = join(dir, "refuse.ts");
+    writeFileSync(
+      script,
+      [
+        `import { ImportRefused, OPENNEURO_MIRROR_LAG_MARKER } from ${JSON.stringify(join(repo, "src/lib/import-markers.ts"))};`,
+        `import { refuseImport } from ${JSON.stringify(join(repo, "src/lib/import-openneuro.ts"))};`,
+        'console.log("Cloning OpenNeuro dataset...");',
+        'await refuseImport(new ImportRefused(OPENNEURO_MIRROR_LAG_MARKER, "ds000001: upstream tag 1.0.2 is not on github.com/OpenNeuroDatasets/ds000001 yet. Nothing was created; the retry engine retries it."), "on000001", {});',
+      ].join("\n"),
+    );
+    let childOut: string;
+    let childErr: string;
+    try {
+      const child = Bun.spawn(["bun", script], {
+        env: { PATH: process.env.PATH ?? "", HOME: dir, FORCE_COLOR: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      [childOut, childErr] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      expect(await child.exited).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const { code, out } = await runReporter("prepare", childOut + childErr);
+    expect(code).toBe(0);
+    const msg = out.trim();
+    expect(msg, childOut + childErr).toBe("[openneuro-mirror-lag]");
+    expect(classifyImportFailure({ stage: "prepare", lastError: msg }).cause).toBe("mirror_lag");
+  });
+
+  test("prepare accepts fixed upstream and scrub classes and rejects raw failures", async () => {
+    for (const failure of [
+      "[openneuro-upstream-inaccessible]",
+      "[nemar-identifier-scrub] refused: scrub-unverified",
+      "[nemar-identifier-scrub] refused: scrub-unrecorded",
+    ]) {
+      const { code, out } = await runReporter("prepare", `✖ prepare-failure: ${failure}\n`);
+      expect(code).toBe(0);
+      expect(out.trim()).toBe(failure);
+    }
+    for (const raw of [
+      "✖ git-annex failed on private/recording.fif",
+      "✖ prepare-failure: git-annex-failed private/recording.fif",
+    ]) {
+      const { code, out } = await runReporter("prepare", `${raw}\n`);
+      expect(code).toBe(0);
+      expect(out).toContain("no CLI failure line captured");
+      expect(out).not.toContain("private/recording.fif");
+    }
+  });
 
   test("copyShard upstream 403 failure survives the copy reporter, classifies upstream_inaccessible, and quarantines instead of rolling back", async () => {
     // Run the real `copyShard` (with a real loopback HTTP 403 server and a PATH
