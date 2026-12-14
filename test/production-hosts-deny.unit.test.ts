@@ -255,6 +255,7 @@ describe("the deny script's list is the production list", () => {
       "data.nemar.org",
       "zarr.nemar.org",
       "mcp.nemar.org",
+      "derivatives.nemar.org",
       "nemar-api.sccn-org.workers.dev",
       "api.osc.earth",
     ]) {
@@ -265,6 +266,7 @@ describe("the deny script's list is the production list", () => {
       "nemar-api-dev.sccn-org.workers.dev",
       "api-test.nemar.org",
       "private-test.nemar.org",
+      "derivatives-test.nemar.org",
     ]) {
       expect([host, isProductionHostname(host)]).toEqual([host, false]);
     }

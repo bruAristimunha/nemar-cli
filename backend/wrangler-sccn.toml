@@ -22,6 +22,9 @@ routes = [
   # (epic #684). Self-contained sub-app with restricted-origin CORS + Range +
   # edge cache; dev reaches the same handlers at <workers.dev>/zarrproxy/*.
   { pattern = "zarr.nemar.org", custom_domain = true },
+  # Public derivative host (ADR "The public derivative host is the Zarr host's twin, and lists only stored derivatives").
+  # The API and workers.dev hosts reach the same handlers at `/derivativesproxy`.
+  { pattern = "derivatives.nemar.org", custom_domain = true },
   # mcp.nemar.org: the NEMAR MCP server (epic #1065 phase 2). Self-contained
   # sub-app (backend/src/routes/mcp.ts); dev/workers.dev fallback reaches the
   # same handlers at the path mount `/mcp` on the api host.
@@ -81,7 +84,7 @@ workers_dev = true
 #    so the documented DO placement behavior (automatic, unconfigured) is not
 #    a factor.
 #  - Every hostname this Worker serves (api.nemar.org, data.nemar.org,
-#    zarr.nemar.org, mcp.nemar.org, and their -test mirrors on the dev
+#    zarr.nemar.org, mcp.nemar.org, derivatives.nemar.org, and their -test mirrors on the dev
 #    environment below) is one Worker script, so Smart Placement is one
 #    decision for all of them, not a per-route setting. Their own dominant
 #    backends -- D1, S3, the Anthropic endpoint, GitHub -- are all
@@ -300,6 +303,8 @@ invocation_logs = true
 # Environment variables
 [vars]
 ENVIRONMENT = "production"
+# Owner's switch. Flip only in a reviewed PR that updates its flag test.
+CENTRAL_CHECK_DISPATCH = "0"
 # The compute buckets' names (epic #2005 phase A3): a binding hides its bucket's name and the S3
 # interface needs it, so each name is a plain variable here and in [env.dev.vars] (variables do not
 # inherit). They are the same names as the bindings' `bucket_name` above, and a test holds the two to
@@ -410,6 +415,8 @@ ZARR_HOSTNAME = "zarr.nemar.org"
 # the other data-plane hostnames above; equals the built-in default, so prod
 # routing is unchanged.
 MCP_HOSTNAME = "mcp.nemar.org"
+# The sub-app returns 404 until set (ADR "The public derivative host is the Zarr host's twin, and lists only stored derivatives").
+DERIVATIVES_HOSTNAME = "derivatives.nemar.org"
 # Sandbox (xx) dataset-ID partition (epic #923). Prod caps sandbox allocation at
 # xx089999 so the dev/test staging worker (SANDBOX_ID_FLOOR="90001") owns
 # xx090001-xx099899 without repo-name collisions in the shared nemarDatasets org.
@@ -457,12 +464,14 @@ MANIFEST_VIA_CENTRAL_WORKFLOW = "true"
 # prod. Absent from [env.dev.vars] so the dev worker never mirrors.
 DEV_WEBHOOK_MIRROR_URL = "https://api-test.nemar.org/webhooks/github"
 # Zarr serving copy (epic #684). Base URL of the Cloudflare-cached zarr host the
-# browser viewer reads and /webhooks/zarr-ready purges. Inert (purge no-ops, with
-# a logged "skipped" detail) until CLOUDFLARE_ZONE_ID + the CLOUDFLARE_API_TOKEN
-# secret below are also provisioned at CDN setup; safe to point at the intended
-# host meanwhile.
+# browser viewer reads and /webhooks/zarr-ready purges by URL, with the
+# CLOUDFLARE_CACHE_PURGE_TOKEN secret below and the zone id that follows.
 ZARR_CACHE_BASE_URL = "https://zarr.nemar.org"
-# CLOUDFLARE_ZONE_ID = "<SCCN zone id for zarr.nemar.org>"  # uncomment + set at CDN provisioning
+# The nemar.org zone (Free plan): data.nemar.org, data-test.nemar.org,
+# zarr.nemar.org and zarr-test.nemar.org are all in it. Every purge by URL
+# (/webhooks/zarr-ready, the quality views' tag, the data plane's public gate,
+# ADR 0173) is sent to this zone. Not a secret; the token is.
+CLOUDFLARE_ZONE_ID = "e684135de46029c91fd6c93715ace4ce"
 # Automatic OpenNeuro import (#775). When "true" the */30 cron tick discovers new
 # OpenNeuro datasets and imports+publishes every eligible one (ADR 0158); OFF = the tick
 # no-ops. ACTIVATED on prod (#775 finalize). Pinned per-env so a deploy can't
@@ -551,10 +560,12 @@ OPENNEURO_MAINTAINER_EMAIL_ENABLED = "false"
 #                           Rotating it ends every link in every mailbox: first copy the old value to MAIL_LINK_SECRET_PREVIOUS.
 #                           The owner sets it; an agent never does. Never a [vars] entry.)
 # - MAIL_LINK_SECRET_PREVIOUS  (optional; the rotation slot, links signed under it still verify while it is set. Never a [vars] entry.)
-# - CLOUDFLARE_API_TOKEN   (epic #684; scoped token with Zone.Cache Purge on the SCCN zone, used by
-#                           /webhooks/zarr-ready cache purge. WARNING: same name as wrangler's own
-#                           deploy-auth env var -- unset it from the shell before `secret put`, e.g.
-#                           env -u CLOUDFLARE_API_TOKEN npx cfman wrangler --account sccn secret put CLOUDFLARE_API_TOKEN -c backend/wrangler-sccn.toml)
+# - CLOUDFLARE_CACHE_PURGE_TOKEN  (epic #684, renamed for ADR 0173; a token with Zone > Cache Purge only,
+#                           on the nemar.org zone, used by every purge by URL or tag: /webhooks/zarr-ready,
+#                           the quality views and the data plane's public gate. Never a deploy-scoped
+#                           token: the old name, CLOUDFLARE_API_TOKEN, matched the deploy token and
+#                           wrangler's own auth variable. Set on production and dev:
+#                           bunx cfman wrangler --account sccn secret put CLOUDFLARE_CACHE_PURGE_TOKEN [--env dev] -c backend/wrangler-sccn.toml)
 # Compute gateway storage (epic #2005 phase A3): one R2 API token per environment, Object Read & Write
 # on that environment's three compute buckets (records, results and derivatives; the derivative store
 # reuses this token; R2 has no write-only or prefix scoping), and the account's S3 endpoint. The owner
@@ -632,7 +643,7 @@ routes = [
   { pattern = "data-test.nemar.org", custom_domain = true },
   { pattern = "zarr-test.nemar.org", custom_domain = true },
   { pattern = "mcp-test.nemar.org", custom_domain = true },
-  # The public derivative host (card D5, ADR 0178), staging only; production's route is card D5P's.
+  # Mirror of the production route (ADR "The public derivative host is the Zarr host's twin, and lists only stored derivatives").
   { pattern = "derivatives-test.nemar.org", custom_domain = true }
 ]
 
@@ -829,8 +840,7 @@ ZARR_HOSTNAME = "zarr-test.nemar.org"
 # MCP server host fork (epic #1065 phase 2). The -test mirror of the prod
 # MCP_HOSTNAME, served by this same worker via the routes above.
 MCP_HOSTNAME = "mcp-test.nemar.org"
-# The public derivative host (card D5, ADR 0178): its sub-app answers 404 to everything until this is set.
-# Staging only; production's variable is card D5P's, with its route.
+# Mirror of the production binding (ADR "The public derivative host is the Zarr host's twin, and lists only stored derivatives").
 DERIVATIVES_HOSTNAME = "derivatives-test.nemar.org"
 # Origin embedded in served-manifest bytes_url links (epic #923). Points at the
 # -test data host so dev-bucket-only datasets embed reachable durable links.
@@ -871,9 +881,13 @@ REPLY_TO = "support@test.nemar.org"
 # closed and the dev worker sends nothing, which is the safe default.
 # Set it with: bunx cfman wrangler --account sccn secret put DEV_EMAIL_ALLOWLIST --env dev -c wrangler-sccn.toml
 # Staging zarr cache host (epic #923). URL-scoped purges of zarr-test.* can't
-# touch prod cache entries; purge stays inert until CLOUDFLARE_ZONE_ID + a purge
-# token are provisioned on dev (/webhooks/zarr-ready logs "purge skipped").
+# touch prod cache entries; dev holds its own CLOUDFLARE_CACHE_PURGE_TOKEN.
 ZARR_CACHE_BASE_URL = "https://zarr-test.nemar.org"
+# The same nemar.org zone as production (see [vars]): staging's hosts are in it,
+# and a purge by URL names only staging's own URLs. A purge by TAG is zone-wide:
+# a dev unpublish, withdrawal or concealment also purges production's
+# `nemar-dq-<id>` quality views for that id (a harmless cache miss there).
+CLOUDFLARE_ZONE_ID = "e684135de46029c91fd6c93715ace4ce"
 # Web-dashboard session cookie Domain (#569). Kept EMPTY (host-only) on staging:
 # the test.nemar.org website serves in single-host mode and mirrors Set-Cookie
 # through its same-origin /auth proxy, so a host-only cookie scopes correctly to

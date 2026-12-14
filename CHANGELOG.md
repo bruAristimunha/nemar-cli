@@ -13,6 +13,128 @@ what merged, and this file says what it meant.
 Newest first. Dates are the tag's publication date, UTC. Backfilled from 0.9.16 onward;
 earlier releases are described only by their generated notes.
 
+## Unreleased
+
+Release 0.10.75. The changes below landed through the 0.10.75 epic (#3099, targeting `dev` in #3134).
+
+**Publication and imports.**
+
+- With central check dispatch enabled, a depositor dataset must have a successful BIDS validator verdict from the NEMAR App on the current `main` commit before publication can proceed (#3127, #3140, fixes #3073).
+  BIDS errors block publication, and a run that ends without a verdict posts `cancelled`, which publication treats as pending and GitHub treats as a failed required check.
+- After the Prepare update (see Known limits), a first OpenNeuro import can retain an unreadable FIF that yielded no identifying tags once Prepare records an attestation.
+  The mirror is held for individual administrator approval after the identifier screen (#3130, #3135, fixes #3071).
+- A published OpenNeuro mirror receives the full branch ruleset and tag protection even if its import had a failed or missing BIDS check.
+  The import exemption still applies, and checks are required on later pull requests (#3132, fixes #3098).
+
+**Public contract.**
+
+`derivatives.nemar.org` joins the production data hosts (#3136, ADR 0178 amended).
+Its index lists stored derivatives of eligible datasets, and links can serve files from the derivative store.
+Readers to tell: users and tools that browse or download stored derivatives.
+
+The data plane caches public visibility answers for up to seven days and purges them by URL after a dataset stops being public (#3035, refs #2975, ADR 0173).
+Warm file requests can avoid a D1 read, and private and missing answers are still read from D1.
+A failed gate purge (see What a script can observe) can leave the cached public answer in place until a purge succeeds or the entry expires.
+Readers to tell: data-plane clients and operators who unpublish, withdraw or delete datasets.
+
+A data-plane `GET` or `HEAD` for a Git-tracked file above 32 MiB now returns 410 with `Cache-Control: no-store` (#3126, fixes #3049).
+`GET` reports `too_large_in_git` and points to the data API documentation, while `HEAD` returns the same status and headers with no body.
+A later version that annexes the file can serve it normally.
+Readers to tell: data-plane download clients.
+
+**What a script can observe.**
+
+- If the data-plane gate purge fails, unpublish and withdraw return HTTP 207 with `gate_purge_error`, and their CLI commands exit 1 with or without `--json` (#3035, ADR 0173).
+  A single-dataset delete also returns HTTP 207, with `deleted: false` and the purge error in `warnings`. Its CLI command prints `Dataset deletion incomplete` and the warning.
+- `nemar admin rework annex content-recovery --version <bad>` exits 1 and now prints `Error: --version must be a canonical release tag such as v1.0.0.` on standard error (#3115, fixes #3031).
+
+**Deploy note.**
+
+Migration `0204_import_scrub_unchecked.sql` adds storage for the unchecked FIF attestation on the import job.
+Production adds the `derivatives.nemar.org` Workers Custom Domain and sets `DERIVATIVES_HOSTNAME` to match.
+Before deploying, check for an existing DNS record and confirm that the deploy token can attach the custom domain.
+Set `CLOUDFLARE_CACHE_PURGE_TOKEN` on production and dev before deploy, replacing the old `CLOUDFLARE_API_TOKEN` Worker binding for cache purges.
+Both environments set `CLOUDFLARE_ZONE_ID`, and every Worker with an edge gate cache needs the purge credentials to complete a gate purge.
+Cron schedules are unchanged.
+
+`CENTRAL_CHECK_DISPATCH` ships off.
+Before the owner enables it, run ADR 0182's pre-flip read and report every candidate without a successful check, including absent checks and unreadable rows (#3137, refs #3073).
+The shared workflows already include per-dataset concurrency groups, the `cancelled` result and a fresh App token for posting the final verdict (nemarDatasets/.github#183, nemarDatasets/.github#184, nemarDatasets/.github#185).
+After enabling the switch, the owner runs the shim sweep (#3131).
+
+Decisions:
+ADRs 0173 and 0180 through 0184 record the public gate cache, quarantine recovery, mirror license lookup, central checks, unchecked FIF attestation and mirror rulesets.
+ADR 0139 is amended for DataCite rights statements and OSF components (#3107), ADR 0151 for gate purge failure telemetry, ADR 0157 for the annotation-budget refusal, and ADR 0161 for heartbeat timing.
+ADR 0178 is amended for the production host and deletion tag purge, ADR 0150 notes the cached gate and `latest` alias, and ADR 0164 records how re-imports verify carry-over keys.
+ADR 0020 is superseded for repository shims, and ADRs 0066, 0072, 0089, 0157, 0158, 0159 and 0179 are partially superseded.
+
+### Added
+
+- **Administrators can retry a public gate purge (#3035, refs #2975).**
+  `nemar admin dataset doctor purge-gate <id>` purges the dataset's data-plane visibility key by URL.
+- **A shim sweep for the central-check cutover (#3131, fixes #3073).**
+  `scripts/strip-per-repo-workflow.ts --shims` previews eligible repositories by default.
+  Apply removes recognized shims and disables repository Actions under the central policy, leaving dev-owned repositories and the shared fixture out of the sweep.
+
+### Changed
+
+- **The App webhook can dispatch central dataset checks (#3127, #3140, fixes #3073, ADR 0182).**
+  With the switch enabled, pushes to `main` dispatch BIDS validation, new or updated pull requests into `main` dispatch BIDS and version checks, and merged pull requests dispatch release creation.
+  The blocked-publication sweep retries absent, cancelled, timed-out, stale or six-hour unfinished checks at the current `main` commit.
+  It allows up to three attempts per commit and ten per sweep, with at least an hour between attempts for a request.
+  When datasets first reach the three-attempt cap, administrators get one email per sweep with the subject `[NEMAR] BIDS validation stopped retrying for N dataset(s)` and the recovery command `nemar admin fleet revalidate <id>` (#3140).
+- **Unchecked FIF mirrors need individual approval (#3130, #3135, fixes #3071, ADR 0183).**
+  `nemar admin import status <id>` shows the attested paths, annex keys and reasons.
+  `nemar admin import held` reports `no-rule` with `person_field_unread` or `screen_incomplete`, and the administrator records a reason with `nemar admin dataset publish approve <id> --acknowledge-identifier-screen "<reason>"`.
+  A re-pull carrying an unchanged unchecked recording also needs an acknowledgment, and the exception covers first imports only.
+- **Published mirrors get the full ruleset (#3132, fixes #3098, ADR 0184).**
+  `nemar admin fleet mirror-rulesets` distinguishes missing rulesets from unreadable results.
+  With `--apply`, it uses the enforcement route for missing repositories on the current page.
+- **A hosted import can forward an explicit scrub size bound (#3108, refs #3069, nemarDatasets/.github#180).**
+  `--normalize-max-gb` accepts an integer from 1 to 40 GiB for a single dispatched dataset.
+  An explicit bound allows up to 240 minutes for Prepare and requires twice the bound plus 5 GiB free on its working filesystem.
+- **Mirror license lookup can fall back to recorded OpenNeuro snapshots (#3109, fixes #3068, ADR 0181).**
+  Automatic acknowledgment tries the mirror's own pin, then a version pinned to the screened commit, then recorded snapshots newest first.
+  The discovery fallback establishes the upstream license without granting recording-date credit.
+- **Quarantined imports can retry after OpenNeuro lists them (#3110, fixes #3067, ADR 0180).**
+  A completed scan that finds an in-scope snapshot returns a `not_found_dataset` quarantine to the retry lane even when the scan is inexact.
+  Recording that a source was absent still requires matched scan counts and sufficient evidence about that source.
+- **The identifier screen checks subject-specific EEGLAB labels (#3111, fixes #3079, #3129, fixes #3030, #3121, fixes #3029).**
+  It reads leading words from set names, parent-dataset comments and quoted history labels, and keeps candidates that distinguish at least three BIDS subjects.
+  BrainVision, EEGLAB, MEF3, NIRx, SNIRF and ZIP now report reader version 2, with fixture findings pinned to reader versions.
+  EDF+/BDF+ annotation reads that exhaust their budget now report `annotations_budget` in batch acknowledgment and as a mirror's `no-rule` detail, directing administrators to review the remaining annotations manually.
+- Internal: stabilized identifier concurrency, publication review, scrub verification and relocation tests (#3124, #3119, #3118, #3122), made the coverage contract use the readers' reported versions (#3133), fixed epic test setup and added `feature/epic-*` push and PR test coverage (#3141), and held back the Prepare workflow update (#3142).
+
+### Fixed
+
+- **A dataset deletion also purges its `nemar-dq-<id>` cache tag (refs #3099; ADR 0178 amended).**
+  After the database batch removes a public row or finds it already gone, the tag purge drops cached derivative-host and quality-view entries as soon as it lands.
+  A failed tag purge is logged and leaves the deletion result unchanged.
+- **NEMAR re-imports verify carry-over keys (#3114, fixes #3094).**
+  With a merged annex location log, Prepare carries over keys recorded at `nemar-s3` and sends unsourced keys to Finalize's tree check.
+  A missing key claimed as local still blocks Finalize.
+- **Ready Zarr jobs are requeued on source drift (#3113, fixes #1803).**
+  Reconciliation checks ready copies oldest first and requeues recording changes or unreachable sources once per published source commit.
+- **Fresh GitHub heartbeats are judged at their last pull (#3117, fixes #3048).**
+  The admin list and weekly summary use the stored pull time within the check's cadence plus grace, and the daily tracker still uses the current time.
+- **Observer settlement defers work before exhausting D1 calls (#3120, fixes #2775).**
+  The pass keeps an invocation reserve and the daily sweep limits settlement to its allotted share, reporting deferred candidates alongside those settled.
+- **Large `participants.tsv` files no longer hit the validator's default row limit (#3074 by @bruAristimunha; fixes #2952).**
+  The CLI passes `--max-rows -1` unless the caller supplies a row limit, avoiding false participant ID mismatches on larger tables.
+- **OSF component DOIs resolve through the OSF node API (#3096 by @bruAristimunha; fixes #2920).**
+  DataCite's `ProjectComponent` records follow the same license lookup as `Project` records.
+- **A companion DataCite `InC/1.0` notice no longer obscures a copyright holder's license (#3081 by @bruAristimunha; fixes #3060).**
+  A lone notice still reads as `other`, a notice beside CC0 or PDDL is retained, and restrictive licenses keep their terms.
+
+### Known limits
+
+- The hosted Prepare update ships in #3143 and nemarDatasets/.github#181, after the production deploy and the npm publish.
+  Until then, Prepare lacks `NEMAR_WEBHOOK_TOKEN` for the attestation, so an import that encounters an unchecked FIF fails as `scrub-unrecorded` and is retried.
+- `nm000103`, `nm000105`, `nm000106` and `nm000107` still require the retired `bids-validation` context.
+  Resolve #3144 before enabling central dispatch, or their pull requests will require the ruleset bypass.
+- The sweep retries checks at the head of `main`.
+  Checks stuck on pull-request heads are tracked for 0.10.76 in #3139.
+
 ## 0.10.74 - 2026-12-10
 
 The code changes below landed through the 0.10.74 close-out epic (#2998, merged into `dev` as #3025); contributor guidance and configuration came through #3026 (see Changed).

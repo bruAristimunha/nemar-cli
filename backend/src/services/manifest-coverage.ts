@@ -170,7 +170,7 @@ export async function listAllPublishedVersions(env: Bindings): Promise<VersionRo
   //
   // `visibility='public'` is load-bearing: the probe path below fetches
   // `data.nemar.org/<id>/<v>/summary.json`, and that route gates on
-  // `loadPublishedDataset` (which 404s every non-public dataset). Without
+  // `loadPublicGate` (which 404s every non-public dataset). Without
   // this filter, every PRIVATE-but-published dataset (e.g. nm000103-nm000107
   // are intentionally private in prod) would classify as `missing` and
   // trigger `--fix` to regenerate an S3 artifact that nobody can read.

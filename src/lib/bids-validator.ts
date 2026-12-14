@@ -231,6 +231,14 @@ function buildValidatorArgs(
   if (options.verbose) {
     args.push("--verbose");
   }
+  const hasMaxRows = options.extraArgs?.some(
+    (arg) => arg === "--max-rows" || arg.startsWith("--max-rows="),
+  );
+  if (!hasMaxRows) {
+    // @bids/validator defaults to 1,000 rows per TSV, which truncates
+    // participants.tsv on large cohorts and causes false PARTICIPANT_ID_MISMATCH (#2952).
+    args.push("--max-rows", "-1");
+  }
   if (options.extraArgs?.length) {
     args.push(...options.extraArgs);
   }

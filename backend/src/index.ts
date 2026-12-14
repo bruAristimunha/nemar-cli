@@ -143,9 +143,13 @@ import {
 import { getActiveNotices } from "./services/notices";
 import { logoutTickLogLine, runOidcLogoutRetryTick } from "./services/oidc-logout";
 import { sweepStalePrReviews } from "./services/pr-review";
+import type { GateDefer } from "./services/public-gate";
 import { resumeCappedDenials, sendAutoDenyDigest } from "./services/publication-auto-deny";
 import { sweepPublicationReviews } from "./services/publication-review";
-import { sweepBlockedBidsValidationRequests } from "./services/publication-sweep";
+import {
+  type BlockedSweepResult,
+  sweepBlockedBidsValidationRequests,
+} from "./services/publication-sweep";
 import { dispatchQueueBatch } from "./services/queue-dispatch";
 import { runRecordingStatsSweepCron } from "./services/recording-stats-sweep";
 import { runSignalDefaultsSweepCron } from "./services/signal-defaults-sweep";
@@ -489,8 +493,9 @@ app.use("*", async (c, next) => {
   if (route === "mcp") {
     return mcpRoutes.fetch(c.req.raw, c.env, c.executionCtx);
   }
-  // derivatives.nemar.org (derivatives-test.nemar.org in staging): the public derivative host (card D5,
-  // ADR 0178), its own sub-app like the zarr fork; resolveHostRoute calls it `api` (see isDerivativesHost).
+  // derivatives.nemar.org (derivatives-test.nemar.org in staging) is the public derivative host.
+  // See ADR "The public derivative host is the Zarr host's twin, and lists only stored derivatives".
+  // It has its own sub-app like the Zarr fork. resolveHostRoute calls it `api` (see isDerivativesHost).
   // The path is rewritten under the sub-app's one mount, so the sub-app and the rate limiter see the same
   // path shape on every host; the sub-app answers 404 to everything until DERIVATIVES_HOSTNAME is set.
   if (isDerivativesHost(new URL(c.req.url).hostname, c.env)) {
@@ -543,8 +548,17 @@ setWorkerRouteSource(() => app.routes);
  *   warning runway (30/14/7/2/1 days) and, at the deadline, asks admins to
  *   delete manually via `nemar admin dataset delete`. Real archive data is only
  *   ever removed by a deliberate human action.
+ *
+ * Every cascade delete and import rollback here is handed `defer`, which collects the gate purge's
+ * delayed second attempt (ADR 0173); the run awaits them all before it returns, so they finish
+ * inside this job's own `beat` instead of a second `ctx.waitUntil`, which `scheduled()` does not
+ * allow (test/scheduled-heartbeat-wiring.unit.test.ts). Each is bounded by `WAIT_UNTIL_CEILING_MS`.
  */
 async function scheduledCleanup(env: Bindings): Promise<void> {
+  const deferred: Promise<unknown>[] = [];
+  const defer: GateDefer = (work) => {
+    deferred.push(work);
+  };
   const db = env.DB;
   const now = new Date();
   const results: Array<{
@@ -608,7 +622,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   async function deleteRows(rows: Array<{ dataset_id: string }>): Promise<void> {
     for (const row of rows) {
       try {
-        const result = await deleteDatasetCascade(db, env, row.dataset_id, {});
+        const result = await deleteDatasetCascade(db, env, row.dataset_id, { defer });
         results.push({
           dataset_id: row.dataset_id,
           success: result.deleted,
@@ -928,7 +942,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
             .bind(row.dataset_id)
             .run();
           if (upd.meta.changes > 0) {
-            await runImportRecovery(db, env, row.dataset_id);
+            await runImportRecovery(db, env, row.dataset_id, { defer });
             importsSwept++;
           }
         } catch (err) {
@@ -955,7 +969,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   //    and rewrite their status. Narrowed rather than skipped: staging needs
   //    this sweep, since an exemplar published while BIDS validation is still
   //    running lands in 'blocked' and would otherwise stay stuck.
-  let blockedSweep = {
+  let blockedSweep: BlockedSweepResult = {
     scanned: 0,
     unblocked: 0,
     reblocked: 0,
@@ -963,6 +977,10 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
     deferred: 0,
     skipped: 0,
     gateReads: 0,
+    redispatched: 0,
+    stuck: 0,
+    redispatchCapped: 0,
+    redispatchDeferred: 0,
   };
   try {
     blockedSweep = await sweepBlockedBidsValidationRequests(env);
@@ -1018,6 +1036,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   } catch (err) {
     console.error("Scheduled cleanup: failed to write audit log:", err);
   }
+  await Promise.allSettled(deferred);
   console.log(
     `Scheduled cleanup: ${deleted} deleted, ${failed} failed; staleness warned=${staleness.warned} adminNotified=${staleness.adminNotified} reset=${staleness.reset}; importsSwept=${importsSwept}; blockedSweep unblocked=${blockedSweep.unblocked} reblocked=${blockedSweep.reblocked} errors=${blockedSweep.errors} deferred=${blockedSweep.deferred} skipped=${blockedSweep.skipped}; testAccountSweep ran=${testAccountSweep.ran} tombstoned=${testAccountSweep.tombstoned} skipped=${testAccountSweep.skipped} errors=${testAccountSweep.errors}`,
   );

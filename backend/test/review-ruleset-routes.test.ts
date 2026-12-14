@@ -104,6 +104,7 @@ function env(): Bindings {
 
 interface DatasetOpts {
   status?: string;
+  source?: string;
   visibility?: string;
   anonymous?: number;
   first_published_at?: string | null;
@@ -114,8 +115,8 @@ interface DatasetOpts {
 function seedDataset(id: string, o: DatasetOpts = {}): void {
   db.run(
     `INSERT INTO datasets (dataset_id, name, owner_user_id, is_sandbox, github_repo,
-                           status, visibility, anonymous, first_published_at)
-     VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+                           status, visibility, anonymous, first_published_at, source)
+     VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       `A sufficiently descriptive title for ${id}`,
@@ -125,6 +126,7 @@ function seedDataset(id: string, o: DatasetOpts = {}): void {
       o.visibility ?? "public",
       o.anonymous ?? 0,
       o.first_published_at === undefined ? "2026-01-01 00:00:00" : o.first_published_at,
+      o.source ?? null,
     ],
   );
 }
@@ -1777,4 +1779,67 @@ describe("GET /admin/fleet/drift and the review", () => {
     expect(refused.body.buckets.REVIEW_RULESET_STRAY).toBeUndefined();
     expect(refused.body.buckets.REVIEW_RULESET_MISSING).toBeUndefined();
   });
+});
+
+describe("GET /admin/fleet/mirror-rulesets", () => {
+  test("pages public mirrors, distinguishing missing from an unread ruleset list", async () => {
+    seedDataset("on000201", { source: "openneuro" });
+    seedDataset("on000202", { source: "openneuro" });
+    seedDataset("on000203", { source: "openneuro", visibility: "private" });
+    seedDataset("on000204", { source: "openneuro", anonymous: 1, first_published_at: null });
+    seedDataset("on000205");
+    seedDataset("on000206", { source: "openneuro", github_repo: null });
+    seedDataset("on000207", { source: "openneuro" });
+    seedDataset("on000208", { source: "openneuro" });
+    seedDataset("nm000201");
+    await ensureBranchRuleset("on000201", APP_TOKEN, { checks: deriveContexts("on000201") });
+
+    const page = async (query: string) => {
+      const response = await app.request(
+        `/admin/fleet/mirror-rulesets?${query}`,
+        { headers: { Authorization: `Bearer ${ADMIN_KEY}` } },
+        env(),
+      );
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    expect(await page("limit=2")).toEqual({
+      scanned: 2,
+      next_after: "on000202",
+      present: 1,
+      missing: ["on000202"],
+      unknown: [],
+    });
+
+    standIn.failNext("GET", /on000207\/rulesets$/, 500, 3);
+    standIn.failNext("GET", /on000208\/rulesets$/, 404, 3);
+    expect(await page("after=on000202&limit=2")).toEqual({
+      scanned: 2,
+      next_after: null,
+      present: 0,
+      missing: [],
+      unknown: ["on000207", "on000208"],
+    });
+  }, 12_000);
+});
+
+test("fleet drift reports a protected mirror's red check with the mirror note", async () => {
+  seedDataset("on000201", { source: "openneuro" });
+  seedDataset("on000202", { source: "openneuro" });
+  await ensureBranchRuleset("on000201", APP_TOKEN, { checks: deriveContexts("on000201") });
+  standIn.bidsConclusion.set("on000201", "failure");
+
+  const response = await app.request(
+    "/admin/fleet/drift?prefix=on",
+    { headers: { Authorization: `Bearer ${ADMIN_KEY}` } },
+    env(),
+  );
+  expect(response.status).toBe(200);
+  const body = (await response.json()) as Json;
+  expect(body.buckets).toMatchObject({
+    RED_REQUIRED_CHECK: ["on000201"],
+    PUBLIC_UNPROTECTED: ["on000202"],
+  });
+  expect(body.repos[0].note).toBe("mirror: later changes must pass BIDS");
+  expect(body.repos[1].note).toBeUndefined();
 });

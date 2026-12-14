@@ -36,15 +36,18 @@
 
 import type { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import type { Server } from "bun";
 import { Hono } from "hono";
 import { __limits, __resetCacheBreakerForTests } from "../src/middleware/rateLimit";
 import { dataRoutes } from "../src/routes/data";
 import { gitFileCacheKey } from "../src/services/git-file-cache";
+import { invalidateInstallationToken } from "../src/services/github-auth";
 import { fetchGitTrackedFile } from "../src/services/github/git-file-broker";
 import { MANIFEST_TRUST_WINDOW_MS, resetManifestAnswerMemo } from "../src/services/manifest-source";
+import { publicGateKey } from "../src/services/public-gate";
 import type { Bindings, Variables } from "../src/types/bindings";
-import { DrainingCache, StalledCache } from "./helpers/cache";
+import { DrainingCache, StalledCache, keyFor } from "./helpers/cache";
 import { freshDb, realD1 } from "./helpers/d1";
 
 /**
@@ -228,6 +231,19 @@ describe("the route: the gate, then the bytes", () => {
   const PATH = "dataset_description.json";
   const manifestKey = `/nm000862/version/${VERSION}.json`;
   const publicRawPath = `/nemarDatasets/nm000862/${VERSION}/${PATH}`;
+  const BROKER_CEILING = 32 * 1024 * 1024;
+  const LARGE_PATH = "sourcedata/eeg/recording.set";
+
+  function recordingManifest(version: string, size: number, key: string, checksum = key): string {
+    return JSON.stringify({
+      dataset_id: "nm000862",
+      version,
+      doi: null,
+      concept_doi: null,
+      created: "2026-01-01T00:00:00Z",
+      files: { [LARGE_PATH]: { key, size, checksum } },
+    });
+  }
 
   /** The empty file: its git object name is the SHA-1 of `blob 0\0`. */
   function emptyManifestBody(): string {
@@ -274,6 +290,7 @@ describe("the route: the gate, then the bytes", () => {
     return {
       DB: realD1(db),
       ENVIRONMENT: "test",
+      DATA_HOSTNAME: "data.nemar.org",
       GITHUB_RAW_BASE: base,
       S3_ENDPOINT_URL: base,
       S3_BUCKET: "nemar",
@@ -304,6 +321,99 @@ describe("the route: the gate, then the bytes", () => {
     // upstream. Without it, the private case below proves nothing.
     expect(seen.some((s) => s.path === publicRawPath)).toBe(true);
     expect(seen.find((s) => s.path === publicRawPath)?.authorization).toBe("Bearer test-pat");
+  });
+
+  test("the later version serves the same oversized recording from annex", async () => {
+    const db = freshDb();
+    seed(db, "nm000862", "public");
+    db.prepare(
+      `INSERT INTO dataset_versions (dataset_id, version, doi, provider, created_at)
+       VALUES (?, '1.1.0', '10.5072/FK2test2', 'ezid', datetime('now'))`,
+    ).run("nm000862");
+    const size = BROKER_CEILING + 1;
+    const hash = "ab".repeat(32);
+    const key = `SHA256E-s${size}--${hash}.set`;
+    const objectPath = `/nm000862/objects/${key}`;
+    reset({
+      "/nm000862/version/v1.1.0.json": () =>
+        new Response(recordingManifest("1.1.0", size, key, `sha256:${hash}`)),
+      [objectPath]: () => new Response(null, { headers: { "Content-Length": String(size) } }),
+    });
+
+    const res = await app().request(
+      `/nm000862/v1.1.0/${LARGE_PATH}`,
+      { redirect: "manual" },
+      env(db),
+    );
+
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toContain(objectPath);
+    expect(seen.filter((r) => r.path === objectPath).map((r) => r.method)).toEqual(["HEAD"]);
+  });
+
+  test("HEAD and GET agree on an oversized git file: 410, no-store, HEAD bodiless", async () => {
+    const db = freshDb();
+    seed(db, "nm000862", "public");
+    reset({
+      [manifestKey]: () =>
+        new Response(recordingManifest("1.0.0", BROKER_CEILING + 1, `git:${BLOB_SHA}`)),
+    });
+
+    const url = `/nm000862/${VERSION}/${LARGE_PATH}`;
+    const head = await app().request(url, { method: "HEAD" }, env(db));
+    const get = await app().request(url, {}, env(db));
+
+    const shape = (res: Response) => ({
+      status: res.status,
+      cacheControl: res.headers.get("Cache-Control"),
+      contentType: res.headers.get("Content-Type"),
+      contentLength: res.headers.get("Content-Length"),
+    });
+    expect(shape(head)).toEqual({
+      status: 410,
+      cacheControl: "no-store",
+      contentType: "application/json",
+      contentLength: null,
+    });
+    expect({ ...shape(get), contentLength: null }).toEqual(shape(head));
+    expect(await head.text()).toBe("");
+    expect(await get.json()).toMatchObject({ reason: "too_large_in_git" });
+    expect(seen.filter((r) => r.path !== manifestKey)).toHaveLength(0);
+  });
+
+  test("a private dataset's oversized git file 404s; the gate runs before the size refusal", async () => {
+    const db = freshDb();
+    seed(db, "nm000862", "private");
+    reset({
+      [manifestKey]: () =>
+        new Response(recordingManifest("1.0.0", BROKER_CEILING + 1, `git:${BLOB_SHA}`)),
+    });
+
+    const url = `/nm000862/${VERSION}/${LARGE_PATH}`;
+    const get = await app().request(url, {}, env(db));
+    const head = await app().request(url, { method: "HEAD" }, env(db));
+
+    expect({ get: get.status, head: head.status }).toEqual({ get: 404, head: 404 });
+    expect(await get.text()).not.toContain("too_large_in_git");
+    expect(seen).toHaveLength(0);
+  });
+
+  test("a git file exactly at 32 MiB reaches the raw host", async () => {
+    const db = freshDb();
+    seed(db, "nm000862", "public");
+    const raw = `/nemarDatasets/nm000862/${VERSION}/${LARGE_PATH}`;
+    reset({
+      [manifestKey]: () =>
+        new Response(recordingManifest("1.0.0", BROKER_CEILING, `git:${BLOB_SHA}`)),
+      [raw]: () => new Response("slow down", { status: 429, headers: { "Retry-After": "30" } }),
+    });
+
+    const res = await app().request(`/nm000862/${VERSION}/${LARGE_PATH}`, {}, env(db));
+
+    expect({ status: res.status, rawRequests: seen.filter((r) => r.path === raw).length }).toEqual({
+      status: 503,
+      rawRequests: 1,
+    });
   });
 
   test("the streamed response carries the headers that keep it inert and cacheable-but-revocable", async () => {
@@ -791,6 +901,90 @@ describe("the route: the gate, then the bytes", () => {
       (globalThis as { caches?: unknown }).caches = { default: cache };
     }
 
+    test("an oversized git file refuses before the cache, miss budget, or GitHub", async () => {
+      const db = freshDb();
+      seed(db, "nm000862", "public");
+      const origin = "https://data.nemar.org";
+      const gitKey = gitFileCacheKey(origin, "nm000862", VERSION, LARGE_PATH);
+      const ip = "203.0.113.57";
+      const gitAndBudgetLookups: string[] = [];
+      const cache = new (class extends DrainingCache {
+        override async match(request: RequestInfo | URL): Promise<Response | undefined> {
+          const key = keyFor(request);
+          if (key === gitKey || key === `https://rate-limit.internal/rl:data-miss-ip:${ip}`) {
+            gitAndBudgetLookups.push(key);
+          }
+          return super.match(request);
+        }
+      })();
+      install(cache);
+
+      const installationId = 89120467;
+      const mintPath = `/app/installations/${installationId}/access_tokens`;
+      const { privateKey } = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+        publicKeyEncoding: { type: "spki", format: "pem" },
+      });
+      reset({
+        [manifestKey]: () =>
+          new Response(recordingManifest("1.0.0", BROKER_CEILING + 1, `git:${BLOB_SHA}`)),
+        [mintPath]: () =>
+          Response.json({
+            token: "test-installation-token",
+            expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+          }),
+      });
+
+      // The installation-token client has a fixed origin. Send its real HTTP
+      // request to the same loopback stand-in used by the raw and manifest clients.
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = Object.assign(
+        (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          if (url.origin === "https://api.github.com" && url.pathname === mintPath) {
+            return realFetch(`${base}${mintPath}`, init);
+          }
+          if (url.origin === base) return realFetch(input, init);
+          return Promise.reject(new Error("Test network is restricted to its loopback server"));
+        },
+        { preconnect: realFetch.preconnect },
+      );
+      let res: Response;
+      try {
+        res = await app().request(
+          `${origin}/nm000862/${VERSION}/${LARGE_PATH}`,
+          { headers: { "CF-Connecting-IP": ip } },
+          {
+            ...env(db),
+            GITHUB_APP_ID: "123",
+            GITHUB_APP_PRIVATE_KEY: privateKey,
+            GITHUB_APP_INSTALLATION_ID_NEMAR_DATASETS: String(installationId),
+          },
+        );
+      } finally {
+        globalThis.fetch = realFetch;
+        invalidateInstallationToken(installationId);
+      }
+
+      expect({
+        status: res.status,
+        gitAndBudgetLookups,
+        githubRequests: seen.filter((r) => r.path !== manifestKey).map((r) => r.path),
+      }).toEqual({ status: 410, gitAndBudgetLookups: [], githubRequests: [] });
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      expect(res.headers.get("Content-Type")).toBe("application/json");
+      expect(await res.json()).toEqual({
+        error:
+          "This version keeps the file in git above the size the data host serves; a later version may annex it (ADR 0031).",
+        reason: "too_large_in_git",
+        dataset_id: "nm000862",
+        version: VERSION,
+        path: LARGE_PATH,
+        docs: "https://docs.nemar.org/platform/data-api/",
+      });
+    });
+
     /** Same shape as `manifestBody`, naming an arbitrary sha and size --
      *  needed to simulate a manifest rewrite (ADR 0072) at the same path. */
     function manifestBodyNaming(sha: string, size: number): string {
@@ -981,17 +1175,20 @@ describe("the route: the gate, then the bytes", () => {
       expect(cache.store.size).toBeGreaterThan(0);
 
       db.prepare("UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?").run("nm000862");
+      // What the flip's purge does at Cloudflare (ADR 0173): the cached public gate answer is gone.
+      cache.store.delete(publicGateKey(env(db), "nm000862"));
       const matchesBefore = cache.matches;
       const hitsBefore = rawHits();
 
       const second = await app().request(`/nm000862/${VERSION}/${PATH}`, {}, env(db));
 
       expect(second.status).toBe(404);
-      // The gate ran first and rejected the request before the cache was
-      // ever asked (ADR 0066's amendment: nothing to purge, because nothing
-      // reaches the cache without re-proving visibility first) -- not merely
-      // that its answer went unused.
-      expect(cache.matches).toBe(matchesBefore);
+      // The gate ran first and rejected the request before the git-file cache
+      // was ever asked (ADR 0066's amendment: nothing to purge there, because
+      // nothing reaches it without re-proving visibility first) -- not merely
+      // that its answer went unused. The one match is the gate's own lookup,
+      // which misses once its key is purged.
+      expect(cache.matches).toBe(matchesBefore + 1);
       expect(rawHits()).toBe(hitsBefore);
     });
 
@@ -1032,11 +1229,11 @@ describe("the route: the gate, then the bytes", () => {
       // Far under GIT_FILE_CACHE_STALL_MS's no-waitUntil fallback bound: the
       // wedged put was handed off instead of being waited for.
       expect(elapsed).toBeLessThan(200);
-      // Two writes share this one stalled cache: the git-file entry itself,
-      // and the miss-budget counter (#1516 review) -- both handed to
-      // waitUntil, neither awaited.
-      expect(cache.puts).toBe(2);
-      expect(deferred).toHaveLength(2);
+      // Three writes share this one stalled cache: the public gate answer
+      // (ADR 0173), the git-file entry itself, and the miss-budget counter
+      // (#1516 review) -- all handed to waitUntil, none awaited.
+      expect(cache.puts).toBe(3);
+      expect(deferred).toHaveLength(3);
     });
 
     test("without an execution context, a stalled cache write is bounded and the answer is still right", async () => {
