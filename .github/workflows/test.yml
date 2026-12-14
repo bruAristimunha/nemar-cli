@@ -2,9 +2,9 @@ name: Tests
 
 on:
   push:
-    # Epic integration branches (epic-dev workflow) get the same push CI as dev
-    # so each squash-merged phase is tested where it lands.
-    branches: [main, dev, 'feature/issue-*-epic-*']
+    # Issue epics (feature/issue-N-epic-...) and release epics (feature/epic-X.Y.Z)
+    # get the same push CI as dev so each squash-merged phase is tested where it lands.
+    branches: [main, dev, 'feature/issue-*-epic-*', 'feature/epic-*']
     # NARROWED FROM '*.md' (#1339). A glob does not cross `/`, so `*.md` meant
     # every ROOT markdown file -- AGENTS.md, CLAUDE.md, README.md -- skipped this
     # workflow entirely, before `changes` was ever evaluated. That silently
@@ -18,9 +18,9 @@ on:
     paths-ignore:
       - 'CHANGELOG.md'
   pull_request:
-    # Phase PRs target the epic branch, not dev; without this pattern they ran
-    # with no test workflow at all (found on epic #1181, 2026-09-02).
-    branches: [main, dev, 'feature/issue-*-epic-*']
+    # Phase PRs target epic branches. The 0.10.75 phase PRs ran without Tests
+    # until feature/epic-* was added (#3099). test/workflow-yaml.test.ts pins both lists.
+    branches: [main, dev, 'feature/issue-*-epic-*', 'feature/epic-*']
     # No paths-ignore here, unlike push: `lint` and `unit-pure` are required
     # checks on dev and main, so a pull request that skipped this workflow could
     # never report them and could not merge. A CHANGELOG-only release entry

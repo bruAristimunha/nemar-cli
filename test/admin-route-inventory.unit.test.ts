@@ -220,6 +220,8 @@ const EXPECTED_ENTRIES: Record<string, number> = {
   // ADR 0173: the operator's re-purge of one dataset's cached public gate answer. One handler.
   "POST /datasets/:id/purge-gate": 1,
   "GET /fleet/drift": 1,
+  // ADR 0184: the published OpenNeuro mirrors the branch-ruleset backfill would protect. One handler.
+  "GET /fleet/mirror-rulesets": 1,
   "POST /datasets/:id/enforce": 2,
   "POST /datasets/:id/revalidate": 1,
   "POST /datasets/enforce/bulk": 2,
@@ -482,7 +484,7 @@ describe("admin route inventory", () => {
   });
 
   test("entry total is pinned", () => {
-    expect(adminRoutes.routes.length).toBe(307);
+    expect(adminRoutes.routes.length).toBe(308);
   });
 
   // The count pin above can't see a SWAP of the router-level middleware

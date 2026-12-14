@@ -22,19 +22,28 @@ import { hashApiKey } from "../src/services/token";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { validateImportStateBodyAtDev } from "./fixtures/import-state-dev/validator";
 import { freshDb, freshDbWithForeignKeys, realD1 } from "./helpers/d1";
+import { keepMiniflareForFile, selectOne, startMiniflare } from "./helpers/miniflare-lifecycle";
 
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 const body = () => dataVerifiedPayload("ds000123", "on000123", { commit: COMMIT, keys: 184 });
 
-test("the unchecked attestation is private, moves no status and clears on re-dispatch", async () => {
-  const mf = new Miniflare({
-    modules: true,
-    script: "export default { fetch() { return new Response(null, { status: 204 }); } };",
-    compatibilityDate: "2024-12-01",
-    d1Databases: ["DB"],
+describe("the unchecked attestation on workerd D1", () => {
+  const kept = keepMiniflareForFile({
+    start: () =>
+      startMiniflare(
+        () =>
+          new Miniflare({
+            modules: true,
+            script: "export default { fetch() { return new Response(null, { status: 204 }); } };",
+            compatibilityDate: "2024-12-01",
+            d1Databases: ["DB"],
+          }),
+      ),
+    probe: async ({ mf }) => selectOne(await mf.getD1Database("DB")),
   });
-  try {
-    const db = await mf.getD1Database("DB");
+
+  test("the unchecked attestation is private, moves no status and clears on re-dispatch", async () => {
+    const db = await kept.current.mf.getD1Database("DB");
     // Install the finalized schema from the repository's SQLite fixture on workerd. This exercises
     // the actual D1 binding and route SQL without replaying migrations against D1.
     using schema = freshDbWithForeignKeys();
@@ -163,10 +172,8 @@ test("the unchecked attestation is private, moves no status and clears on re-dis
       scrub_unchecked: null,
       scrub_unchecked_total: null,
     });
-  } finally {
-    await mf.dispose();
-  }
-}, 30_000);
+  }, 30_000);
+});
 
 describe("the data check's payload", () => {
   test("passes the import-state validator as dev had it: the new fields are ignored, not refused", () => {

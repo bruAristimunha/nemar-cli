@@ -9,7 +9,7 @@
  * caller has (the onboard workflow configures one).
  */
 
-const IDENTITY = {
+export const TEST_GIT_IDENTITY = {
   GIT_AUTHOR_NAME: "NEMAR Test",
   GIT_AUTHOR_EMAIL: "test@nemar.test",
   GIT_COMMITTER_NAME: "NEMAR Test",
@@ -23,8 +23,8 @@ const IDENTITY = {
  * the string "undefined".
  */
 export function useTestGitIdentity(): () => void {
-  const saved = Object.keys(IDENTITY).map((key) => [key, process.env[key]] as const);
-  Object.assign(process.env, IDENTITY);
+  const saved = Object.keys(TEST_GIT_IDENTITY).map((key) => [key, process.env[key]] as const);
+  Object.assign(process.env, TEST_GIT_IDENTITY);
   return () => {
     for (const [key, value] of saved) {
       if (value === undefined) Reflect.deleteProperty(process.env, key);

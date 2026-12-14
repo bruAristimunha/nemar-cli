@@ -37,7 +37,7 @@ import { listAnnexedKeys } from "../src/lib/git-annex/transfer";
 import { DATA_AVAILABILITY_MARKER } from "../src/lib/import-finalize-gate";
 import type { ImportManifest, ImportManifestItem } from "../src/lib/s3-server-copy";
 import { makeScratch, run } from "./helpers/annex-repo";
-import { useTestGitIdentity } from "./helpers/git-identity";
+import { TEST_GIT_IDENTITY, useTestGitIdentity } from "./helpers/git-identity";
 import { toolOrFail } from "./scrub/helpers/require-tools";
 import { type S3Standin, startS3Standin } from "./scrub/helpers/s3-standin";
 
@@ -151,8 +151,9 @@ describe.skipIf(!awsInstalled)("finalizeImport and a mirror's gap after content 
     const gitconfig = join(root.root, "gitconfig");
     writeFileSync(
       gitconfig,
-      // git-annex refuses a loopback address for a special remote unless it is allowed.
-      `[url "file://${origins}/"]\n\tinsteadOf = https://github.com/nemarDatasets/\n[init]\n\tdefaultBranch = main\n[annex "security"]\n\tallowed-ip-addresses = 127.0.0.1\n`,
+      // git-annex refuses a loopback address for a special remote unless it is allowed. No guessed
+      // identity, as on a CI runner: the child gets TEST_GIT_IDENTITY or git-annex init fails.
+      `[url "file://${origins}/"]\n\tinsteadOf = https://github.com/nemarDatasets/\n[init]\n\tdefaultBranch = main\n[annex "security"]\n\tallowed-ip-addresses = 127.0.0.1\n[user]\n\tuseConfigOnly = true\n`,
     );
     const configDir = join(root.root, "nemar-config");
     mkdirSync(configDir, { recursive: true });
@@ -164,6 +165,7 @@ describe.skipIf(!awsInstalled)("finalizeImport and a mirror's gap after content 
       }),
     );
     childEnv = {
+      ...TEST_GIT_IDENTITY,
       HOME: home,
       AWS_ACCESS_KEY_ID: "ASIATESTDUMMY000001",
       AWS_SECRET_ACCESS_KEY: "dummySecretAccessKeyForFinalizeMirror",

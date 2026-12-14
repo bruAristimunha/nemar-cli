@@ -2039,7 +2039,8 @@ describe("process sampling", () => {
     try {
       for (let i = 0; i < 400 && !existsSync(calls); i++) await Bun.sleep(10);
     } finally {
-      process.env.PATH = savedPath;
+      if (savedPath === undefined) Reflect.deleteProperty(process.env, "PATH");
+      else process.env.PATH = savedPath;
     }
     expect(existsSync(calls)).toBe(true);
     // The failed ps has had time to surface, yet the sampler waits for the run it samples.
