@@ -1,7 +1,8 @@
 # ADR 0182: Dataset repositories run no Actions jobs; the App webhook dispatches every check
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-12
+**Accepted:** 2026-12-14
 **Owner:** Seyed Yahya Shirazi
 
 ## Context

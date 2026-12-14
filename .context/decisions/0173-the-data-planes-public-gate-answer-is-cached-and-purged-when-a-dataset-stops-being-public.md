@@ -1,7 +1,8 @@
 # ADR 0173: The data plane's public gate answer is cached, and purged when a dataset stops being public
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-10
+**Accepted:** 2026-12-14
 **Owner:** Seyed Yahya Shirazi
 **Decided by:** the owner, 2026-12-10 (cache instead of throttling; a 7-day TTL; the operator re-purge command; the purge token's name)
 

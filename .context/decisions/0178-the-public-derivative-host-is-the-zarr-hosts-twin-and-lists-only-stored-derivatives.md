@@ -1,7 +1,8 @@
 # ADR 0178: The public derivative host is the Zarr host's twin, and lists only stored derivatives
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-10
+**Accepted:** 2026-12-14
 **Owner:** Seyed Yahya Shirazi
 
 Plan derivative-store-direct, card D5.

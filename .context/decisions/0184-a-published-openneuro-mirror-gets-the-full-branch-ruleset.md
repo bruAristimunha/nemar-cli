@@ -1,7 +1,8 @@
 # ADR 0184: A published OpenNeuro mirror gets the full branch ruleset: the import is exempt from BIDS validation, later changes are not
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-12
+**Accepted:** 2026-12-14
 **Owner:** Seyed Yahya Shirazi
 **Supersedes in part:** [ADR 0179](0179-an-openneuro-mirror-skips-nemars-bids-validation.md)
 

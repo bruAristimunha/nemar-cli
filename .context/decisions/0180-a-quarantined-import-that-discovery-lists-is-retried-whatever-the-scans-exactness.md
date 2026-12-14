@@ -1,7 +1,8 @@
 # ADR 0180: A quarantined import that discovery lists is retried whatever the scan's exactness
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-12
+**Accepted:** 2026-12-14
 **Owner:** Seyed Yahya Shirazi
 
 ## Context

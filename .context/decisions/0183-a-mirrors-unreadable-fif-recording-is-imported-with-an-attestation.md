@@ -2,6 +2,7 @@
 
 **Status:** accepted
 **Date:** 2026-12-12
+**Accepted:** 2026-12-14
 **Owner:** Seyed Yahya Shirazi
 **Supersedes in part:** [ADR 0089, An import scrubs before it copies and waits for the identifier screen](0089-an-import-scrubs-before-it-copies-and-waits-for-the-identifier-screen.md) and [ADR 0159, A FIF recording's identifying subject values are replaced in place, size for size, by the import and by every correction](0159-a-fif-recordings-identifying-subject-values-are-replaced-in-place-size-for-size.md), for eligible unchecked FIFs on first imports and their unreleased retries.
 

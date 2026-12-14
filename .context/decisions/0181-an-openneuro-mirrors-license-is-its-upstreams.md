@@ -1,7 +1,8 @@
 # ADR 0181: An OpenNeuro mirror's license is its upstream's
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-11
+**Accepted:** 2026-12-14
 **Owner:** Seyed Yahya Shirazi
 **Supersedes in part:** [The server acknowledges a mirror's unread formats and names every held cause](0157-the-server-acknowledges-a-mirrors-unread-formats-and-names-every-held-cause.md), which held mirrors as `license-unknown` when neither mirror record supplied a snapshot tag.
 

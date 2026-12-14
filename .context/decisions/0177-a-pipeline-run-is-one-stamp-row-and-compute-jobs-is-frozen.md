@@ -1,7 +1,8 @@
 # ADR 0177: A pipeline run is one stamp row, and `compute_jobs` is frozen
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-10
+**Accepted:** 2026-12-10
 **Owner:** Seyed Yahya Shirazi
 
 Plan derivative-store-direct, card SCHEMA; nemar-cli #3038, Part 1.
