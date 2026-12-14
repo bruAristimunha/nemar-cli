@@ -1239,6 +1239,67 @@ function failedJob(db: Database, id: string, failedAtMs: number, status = "faile
 }
 
 describe("a retry is claimed before it is sent: the daily sweep and the fast first retry never both send", () => {
+  test.each(["failed", "incomplete"])(
+    "an engine retry of a %s job can post its unchecked record",
+    async (status) => {
+      resetGh();
+      using db = freshDb();
+      const now = Date.now();
+      const id = "on000001";
+      failedJob(db, id, now - 60 * 60 * 1000, status);
+      const rows = db.prepare(IMPORT_RETRY_CANDIDATES_QUERY).all(at(now), 25) as never[];
+      const inputs = rows.map((r) => retryCandidateInput(r, { complete: false }, now));
+      const env = { ...retryEnv(db), NEMAR_WEBHOOK_TOKEN: "test-attestation-token" };
+      expect((await runDailyRetryTick(env, inputs, now)).dispatched).toBe(1);
+      expect(gh.sent).toEqual(["ds000001"]);
+
+      const state = db.prepare(
+        "SELECT status, stage, attempt_started_at, last_error FROM import_jobs WHERE dataset_id = ?",
+      );
+      const before = state.get(id);
+      expect(before).toMatchObject({ status, attempt_started_at: expect.any(String) });
+      const app = new Hono();
+      app.route("/webhooks", webhooks);
+      const recordings = [
+        {
+          path: "sub-01/meg/sub-01_task-rest_meg.fif",
+          key: "WORM-s5-m17--recording.fif",
+          word: "fif-corrupt",
+        },
+      ];
+      const response = await app.request(
+        "/webhooks/import-state",
+        {
+          method: "POST",
+          headers: {
+            "X-Webhook-Token": env.NEMAR_WEBHOOK_TOKEN,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            dataset_id: id,
+            source: "openneuro",
+            source_id: "ds000001",
+            stage: "prepare",
+            status: "preparing",
+            scrub_unchecked: recordings,
+            scrub_unchecked_total: 1,
+          }),
+        },
+        env,
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ scrub_unchecked_recorded: true });
+      expect(state.get(id)).toEqual(before);
+      expect(
+        db
+          .prepare(
+            "SELECT scrub_unchecked, scrub_unchecked_total FROM import_jobs WHERE dataset_id = ?",
+          )
+          .get(id),
+      ).toEqual({ scrub_unchecked: JSON.stringify(recordings), scrub_unchecked_total: 1 });
+    },
+  );
+
   test("the daily sweep's stale read loses to the fast first retry's claim", async () => {
     resetGh();
     const db = freshDb();

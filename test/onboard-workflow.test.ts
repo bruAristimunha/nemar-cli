@@ -16,6 +16,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
+import { PREPARE_STOPPED_WORDS } from "../src/lib/import-openneuro";
+import { IMPORT_SCRUB_REFUSALS } from "../src/lib/import-scrub";
 
 const wf = parse(
   readFileSync(
@@ -225,6 +227,28 @@ describe("onboard-openneuro prepare inputs", () => {
     expect(prepareStep.env?.OPENNEURO_TAG).toBe("${{ needs.parse-ids.outputs.tag }}");
   });
 
+  test("Prepare import can authenticate its scrub attestation", () => {
+    expect(prepareStep.env?.NEMAR_WEBHOOK_TOKEN).toBe("${{ secrets.NEMAR_WEBHOOK_TOKEN }}");
+  });
+
+  test("the Prepare reporter accepts exactly the closed CLI failure words and its runner classes", () => {
+    const reporter = doc.jobs.prepare.steps.find((s) => s.name === "Report prepare failure")?.run;
+    expect(reporter).toBeDefined();
+    const classCase = /case "\$class" in\n([\s\S]*?)\n\s*esac/.exec(reporter ?? "")?.[1] ?? "";
+    const fixed = [...classCase.matchAll(/^\s*([a-z|\-]+)\) msg="\$class" ;;/gm)].flatMap(
+      ([, words]) => words.split("|"),
+    );
+    expect(fixed.sort()).toEqual(
+      [
+        ...PREPARE_STOPPED_WORDS,
+        "prepare-cli-help-unavailable",
+        "prepare-disk-insufficient",
+      ].sort(),
+    );
+    const reasonCase = /case "\$reason" in\n\s*([a-z|\-]+)\)/.exec(classCase)?.[1] ?? "";
+    expect(reasonCase.split("|").sort()).toEqual([...IMPORT_SCRUB_REFUSALS].sort());
+  });
+
   test("only a manual workflow input can raise the scrub bound", () => {
     expect(doc.on.workflow_dispatch.inputs.normalize_max_gb).toMatchObject({
       required: false,
@@ -293,11 +317,9 @@ describe("onboard-openneuro prepare inputs", () => {
       const insufficient = run(required - 1);
       expect(insufficient.exitCode).toBe(1);
       expect(insufficient.stdout.toString()).toContain(
-        `::error::Prepare with normalize_max_gb=20 requires ${required} free bytes; ${required - 1} free bytes`,
+        `::error::prepare-disk-insufficient required-bytes=${required} available-bytes=${required - 1}`,
       );
-      expect(readFileSync(log, "utf8")).toContain(
-        `✖ Prepare with normalize_max_gb=20 requires ${required}`,
-      );
+      expect(readFileSync(log, "utf8")).toContain("✖ prepare-failure: prepare-disk-insufficient");
       expect(existsSync(outputs)).toBe(false);
       expect(run(required).exitCode).toBe(0);
       expect(readFileSync(outputs, "utf8")).toBe(`tmpdir=${dir}\n`);
@@ -377,9 +399,9 @@ describe("onboard-openneuro prepare inputs", () => {
         expect(Number(available)).toBeGreaterThan(rootFree + mntFree);
         expect(run.exitCode).toBe(1);
         expect(run.stdout.toString()).toContain(
-          `${available} free bytes are available on ${selected}.`,
+          `required-bytes=${(2 * bound + 5) * 1024 ** 3} available-bytes=${available}`,
         );
-        expect(readFileSync(log, "utf8")).toContain(`available on ${selected}.`);
+        expect(readFileSync(log, "utf8")).toBe("✖ prepare-failure: prepare-disk-insufficient\n");
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -509,7 +531,7 @@ describe("onboard-openneuro prepare inputs", () => {
         expect(args(out)).toEqual(["--tag", "1.0.1"]);
       } else {
         expect(args(out)).toEqual([]);
-        expect(out + err).toContain("has no --tag");
+        expect(out + err).toContain("prepare-cli-tag-unsupported");
       }
 
       // Colored help is stripped before it is matched, so FORCE_COLOR changes nothing.
@@ -544,7 +566,7 @@ describe("onboard-openneuro prepare inputs", () => {
       ]);
       expect(await without.exited).toBe(0);
       expect(args(none)).toEqual([]);
-      expect(none).not.toContain("has no --tag");
+      expect(none).not.toContain("prepare-cli-tag-unsupported");
 
       const bounded = Bun.spawn(["bash", "-e", script], {
         env: { ...env, OPENNEURO_TAG: "", NORMALIZE_MAX_GB: "20", PREPARE_TMPDIR: dir },
@@ -609,12 +631,12 @@ describe("onboard-openneuro prepare inputs", () => {
 
       const tagged = await run("1.0.1");
       expect(tagged.code).not.toBe(0);
-      expect(tagged.out).toContain("::error::The installed nemar CLI printed no help");
+      expect(tagged.out).toContain("::error::prepare-cli-help-unavailable");
       expect(tagged.out).not.toContain("REACHED_IMPORT");
-      expect(tagged.out).not.toContain("has no --tag");
+      expect(tagged.out).not.toContain("prepare-cli-tag-unsupported");
       // The reason is in the log as a CLI failure line, where the prepare reporter reads it.
       const log = readFileSync(join(dir, "prepare-ds004362.log"), "utf-8");
-      expect(log).toStartWith("✖ nemar admin import openneuro --help printed nothing");
+      expect(log).toStartWith("✖ prepare-failure: prepare-cli-help-unavailable");
 
       const untagged = await run("");
       expect(untagged.code).toBe(0);

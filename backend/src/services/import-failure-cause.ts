@@ -147,7 +147,7 @@ const RULES: {
     label: "auth-invalid",
     summary:
       "GitHub rejected the credential. NEMAR_GITHUB_PAT (repo secret on nemarDatasets/.github) is expired, revoked, or lacks Contents: write.",
-    match: /Invalid username or token|Authentication failed for/i,
+    match: /Invalid username or token|Authentication failed for|^git-auth-invalid$/i,
   },
   {
     cause: "annex_uuid_conflict",
@@ -171,14 +171,14 @@ const RULES: {
     // (force-push refused) and GH007 (private email blocked), none of which is a
     // protection rule -- and each would then be handed the summary below, which
     // would send triage to the wrong issue entirely.
-    match: /GH0(?:06|13):|Repository rule violations|protected branch/i,
+    match: /GH0(?:06|13):|Repository rule violations|protected branch|^git-branch-protection$/i,
   },
   {
     cause: "git_divergence",
     label: "git-divergence",
     summary:
       "The dataset repo's main has diverged from the import's history and auto-rebase failed. Needs a human to reconcile the two histories.",
-    match: /diverging commits|auto-rebase failed/i,
+    match: /diverging commits|auto-rebase failed|^git-divergence$/i,
   },
   {
     cause: "bids_validation",
@@ -191,14 +191,14 @@ const RULES: {
     label: "rate-limit",
     summary:
       "GitHub rate-limited the run. Retrying later is usually sufficient; a burst of dispatches is the usual trigger.",
-    match: /secondary rate limit|API rate limit exceeded/i,
+    match: /secondary rate limit|API rate limit exceeded|^github-rate-limit$/i,
   },
   {
     cause: "timeout",
     label: "timeout",
     summary:
       "The job hit its time limit or was cancelled. Large datasets may need sharding or a longer window.",
-    match: /timed out|exceeded the maximum execution time|The job was cancelled/i,
+    match: /timed out|exceeded the maximum execution time|The job was cancelled|^prepare-timeout$/i,
   },
 ];
 
@@ -221,7 +221,7 @@ export function classifyImportFailure(args: {
   stage: string;
   lastError: string | null | undefined;
 }): ClassifiedImportFailure {
-  const message = args.lastError?.trim();
+  const message = args.lastError?.trim().replace(/^prepare-failure:\s*/i, "");
   if (!message) return UNKNOWN;
   for (const rule of RULES) {
     if (rule.match.test(message)) {

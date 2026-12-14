@@ -4634,6 +4634,7 @@ const importOpenneuroCommand = new Command("openneuro")
         const { parseShardArg } = await import("../lib/s3-server-copy.js");
         const opts = {
           workDir: options.dir,
+          local: options.local === true,
           skipData: options.skipData,
           trustUpstream: options.trustUpstream,
           persistStaging: true,
@@ -4666,6 +4667,7 @@ const importOpenneuroCommand = new Command("openneuro")
         try {
           await importOpenNeuro(ids[0], {
             workDir: options.dir,
+            local: true,
             skipData: options.skipData,
             trustUpstream: options.trustUpstream,
             normalizeMaxBytes,
@@ -4872,6 +4874,14 @@ importCommand
             `  ${r.dataset_id.padEnd(12)} ${(r.source_id || "-").padEnd(12)} ${r.stage.padEnd(10)} ${color(r.status.padEnd(12))} ${updated}`,
           );
           if (r.last_error) console.log(chalk.red(`    ${r.last_error}`));
+          if (r.scrub_unchecked && r.scrub_unchecked_total != null) {
+            console.log(
+              `    unchecked recordings (${r.scrub_unchecked.length} of ${r.scrub_unchecked_total}):`,
+            );
+            for (const { path, key, word } of r.scrub_unchecked) {
+              console.log(`      ${plain(path)}  ${plain(key ?? "-")}  ${plain(word)}`);
+            }
+          }
           if (r.workflow_run_url) console.log(chalk.dim(`    run: ${r.workflow_run_url}`));
           if (r.blocklisted) {
             console.log(
