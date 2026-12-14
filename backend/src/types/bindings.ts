@@ -189,11 +189,9 @@ export interface Bindings {
    *  is unchanged; staging sets mcp-test.nemar.org so the one dev worker
    *  answers on the -test host. See index.ts host fork and routes/mcp.ts. */
   MCP_HOSTNAME?: string;
-  /** Hostname of the public derivative host (plan derivative-store-direct, card D5; ADR 0178). Unlike the
-   *  hosts above it has no default that lights it: the host fork sends `derivatives.nemar.org` to the sub-app
-   *  when this is unset, and the sub-app answers 404 to every request until this is set. Only staging's
-   *  `[env.dev.vars]` sets it (`derivatives-test.nemar.org`); production's is card D5P's. See
-   *  routes/derivatives-host.ts. */
+  /** Hostname set in production and staging (ADR "The public derivative host is the Zarr host's twin,
+   *  and lists only stored derivatives"). If unset, the host fork sends `derivatives.nemar.org` to the
+   *  sub-app and the sub-app answers 404 to every request. See routes/derivatives-host.ts. */
   DERIVATIVES_HOSTNAME?: string;
   /** Base origin for data-plane bytes_url links embedded in served manifests
    *  (epic #923), no trailing slash. Defaults to https://data.nemar.org so prod

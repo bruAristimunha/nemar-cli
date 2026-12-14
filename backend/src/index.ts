@@ -490,8 +490,9 @@ app.use("*", async (c, next) => {
   if (route === "mcp") {
     return mcpRoutes.fetch(c.req.raw, c.env, c.executionCtx);
   }
-  // derivatives.nemar.org (derivatives-test.nemar.org in staging): the public derivative host (card D5,
-  // ADR 0178), its own sub-app like the zarr fork; resolveHostRoute calls it `api` (see isDerivativesHost).
+  // derivatives.nemar.org (derivatives-test.nemar.org in staging) is the public derivative host.
+  // See ADR "The public derivative host is the Zarr host's twin, and lists only stored derivatives".
+  // It has its own sub-app like the Zarr fork. resolveHostRoute calls it `api` (see isDerivativesHost).
   // The path is rewritten under the sub-app's one mount, so the sub-app and the rate limiter see the same
   // path shape on every host; the sub-app answers 404 to everything until DERIVATIVES_HOSTNAME is set.
   if (isDerivativesHost(new URL(c.req.url).hostname, c.env)) {

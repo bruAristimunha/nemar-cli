@@ -1,11 +1,10 @@
 /**
- * The public derivative host (plan derivative-store-direct, card D5; ADR 0178): `derivatives.nemar.org` in
- * production and `derivatives-test.nemar.org` on staging, the Zarr host's twin (`routes/zarr-data.ts`) for the
- * direct derivative store of ADR 0175. Paths, words, bounds and answer shapes are
- * `shared/contract/derivative-host.ts`'s.
+ * ADR "The public derivative host is the Zarr host's twin, and lists only stored derivatives".
+ * The public derivative host serves the direct derivative store alongside `routes/zarr-data.ts`.
+ * `shared/contract/derivative-host.ts` declares its paths, words, bounds and answer shapes.
  *
- * DARK BY DEFAULT. Every request answers 404 unless `DERIVATIVES_HOSTNAME` is set; only staging's
- * `[env.dev.vars]` sets it, and production's route and variable are card D5P's.
+ * DARK BY DEFAULT. Every request answers 404 unless `DERIVATIVES_HOSTNAME` is set.
+ * Production sets it to `derivatives.nemar.org` and staging sets it to `derivatives-test.nemar.org`.
  *
  * ONE ENTRY. The host fork in `index.ts` rewrites a request's path to `/derivativesproxy<path>` before it
  * dispatches here, and the API and workers.dev hosts reach the same sub-app at that mount, so this sub-app
@@ -1038,7 +1037,7 @@ async function serve(c: HostContext, deps: DerivativesHostDeps): Promise<Respons
   );
 }
 
-/** Whether the host is lit: `DERIVATIVES_HOSTNAME` is set (only staging's `[env.dev.vars]` sets it here). */
+/** Whether the host is lit. Production and staging both set `DERIVATIVES_HOSTNAME` to their own host. */
 export function derivativesHostLit(env: Pick<Bindings, "DERIVATIVES_HOSTNAME">): boolean {
   return typeof env.DERIVATIVES_HOSTNAME === "string" && env.DERIVATIVES_HOSTNAME.trim() !== "";
 }

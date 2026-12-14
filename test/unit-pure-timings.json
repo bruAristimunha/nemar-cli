@@ -1319,7 +1319,8 @@
     "test/reader-versions.test.ts": 602,
     "backend/test/central-check-dispatch.unit.test.ts": 27,
     "backend/test/central-check-dispatch-flag.test.ts": 21,
-    "backend/test/webhook-github-central-checks.test.ts": 576
+    "backend/test/webhook-github-central-checks.test.ts": 576,
+    "backend/test/derivatives-host-config.test.ts": 81
   },
   "version": 1
 }
