@@ -2007,11 +2007,22 @@ export interface RecordLicenses {
   declared: DeclaredLicense[];
 }
 
-/** DataCite's `rightsList`, access-rights statements removed. */
+const INC_RIGHTS_STATEMENT_RE = /^https?:\/\/rightsstatements\.org\/vocab\/InC\/1\.0\/?$/i;
+
+/**
+ * DataCite's `rightsList`, with access-rights statements removed. An `InC/1.0` notice is
+ * dropped only beside a license granted by the copyright holder; waivers (`cc0`, `pddl`)
+ * keep the notice because waiving and asserting copyright requires administrator review.
+ */
 export function dataciteLicenses(rightsList: unknown): RecordLicenses {
   const values: NormalizedLicenseValue[] = [];
   const raws: string[] = [];
   const entries: Array<DeclaredLicense | null> = [];
+  const inCEntries: Array<{
+    value: NormalizedLicenseValue;
+    raw: string;
+    entry: DeclaredLicense | null;
+  }> = [];
   if (!Array.isArray(rightsList)) return { values, raws, declared: [] };
   for (const r of rightsList) {
     if (!isRecord(r)) continue;
@@ -2024,9 +2035,25 @@ export function dataciteLicenses(rightsList: unknown): RecordLicenses {
       if (value.license !== "other") break;
       value = normalizeLicense(t);
     }
+    const raw = String(r.rightsUri ?? r.rightsIdentifier ?? r.rights);
+    const entry = declared(r.rights ?? r.rightsIdentifier, r.rightsUri);
+    if (texts.some((t) => INC_RIGHTS_STATEMENT_RE.test(t.trim()))) {
+      inCEntries.push({ value, raw, entry });
+      continue;
+    }
     values.push(value);
-    raws.push(String(r.rightsUri ?? r.rightsIdentifier ?? r.rights));
-    entries.push(declared(r.rights ?? r.rightsIdentifier, r.rightsUri));
+    raws.push(raw);
+    entries.push(entry);
+  }
+  const hasHolderGrantedLicense = values.some(
+    (v) => !["other", "none", "cc0", "pddl"].includes(v.license),
+  );
+  if (!hasHolderGrantedLicense) {
+    for (const item of inCEntries) {
+      values.push(item.value);
+      raws.push(item.raw);
+      entries.push(item.entry);
+    }
   }
   return { values, raws, declared: declaredList(entries) };
 }
