@@ -468,3 +468,19 @@ A stored review verdict changes only when the request is reviewed again.
   Alone, `InC/1.0` reads as `other`, never as open.
 - **An OSF component resolves like an OSF project**, narrowing the 2026-11-27 rule that every other `Text` record stays a publication.
   An OSF DOI (`10.17605/osf.io/<node>`) whose DataCite resourceType is `ProjectComponent` is a child node that holds data, as a `Project` is; it is read from OSF's API by the same rule (the node's license and each direct child's, the tree not walked), never classed `source_is_publication`.
+
+## Amendment 2026-12-14 (lead, on the owner's request; #3021): the note question needs a denial NEMAR can find
+
+Decision 5 asked the note question whenever a request carried a note, while the review was told of a previous denial only when the stored link (`previous_request_id`) named one.
+A note on a request that answers no denial was therefore judged against nothing and held the request as `resubmission_note_unaddressed`, whose cure sends the administrator to a denial no surface named; a rerun gave the same answer (#3021).
+The denial a request answers is now resolved by one read-only function, `resolvePreviousDenial` (`backend/src/services/previous-denial.ts`), among the dataset's own requests only:
+- **Linked.** The recorded link names a request of the same dataset that is a denial (denied, not withdrawn, not closed for license evidence), or the request records no link and the dataset's most recent request before it is such a denial (this decision's own rule, applied to the same history, for a request filed before the link was recorded).
+  The review is told of it and asks the note question as before, and the administrator's review detail names it in `previous_request_id`.
+- **None.** No link and no such denial: the note question does not apply.
+  The note is not sent to the reviewer (its input reads `absent`), an earlier review's answer about such a note is not a reason, and the stored verdict is derived again without it, as it is for a license permission.
+- **Unresolved.** The recorded link names no request of this dataset (`link_missing`) or one that is not a denial (`link_not_a_denial`).
+  That is a gap in NEMAR's record, not the depositor's to fix: the note is still sent so the record shows the request carried one, its answer is not used, and the reason `previous_denial_unresolved` (class `unknown`, cleared by an administrator's override) says so.
+  It is never sent to a reviewer as a previous denial's code and is never a ground for an automatic denial.
+The detail's `previous_denial` gives the state and the request it resolved to, only ever a request of the same dataset, so an id recorded against another dataset is never shown.
+The resolution is read when the review's inputs are served, and again whenever a review whose report shows the note was sent is derived, so the list, the detail, the mail and the approval gate read one answer.
+The prompt, every other gate and the automatic denial, which reads only the report's own reasons, are unchanged; nothing is released or denied on this ambiguity.

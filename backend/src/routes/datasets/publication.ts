@@ -78,6 +78,7 @@ import { licenseNoticeLines, permissionFactOf } from "../../services/license-per
 import { bidsValidationGatesPublication } from "../../services/mirror-bids-validation";
 import { readReviewIntent } from "../../services/pr-review-eligibility";
 import { ownedHere } from "../../services/pr-review-queue";
+import { isAnsweredDenial } from "../../services/previous-denial";
 import { errorWords } from "../../services/publication-review-log";
 import { ROW_COLUMNS, rowViewOf, toRow } from "../../services/publication-review-rows";
 import {
@@ -630,13 +631,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         }>();
       // A request closed for license evidence (migration 0165) is not a denial either: nothing to
       // answer, so it is never linked.
-      const previousRequestId =
-        last &&
-        last.status === "denied" &&
-        last.withdrawn_at === null &&
-        last.closed_outcome === null
-          ? last.id
-          : null;
+      const previousRequestId = last && isAnsweredDenial(last) ? last.id : null;
       const inserted = await db
         .prepare(
           "INSERT INTO publication_requests (dataset_id, requested_by, status, block_reason, min_requirements_reasons, anonymous, resubmission_note, previous_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",

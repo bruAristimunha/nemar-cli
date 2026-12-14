@@ -198,6 +198,10 @@ ADR 0139 covers DataCite rights statements and OSF components (#3107), ADR 0151 
 - **A dataset deletion also purges its `nemar-dq-<id>` cache tag (#3145, refs #3099, ADR 0178 amended).**
   After the database batch removes a public row or finds it already gone, the tag purge drops cached derivative-host and quality-view entries as soon as it lands.
   A failed tag purge is logged and leaves the deletion result unchanged.
+- **A resubmission note holds a publication request only over a denial NEMAR can find (#3148, fixes #3021, ADR 0139 amended).**
+  The review asks whether a note addresses the previous denial only when the request answers one: the denial its link records or, when it records none, the dataset's most recent earlier request if that was a denial.
+  A note on a request that answers no denial is no longer sent to the reviewer, and an earlier review's answer about such a note is no longer a reason, so the request is not held as `resubmission_note_unaddressed`.
+  A recorded link that does not resolve to a denial of the same dataset is reported to administrators as `previous_denial_unresolved`, which an override clears, and the review detail adds `previous_denial` and names in `previous_request_id` only a denial it resolved.
 - **NEMAR re-imports verify carry-over keys (#3114, fixes #3094).**
   With a merged annex location log, Prepare carries over keys recorded at `nemar-s3` and sends unsourced keys to Finalize's tree check.
   A missing key claimed as local still blocks Finalize.
