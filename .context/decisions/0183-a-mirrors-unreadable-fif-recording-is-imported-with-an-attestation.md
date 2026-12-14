@@ -35,10 +35,25 @@ A missing token or a Worker that cannot confirm the write refuses as `scrub-unre
 ## Consequences
 
 The subsequent identifier screen still runs.
-Until the server acknowledgment decision in ADR 0157 is amended to accept the recorded FIF attestation, the mirror's publication can remain held for a person as `person_field_unread`.
+The server's acknowledgment under [The server acknowledges a mirror's unread formats and names every held cause](0157-the-server-acknowledges-a-mirrors-unread-formats-and-names-every-held-cause.md) does not read this attestation, so the release holds such a mirror for a person.
+`nemar admin import held` lists it with cause `no-rule` and detail `person_field_unread` when the screen lists an unread person field, or `screen_incomplete` when it lists a corrupt recording and no unread person field.
+Running the screen again clears neither hold, because it reads the same bytes.
 After a successful Prepare push, a retry sees a formerly Git-held unchecked FIF as NEMAR-held and skips its FIF judgment.
 The retry's administrator record and README note can therefore undercount unchecked recordings.
 The identifier screen still holds the recording.
+
+An administrator approves such a mirror individually.
+`nemar admin import status <id>` lists the recordings the import attested, each with its path, annex key and reason word, and `nemar admin dataset publish show <id>` shows the publication review with the identifier screen.
+The administrator then approves with `nemar admin dataset publish approve <id> --acknowledge-identifier-screen "<reason>"`, a reason of 10 to 500 characters that cites this decision; the acknowledgment is recorded as that administrator's own act.
+
+An upstream re-pull of such a mirror carries an unchanged unchecked recording forward without reading it.
+The re-pull scrubs only its delta paths, and a delta key NEMAR already holds is named `held` and not read.
+Its identifier screen reads the whole head of the release branch and cannot read the recording either, so every re-pull of such a mirror waits for an administrator's reason: `nemar admin repull resume <id> --acknowledge-identifier-screen "<reason>"`.
+A re-pull that adds or changes an unreadable FIF recording still refuses as `scrub-unverified`.
+
+Accepting attested recordings in the server's acknowledgment is deferred to release 0.10.76 (owner, 2026-12-13).
+A rule that compares the count of unread recordings with the attested total can credit a recording the import never attested, so the next design matches the attested recordings themselves.
+Until then each such mirror, the two of #3071 included, is approved individually.
 
 ## Alternatives considered
 
@@ -48,3 +63,4 @@ The owner chose to retain the bytes with the explicit attestation.
 ## Receipts
 
 [Issue #3071](https://github.com/nemarOrg/nemar-cli/issues/3071) records the original refusals.
+On 2026-12-13, the owner deferred server acknowledgment of attested recordings to release 0.10.76 and directed individual approval of the mirrors in #3071.
