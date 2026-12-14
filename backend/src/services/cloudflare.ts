@@ -147,7 +147,8 @@ export async function purgeCacheTags(env: Bindings, tags: string[]): Promise<Pur
 
 /**
  * Purge a dataset's quality views (`Cache-Tag: nemar-dq-<id>`, ADR 0137 decision 7) after an unpublish, a
- * withdrawal or a concealment, so Cloudflare's cache drops them at once rather than at their TTL. Called
+ * withdrawal, a concealment or a deletion. The derivative host's cached entries carry the same tag,
+ * so Cloudflare drops both sets of entries without waiting for their TTLs. Called
  * AFTER the D1 write that changed the dataset, never before it and never instead of it: best effort, it
  * never throws and a failure is logged with a fixed word and the dataset id. The route's own D1 gate and
  * epoch already refuse the dataset at the next request; this reaches entries the route would not read.
@@ -155,7 +156,7 @@ export async function purgeCacheTags(env: Bindings, tags: string[]): Promise<Pur
 export async function purgeQualityCache(
   env: Bindings,
   datasetId: string,
-  cause: "unpublish" | "withdraw" | "conceal" | "private",
+  cause: "unpublish" | "withdraw" | "conceal" | "private" | "delete",
 ): Promise<void> {
   try {
     const result = await purgeCacheTags(env, [qualityCacheTag(datasetId)]);

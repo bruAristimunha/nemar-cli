@@ -8,6 +8,7 @@
 
 import { SYSTEM_USER_ID } from "../lib/constants.js";
 import type { Bindings } from "../types/bindings.js";
+import { purgeQualityCache } from "./cloudflare.js";
 import { PURGE_OWE_SQL, PURGE_PREFLIGHT_SQL } from "./compute-derivatives.js";
 import { type LocatedDerivative, derivativePublicPrefixOf } from "./compute-product-location.js";
 import { isDevOwnedDatasetId, isValidDatasetId } from "./datasetId.js";
@@ -72,6 +73,8 @@ export interface DeletionResult {
  * 3. Delete D1 records (dataset_versions, publication_requests,
  *    dataset_collaborators, datasets) in a single atomic batch, which also
  *    records the derivative purge the dataset owes, before it deletes the stamps
+ * 3b. Purge the public gate and, best effort, the quality and derivative cache tag
+ *     when the removed row was public or already absent
  */
 /**
  * Thrown when a non-production worker attempts to cascade-delete a dataset
@@ -385,12 +388,16 @@ export async function deleteDatasetCascade(
   // was ALREADY absent may be a retry of a deletion whose purge failed (an import rollback, review
   // of #3035), so it is purged again rather than reported clean.
   if (steps.d1.success) {
-    steps.gatePurge =
-      removedVisibility !== null && removedVisibility !== "public"
-        ? { status: "skipped", reason: "not-public" }
-        : await purgePublicGate(env, datasetId, "delete", { defer: options.defer });
+    const purgePublicCaches = removedVisibility === null || removedVisibility === "public";
+    steps.gatePurge = purgePublicCaches
+      ? await purgePublicGate(env, datasetId, "delete", { defer: options.defer })
+      : { status: "skipped", reason: "not-public" };
     const purgeError = gatePurgeError(steps.gatePurge);
     if (purgeError) warnings.push(purgeError);
+    // The quality views and the derivative host share the tag (ADR "The public derivative host is
+    // the Zarr host's twin, and lists only stored derivatives"). This best-effort purge runs after
+    // the batch, never throws, and logs failure without changing deleted, steps or warnings.
+    if (purgePublicCaches) await purgeQualityCache(env, datasetId, "delete");
   }
 
   // Step 4: remove the Vectorize vector (#646 Phase 4) so a deleted dataset

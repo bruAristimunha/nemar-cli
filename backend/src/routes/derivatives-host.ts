@@ -36,7 +36,7 @@
  * NO D1 READ ON EVERY REQUEST (#2975). The gate's public answer is kept 60 seconds; the dataset's rows, each
  * folder's description, each folder's license and attribution (for the listings), each file's size (for a ranged
  * read) and a key's dataset 300 seconds; the `/` listing 60 seconds. Every entry but the `/` listing carries the
- * tag `nemar-dq-{dataset}`, which an unpublish, a withdrawal and a concealment purge (`purgeQualityCache`). No
+ * tag `nemar-dq-{dataset}`, which an unpublish, a withdrawal, a concealment or a deletion purges (`purgeQualityCache`). No
  * refusal is kept, and no epoch is part of any key. A store that cannot be reached (a network failure included)
  * answers `unavailable`, 503.
  *

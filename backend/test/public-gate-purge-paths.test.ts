@@ -1,6 +1,7 @@
 /**
  * The cascade delete and the E2E fixture reset purge the data plane's cached public gate answer
  * (ADR 0173), and a failed purge is reported, never a clean success (review of #3035).
+ * The cascade also purges the shared quality and derivative host cache tag on a best-effort basis.
  *
  * Real throughout: `deleteDatasetCascade` and the admin router's `POST /admin/datasets/:id/reset`
  * behind its real auth, over bun:sqlite with every migration applied. Three stand-ins reached over
@@ -52,8 +53,10 @@ let cloudflare: ReturnType<typeof Bun.serve>;
 let s3: ReturnType<typeof Bun.serve>;
 /** When true, an `*.amazonaws.com` request goes to the S3 stand-in instead of being refused. */
 let s3Reachable = false;
-const purgeBodies: Array<{ files?: string[] }> = [];
+const purgeBodies: Array<{ files?: string[]; tags?: string[] }> = [];
+const tagPurges: Array<{ tags: string[]; rowPresent: boolean }> = [];
 let purgeStatus = 200;
+let tagPurgeStatus: number | null = null;
 /** Run when the GitHub stand-in takes a repository delete: a write that lands mid-deletion. */
 let onRepoDelete: (() => void) | null = null;
 /** False: the stand-in accepts a purge (200, success) and leaves the cache as it was. */
@@ -89,15 +92,21 @@ beforeAll(() => {
     port: 0,
     hostname: "127.0.0.1",
     async fetch(req) {
-      const body = (await req.json()) as { files?: string[] };
+      const body = (await req.json()) as { files?: string[]; tags?: string[] };
       purgeBodies.push(body);
+      if (body.tags) {
+        const id = body.tags[0]?.slice("nemar-dq-".length);
+        const row = db.query("SELECT 1 FROM datasets WHERE dataset_id = ?").get(id ?? "");
+        tagPurges.push({ tags: body.tags, rowPresent: row !== null });
+      }
+      const status = body.tags ? (tagPurgeStatus ?? purgeStatus) : purgeStatus;
       if (purgeRawBody !== null) {
         return new Response(purgeRawBody, { headers: { "Content-Type": "application/json" } });
       }
-      if (purgeStatus === 200 && purgeApplies) {
+      if (status === 200 && purgeApplies) {
         for (const url of body.files ?? []) cache.store.delete(url);
       }
-      return Response.json({ success: purgeStatus === 200 }, { status: purgeStatus });
+      return Response.json({ success: status === 200 }, { status });
     },
   });
   // Just enough of S3 for a deletion: an empty listing of the dataset's prefix, and the bucket
@@ -163,7 +172,9 @@ beforeEach(async () => {
   cache = new DrainingCache();
   (globalThis as { caches?: unknown }).caches = { default: cache };
   purgeBodies.length = 0;
+  tagPurges.length = 0;
   purgeStatus = 200;
+  tagPurgeStatus = null;
   purgeApplies = true;
   purgeRawBody = null;
   onRepoDelete = null;
@@ -278,6 +289,53 @@ describe("the cascade delete purges the gate", () => {
   });
 });
 
+describe("the cascade delete purges the derivative host's cache tag (MUTATION: drop the tag purge)", () => {
+  test("a public row: the tag is purged after the batch", async () => {
+    const result = await deleteDatasetCascade(realD1(db), env(), PUBLIC_ID, { skipS3: true });
+    expect(tagPurges).toEqual([{ tags: [`nemar-dq-${PUBLIC_ID}`], rowPresent: false }]);
+    expect(result.deleted).toBe(true);
+  });
+
+  test("a private row: no tag purge is sent", async () => {
+    await deleteDatasetCascade(realD1(db), env(), PRIVATE_ID, { skipS3: true });
+    expect(tagPurges).toEqual([]);
+  });
+
+  test("a row made public mid-delete: its tag is purged", async () => {
+    onRepoDelete = () => {
+      db.run("UPDATE datasets SET visibility = 'public' WHERE dataset_id = ?", [PRIVATE_ID]);
+    };
+    await deleteDatasetCascade(realD1(db), env(), PRIVATE_ID, { skipS3: true });
+    expect(tagPurges).toEqual([{ tags: [`nemar-dq-${PRIVATE_ID}`], rowPresent: false }]);
+  });
+
+  test("a retry of an absent row: its tag is purged again", async () => {
+    purgeStatus = 500;
+    await logged(async () => {
+      const first = await deleteDatasetCascade(realD1(db), env(), PUBLIC_ID, { skipS3: true });
+      expect(first.deleted).toBe(false);
+    });
+    expect(db.query("SELECT 1 FROM datasets WHERE dataset_id = ?").get(PUBLIC_ID)).toBeNull();
+
+    tagPurges.length = 0;
+    purgeStatus = 200;
+    const retry = await deleteDatasetCascade(realD1(db), env(), PUBLIC_ID, { skipS3: true });
+    expect(tagPurges).toEqual([{ tags: [`nemar-dq-${PUBLIC_ID}`], rowPresent: false }]);
+    expect(retry.deleted).toBe(true);
+  });
+
+  test("a refused tag purge is logged without changing the deletion result", async () => {
+    tagPurgeStatus = 500;
+    const lines = await logged(async () => {
+      const result = await deleteDatasetCascade(realD1(db), env(), PUBLIC_ID, { skipS3: true });
+      expect(result.steps.gatePurge).toEqual({ status: "purged", attempts: 1 });
+      expect(result.deleted).toBe(true);
+      expect(result.warnings.some((line) => /nemar-dq|quality/.test(line))).toBe(false);
+    });
+    expect(lines).toContain(`[quality] cache_purge_failed dataset=${PUBLIC_ID} cause=delete`);
+  });
+});
+
 describe("the admin delete route answers 200 only when the purge landed", () => {
   const OWNER_KEY = "gate-paths-owner-key-0123456789abcdef0123456789abcdef";
   const del = async (id: string): Promise<{ status: number; body: Json }> => {
@@ -312,6 +370,7 @@ describe("the admin delete route answers 200 only when the purge landed", () => 
     expect(r.body.deleted).toBe(true);
     expect(r.body.steps.gatePurge).toEqual({ status: "purged", attempts: 1 });
     expect(gatePurges()).toEqual([{ files: [key] }]);
+    expect(tagPurges).toEqual([{ tags: [`nemar-dq-${PUBLIC_ID}`], rowPresent: false }]);
     expect(refused).toEqual([]);
   });
 

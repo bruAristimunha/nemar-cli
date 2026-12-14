@@ -43,7 +43,7 @@
  * A log line carries the dataset id, the first twelve digits of a key and a fixed word, never a path.
  *
  * WHAT AN UNPUBLISH REACHES, AND WHAT IT DOES NOT. The gate and the epoch take effect at this Worker's next
- * request, and an unpublish, a withdrawal or a concealment also purges the tag `nemar-dq-<id>` from
+ * request, and an unpublish, a withdrawal, a concealment or a deletion also purges the tag `nemar-dq-<id>` from
  * Cloudflare's cache (`purgeQualityCache`, best effort, after the D1 write). A copy already in a browser,
  * or in a shared cache outside Cloudflare, is beyond any of them: it may be served for up to
  * `QUALITY_PUBLIC_MAX_AGE` (300 seconds) after the change. That residual is accepted (ADR 0137 decision 7

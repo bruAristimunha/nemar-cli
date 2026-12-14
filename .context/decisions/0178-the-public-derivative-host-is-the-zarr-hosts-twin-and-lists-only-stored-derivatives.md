@@ -84,6 +84,12 @@ Decisions 2 to 7 apply in production as on staging.
 The owner checks for an existing DNS record and confirms custom-domain attachment permissions before deploying.
 These pre-deploy checks are outside automated test coverage.
 
+## Amendment of 2026-12-14: a deletion purges the tag
+
+After its D1 batch, a dataset deletion purges `nemar-dq-{dataset}` under the same condition as its public gate purge (ADR 0173): the removed row was public or already absent.
+The tag purge is best effort and a failure logs `[quality] cache_purge_failed dataset=<id> cause=delete` without changing the deletion result.
+The cases are covered in `backend/test/public-gate-purge-paths.test.ts`.
+
 ## Receipts
 
 - Read on nemar-cli `dev` at `b75a65ca`: `backend/src/routes/zarr-data.ts` (the redirect before D1, `isRedirectCandidate`, `s3PublicUrl`, `allowedOrigin`, `corsHeaders`, the Range cache), `backend/src/middleware/rateLimit.ts` (the data-plane bucket and `observeOnly`), `backend/src/routes/quality.ts` (the tag `nemar-dq-{id}`), `backend/src/services/quality-documents.ts` (`QUALITY_DATASET_GATE_SQL`), `backend/src/services/compute-derivatives.ts` (`TAKEDOWN_SQL`), `backend/src/services/compute-product-location.ts` (`derivativeFileRef`, `readStoreObject` with its range), `shared/contract/derivatives.ts` (`DERIVATIVE_FOLDER_RE`, `DERIVATIVE_PUBLIC_PREFIX`) and `shared/contract/derivative-public-view.ts` (`isPrivate`, the public description).
