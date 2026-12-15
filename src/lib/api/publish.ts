@@ -879,6 +879,8 @@ export async function approvePublication(
           `/admin/publish/${datasetId}/approve`,
           {
             method: "POST",
+            // Approval owns its resume-aware retry ladder.
+            retryTransient: false,
             headers: {
               "Content-Type": "application/json",
               // #1604: the proof that this run is the web click's, on every call of it (the
