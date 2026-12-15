@@ -2592,7 +2592,7 @@ dataRoutes.get("/:datasetId/:version", async (c) => {
       totalFiles: sizeRow?.total_files,
     });
     if (sizePolicy.skip) {
-      return notFound(sizePolicy.reason ?? "archive skipped (size policy)", {
+      return notFound(sizePolicy.reason, {
         version: resolved.version,
         path: `${resolved.version}.zip`,
         reason: "archive_skipped",
