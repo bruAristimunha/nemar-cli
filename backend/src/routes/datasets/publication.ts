@@ -136,7 +136,7 @@ const BLOCK_MESSAGES: Record<PublicationBlockReason, string> = {
   // No policy URL in the message: the response carries policy_url separately
   // and the CLI renders it once, alongside the itemized reasons.
   min_requirements_failed:
-    "The dataset does not meet the minimum submission requirements. Fix the stated items and push a new commit. Requests with a recorded minimums verdict are re-evaluated automatically; older requests need one re-request. You can also re-request publication.",
+    "The dataset does not meet the minimum submission requirements. Fix the stated items and re-request publication.",
   // #1255: DOIs cite the uploader by real name, so an owner with no
   // given_name/family_name cannot be attributed at all. The message is the
   // one place a user is told how to supply it, so it lives with the reason.
@@ -157,7 +157,16 @@ const BLOCK_MESSAGES: Record<PublicationBlockReason, string> = {
  * a sentence. `??` cannot rescue that: the value is not nullish. The website's
  * own copy of this table caught it in their tests (nemarOrg/website#306).
  */
-function blockMessage(reason: string | null | undefined): string {
+export const MIN_REQUIREMENTS_RECHECK_MESSAGE =
+  "The dataset does not meet the minimum submission requirements. Fix the stated items and push the fix to main: NEMAR checks the request again when main changes, or at once if you re-request publication.";
+
+function blockMessage(
+  reason: string | null | undefined,
+  minRequirementsHead?: string | null,
+): string {
+  if (reason === "min_requirements_failed" && minRequirementsHead) {
+    return MIN_REQUIREMENTS_RECHECK_MESSAGE;
+  }
   const key = reason ?? "";
   if (Object.hasOwn(BLOCK_MESSAGES, key)) {
     return (BLOCK_MESSAGES as Record<string, string>)[key];
@@ -692,7 +701,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         {
           status: "blocked",
           block_reason: blockReason,
-          message: blockMessage(blockReason),
+          message: blockMessage(blockReason, minHead),
           dataset_id: datasetId,
           anonymous: anonymousRequested,
           ci_url: ciUrl,
@@ -897,6 +906,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         unpublished_at: string | null;
         block_reason: string | null;
         min_requirements_reasons: string | null;
+        min_requirements_head: string | null;
         prescreen_status: string | null;
         prescreen_reasons: string | null;
         prescreen_issue_url: string | null;
@@ -1094,7 +1104,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       // because without a repo there is no run to link.
       ...(request.status === "blocked"
         ? {
-            message: blockMessage(request.block_reason),
+            message: blockMessage(request.block_reason, request.min_requirements_head),
             ...(repoName ? { ci_url: `https://github.com/nemarDatasets/${repoName}/actions` } : {}),
           }
         : {}),
