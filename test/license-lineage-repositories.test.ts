@@ -20,6 +20,7 @@ import {
   type LineageOutcome,
   MAX_COLLECTION_MEMBERS,
   NO_RETRY,
+  RESOLVER_VERSION,
   type ResolveOptions,
   type SourceRecord,
   githubRepoOfUrl,
@@ -1077,13 +1078,20 @@ describe("Figshare collections of up to 100 members and the DataCite rightsList 
       figshareArticleBody(memberId, { doi: memberDoi, license: null }),
     );
     standIn.override(`datacite /dois/${memberDoi}?`, { status: 503, body: "unavailable" });
-    const cache = mapCache();
+    const store = new Map<string, SourceRecord>();
+    const cache = {
+      get: async (k: string) => store.get(k),
+      put: async (k: string, r: SourceRecord) => {
+        store.set(k, r);
+      },
+    };
     const r1 = await run(inputs("CC-BY-4.0", [{ DOI: colDoi }]), { cache, retry: NO_RETRY });
     expect(r1.outcome).toBe("unresolved");
     expect(r1.sources[0]).toMatchObject({ resolver: null, status: "fetch_failed" });
     expect(r1.sources[0].evidence_url).toContain("990102");
     expect(count(`/dois/${memberDoi}`)).toBe(1);
-    expect(await cache.get(`doi:${colDoi.toLowerCase()}`)).toBeUndefined();
+    expect(await cache.get(`${RESOLVER_VERSION}:doi4:${colDoi.toLowerCase()}`)).toBeUndefined();
+    expect(store.size).toBe(0);
     const r2 = await run(inputs("CC-BY-4.0", [{ DOI: colDoi }]), { cache, retry: NO_RETRY });
     expect(r2.outcome).toBe("unresolved");
     expect(r2.sources[0]).toMatchObject({ resolver: null, status: "fetch_failed" });
