@@ -39,7 +39,7 @@ import {
   recordBackoff,
 } from "./auto-import.js";
 import { stampDatasetIntegrity } from "./dataset-metadata-columns.js";
-import { resolveEmailConfig, sendOpenNeuroMaintainerReport } from "./email.js";
+import { isMailConfigured, resolveEmailConfig, sendOpenNeuroMaintainerReport } from "./email.js";
 import { isNonProductionEnv } from "./environment.js";
 import { getDatasetsToken } from "./github-auth.js";
 import { classifyImportFailure, isDeterministicScrubRefusal } from "./import-failure-cause.js";
@@ -1388,8 +1388,10 @@ export async function sendMaintainerReportIfDue(
     console.error("[import-retry] maintainer report send skipped: no recipient configured");
     return;
   }
-  if (!env.RESEND_API_KEY) {
-    console.error("[import-retry] maintainer report send skipped: RESEND_API_KEY unset");
+  if (!isMailConfigured(env)) {
+    console.error(
+      "[import-retry] maintainer report send skipped: the EMAIL send_email binding is not configured",
+    );
     return;
   }
 
@@ -1403,7 +1405,6 @@ export async function sendMaintainerReportIfDue(
         firstIncompleteAt: d.first_incomplete_at,
         recoveryAttempts: d.recovery_attempts,
       })),
-      env.RESEND_API_KEY,
       fromEmail,
       replyTo,
       isDev,

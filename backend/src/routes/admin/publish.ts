@@ -413,7 +413,6 @@ export function registerPublishRoutes(admin: AdminRouter): void {
           user.username,
           datasetId,
           reason,
-          c.env.RESEND_API_KEY,
           fromEmail,
           replyTo,
           isDev,

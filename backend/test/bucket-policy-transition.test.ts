@@ -7,7 +7,7 @@
  * `transitionDatasetVisibility` against the local S3 stand-in (reached through
  * `endpointUrl`), so every assertion reads the policy the stand-in actually
  * stored. The alerts run unchanged against bun:sqlite behind realD1 and the
- * local Resend stand-in; admin mail is opted in only inside `withFakeResend`.
+ * recording EMAIL binding; admin mail is opted in only inside `withMailCapture`.
  */
 
 import type { Database } from "bun:sqlite";
@@ -37,8 +37,8 @@ import {
   policyWriteContext,
 } from "../src/services/storage-policy-alert";
 import type { Bindings } from "../src/types/bindings";
+import { CAPTURE_EMAIL, type SentMail, sendsTo, withMailCapture } from "./helpers/cloudflare-email";
 import { freshDb, realD1 } from "./helpers/d1";
-import { type CapturedEmail, sendsTo, withFakeResend } from "./helpers/resend";
 import { type S3ManifestStandin, startS3ManifestStandin } from "./helpers/s3-manifest-standin";
 
 const BUCKET = "nemar";
@@ -64,7 +64,7 @@ function env(): Bindings {
     ENVIRONMENT: "test",
     DEV_ADMIN_NOTIFICATIONS: "1",
     DEV_EMAIL_ALLOWLIST: `${ADMIN_A},${ADMIN_B}`,
-    RESEND_API_KEY: "re_test",
+    EMAIL: CAPTURE_EMAIL,
     FROM_EMAIL: "NEMAR <noreply@nemar.org>",
   } as Bindings;
 }
@@ -159,7 +159,7 @@ describe("transitions over a wildcard policy, through the S3 stand-in", () => {
     expect(isDatasetPrivate(stored(), BUCKET, "nm000543")).toBe(true);
 
     // The caller's alert: the full condition is mailed.
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       seedAdmin(ADMIN_A, null);
       await alertIfPolicyFull(env(), caught);
       expect(sendsTo(calls, ADMIN_A).map((m) => m.subject)).toEqual([
@@ -190,7 +190,7 @@ function stampCount(key: string): number {
   );
 }
 
-function subjects(calls: CapturedEmail[], to: string): string[] {
+function subjects(calls: SentMail[], to: string): string[] {
   return sendsTo(calls, to).map((m) => m.subject);
 }
 
@@ -198,7 +198,7 @@ describe("storage alerts: category, daily stamp, escalation", () => {
   test("routed by storage_alerts: an admin who opted out gets none, one who opted out of publication mail still does", async () => {
     seedAdmin(ADMIN_A, { storage_alerts: false });
     seedAdmin(ADMIN_B, { publication_request: false });
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       await notifyIfPolicyNearCap(env(), Math.ceil(MAX_BUCKET_POLICY_BYTES * 0.85));
       expect(subjects(calls, ADMIN_A)).toEqual([]);
       expect(subjects(calls, ADMIN_B)).toEqual(["[NEMAR] Bucket policy above 80% of its size cap"]);
@@ -207,7 +207,7 @@ describe("storage alerts: category, daily stamp, escalation", () => {
 
   test("80% and 95% each mail once a day", async () => {
     seedAdmin(ADMIN_A, null);
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       for (let i = 0; i < 2; i++) {
         await notifyIfPolicyNearCap(env(), Math.ceil(MAX_BUCKET_POLICY_BYTES * 0.85));
         await notifyIfPolicyNearCap(env(), Math.ceil(MAX_BUCKET_POLICY_BYTES * 0.96));
@@ -225,15 +225,15 @@ describe("storage alerts: category, daily stamp, escalation", () => {
   test("a send that reaches nobody releases the stamp, so the next occurrence retries", async () => {
     seedAdmin(ADMIN_A, null);
     const alert = { condition: "full", bytes: 20_500, capBytes: MAX_BUCKET_POLICY_BYTES } as const;
-    await withFakeResend(
+    await withMailCapture(
       async (calls) => {
         expect(await notifyStoragePolicyAlert(env(), alert)).toBe(0);
         expect(subjects(calls, ADMIN_A)).toHaveLength(1);
       },
-      { status: 500 },
+      { code: "E_INTERNAL_SERVER_ERROR" },
     );
     expect(stampCount("full")).toBe(0);
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       expect(await notifyStoragePolicyAlert(env(), alert)).toBe(1);
       expect(await notifyStoragePolicyAlert(env(), alert)).toBe(0);
       expect(subjects(calls, ADMIN_A)).toHaveLength(1);
@@ -242,7 +242,7 @@ describe("storage alerts: category, daily stamp, escalation", () => {
   });
 
   test("no recipients releases the stamp too", async () => {
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       await notifyStoragePolicyAlert(env(), {
         condition: "full",
         bytes: 20_500,

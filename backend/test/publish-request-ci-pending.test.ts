@@ -49,9 +49,9 @@ import {
 import { BIDS_CHECK_SEEN_PATH, BIDS_REDISPATCH_PATH } from "../src/services/sweep-stamps";
 import { hashApiKey } from "../src/services/token";
 import type { Bindings, Variables } from "../src/types/bindings";
+import { CAPTURE_EMAIL, sendsTo, withMailCapture } from "./helpers/cloudflare-email";
 import { freshDb, realD1, wrapD1 } from "./helpers/d1";
 import { markScreen } from "./helpers/identifier-screen";
-import { sendsTo, withFakeResend } from "./helpers/resend";
 
 const OWNER_KEY = "pending-gate-owner-key-0123456789abcdef0123456789abcdef";
 const NAMELESS_KEY = "pending-gate-nameless-key-0123456789abcdef0123456789abcdef";
@@ -260,7 +260,7 @@ function env(overrides: Partial<Bindings> = {}): Bindings {
     GITHUB_ADMIN_PAT: "ghp_pending_gate_test",
     PRESCREEN_CALLBACK_SECRET: "pending-gate-secret",
     API_BASE_URL: "https://api.test.nemar.org",
-    RESEND_API_KEY: "re_test",
+    EMAIL: CAPTURE_EMAIL,
     FROM_EMAIL: "NEMAR <noreply@nemar.org>",
     ...overrides,
   } as Bindings;
@@ -651,7 +651,7 @@ describe("the sweep checks the same minimums before it releases a request", () =
     descriptionBody = NAMED;
     await requestPublication();
     runs = "success";
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const result = await sweepBlockedBidsValidationRequests(env());
       expect(result.unblocked).toBe(1);
       expect(result.reblocked).toBe(0);
@@ -687,7 +687,7 @@ describe("the sweep checks the same minimums before it releases a request", () =
     descriptionBody = BLINDED;
     await requestPublication({ anonymous: true });
     runs = "success";
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const result = await sweepBlockedBidsValidationRequests(env());
       expect(result.unblocked).toBe(1);
     });
@@ -710,7 +710,7 @@ describe("the sweep checks the same minimums before it releases a request", () =
 
     // The next run, with GitHub answering, releases it.
     descriptionStatus = 200;
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect((await sweepBlockedBidsValidationRequests(env())).unblocked).toBe(1);
     });
   });
@@ -769,7 +769,7 @@ describe("the sweep checks the same minimums before it releases a request", () =
       expect((await requestPublication({ id })).body.block_reason).toBe("bids_validation_pending");
     }
     runs = "success";
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const result = await sweepBlockedBidsValidationRequests(env());
       expect(result.unblocked).toBe(2);
       expect(result.reblocked).toBe(0);
@@ -817,7 +817,7 @@ describe("the sweep checks the same minimums before it releases a request", () =
         [id],
       );
       runs = "success";
-      await withFakeResend(async () => {
+      await withMailCapture(async () => {
         await sweepBlockedBidsValidationRequests(env());
       });
       const swept = row(id);
@@ -939,7 +939,7 @@ describe("the bodies the CLI tests are answered with are the route's", () => {
 
   test("an accepted request: the same keys, with the notice", async () => {
     runs = "success";
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const { status, body } = await requestPublication();
       expect(status).toBe(200);
       expect(Object.keys(body).sort()).toEqual(Object.keys(ACCEPTED_BODY).sort());
@@ -972,7 +972,7 @@ describe("the bodies the CLI tests are answered with are the route's", () => {
 
   test("a request that is already open: error, status and message", async () => {
     runs = "success";
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect((await requestPublication()).status).toBe(200);
     });
     const res = await app.request(
@@ -1097,7 +1097,7 @@ describe("the sweep's reads never sleep, and share a budget", () => {
     await pendingRequests(ids);
     runs = "success";
     contentReads = [];
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const result = await sweepBlockedBidsValidationRequests(env());
       expect(result.unblocked).toBe(ids.length);
       expect(result.deferred).toBe(0);
@@ -1114,7 +1114,7 @@ describe("the sweep's reads never sleep, and share a budget", () => {
     );
     runs = "success";
     contentReads = [];
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const result = await sweepBlockedBidsValidationRequests(env(), 50, 0);
       expect(result.unblocked).toBe(1);
       expect(result.deferred).toBe(0);
@@ -1158,7 +1158,7 @@ describe("a request that changes while the sweep works on it is not overwritten"
       expect(again.body.block_reason).toBe("min_requirements_failed");
       runs = "success";
     };
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const result = await sweepBlockedBidsValidationRequests(env());
       expect(result.unblocked).toBe(0);
       expect(result.skipped).toBe(1);
@@ -1288,7 +1288,7 @@ describe("a request that changes while the sweep works on it is not overwritten"
       [DATASET],
     );
     runs = "success";
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect((await sweepBlockedBidsValidationRequests(env())).unblocked).toBe(1);
     });
     expect(row().status).toBe("requested");
@@ -1326,7 +1326,7 @@ describe("rows the sweep looks at and leaves are queued behind the rest", () => 
     const first = await sweepBlockedBidsValidationRequests(env(), 2);
     expect(first.scanned).toBe(2);
     expect(first.unblocked).toBe(0);
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const second = await sweepBlockedBidsValidationRequests(env(), 2);
       expect(second.unblocked).toBe(1);
     });
@@ -1342,7 +1342,7 @@ describe("rows the sweep looks at and leaves are queued behind the rest", () => 
     expect(first.scanned).toBe(2);
     expect(first.errors).toBe(2);
     // The third is an exemplar: released without reading anything.
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const second = await sweepBlockedBidsValidationRequests(env(), 2);
       expect(second.unblocked).toBe(1);
     });
@@ -1357,7 +1357,7 @@ describe("rows the sweep looks at and leaves are queued behind the rest", () => 
     );
     runsFor = { nm000530: "failure", nm000531: "failure", nm000532: "success" };
     expect((await sweepBlockedBidsValidationRequests(env(), 2)).scanned).toBe(2);
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect((await sweepBlockedBidsValidationRequests(env(), 2)).unblocked).toBe(1);
     });
   });
@@ -1371,7 +1371,7 @@ describe("rows the sweep looks at and leaves are queued behind the rest", () => 
     runsStatus = 200;
     // Everything is green now. The row behind the two is reached first; the
     // second place goes to the one of the two the sweep looked at earliest.
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect((await sweepBlockedBidsValidationRequests(env(), 2)).unblocked).toBe(2);
     });
     expect(row("nm000532").status).toBe("requested");
@@ -1384,7 +1384,7 @@ describe("rows the sweep looks at and leaves are queued behind the rest", () => 
     db.run("UPDATE datasets SET github_repo = NULL WHERE dataset_id IN ('nm000530', 'nm000531')");
     runs = "success";
     expect((await sweepBlockedBidsValidationRequests(env(), 2)).scanned).toBe(2);
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect((await sweepBlockedBidsValidationRequests(env(), 2)).unblocked).toBe(1);
     });
   });
@@ -1446,7 +1446,7 @@ describe("an OpenNeuro mirror skips BIDS validation (ADR 0179)", () => {
       db.run("DELETE FROM datasets WHERE dataset_id = ?", [MIRROR]);
       seedDataset(MIRROR, { source: "openneuro" });
       runs = state;
-      await withFakeResend(async () => {
+      await withMailCapture(async () => {
         const { status, body } = await requestPublication({ id: MIRROR });
         expect(status, state).toBe(200);
         expect(body.block_reason, state).toBeUndefined();
@@ -1462,12 +1462,12 @@ describe("an OpenNeuro mirror skips BIDS validation (ADR 0179)", () => {
   test("the request route: a readiness check that cannot run does not block a mirror", async () => {
     seedDataset(MIRROR, { source: "openneuro" });
     runsStatus = 403;
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect((await requestPublication({ id: MIRROR })).status).toBe(200);
     });
     expect(row(MIRROR).status).toBe("requested");
     db.run("DELETE FROM publication_requests");
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const { status } = await requestPublication({
         id: MIRROR,
         bindings: env({ GITHUB_ADMIN_PAT: undefined } as Partial<Bindings>),
@@ -1499,7 +1499,7 @@ describe("an OpenNeuro mirror skips BIDS validation (ADR 0179)", () => {
     expect((await requestPublication()).body.block_reason).toBe("bids_validation_pending");
     runs = "failure";
     runReads = [];
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const result = await sweepBlockedBidsValidationRequests(env());
       expect(result.unblocked).toBe(1);
       expect(result.reblocked).toBe(1);
@@ -1520,7 +1520,7 @@ describe("an OpenNeuro mirror skips BIDS validation (ADR 0179)", () => {
       seedDataset(MIRROR, { source: "openneuro" });
       seedMirrorBlocked(reason);
       runs = "running";
-      await withFakeResend(async () => {
+      await withMailCapture(async () => {
         expect((await sweepBlockedBidsValidationRequests(env())).unblocked, reason).toBe(1);
       });
       expect(row(MIRROR).status, reason).toBe("requested");
@@ -1540,7 +1540,7 @@ describe("central BIDS validation on main", () => {
     ["success", null],
   ] as const)("publish request with %s records %s", async (state, reason) => {
     centralRuns = state;
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const result = await requestPublication({ bindings: central() });
       if (reason !== null) {
         expect(result.status).toBe(422);
@@ -1628,7 +1628,7 @@ describe("central BIDS validation on main", () => {
         ];
       }
       githubReads = [];
-      await withFakeResend(async () => {
+      await withMailCapture(async () => {
         const result = await sweepBlockedBidsValidationRequests(central());
         expect(result).toMatchObject({ scanned: 1, unblocked, reblocked, errors: 0 });
       });
@@ -1659,7 +1659,7 @@ describe("central BIDS validation on main", () => {
     const mirror = "on001442";
     seedDataset(mirror, { source: "openneuro" });
     centralRuns = "failure";
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const result = await requestPublication({ id: mirror, bindings: central() });
       expect(result.status).toBeLessThan(300);
     });
@@ -1728,7 +1728,7 @@ describe("central BIDS validation on main", () => {
 
   test("approval checks the current central verdict even after a green publication request", async () => {
     centralRuns = "success";
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect((await requestPublication({ bindings: central() })).status).toBe(200);
     });
     markScreen(db, row().id, DATASET, { head: MAIN_SHA });
@@ -1784,7 +1784,7 @@ describe("central mode accepts only a completed success at main's head", () => {
   test("with the switch at 0 a cancelled workflow run still does not block, as before", async () => {
     runs = "cancelled";
     centralRuns = "cancelled";
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       const result = await requestPublication({ bindings: env({ CENTRAL_CHECK_DISPATCH: "0" }) });
       expect(result.status).toBeLessThan(300);
     });
@@ -1804,7 +1804,7 @@ describe("central mode accepts only a completed success at main's head", () => {
     "approval stops at ci_check when the central check is %s",
     async (state) => {
       centralRuns = "success";
-      await withFakeResend(async () => {
+      await withMailCapture(async () => {
         expect((await requestPublication({ bindings: central() })).status).toBe(200);
       });
       markScreen(db, row().id, DATASET, { head: MAIN_SHA });
@@ -1823,7 +1823,7 @@ describe("central mode accepts only a completed success at main's head", () => {
 
   test("with the switch at 0 approval passes ci_check on a cancelled workflow run, as before", async () => {
     runs = "success";
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect((await requestPublication()).status).toBe(200);
     });
     markScreen(db, row().id, DATASET, { head: MAIN_SHA });
@@ -1847,7 +1847,7 @@ describe("central mode accepts only a completed success at main's head", () => {
       );
       centralRuns = state;
       for (let i = 0; i < 2; i++) {
-        await withFakeResend(async () => {
+        await withMailCapture(async () => {
           expect(await sweepBlockedBidsValidationRequests(central())).toMatchObject({ errors: 0 });
         });
       }
@@ -1864,7 +1864,7 @@ describe("central mode accepts only a completed success at main's head", () => {
         "UPDATE datasets SET sweep_stamps = json_set(sweep_stamps, '$.bids_redispatch.at', ?) WHERE dataset_id = ?",
         [past, DATASET],
       );
-      await withFakeResend(async () => {
+      await withMailCapture(async () => {
         await sweepBlockedBidsValidationRequests(central());
       });
       expect(bidsDispatches()).toHaveLength(2);
@@ -1874,7 +1874,7 @@ describe("central mode accepts only a completed success at main's head", () => {
         "UPDATE datasets SET sweep_stamps = json_set(sweep_stamps, '$.bids_redispatch.request_id', -1) WHERE dataset_id = ?",
         [DATASET],
       );
-      await withFakeResend(async () => {
+      await withMailCapture(async () => {
         await sweepBlockedBidsValidationRequests(central());
       });
       expect(bidsDispatches()).toHaveLength(3);
@@ -1890,7 +1890,7 @@ describe("central mode accepts only a completed success at main's head", () => {
     const original = console.error;
     console.error = (...args: unknown[]) => logged.push(args.map(String).join(" "));
     try {
-      await withFakeResend(async () => {
+      await withMailCapture(async () => {
         expect(await sweepBlockedBidsValidationRequests(central())).toMatchObject({
           scanned: 1,
           errors: 1,
@@ -2014,7 +2014,7 @@ describe("a central check stuck queued or in progress", () => {
   ] as const)("redispatches a six-hour-old %s check", async (_, state) => {
     await makeBlockedRequest();
     appCheckRuns = [startedCheck(state, staleAge)];
-    const result = await withFakeResend(() => sweepBlockedBidsValidationRequests(central()));
+    const result = await withMailCapture(() => sweepBlockedBidsValidationRequests(central()));
     expect(result).toMatchObject({ redispatched: 1, stuck: 1, errors: 0 });
     expect(bidsDispatches()).toEqual([expectedDispatch(DATASET, MAIN_SHA)]);
     expect(row().status).toBe("blocked");
@@ -2024,7 +2024,7 @@ describe("a central check stuck queued or in progress", () => {
   test("waits when a check started less than six hours ago", async () => {
     await makeBlockedRequest();
     appCheckRuns = [startedCheck("running", sixHours - minute)];
-    const result = await withFakeResend(() => sweepBlockedBidsValidationRequests(central()));
+    const result = await withMailCapture(() => sweepBlockedBidsValidationRequests(central()));
     expect(result).toMatchObject({ redispatched: 0, stuck: 0 });
     expect(bidsDispatches()).toEqual([]);
   });
@@ -2040,7 +2040,7 @@ describe("a central check stuck queued or in progress", () => {
     setStamp(`${BIDS_REDISPATCH_PATH}.at`, legacyStamp.at);
     expect(stamp(BIDS_REDISPATCH_PATH)).toEqual(legacyStamp);
 
-    const result = await withFakeResend(() => sweepBlockedBidsValidationRequests(central()));
+    const result = await withMailCapture(() => sweepBlockedBidsValidationRequests(central()));
     expect(bidsDispatches()).toEqual([expectedDispatch(DATASET, MAIN_SHA)]);
     expect(stamp(BIDS_REDISPATCH_PATH)).toMatchObject({ head_sha: MAIN_SHA, count: 1 });
     expect(result).toMatchObject({ redispatched: 1, errors: 0 });
@@ -2050,7 +2050,7 @@ describe("a central check stuck queued or in progress", () => {
     await makeBlockedRequest();
     const noStart = { ...checkRun(NEMAR_APP_ID, "running", "11"), started_at: null };
     appCheckRuns = [{ ...noStart, id: 41 }];
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       await sweepBlockedBidsValidationRequests(central());
       expect(bidsDispatches()).toEqual([]);
       expect(stamp(BIDS_CHECK_SEEN_PATH)).toMatchObject({ check_id: 41 });
@@ -2076,7 +2076,7 @@ describe("a central check stuck queued or in progress", () => {
   test("replaces an invalid first-sighting timestamp for the same check", async () => {
     await makeBlockedRequest();
     appCheckRuns = [{ ...checkRun(NEMAR_APP_ID, "running", "11"), started_at: null, id: 41 }];
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       await sweepBlockedBidsValidationRequests(central());
       setStamp(`${BIDS_CHECK_SEEN_PATH}.at`, "garbage");
       const result = await sweepBlockedBidsValidationRequests(central());
@@ -2098,7 +2098,7 @@ describe("a central check stuck queued or in progress", () => {
     promoteAdmin();
     const check = state === "none" ? null : startedCheck(state, staleAge);
     appCheckRuns = check ? [check] : [];
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       for (const attempt of [1, 2, 3]) {
         ageDispatch();
         expect(await sweepBlockedBidsValidationRequests(central())).toMatchObject({
@@ -2147,7 +2147,7 @@ describe("a central check stuck queued or in progress", () => {
   test("a new request keeps the cap and a new main head starts a fresh count", async () => {
     await makeBlockedRequest();
     seedThreeAttempts();
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect(await sweepBlockedBidsValidationRequests(central())).toMatchObject({
         redispatchCapped: 1,
       });
@@ -2173,7 +2173,7 @@ describe("a central check stuck queued or in progress", () => {
   test("spends each attempt when GitHub refuses the dispatch", async () => {
     await makeBlockedRequest();
     dispatchStatus = 500;
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       for (const count of [1, 2, 3]) {
         ageDispatch();
         expect(await sweepBlockedBidsValidationRequests(central())).toMatchObject({
@@ -2193,7 +2193,7 @@ describe("a central check stuck queued or in progress", () => {
 
   test("overlapping sweeps share the last attempt at a commit", async () => {
     await makeBlockedRequest();
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       for (const count of [1, 2]) {
         ageDispatch();
         await sweepBlockedBidsValidationRequests(central());
@@ -2220,7 +2220,7 @@ describe("a central check stuck queued or in progress", () => {
         [BIDS_REDISPATCH_PATH, JSON.stringify(competing), DATASET],
       );
     });
-    const result = await withFakeResend(() =>
+    const result = await withMailCapture(() =>
       sweepBlockedBidsValidationRequests({ ...central(), DB: dbWithCompetingClaim }),
     );
     expect(bidsDispatches()).toEqual([]);
@@ -2235,7 +2235,7 @@ describe("a central check stuck queued or in progress", () => {
        VALUES (?, ?, 'blocked', 'bids_validation_pending')`,
       [DATASET, ownerId],
     );
-    const result = await withFakeResend(() => sweepBlockedBidsValidationRequests(central()));
+    const result = await withMailCapture(() => sweepBlockedBidsValidationRequests(central()));
     expect(result).toMatchObject({ scanned: 2, redispatched: 1, errors: 0 });
     expect(bidsDispatches()).toEqual([expectedDispatch(DATASET, MAIN_SHA)]);
     expect(stamp(BIDS_REDISPATCH_PATH)).toMatchObject({ count: 1 });
@@ -2248,7 +2248,7 @@ describe("a central check stuck queued or in progress", () => {
     promoteAdmin();
     seedThreeAttempts();
     seedThreeAttempts(otherDataset);
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       expect(await sweepBlockedBidsValidationRequests(central())).toMatchObject({
         redispatchCapped: 2,
         redispatched: 0,
@@ -2280,7 +2280,7 @@ describe("a central check stuck queued or in progress", () => {
     ]);
     const sweep = () =>
       sweepBlockedBidsValidationRequests(central(), 50, MAX_GATE_READS_PER_SWEEP, 1);
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect(await sweep()).toMatchObject({ redispatched: 1, redispatchDeferred: 1, stuck: 2 });
       expect(bidsDispatches()).toEqual([expectedDispatch(DATASET, MAIN_SHA)]);
       expect(stamp(BIDS_REDISPATCH_PATH, otherDataset)).toBeNull();
@@ -2303,7 +2303,7 @@ describe("a central check stuck queued or in progress", () => {
       startedCheck("running", 8 * BIDS_REDISPATCH_BACKOFF_MS, "11"),
       startedCheck("success", BIDS_REDISPATCH_BACKOFF_MS, "12"),
     ];
-    const result = await withFakeResend(() => sweepBlockedBidsValidationRequests(central()));
+    const result = await withMailCapture(() => sweepBlockedBidsValidationRequests(central()));
     expect(result).toMatchObject({ unblocked: 1, redispatched: 0, stuck: 0, errors: 0 });
     expect(row()).toMatchObject({ status: "requested", block_reason: null });
     expect(bidsDispatches()).toEqual([]);
@@ -2315,7 +2315,7 @@ describe("a central check stuck queued or in progress", () => {
       startedCheck("failure", 8 * BIDS_REDISPATCH_BACKOFF_MS, "11"),
       startedCheck("running", BIDS_REDISPATCH_BACKOFF_MS, "12"),
     ];
-    const result = await withFakeResend(() => sweepBlockedBidsValidationRequests(central()));
+    const result = await withMailCapture(() => sweepBlockedBidsValidationRequests(central()));
     expect(result).toMatchObject({ reblocked: 0, redispatched: 0, stuck: 0, errors: 0 });
     expect(row()).toMatchObject({ status: "blocked", block_reason: "bids_validation_pending" });
     expect(bidsDispatches()).toEqual([]);
@@ -2326,7 +2326,7 @@ describe("a central check stuck queued or in progress", () => {
     checkRunReads = 0;
     runs = "running";
     appCheckRuns = [startedCheck("running", 7 * BIDS_REDISPATCH_BACKOFF_MS)];
-    const result = await withFakeResend(() =>
+    const result = await withMailCapture(() =>
       sweepBlockedBidsValidationRequests(env({ CENTRAL_CHECK_DISPATCH: "0" })),
     );
     expect(result).toMatchObject({ redispatched: 0, stuck: 0, redispatchCapped: 0 });
@@ -2339,7 +2339,7 @@ describe("a central check stuck queued or in progress", () => {
     await makeBlockedRequest();
     promoteAdmin();
     seedThreeAttempts();
-    await withFakeResend(
+    await withMailCapture(
       async (calls) => {
         const result = await sweepBlockedBidsValidationRequests(central());
         expect(result.redispatchCapped).toBe(1);
@@ -2352,7 +2352,7 @@ describe("a central check stuck queued or in progress", () => {
         });
         expect(calls).toHaveLength(1);
       },
-      { status: 500 },
+      { code: "E_INTERNAL_SERVER_ERROR" },
     );
   });
 
@@ -2360,7 +2360,7 @@ describe("a central check stuck queued or in progress", () => {
     await makeBlockedRequest();
     seedThreeAttempts();
     promoteAdmin();
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       const result = await sweepBlockedBidsValidationRequests(
         env({ CENTRAL_CHECK_DISPATCH: "1", ENVIRONMENT: undefined }),
       );
