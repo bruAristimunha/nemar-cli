@@ -414,6 +414,4 @@ describe("availability-report-sweep candidate SQL (pinned, no route dispatch)", 
     expect(remainingCount()).toBe(1);
     expect(candidates(false)).toEqual(["on000301"]);
   });
-
-
 });
