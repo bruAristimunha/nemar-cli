@@ -48,7 +48,11 @@ import {
   notifyAdminsOfScreen,
   screenEmailSection,
 } from "../src/services/identifier-screen";
-import { mirrorMayAutoPublish, recordMirrorAcknowledgment } from "../src/services/import-auto-ack";
+import {
+  causeOfRefusal,
+  mirrorMayAutoPublish,
+  recordMirrorAcknowledgment,
+} from "../src/services/import-auto-ack";
 import { DATA_UNVERIFIED_NOTE, runImportRecovery } from "../src/services/import-recovery";
 import {
   IMPORTER_HOLD_PREFIX,
@@ -69,6 +73,7 @@ const ADMIN_KEY = "import-auto-ack-admin-key-0123456789abcdef0123456789";
 /** A mirror of ds003645, whose v2.0.2 snapshot the registries' recordings hold (CC0). */
 const MIRROR = "on003645";
 const UPSTREAM = "10.18112/openneuro.ds003645.v2.0.2";
+const NEWER_UPSTREAM = "10.18112/openneuro.ds003645.v2.1.0";
 const POLICY =
   "https://docs.nemar.org/platform/identifier-screening/#public-upstream-acknowledgment";
 const DESCRIPTION_NO_SOURCE = JSON.stringify({ Name: "x", License: "CC0" });
@@ -253,7 +258,10 @@ function report(
     photos?: number | null;
     edf?: number;
     /** A partial read: its reasons, and the reader tallies that show it. */
-    partial?: { reasons: string[]; byFormat: Record<string, unknown> };
+    partial?: {
+      reasons: string[];
+      byFormat: Record<string, { files: number; read: number; partial: number; failed: number }>;
+    };
   } = {},
 ): ScreenReport {
   const edf = o.edf ?? 0;
@@ -269,7 +277,12 @@ function report(
       status,
       incomplete: o.partial !== undefined,
       incomplete_reasons: o.partial?.reasons ?? [],
-      files: { total: 20, edf_bdf: edf, header_read: edf, header_read_failed: 0 },
+      files: {
+        total: 20,
+        edf_bdf: edf,
+        header_read: o.partial?.byFormat.edf?.read ?? edf,
+        header_read_failed: o.partial?.byFormat.edf?.failed ?? 0,
+      },
       ...(o.kinds ? { findings_by_kind: o.kinds } : {}),
       unscreened_formats: o.formats ?? { ".set": 2 },
       read_by_format:
@@ -372,6 +385,17 @@ const candidate = (id: number) =>
     )
     .get(id) as Parameters<typeof recordMirrorAcknowledgment>[1]["row"];
 
+function seedSnapshot(
+  tag = "2.0.2",
+  createdAt: string | null = "2026-12-01T00:00:00Z",
+  firstSeenAt = "2026-12-02T00:00:00Z",
+) {
+  db.run(
+    "INSERT INTO openneuro_snapshot_times (source_id, tag, created_at, first_seen_at) VALUES (?, ?, ?, ?)",
+    ["ds003645", tag, createdAt, firstSeenAt],
+  );
+}
+
 async function held(): Promise<HeldImportsResponse> {
   const res = await app.request(
     "/admin/imports/held",
@@ -384,6 +408,7 @@ async function held(): Promise<HeldImportsResponse> {
 
 describe("the server acknowledges a mirror's unread formats and releases it", () => {
   test("an unread-format mirror, CC0 upstream from its derived OpenNeuro DOI: acknowledged under the importer, released once", async () => {
+    seedSnapshot("2.1.0");
     // No SourceDatasets: the upstream comes from source_id and the recorded tag of the version
     // whose git tag is the screened commit.
     const id = seed({ description: DESCRIPTION_NO_SOURCE, versionTag: "2.0.2" });
@@ -406,7 +431,12 @@ describe("the server acknowledges a mirror's unread formats and releases it", ()
     expect(audit).toHaveLength(1);
     expect(audit[0]?.user_id).toBe(importerId);
     const details = JSON.parse(audit[0]?.details as string);
-    expect(details).toMatchObject({ via: "import-auto-ack", automated: true, upstream: UPSTREAM });
+    expect(details).toMatchObject({
+      via: "import-auto-ack",
+      automated: true,
+      upstream: UPSTREAM,
+      upstream_basis: "version",
+    });
     expect(details.lineage.sources[0]).toMatchObject({ id: UPSTREAM, origin: "mirror" });
     // Once: a second trigger finds the run claimed, and records no second acknowledgment.
     expect(await releaseHeldImport(env(), MIRROR, "sweep")).toBe("in-flight");
@@ -415,6 +445,7 @@ describe("the server acknowledges a mirror's unread formats and releases it", ()
   });
 
   test("the tag the mirror's own SourceDatasets names; image and document files acknowledged", async () => {
+    seedSnapshot("2.1.0");
     trees.set(MIRROR, [...PLAIN_TREE, "code/plot_erp.png"]);
     const id = seed({
       screen: report(MIRROR, "review", { kinds: { "image-or-document-file": 1 }, formats: {} }),
@@ -426,6 +457,53 @@ describe("the server acknowledges a mirror's unread formats and releases it", ()
       `public-upstream: same recordings as ${UPSTREAM} (cc0 1.0, read from openneuro); not read by NEMAR: none; images/documents acknowledged; policy ${POLICY}`,
     );
     expect(approvals()).toHaveLength(1);
+    const audit = db
+      .query<{ details: string }, []>(
+        "SELECT details FROM audit_log WHERE action = 'identifier_screen_acknowledged'",
+      )
+      .get();
+    expect(JSON.parse(audit?.details ?? "null")).toMatchObject({ upstream_basis: "own-entry" });
+  });
+
+  test("a recorded OpenNeuro snapshot supplies the license for an unread format without a pinned tag", async () => {
+    seedSnapshot();
+    const id = seed({ description: DESCRIPTION_NO_SOURCE });
+    const outcome = await releaseHeldImport(env(), MIRROR, "screen-callback");
+    expect(row(id)).toMatchObject({
+      held_cause: "unread-format",
+      identifier_screen_ack_automated: 1,
+    });
+    expect(outcome).toBe("released");
+    const audit = db
+      .query<{ details: string }, []>(
+        "SELECT details FROM audit_log WHERE action = 'identifier_screen_acknowledged'",
+      )
+      .get();
+    expect(JSON.parse(audit?.details ?? "null")).toMatchObject({
+      upstream: UPSTREAM,
+      upstream_basis: "openneuro-snapshot",
+    });
+  });
+
+  test.each([
+    ["2026-12-02T00:00:00Z", NEWER_UPSTREAM],
+    [null, UPSTREAM],
+  ])("orders snapshots by creation time, including %s", async (createdAt, expectedDoi) => {
+    seedSnapshot();
+    seedSnapshot("2.1.0", createdAt);
+    const id = seed({ description: DESCRIPTION_NO_SOURCE });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("released");
+    expect(row(id).identifier_screen_ack_reason).toContain(`same recordings as ${expectedDoi} (`);
+  });
+
+  test("orders snapshots with the same creation time by first-seen time", async () => {
+    seedSnapshot();
+    seedSnapshot("2.1.0", "2026-12-01T00:00:00Z", "2026-12-03T00:00:00Z");
+    const id = seed({ description: DESCRIPTION_NO_SOURCE });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("released");
+    expect(row(id).identifier_screen_ack_reason).toContain(
+      `same recordings as ${NEWER_UPSTREAM} (`,
+    );
   });
 
   test("recording dates: the import's own SourceDatasets entry is the credit, and they are acknowledged", async () => {
@@ -543,12 +621,146 @@ describe("what is never acknowledged, and the cause it is held for", () => {
   });
 
   test("no known upstream snapshot is license-unknown, never acknowledged", async () => {
-    // No SourceDatasets entry and no recorded version: no tag, so no lineage for the mirror.
     const id = seed({ description: DESCRIPTION_NO_SOURCE });
     expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
     expect(row(id).held_cause).toBe("license-unknown");
+    expect(row(id).held_detail).toBe(
+      "no OpenNeuro snapshot is recorded; SourceDatasets names none, no version records one",
+    );
     expect(row(id).identifier_screen_ack_at).toBeNull();
     expect(dispatches).toEqual([]);
+  });
+
+  test("a recorded non-source tag is unusable for the license lookup", async () => {
+    seedSnapshot("2.1.0-rc1");
+    const id = seed({ description: DESCRIPTION_NO_SOURCE });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
+    expect(row(id)).toMatchObject({
+      held_cause: "license-unknown",
+      held_detail:
+        "no recorded OpenNeuro snapshot has a usable tag; SourceDatasets names none, no version records one",
+      identifier_screen_ack_at: null,
+    });
+    expect(registries.requests).toEqual([]);
+  });
+
+  test("a newer snapshot with a non-source tag gives way to an older usable one", async () => {
+    seedSnapshot();
+    seedSnapshot("2.1.0-rc1", "2026-12-02T00:00:00Z");
+    const id = seed({ description: DESCRIPTION_NO_SOURCE });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("released");
+    expect(row(id).identifier_screen_ack_reason).toContain(`same recordings as ${UPSTREAM} (`);
+  });
+
+  test("a snapshot no registry holds gives way to the next older one", async () => {
+    seedSnapshot();
+    seedSnapshot("2.1.0", "2026-12-02T00:00:00Z");
+    registries.override("openneuro.ds003645.v2.1.0", { status: 404 });
+    const id = seed({ description: DESCRIPTION_NO_SOURCE });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("released");
+    expect(row(id).identifier_screen_ack_reason).toContain(`same recordings as ${UPSTREAM} (`);
+    const audit = db
+      .query<{ details: string }, []>(
+        "SELECT details FROM audit_log WHERE action = 'identifier_screen_acknowledged'",
+      )
+      .get();
+    expect(JSON.parse(audit?.details ?? "null")).toMatchObject({
+      upstream: UPSTREAM,
+      upstream_basis: "openneuro-snapshot",
+    });
+  });
+
+  test("when no recorded snapshot resolves, the hold is final license-unknown", async () => {
+    seedSnapshot();
+    seedSnapshot("2.1.0", "2026-12-02T00:00:00Z");
+    registries.override("openneuro.ds003645.v2.1.0", { status: 404 });
+    registries.override("openneuro.ds003645.v2.0.2", { status: 404 });
+    const id = seed({ description: DESCRIPTION_NO_SOURCE });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
+    expect(row(id)).toMatchObject({
+      held_cause: "license-unknown",
+      held_detail:
+        "no recorded OpenNeuro snapshot resolves; SourceDatasets names none, no version records one",
+      identifier_screen_ack_at: null,
+    });
+    expect((await sweepHeldImports(env())).tried).toBe(0);
+  });
+
+  test("at most five recorded snapshots are read; past them the hold says so", async () => {
+    const tags = ["3.0.0", "3.0.1", "3.0.2", "3.0.3", "3.0.4", "3.0.5"];
+    tags.forEach((tag, i) => {
+      seedSnapshot(tag, `2026-12-0${9 - i}T00:00:00Z`);
+      registries.override(`openneuro.ds003645.v${tag}`, { status: 404 });
+    });
+    const id = seed({ description: DESCRIPTION_NO_SOURCE });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
+    expect(row(id)).toMatchObject({
+      held_cause: "license-unknown",
+      held_detail:
+        "the first 5 recorded OpenNeuro snapshots do not resolve; SourceDatasets names none, no version records one",
+      identifier_screen_ack_at: null,
+    });
+    // The oldest, sixth snapshot is never asked for.
+    expect(registries.requests.some((r) => r.includes("openneuro.ds003645.v3.0.4"))).toBe(true);
+    expect(registries.requests.some((r) => r.includes("openneuro.ds003645.v3.0.5"))).toBe(false);
+  });
+
+  test.each([
+    ["own-entry", DESCRIPTION_WITH_SOURCE, undefined],
+    ["version", DESCRIPTION_NO_SOURCE, "2.0.2"],
+  ])(
+    "a pinned tag (%s) no registry holds is held on its lineage, never as an unresolved recorded snapshot",
+    async (_basis, description, versionTag) => {
+      // A newer recorded snapshot would resolve: a pinned tag never gives way to it.
+      seedSnapshot("2.1.0", "2026-12-02T00:00:00Z");
+      registries.override("openneuro.ds003645.v2.0.2", { status: 404 });
+      const id = seed({ description, versionTag });
+      expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe(
+        "acknowledgment-needed",
+      );
+      expect(row(id)).toMatchObject({
+        held_cause: "license-unknown",
+        held_detail: "lineage_outcome",
+        identifier_screen_ack_at: null,
+      });
+      expect(registries.requests.some((q) => q.includes("openneuro.ds003645.v2.1.0"))).toBe(false);
+    },
+  );
+
+  test("a snapshot whose registry did not answer is asked again, never the older one", async () => {
+    seedSnapshot();
+    seedSnapshot("2.1.0", "2026-12-02T00:00:00Z");
+    registries.override("openneuro.ds003645.v2.1.0", { status: 503 });
+    const id = seed({ description: DESCRIPTION_NO_SOURCE });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
+    expect(row(id)).toMatchObject({
+      held_cause: "license-unknown",
+      held_detail: "retry: a registry did not answer",
+      identifier_screen_ack_at: null,
+    });
+    expect(registries.requests.some((r) => r.includes("openneuro.ds003645.v2.0.2"))).toBe(false);
+  });
+
+  test("a mirror held before the recorded snapshots were read is evaluated again by the sweep", async () => {
+    seedSnapshot();
+    const id = seed({ description: DESCRIPTION_NO_SOURCE });
+    // The final detail the server stamped before it read the recorded OpenNeuro snapshots, after
+    // the screen it holds: nothing else would take the request again.
+    db.run(
+      `UPDATE publication_requests SET held_cause = 'license-unknown',
+              held_detail = 'no snapshot tag: SourceDatasets names none, no version records one',
+              held_at = datetime('now'), held_since = datetime('now'),
+              auto_release_tried_at = datetime('now')
+        WHERE id = ?`,
+      [id],
+    );
+    const result = await sweepHeldImports(env());
+    expect(result).toMatchObject({ tried: 1, released: 1 });
+    expect(row(id)).toMatchObject({
+      held_cause: "unread-format",
+      identifier_screen_ack_automated: 1,
+    });
+    expect(approvals()).toHaveLength(1);
   });
 
   test("a re-pull whose description names no tag: a version of another commit is not its snapshot", async () => {
@@ -558,7 +770,7 @@ describe("what is never acknowledged, and the cause it is held for", () => {
     expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
     expect(row(id).held_cause).toBe("license-unknown");
     expect(row(id).held_detail).toBe(
-      "no snapshot tag: SourceDatasets names none, and version v1.0.0 is not the screened commit",
+      "no OpenNeuro snapshot is recorded; SourceDatasets names none, and version v1.0.0 is not the screened commit",
     );
     expect(row(id).identifier_screen_ack_at).toBeNull();
   });
@@ -570,8 +782,9 @@ describe("what is never acknowledged, and the cause it is held for", () => {
     expect(row(id)).toMatchObject({
       held_cause: "license-unknown",
       held_detail:
-        "no snapshot tag: SourceDatasets names none, and version tag v1.0.0 does not exist",
+        "no OpenNeuro snapshot is recorded; SourceDatasets names none, and version tag v1.0.0 does not exist",
     });
+    seedSnapshot();
     refCommits.set("v1.0.0", "422");
     await releaseHeldImport(env(), MIRROR, "screen-callback");
     expect(row(id)).toMatchObject({
@@ -630,6 +843,27 @@ describe("what is never acknowledged, and the cause it is held for", () => {
     expect(row(id).held_cause).toBe("dates");
     expect(row(id).held_detail).toBe("retry: upstream access unknown");
     expect(row(id).identifier_screen_ack_at).toBeNull();
+  });
+
+  test("an exhausted annotations budget holds the mirror for manual review", async () => {
+    const screen = report(MIRROR, "unchecked", {
+      kinds: { "edf-startdate": 1 },
+      formats: {},
+      edf: 1,
+      partial: {
+        reasons: ["annotations-budget"],
+        byFormat: { edf: { files: 1, read: 0, partial: 1, failed: 0 } },
+      },
+    });
+    const id = seed({ screen });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
+    expect(row(id)).toMatchObject({
+      identifier_screen_ack_at: null,
+      held_cause: "no-rule",
+      held_detail: "annotations_budget",
+    });
+    // The mirror's no-rule fallback would otherwise hide a missing explicit classification.
+    expect(causeOfRefusal("annotations_budget", screen, null)).toBe("no-rule");
   });
 
   test("a FIF read left partial by a person field is never acknowledged; a FIF date is", async () => {
@@ -1367,6 +1601,20 @@ describe("only an OpenNeuro mirror is ever touched", () => {
 });
 
 describe("the queue and the mail", () => {
+  test("the held queue shows dates when the OpenNeuro snapshot supplies a license without credit", async () => {
+    seedSnapshot();
+    const id = seed({
+      description: DESCRIPTION_NO_SOURCE,
+      screen: report(MIRROR, "review", { kinds: { "edf-startdate": 4 }, formats: {}, edf: 4 }),
+    });
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
+    expect((await held()).held).toMatchObject([
+      { request_id: id, cause: "dates", held_detail: "lineage_not_credited", acknowledged: false },
+    ]);
+    expect(row(id).identifier_screen_ack_at).toBeNull();
+    expect(ackRows()).toEqual({ n: 0 });
+  });
+
   test("GET /admin/imports/held lists cause, detail, hours held and hours since the snapshot", async () => {
     trees.set(MIRROR, [...PLAIN_TREE, "sub-01/eeg/sub-01_photo.jpg"]);
     const id = seed();

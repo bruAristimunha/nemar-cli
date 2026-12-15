@@ -966,9 +966,10 @@ const MAIL_LINK_READ_MAX_REQUESTS = 3000;
 //     the workers.dev fallback. `c.req.path` keeps the /zarrproxy prefix here.
 // Match both so neither entry point is mis-bucketed to the tighter ip cap.
 const ZARR_PATH_RE = /^(?:\/zarrproxy)?\/[a-z]{2}\d+\/zarr(\/|$)/;
-// The public derivative host (card D5, ADR 0178), the zarr gateway's twin: its host fork rewrites every path
-// under the sub-app's one mount, so this one shape covers the host and the path mount alike. An independent
-// literal of `DERIVATIVE_HOST_PROXY_MOUNT`: routes/derivatives-host.ts imports `rateLimiter` from here.
+// ADR "The public derivative host is the Zarr host's twin, and lists only stored derivatives":
+// the host fork rewrites every path under the sub-app's one mount, so this one shape covers
+// the host and the path mount alike. The regex uses an independent literal of
+// `DERIVATIVE_HOST_PROXY_MOUNT` because routes/derivatives-host.ts imports `rateLimiter` from here.
 const DERIVATIVES_PATH_RE = /^\/derivativesproxy(\/|$)/;
 
 // Stricter limits for auth endpoints

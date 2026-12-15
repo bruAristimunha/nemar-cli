@@ -45,7 +45,7 @@ describe("data records route (#615)", () => {
 
   test("invalid dataset id returns 404 without touching D1 or S3", async () => {
     // `totally-invalid-id` fails isValidDatasetId synchronously inside
-    // loadPublishedDataset, so neither env.DB nor any S3 helper is called --
+    // loadPublicGate, so neither env.DB nor any S3 helper is called --
     // a real call through the registered handler that needs no bindings.
     const req = new Request("http://test.local/totally-invalid-id/v1.0.0/records.json");
     const res = await dataRoutes.fetch(req, stubEnv());

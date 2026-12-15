@@ -154,7 +154,7 @@ export function registerCollaboratorRoutes(datasetRoutes: DatasetsRouter): void 
    *    { action: 'requested' }.
    */
   datasetRoutes.post("/:id/request-access", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const user = c.get("user");
     const db = c.env.DB;
 
@@ -470,8 +470,8 @@ export function registerCollaboratorRoutes(datasetRoutes: DatasetsRouter): void 
    * (owner/admin only). Creates the collaborator + S3 permission.
    */
   datasetRoutes.post("/:id/access-requests/:username/approve", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
-    const username = c.req.param("username");
+    const datasetId = c.req.param("id") as string;
+    const username = c.req.param("username") as string;
     const currentUser = c.get("user");
     const db = c.env.DB;
 

@@ -6,8 +6,10 @@
 
 import { describe, expect, test } from "bun:test";
 import {
+  carryOverLines,
   isGitPlumbingPattern,
   isTemporaryAccessKeyId,
+  locationLogFor,
   resolveTransferCredentials,
   stripLargefilesAttributes,
 } from "../src/lib/import-normalize";
@@ -239,5 +241,34 @@ describe("the credentials a transfer signs with", () => {
   test("tells STS keys from IAM user keys by their documented prefix", () => {
     expect(isTemporaryAccessKeyId("ASIAIOSFODNN7EXAMPLE")).toBe(true);
     expect(isTemporaryAccessKeyId("AKIAIOSFODNN7EXAMPLE")).toBe(false);
+  });
+});
+
+describe("the location log a re-import reads", () => {
+  test("only a merged origin git-annex branch is read", () => {
+    expect(locationLogFor("merged")).toBe("read");
+    // The dangerous direction: an unreliable branch read as NEMAR's would drop keys NEMAR uploaded.
+    expect(locationLogFor("failed")).toBe("unavailable");
+    expect(locationLogFor("absent")).toBe("unavailable");
+  });
+
+  const carried = (n: number): ImportManifestItem[] =>
+    Array.from({ length: n }, (_, i) => ({
+      key: `SHA256E-s${i + 1}--${"0".repeat(64)}.tsv`,
+      sourceUrl: null,
+      source: null,
+      destUri: `s3://nemar/on007788/objects/k${i}`,
+      origin: "local" as const,
+    }));
+
+  test("prepare prints the carried count in both modes, and names a NEMAR claim only from the log", () => {
+    expect(carryOverLines({ carriedOver: carried(2), unsourced: ["K"] }, "read")).toEqual([
+      "Carried 2 key(s) NEMAR already holds into the manifest so finalize verifies them",
+      "1 key(s) in this tree have no upstream URL and no NEMAR copy: left out of the copy manifest; finalize's tree check decides them (an OpenNeuro mirror passes only with a recorded content recovery)",
+    ]);
+    expect(carryOverLines({ carriedOver: carried(3), unsourced: [] }, "unavailable")).toEqual([
+      "Carried 3 key(s) already in this tree into the manifest so finalize verifies them",
+    ]);
+    expect(carryOverLines({ carriedOver: [], unsourced: [] }, "read")).toEqual([]);
   });
 });

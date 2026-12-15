@@ -30,12 +30,18 @@ import {
   isOpenNeuroMirrorId,
 } from "../../shared/content-recovery-report.js";
 import {
+  SCRUB_UNCHECKED_LIMIT,
+  type ScrubUncheckedRecording,
+  validateScrubUnchecked,
+} from "../../shared/import-scrub-unchecked.js";
+import {
   isOpenNeuroTag,
   normalizeUpstreamTag,
   sameUpstreamTag,
 } from "../../shared/openneuro-tag.js";
 import { isOwnSourceEntry, sourceSnapshotOf } from "../../shared/source-snapshot.js";
 import { decideReadme, readmeProvenanceStub } from "../../shared/standard-edits/readme.js";
+import { COPY_OBJECT_REFUSED } from "../../shared/upstream-refusal.js";
 import { addCi, importDataset, reindexDataset } from "./api/admin.js";
 import { getApiUrl } from "./api/client.js";
 import { getDataset, getUserCiStatus, hasReleasedVersion } from "./api/datasets.js";
@@ -49,6 +55,7 @@ import {
   resolveS3CredentialSource,
 } from "./aws-credential-source.js";
 import { fetchRecoveryReport } from "./content-recovery-report.js";
+import { markReportedExit } from "./debug-log.js";
 import { cloneDataset, pushToGitHub } from "./git-annex/clone-push.js";
 import { configureGitHubRemote } from "./git-annex/github.js";
 import { isNeverAnnexedMetadata, shouldAnnex } from "./git-annex/policy.js";
@@ -80,6 +87,7 @@ import {
   verifyManifestObjects,
 } from "./import-finalize-gate.js";
 import {
+  IMPORT_SCRUB_MARKER,
   ImportRefused,
   MIXED_SHARD_PHRASE,
   NEMAR_ANNEX_UUID_CONFLICT_MARKER,
@@ -88,14 +96,18 @@ import {
   OPENNEURO_UPSTREAM_MOVED_MARKER,
   UPSTREAM_REFUSAL_PHRASE,
 } from "./import-markers.js";
-import { annexCopyUpload } from "./import-normalize.js";
+import { annexCopyUpload, carryOverLines, locationLogFor } from "./import-normalize.js";
 import {
   type PublicationDecision,
   describePublicationDecision,
   recordImporterHold,
   requestImportPublication,
 } from "./import-publication.js";
-import { httpUpstreamReader, prepareImportedTreeForCopy } from "./import-scrub.js";
+import {
+  ImportScrubRefused,
+  httpUpstreamReader,
+  prepareImportedTreeForCopy,
+} from "./import-scrub.js";
 import { fetchOpenNeuroLatestTag } from "./openneuro.js";
 import {
   type ImportManifest,
@@ -112,7 +124,9 @@ import {
   selectShardCopyItems,
   writeManifestToS3,
 } from "./s3-server-copy.js";
-import { listAnnexedPaths, listTrackedPaths } from "./upload/transfer.js";
+import { listAnnexedPaths, listImportedKeysAtRemote, listTrackedPaths } from "./upload/transfer.js";
+
+import { withoutPrivateDiagnostics } from "./verbose.js";
 
 const OPENNEURO_ORG = "OpenNeuroDatasets";
 const S3_BUCKET = "nemar";
@@ -141,6 +155,8 @@ interface ImportOptions {
   normalizeMaxBytes?: number;
   workDir?: string;
   skipData?: boolean;
+  /** Print private diagnostics on the operator's terminal. Set by --local. */
+  local?: boolean;
   /**
    * For an id that is not an OpenNeuro mirror: if the bounded workflow-run poll
    * times out without seeing a registered BIDS validation run, go on to the
@@ -169,7 +185,7 @@ interface ImportOptions {
    */
   openNeuroLookup?: Parameters<typeof fetchOpenNeuroLatestTag>[1];
   /**
-   * TEST ONLY: the URL of a local S3 stand-in finalize points `nemar-s3` at
+   * TEST ONLY: the URL of a local S3 stand-in prepare or finalize points `nemar-s3` at
    * (`S3RemoteConfig.testEndpoint`). Not set by this path; where the CLI sets a test endpoint, it
    * takes it only from `loopbackTestEndpoint` (a loopback host, or none).
    */
@@ -442,7 +458,13 @@ export interface ReimportBase {
  */
 export async function baseOnOriginMain(
   datasetPath: string,
-  args: { sourceId: string; importTag: string; nemarId: string; released: () => Promise<boolean> },
+  args: {
+    sourceId: string;
+    importTag: string;
+    nemarId: string;
+    released: () => Promise<boolean>;
+    local?: boolean;
+  },
 ): Promise<ReimportBase> {
   const originHasMain = await runCommand(
     ["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"],
@@ -474,10 +496,10 @@ export async function baseOnOriginMain(
       ? recorded.why
       : undefined;
   if (unrecorded !== undefined) {
-    console.log(
-      chalk.yellow(
-        `  Warning: ${args.nemarId}'s main ${unrecorded}, so the upstream-moved guard cannot check this import at ${args.importTag}. If ${args.nemarId} has released a version and its upstream has moved since, this re-import keeps the old tree while copying the new tag's data (#993).`,
-      ),
+    prepareDiagnostic(
+      args.local,
+      "origin-tag-unrecorded",
+      `${args.nemarId}'s main ${unrecorded}, so the upstream-moved guard cannot check this import at ${args.importTag}.`,
     );
   }
   const decision = decideReimportBase({
@@ -493,11 +515,7 @@ export async function baseOnOriginMain(
   if (decision === "hard-reset") {
     const reset = await runCommand(["git", "reset", "--hard", "origin/main"], { cwd: datasetPath });
     if (reset.exitCode !== 0) {
-      console.log(
-        chalk.yellow(
-          `  Warning: found origin/main for ${args.nemarId} (re-import) but could not reset onto it (${reset.stderr.trim()}). Falling back to the normal push path.`,
-        ),
-      );
+      prepareDiagnostic(args.local, "origin-reset-failed", reset.stderr.trim());
       return { kind: "none", recordedTag, ...extra };
     }
     return { kind: "hard-reset", recordedTag, ...extra };
@@ -1131,6 +1149,7 @@ export async function appendSourceDatasetEntry(
   datasetPath: string,
   openneuroId: string,
   tag: string,
+  local?: boolean,
 ): Promise<"already-recorded" | "unreadable" | "completed" | "appended"> {
   const descPath = join(datasetPath, "dataset_description.json");
   const desc = readBidsDescription(datasetPath);
@@ -1167,18 +1186,18 @@ export async function appendSourceDatasetEntry(
   }
   const next = { ...desc, SourceDatasets: sources };
   if (sourceSnapshotOf(next, openneuroId).source_version !== entry.Version) {
-    console.log(
-      chalk.yellow(
-        `  Warning: recording upstream ${openneuroId} ${tag} would not make dataset_description.json read as that tag (an entry for ${openneuroId} carries another tag or names another dataset too, or ${tag} is not a tag the shared parser reads); left it as it is, so the upstream-moved guard stays inert for this dataset until a person settles it`,
-      ),
+    prepareDiagnostic(
+      local,
+      "source-entry-unreadable",
+      `Recording ${openneuroId} ${tag} would not make the source snapshot readable. The existing entry was kept.`,
     );
     return "unreadable";
   }
   if (current !== null && !completable) {
-    console.log(
-      chalk.yellow(
-        `  Warning: left the existing SourceDatasets entry for ${openneuroId} as it is (it carries a Version that is not a tag, or a DOI or URL that is not text); recording ${tag} beside it`,
-      ),
+    prepareDiagnostic(
+      local,
+      "source-entry-retained",
+      `Kept the existing SourceDatasets entry for ${openneuroId} and recorded ${tag} beside it.`,
     );
   }
   writeFileSync(descPath, `${JSON.stringify(next, null, 2)}\n`);
@@ -1394,54 +1413,116 @@ export async function cloneOpenNeuroAtTag(
 }
 
 /**
- * Print `err` as the run's last failure line and stop. The one place a refusal (`ImportRefused`)
- * from any step of prepare ends up: the onboard workflow's reporter forwards the LAST `✖` line,
- * cut at 600 characters, so the marker has to be both the start of that line and the last thing
- * to fail.
- *
- * Before printing it, when the run persists staging (the workflow's `--phase prepare` does), any
- * staging an earlier attempt left is removed. The copy and finalize jobs still run, under
- * `if: !cancelled()`, and now fail at once reading the missing manifest (`readManifestFromS3`
- * throws) instead of copying and publishing what a previous prepare described. A run without
- * staging (`--local`) has none to clear. A work directory this run created is removed too; one the
- * caller named (`--dir`) is the caller's and stays.
- *
- * Exported for the tests that run it in a child process and feed its output to the workflow's own
- * reporter.
+ * Public Prepare diagnostics carry a fixed class and, when useful, a count.
+ * Keep private detail off the workflow log and the failure callback.
+ */
+function prepareDiagnostic(
+  local: boolean | undefined,
+  word: string,
+  detail?: unknown,
+  options: { count?: number; failure?: true } = {},
+): void {
+  if (local && detail !== undefined) {
+    console.error(detail instanceof Error ? detail.message : String(detail));
+  }
+  const count = options.count === undefined ? "" : ` x${options.count}`;
+  process.stderr.write(`${options.failure ? "✖ prepare-failure: " : ""}${word}${count}\n`);
+}
+
+/** Fixed classes that Prepare can send to the workflow reporter. */
+export const PREPARE_STOPPED_WORDS = [
+  "annex-sources-missing",
+  "annex-uuid-unavailable",
+  "dataset-create-failed",
+  "git-annex-failed",
+  "git-annex-push-failed",
+  "git-auth-invalid",
+  "git-branch-protection",
+  "git-branch-rename-failed",
+  "git-clone-failed",
+  "git-divergence",
+  "git-push-failed",
+  "git-remote-failed",
+  "github-rate-limit",
+  "metadata-commit-failed",
+  "metadata-normalize-failed",
+  "metadata-seed-failed",
+  "metadata-stage-failed",
+  "prepare-failed",
+  "prepare-timeout",
+  "reimport-base-failed",
+  "release-state-unavailable",
+  "unannexed-data-scan-failed",
+] as const;
+type PrepareStoppedWord = (typeof PREPARE_STOPPED_WORDS)[number];
+
+class PrepareStopped extends Error {
+  constructor(
+    readonly word: PrepareStoppedWord,
+    readonly detail?: unknown,
+  ) {
+    super(word);
+  }
+}
+
+function prepareFailureWord(error: unknown): string {
+  if (error instanceof ImportScrubRefused) {
+    return error.upstreamInaccessible
+      ? OPENNEURO_UPSTREAM_MARKER
+      : `${IMPORT_SCRUB_MARKER} refused: ${error.code}`;
+  }
+  if (error instanceof ImportRefused) return error.marker;
+  if (error instanceof PrepareStopped && error.word === "release-state-unavailable") {
+    return error.word;
+  }
+  const detail = error instanceof PrepareStopped ? error.detail : error;
+  const message = detail instanceof Error ? detail.message : String(detail);
+  if (/^\[openneuro-upstream-inaccessible\]/.test(message)) return OPENNEURO_UPSTREAM_MARKER;
+  if (/Invalid username or token|Authentication failed for/i.test(message))
+    return "git-auth-invalid";
+  if (/annex-uuid file indicates it is used by a different special remote/i.test(message))
+    return NEMAR_ANNEX_UUID_CONFLICT_MARKER;
+  if (/GH0(?:06|13):|Repository rule violations|protected branch/i.test(message))
+    return "git-branch-protection";
+  if (/diverging commits|auto-rebase failed/i.test(message)) return "git-divergence";
+  if (/secondary rate limit|API rate limit exceeded/i.test(message)) return "github-rate-limit";
+  if (/timed out|exceeded the maximum execution time|The job was cancelled/i.test(message))
+    return "prepare-timeout";
+  return error instanceof PrepareStopped ? error.word : "prepare-failed";
+}
+
+/**
+ * End a failed Prepare run. Clear any earlier attempt's staging before emitting the
+ * class consumed by the onboard workflow's reporter. A caller-owned work directory stays.
  */
 export async function refuseImport(
-  err: ImportRefused,
+  err: unknown,
   nemarId: string,
   options: ImportOptions,
   createdWorkDir: string | null = null,
 ): Promise<never> {
   if (options.persistStaging) {
-    // cleanupStaging reports a failed `aws s3 rm` itself; the catch is for what it lets through,
-    // a spawn failure such as no `aws` on PATH, which is said here rather than lost.
+    const warn = (detail: string) =>
+      prepareDiagnostic(options.local, "staging-cleanup-failed", detail);
     try {
-      await cleanupStaging(nemarId, S3_BUCKET, S3_REGION);
+      await cleanupStaging(nemarId, S3_BUCKET, S3_REGION, warn);
     } catch (cleanupErr) {
-      console.log(
-        chalk.yellow(
-          `  Could not clear s3://${S3_BUCKET}/${nemarId}/staging/ (${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)})`,
-        ),
-      );
+      warn(cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr));
     }
   }
-  removeCreatedWorkDir(createdWorkDir);
-  ora().fail(err.message);
+  removeCreatedWorkDir(createdWorkDir, options.local);
+  prepareDiagnostic(
+    options.local,
+    prepareFailureWord(err),
+    err instanceof PrepareStopped ? err.detail : err,
+    { failure: true },
+  );
+  markReportedExit();
   process.exit(1);
 }
 
-/**
- * A failure of prepare that, like a refusal, ends the run before anything is reset or pushed, and
- * whose work directory is removed when this run created it. Raised by the steps the tag pin added
- * (the clone at the tag, the upstream-moved guard), and ended in one place by `prepareImport`.
- */
-class PrepareStopped extends Error {}
-
 /** Remove a work directory this run created; git-annex leaves its object directories read-only. */
-function removeCreatedWorkDir(dir: string | null): void {
+function removeCreatedWorkDir(dir: string | null, local: boolean | undefined): void {
   if (dir === null) return;
   const makeWritable = (path: string): void => {
     let entries: Dirent[];
@@ -1459,11 +1540,7 @@ function removeCreatedWorkDir(dir: string | null): void {
     makeWritable(dir);
     rmSync(dir, { recursive: true, force: true });
   } catch (rmErr) {
-    console.log(
-      chalk.yellow(
-        `  Could not remove the work directory ${dir} (${rmErr instanceof Error ? rmErr.message : String(rmErr)})`,
-      ),
-    );
+    prepareDiagnostic(local, "work-directory-cleanup-failed", rmErr);
   }
 }
 
@@ -1480,23 +1557,21 @@ export async function prepareImport(
   openneuroId: string,
   options: ImportOptions = {},
 ): Promise<ImportManifest> {
+  const run = () => runPrepare(openneuroId, options);
+  return options.local ? run() : withoutPrivateDiagnostics(run);
+}
+
+async function runPrepare(openneuroId: string, options: ImportOptions): Promise<ImportManifest> {
   const nemarId = mapDatasetId(openneuroId);
-  const createdWorkDir = options.workDir
-    ? null
-    : mkdtempSync(join(tmpdir(), `nemar-import-${nemarId}-`));
+  let createdWorkDir: string | null = null;
   try {
+    if (!options.workDir) createdWorkDir = mkdtempSync(join(tmpdir(), `nemar-import-${nemarId}-`));
     return await prepareImportSteps(openneuroId, nemarId, {
       ...options,
       workDir: options.workDir ?? (createdWorkDir as string),
     });
   } catch (err) {
-    if (err instanceof ImportRefused) return refuseImport(err, nemarId, options, createdWorkDir);
-    if (err instanceof PrepareStopped) {
-      removeCreatedWorkDir(createdWorkDir);
-      ora().fail(err.message);
-      process.exit(1);
-    }
-    throw err;
+    return refuseImport(err, nemarId, options, createdWorkDir);
   }
 }
 
@@ -1509,7 +1584,7 @@ async function prepareImportSteps(
   const datasetPath = join(workDir, nemarId);
 
   console.log(chalk.cyan(`\n[prepare] ${openneuroId} -> ${nemarId}\n`));
-  console.log(chalk.dim(`Working directory: ${workDir}`));
+  if (options.local) console.error(`Working directory: ${workDir}`);
 
   // Step 1: Clone OpenNeuro's mirror at the upstream tag being imported, never its default HEAD
   // (ADR 0111 decision 10). A tag that cannot be resolved, or is not on the mirror yet, refuses here
@@ -1524,23 +1599,24 @@ async function prepareImportSteps(
   } catch (err) {
     cloneSpinner.stop();
     if (err instanceof ImportRefused) throw err;
-    throw new PrepareStopped(err instanceof Error ? err.message : String(err));
+    throw new PrepareStopped("git-clone-failed", err);
   }
-  cloneSpinner.succeed(`Cloned ${openneuroId} at upstream tag ${pinned.tag}`);
+  cloneSpinner.succeed(`Cloned ${openneuroId} at the requested snapshot`);
+  if (options.local) console.error(`Upstream tag: ${pinned.tag}`);
   if (pinned.latestTag !== null && !sameUpstreamTag(pinned.latestTag, pinned.tag)) {
-    console.log(
-      chalk.yellow(
-        `  Warning: importing ${pinned.tag}, but OpenNeuro's latest is ${pinned.latestTag}. The copy takes the object currently at each upstream path (a re-pull's copy pins the object version, ADR 0111 decision 8), so a recording that changed between the two without changing size would be copied with the newer bytes.`,
-      ),
+    prepareDiagnostic(
+      options.local,
+      "upstream-tag-not-latest",
+      `Importing ${pinned.tag}, but OpenNeuro's latest is ${pinned.latestTag}. The copy takes the object currently at each upstream path. The re-pull pins the object version under “An upstream re-pull is a reviewed delta on a release branch”.`,
     );
   }
 
   // Ensure local branch is "main" (OpenNeuro repos may use "master" or other names)
-  const branchOk = await ensureLocalMainBranch(datasetPath, { yes: true });
-  if (!branchOk) {
-    console.error(chalk.red("Cannot proceed with import: branch must be named 'main'."));
-    process.exit(1);
-  }
+  const branchOk = await ensureLocalMainBranch(datasetPath, {
+    yes: true,
+    log: (detail) => prepareDiagnostic(options.local, "git-branch-check", detail),
+  });
+  if (!branchOk) throw new PrepareStopped("git-branch-rename-failed");
 
   // Some OpenNeuro datasets annex their dataset-level metadata
   // (dataset_description.json, README, CHANGES; e.g. ds007964). A plain clone
@@ -1552,17 +1628,14 @@ async function prepareImportSteps(
   try {
     const unannexed = await ensureRootMetadataUnannexed(datasetPath, openneuroId);
     if (unannexed.length > 0) {
-      metaFixSpinner.succeed(
-        `Un-annexed ${unannexed.length} metadata file(s): ${unannexed.join(", ")}`,
-      );
+      metaFixSpinner.succeed(`Un-annexed ${unannexed.length} metadata file(s)`);
+      if (options.local) console.error(unannexed.join(", "));
     } else {
       metaFixSpinner.stop();
     }
   } catch (err) {
-    metaFixSpinner.fail(
-      `Failed to normalize annexed metadata: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    process.exit(1);
+    metaFixSpinner.stop();
+    throw new PrepareStopped("metadata-normalize-failed", err);
   }
 
   // Step 1b: report data files upstream left in git that NEMAR policy annexes.
@@ -1578,39 +1651,25 @@ async function prepareImportSteps(
     const unannexed = await findUnannexedData(datasetPath);
     unannexedDiagnosed = unannexed.length;
     if (unannexed.length > 0) {
-      const bytes = unannexed.reduce((sum, f) => sum + f.size, 0);
-      const fate = options.skipData
-        ? "will stay in the git repo (--skip-data)"
-        : "will be moved into the annex and uploaded to S3";
-      console.log(
-        chalk.yellow(
-          `  ${unannexed.length} file(s) (${(bytes / 1e6).toFixed(1)} MB) are data under NEMAR policy but plain git blobs upstream; they ${fate}.`,
-        ),
+      prepareDiagnostic(
+        options.local,
+        "unannexed-data",
+        unannexed.map((file) => `${file.path} (${file.size} bytes)`).join("\n"),
+        { count: unannexed.length },
       );
-      for (const f of unannexed.slice(0, 5)) {
-        console.log(chalk.dim(`    - ${f.path} (${(f.size / 1e6).toFixed(1)} MB)`));
-      }
-      if (unannexed.length > 5) {
-        console.log(chalk.dim(`    ... and ${unannexed.length - 5} more`));
-      }
     }
   } catch (err) {
-    // Never block an import on a diagnostic; step 5b's own scan is the one that
-    // decides, and it does fail the import.
-    console.log(
-      chalk.dim(
-        `  Could not check for un-annexed data: ${err instanceof Error ? err.message : String(err)}`,
-      ),
-    );
+    // Step 5b's scan decides whether this import can proceed.
+    prepareDiagnostic(options.local, "unannexed-data-diagnostic-failed", err);
   }
 
   // Read BIDS metadata and extract OpenNeuro DOI once for reuse
   const bidsDesc = readBidsDescription(datasetPath);
   const datasetName = (bidsDesc.Name as string) || openneuroId;
   const openNeuroDoi = extractOpenNeuroDoi(bidsDesc);
-  console.log(chalk.dim(`  Dataset: ${datasetName}`));
-  if (openNeuroDoi) {
-    console.log(chalk.dim(`  OpenNeuro DOI: ${openNeuroDoi}`));
+  if (options.local) {
+    console.error(`Dataset: ${datasetName}`);
+    if (openNeuroDoi) console.error(`OpenNeuro DOI: ${openNeuroDoi}`);
   }
 
   // Step 2: Create NEMAR dataset record + GitHub repo
@@ -1621,20 +1680,21 @@ async function prepareImportSteps(
     // and the `on*` dataset_id prefix; the website renders the attribution
     // from those fields. Seeding a placeholder string would overwrite the
     // LLM-enriched description on every metadata.json read (#535).
-    const result = await importDataset({
+    await importDataset({
       dataset_id: nemarId,
       name: datasetName,
       source: "openneuro",
       source_id: openneuroId,
     });
-    createSpinner.succeed(`Created ${result.dataset_id} (${result.github_repo})`);
+    createSpinner.succeed(`Created ${nemarId}`);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (isAlreadyExistsImportError(msg)) {
-      createSpinner.warn(`Dataset ${nemarId} already exists, continuing...`);
+      createSpinner.stop();
+      prepareDiagnostic(options.local, "dataset-already-exists", msg);
     } else {
-      createSpinner.fail(`Failed to create dataset: ${msg}`);
-      process.exit(1);
+      createSpinner.stop();
+      throw new PrepareStopped("dataset-create-failed", error);
     }
   }
 
@@ -1651,11 +1711,16 @@ async function prepareImportSteps(
       cwd: datasetPath,
     });
     if (enableResult.exitCode !== 0) {
-      whereisSpinner.fail(`Failed to enable s3-PUBLIC remote: ${enableResult.stderr.trim()}`);
-      process.exit(1);
+      whereisSpinner.stop();
+      throw new PrepareStopped("git-annex-failed", enableResult.stderr.trim());
     }
 
-    const whereis = await getAnnexWhereisAll(datasetPath);
+    const whereis = await getAnnexWhereisAll(datasetPath, (count) =>
+      prepareDiagnostic(options.local, "annex-location-missing", undefined, { count }),
+    ).catch((err) => {
+      whereisSpinner.stop();
+      throw new PrepareStopped("git-annex-failed", err);
+    });
     keyUrlMap = whereis.urlMap;
     // Read from, never written to, and not needed again: disabled before anything is pushed.
     // git-annex 10.20261113 and later leaves a remote enabled from another repository's branch
@@ -1664,8 +1729,8 @@ async function prepareImportSteps(
     try {
       await disableSpecialRemote(datasetPath, "s3-PUBLIC");
     } catch (err) {
-      whereisSpinner.fail(err instanceof Error ? err.message : String(err));
-      process.exit(1);
+      whereisSpinner.stop();
+      throw new PrepareStopped("git-annex-failed", err);
     }
 
     if (keyUrlMap.size === 0) {
@@ -1677,14 +1742,14 @@ async function prepareImportSteps(
       // genuinely has zero annexed files (fileCount === 0, e.g. a metadata-only
       // dataset) is allowed through with no data copy.
       if (whereis.fileCount > 0) {
-        whereisSpinner.fail(
-          `${whereis.fileCount} annexed file(s) present but none had a copyable source URL`,
-        );
-        throw new Error(
-          `Import aborted: ${nemarId} has ${whereis.fileCount} annexed file(s) but git-annex whereis mapped 0 to a copyable source (likely the content's only location is a remote NEMAR can't read). Refusing to publish a dataset with no data. Investigate the upstream annex remotes before retrying.`,
+        whereisSpinner.stop();
+        throw new PrepareStopped(
+          "annex-sources-missing",
+          `${whereis.fileCount} annexed files have no copyable source URL`,
         );
       }
-      whereisSpinner.warn("No annexed files found, skipping data copy");
+      whereisSpinner.stop();
+      prepareDiagnostic(options.local, "annex-empty");
     } else {
       whereisSpinner.succeed(`Found ${keyUrlMap.size} annexed files`);
     }
@@ -1696,12 +1761,10 @@ async function prepareImportSteps(
   // when --skip-data because the inherited remotes are present in git config
   // from the upstream clone regardless of whether we built the URL map.
   await markInheritedOpenNeuroRemotesIgnored(datasetPath, (remote, err) => {
-    console.log(
-      chalk.yellow(
-        `  Warning: could not mark ${remote} as annex-ignore (${err}). ` +
-          `Future pushes may try to upload to ${remote}; ` +
-          `run 'git config remote.${remote}.annex-ignore true' manually.`,
-      ),
+    prepareDiagnostic(
+      options.local,
+      "annex-ignore-failed",
+      `Could not mark ${remote} as annex-ignore: ${err}`,
     );
   });
 
@@ -1711,14 +1774,14 @@ async function prepareImportSteps(
     cwd: datasetPath,
   });
   if (removeResult.exitCode !== 0 && !removeResult.stderr.includes("No such remote")) {
-    remoteSpinner.fail(`Failed to remove OpenNeuro remote: ${removeResult.stderr.trim()}`);
-    process.exit(1);
+    remoteSpinner.stop();
+    throw new PrepareStopped("git-remote-failed", removeResult.stderr.trim());
   }
   const nemarRepoUrl = `git@github.com:nemarDatasets/${nemarId}.git`;
   const remoteResult = await configureGitHubRemote(datasetPath, nemarRepoUrl, "origin");
   if (!remoteResult.success) {
-    remoteSpinner.fail(`Failed to configure remote: ${remoteResult.error}`);
-    process.exit(1);
+    remoteSpinner.stop();
+    throw new PrepareStopped("git-remote-failed", remoteResult.error);
   }
   remoteSpinner.succeed("Configured NEMAR remote");
 
@@ -1742,11 +1805,7 @@ async function prepareImportSteps(
   // path.
   const originAnnex = await fetchOriginAnnexBranch(datasetPath);
   if (originAnnex.state === "failed") {
-    console.log(
-      chalk.yellow(
-        `  Warning: could not fetch or merge ${nemarId}'s existing git-annex state (${originAnnex.error}). A retry may register the S3 remote under a new UUID; investigate before re-running finalize.`,
-      ),
-    );
+    prepareDiagnostic(options.local, "origin-annex-merge-failed", originAnnex.error);
   }
 
   // Step 4c (re-import only, #990, epic #989 Phase 2; #993, ADR 0111 decision 10): base this
@@ -1763,10 +1822,11 @@ async function prepareImportSteps(
       importTag: pinned.tag,
       nemarId,
       released: () => hasReleasedVersion(nemarId),
+      local: options.local,
     });
   } catch (err) {
     if (err instanceof ImportRefused) throw err;
-    throw new PrepareStopped(err instanceof Error ? err.message : String(err));
+    throw new PrepareStopped("reimport-base-failed", err);
   }
   const didResetMain = base.kind === "hard-reset";
   if (didResetMain) {
@@ -1774,20 +1834,12 @@ async function prepareImportSteps(
       chalk.dim("  Re-import: based main on origin/main for an idempotent metadata commit"),
     );
   } else if (base.kind === "retarget") {
-    console.log(
-      chalk.dim(
-        `  Re-import of an unreleased dataset: moved from upstream tag ${base.recordedTag} to ${pinned.tag}, as a fast-forward of origin/main`,
-      ),
-    );
+    console.log(chalk.dim("  Re-import: retargeted unreleased main as a fast-forward"));
+    if (options.local)
+      console.error(`Moved from upstream tag ${base.recordedTag} to ${pinned.tag}`);
   }
   if (didResetMain && originAnnex.state !== "merged") {
-    // The dead marks a correction left (ADR 0085, ADR 0089) live in that branch; without them only
-    // the cut to the tree keeps a replaced key out of the copy. Said, not refused: the cut holds.
-    console.log(
-      chalk.yellow(
-        "  Warning: re-import, but the dataset's git-annex branch could not be fetched; keys a correction marked dead are unknown to this run",
-      ),
-    );
+    prepareDiagnostic(options.local, "origin-annex-state-unavailable");
   }
 
   // The authoritative scan for data upstream left in git, distinct from step 1b's
@@ -1808,17 +1860,7 @@ async function prepareImportSteps(
     try {
       unannexedData = await findUnannexedData(datasetPath);
     } catch (err) {
-      console.error(
-        chalk.red(
-          `Failed to scan for un-annexed data: ${err instanceof Error ? err.message : String(err)}`,
-        ),
-      );
-      console.error(
-        chalk.dim(
-          "  Aborting: continuing would commit data files into the git repo and report success.",
-        ),
-      );
-      process.exit(1);
+      throw new PrepareStopped("unannexed-data-scan-failed", err);
     }
   }
 
@@ -1841,15 +1883,14 @@ async function prepareImportSteps(
     const s3Spinner = ora("Setting up NEMAR S3 remote...").start();
     // CI's exported keys, or else the aws CLI's login session, refreshed as it nears expiry (#3069).
     s3Creds = importS3CredentialSource();
-    // #1320: an annex-uuid at the prefix that the git-annex branch (merged in Step 4b) does not
-    // record as nemar-s3 makes initremote/enableremote fail on this attempt and on every retry.
-    // Refused here, before the remote is touched, naming both uuids and the recovery that fits.
+    // See “An orphaned annex-uuid marker is adopted, never deleted”.
     const preflight = annexUuidPreflightAction(
       await preflightBucketAnnexUuid(datasetPath, {
         bucket: S3_BUCKET,
         prefix: `${nemarId}/objects`,
         region: S3_REGION,
         originAnnex: originAnnex.state,
+        adoptWhenNothingPushed: true,
         env: await s3EnvNow(s3Creds),
       }),
     );
@@ -1857,16 +1898,25 @@ async function prepareImportSteps(
       s3Spinner.stop();
       throw new ImportRefused(NEMAR_ANNEX_UUID_CONFLICT_MARKER, preflight.refuse);
     }
-    if ("warn" in preflight) console.log(chalk.yellow(`  ${preflight.warn}`));
-    const nemarS3 = nemarS3RemoteConfig(nemarId);
+    if ("warn" in preflight)
+      prepareDiagnostic(options.local, "annex-uuid-preflight-warning", preflight.warn);
+    const adoptUuid = "adopt" in preflight ? preflight.adopt : undefined;
+    if (adoptUuid) {
+      console.log(
+        `Adopting the bucket's existing nemar-s3 uuid ${adoptUuid}: an earlier attempt configured it and pushed nothing`,
+      );
+    }
+    const nemarS3 = nemarS3RemoteConfig(nemarId, options.s3TestEndpoint);
     const s3Result = await configureS3Remote(
       datasetPath,
       nemarS3,
       await resolveS3CredentialSource(s3Creds),
+      (detail) => prepareDiagnostic(options.local, "annex-remote-setup-warning", detail),
+      { adoptUuid },
     );
     if (!s3Result.success) {
-      s3Spinner.fail(`Failed to configure S3 remote: ${s3Result.error}`);
-      process.exit(1);
+      s3Spinner.stop();
+      throw new PrepareStopped("git-annex-failed", s3Result.error);
     }
     // A retry enabled the nemar-s3 an earlier attempt recorded: vouched for (#2675) only as the
     // remote NEMAR configures, before the upload below and the push need it.
@@ -1874,13 +1924,20 @@ async function prepareImportSteps(
     expectedRemotes = { [nemarS3.name]: expectedS3Remote(nemarS3, await s3EnvNow(s3Creds)) };
     const vouched = await verifyExpectedRemotes(datasetPath, expectedRemotes);
     if (!vouched.ok) {
-      s3Spinner.fail(vouched.error);
-      process.exit(1);
+      s3Spinner.stop();
+      throw new PrepareStopped("git-annex-failed", vouched.error);
     }
     const uuid = await getRemoteUuid(datasetPath, "nemar-s3");
+    if (adoptUuid && uuid !== adoptUuid) {
+      s3Spinner.stop();
+      throw new PrepareStopped(
+        "git-annex-failed",
+        `Expected adopted nemar-s3 uuid ${adoptUuid}; git-annex reports ${uuid ?? "none"}.`,
+      );
+    }
     if (!uuid) {
-      s3Spinner.fail("Failed to get NEMAR S3 remote UUID");
-      process.exit(1);
+      s3Spinner.stop();
+      throw new PrepareStopped("annex-uuid-unavailable");
     }
     nemarUuid = uuid;
     s3Spinner.succeed("Configured NEMAR S3 remote");
@@ -1889,7 +1946,9 @@ async function prepareImportSteps(
       const built = buildManifestItems(keyUrlMap, nemarId);
       items = built.items;
       if (built.skipped > 0) {
-        console.log(chalk.yellow(`  Skipped ${built.skipped} keys (no usable source URL)`));
+        prepareDiagnostic(options.local, "annex-source-skipped", undefined, {
+          count: built.skipped,
+        });
       }
       console.log(chalk.dim(`  Prepared ${items.length} files for server-side copy`));
     }
@@ -1903,7 +1962,8 @@ async function prepareImportSteps(
   // a recording it writes is readable by key at once. A header that needs a scrub is
   // downloaded, patched, annexed under a new key and uploaded from THIS clone, its
   // old key retired; identifier-keyed JSON values are blanked. It refuses, before the
-  // push, anything it cannot read, verify or move.
+  // push, anything it cannot verify or move, and unread recordings outside the exception
+  // in “A mirror's FIF recording the scrub cannot read is imported unchecked, with an attestation”.
   //
   // The annex-policy half (ADR 0060), in its own commit:
   //   - files upstream left as git blobs are annexed and their content uploaded
@@ -1917,8 +1977,8 @@ async function prepareImportSteps(
   //     installing ours is worse still, because git-annex with no policy set
   //     annexes everything, metadata included.
   //
-  // On a re-import it also carries keys this tree already holds into the manifest,
-  // so finalize verifies and registers the ones a previous prepare uploaded.
+  // On a re-import it also carries keys NEMAR already holds into the manifest,
+  // so finalize verifies and registers the ones a previous run uploaded or copied.
   //
   // The manifest is then cut to the keys the committed tree names, minus any the
   // git-annex branch records as dead. Built from upstream's whereis, it describes
@@ -1928,7 +1988,18 @@ async function prepareImportSteps(
   // After step 4c: a re-import's `reset --hard origin/main` would otherwise throw
   // the rewrite away. Before step 6: its pathspec-less commit would otherwise
   // absorb these changes into the metadata commit.
+  // The tree reset onto origin/main can still be part of its first import. Require a successful
+  // release-state lookup before allowing the unchecked FIF attestation on that tree.
+  let retryingFirstImport = false;
+  if (isReimportOntoExistingMain) {
+    try {
+      retryingFirstImport = !(await hasReleasedVersion(nemarId));
+    } catch (err) {
+      throw new PrepareStopped("release-state-unavailable", err);
+    }
+  }
   let privacy: ImportPrivacyRecord | undefined;
+  let attestationReadmeToRename: string | undefined;
   const policySpinner = ora("Applying the identifier scrub and NEMAR annex policy...").start();
   try {
     // The step 5 gate fires on exactly this condition and exits if the remote
@@ -1941,6 +2012,7 @@ async function prepareImportSteps(
         `${unannexedData.length} file(s) need moving into the annex but no S3 credentials were resolved for ${nemarId}. Refusing to continue: the upload would be attempted with whatever credentials git-annex had cached.`,
       );
     }
+    const nemarLocationLog = locationLogFor(originAnnex.state);
     const prepared = await prepareImportedTreeForCopy({
       datasetPath,
       nemarId,
@@ -1951,14 +2023,21 @@ async function prepareImportSteps(
       unannexedData,
       // Set by step 4c only when it really reset onto origin/main.
       reimport: isReimportOntoExistingMain,
+      retryingFirstImport,
+      openNeuroDoi,
+      nemarLocationLog,
       skipData: options.skipData ?? false,
       maxBytes: options.normalizeMaxBytes,
       reader: httpUpstreamReader(),
       upload: annexCopyUpload({ credentials: s3Creds ?? "inherit" }),
     });
     const { scrub, normalized, manifest: cut } = prepared;
+    if (scrub.unchecked.length > 0) {
+      await reportScrubUnchecked(openneuroId, nemarId, scrub.unchecked, options.local === true);
+    }
     items = cut.items;
     privacy = prepared.privacy;
+    attestationReadmeToRename = scrub.attestationReadmeToRename;
 
     // Counts and fixed words only: this log is public, and a path can be the identifier.
     const c = scrub.counts;
@@ -1990,16 +2069,14 @@ async function prepareImportSteps(
     }
     const notAnnotated = c.provenance_not_annotated + c.provenance_malformed;
     if (notAnnotated > 0) {
-      console.log(
-        chalk.yellow(
-          `  Warning: ${notAnnotated} provenance file(s) could not be annotated; their checksums still describe the upstream files without saying so`,
-        ),
-      );
+      prepareDiagnostic(options.local, "provenance-not-annotated", undefined, {
+        count: notAnnotated,
+      });
     }
 
     if (normalized.notes.length === 0) {
       policySpinner.stop();
-      // Step 1b said these files would move. If the tree changed under us between
+      // If the tree changed under us between
       // the two scans -- a re-import reset to an already-normalized main is the
       // ordinary way -- say so, because silence after that promise reads as done.
       if (unannexedDiagnosed > 0 && unannexedData.length === 0) {
@@ -2010,14 +2087,16 @@ async function prepareImportSteps(
         );
       }
     } else {
-      policySpinner.succeed(`Applied NEMAR annex policy: ${normalized.notes.join("; ")}`);
-    }
-    if (normalized.carriedOver.length > 0) {
-      console.log(
-        chalk.dim(
-          `  Carried ${normalized.carriedOver.length} key(s) already in this tree into the manifest so finalize verifies them`,
-        ),
+      const uploaded = normalized.data?.files.length ?? 0;
+      policySpinner.succeed(
+        `Applied NEMAR annex policy: ${uploaded} uploaded, ${normalized.policy.stripped} inherited attributes stripped`,
       );
+    }
+    if (normalized.locationLogWarning) {
+      prepareDiagnostic(options.local, "annex-location-log-warning", normalized.locationLogWarning);
+    }
+    for (const line of carryOverLines(normalized, nemarLocationLog)) {
+      console.log(chalk.dim(`  ${line}`));
     }
     if (cut.droppedNotInTree > 0 || cut.droppedDead > 0) {
       console.log(
@@ -2026,39 +2105,52 @@ async function prepareImportSteps(
         ),
       );
     }
-    for (const line of normalized.policy.skipped) {
-      console.log(
-        chalk.yellow(
-          `  Warning: left a quoted .gitattributes line alone, so it still governs adds -- ${line}`,
-        ),
+    if (normalized.policy.skipped.length > 0) {
+      prepareDiagnostic(
+        options.local,
+        "gitattributes-rule-unparsed",
+        normalized.policy.skipped.join("\n"),
+        {
+          count: normalized.policy.skipped.length,
+        },
       );
     }
   } catch (err) {
-    policySpinner.fail(
-      `Failed to apply the identifier scrub or NEMAR annex policy: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    process.exit(1);
+    policySpinner.stop();
+    if (err instanceof ImportScrubRefused) throw err;
+    throw new PrepareStopped("git-annex-failed", err);
   }
 
-  // Step 6: Seed .nemar/metadata.json and normalize the README extension so
-  // GitHub renders it (#642). Content is never modified.
+  // Step 6: Seed .nemar/metadata.json and normalize the README extension for GitHub. The scrub
+  // already committed any FIF attestation to the README that publication will use.
   const metaSpinner = ora("Seeding metadata...").start();
   let readmeOutcome: ReadmeOutcome;
   let recordedEntry: Awaited<ReturnType<typeof appendSourceDatasetEntry>> | null = null;
   try {
     seedMetadata(datasetPath, nemarId, openneuroId, bidsDesc, openNeuroDoi);
+    if (attestationReadmeToRename !== undefined) {
+      // The scrub sets this only after annotating an upstream README with a non-exact spelling.
+      // A case-only git mv stages both spellings for this pathspec-less commit.
+      const result = await runCommand(["git", "mv", "--", attestationReadmeToRename, "README.md"], {
+        cwd: datasetPath,
+      });
+      if (result.exitCode !== 0) throw new Error(result.stderr.trim());
+    }
     readmeOutcome = ensureReadmeMd(datasetPath, openneuroId, openNeuroDoi);
     // The upstream snapshot this tree is, recorded where the guard and the version-DOI mint read
     // it (ADR 0111 decision 10). Only when the tree IS the pinned tag's: a first import or a
     // retarget. After a hard reset the tree is origin's, and recording a tag there would be a guess.
     if (shouldRecordSourceEntry(base)) {
-      recordedEntry = await appendSourceDatasetEntry(datasetPath, openneuroId, pinned.tag);
+      recordedEntry = await appendSourceDatasetEntry(
+        datasetPath,
+        openneuroId,
+        pinned.tag,
+        options.local,
+      );
     }
   } catch (err) {
-    metaSpinner.fail(
-      `Failed to seed metadata: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    process.exit(1);
+    metaSpinner.stop();
+    throw new PrepareStopped("metadata-seed-failed", err);
   }
   // Any metadata un-annexed above (ensureRootMetadataUnannexed) is already
   // staged as a regular blob with annex disabled and is picked up by a
@@ -2074,25 +2166,25 @@ async function prepareImportSteps(
   }
   const addResult = await runCommand(["git", "add", ...pathsToStage], { cwd: datasetPath });
   if (addResult.exitCode !== 0) {
-    metaSpinner.fail(`Failed to stage metadata: ${addResult.stderr.trim()}`);
-    process.exit(1);
+    metaSpinner.stop();
+    throw new PrepareStopped("metadata-stage-failed", addResult.stderr.trim());
   }
   const commitResult = await runCommand(
     ["git", "commit", "-m", `Add NEMAR metadata (imported from OpenNeuro ${openneuroId})`],
     { cwd: datasetPath },
   );
   if (commitResult.exitCode !== 0 && !commitResult.stdout.includes("nothing to commit")) {
-    metaSpinner.fail(`Failed to commit metadata: ${commitResult.stderr.trim()}`);
-    process.exit(1);
+    metaSpinner.stop();
+    throw new PrepareStopped("metadata-commit-failed", commitResult.stderr.trim());
   }
   const readmeNote =
     readmeOutcome.kind === "renamed"
       ? "renamed README -> README.md"
       : readmeOutcome.kind === "kept"
-        ? `kept upstream ${readmeOutcome.path}`
+        ? "kept upstream README"
         : "wrote provenance stub README.md (no upstream README)";
   metaSpinner.succeed(
-    `Seeded .nemar/metadata.json (${readmeNote}${recordedEntry === "appended" || recordedEntry === "completed" ? `; recorded upstream ${openneuroId} ${pinned.tag} in SourceDatasets` : ""})`,
+    `Seeded .nemar/metadata.json (${readmeNote}${recordedEntry === "appended" || recordedEntry === "completed" ? "; recorded the upstream snapshot in SourceDatasets" : ""})`,
   );
 
   // Step 7: Push main + the git-annex branch (now carrying the nemar-s3 remote
@@ -2107,20 +2199,18 @@ async function prepareImportSteps(
         [configuredNemarS3.name]: expectedS3Remote(configuredNemarS3, await s3EnvNow(s3Creds)),
       };
     } catch (err) {
-      pushSpinner.fail(`Failed to push: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
+      pushSpinner.stop();
+      throw new PrepareStopped("git-push-failed", err);
     }
   }
   const pushResult = await pushToGitHub(datasetPath, "origin", undefined, { expectedRemotes });
   if (!pushResult.success) {
-    pushSpinner.fail(`Failed to push: ${pushResult.error}`);
-    process.exit(1);
+    pushSpinner.stop();
+    throw new PrepareStopped("git-push-failed", pushResult.error);
   }
   if (pushResult.warning) {
-    pushSpinner.fail(
-      `Pushed main but git-annex branch failed: ${pushResult.warning}. Aborting — published dataset would be uncloneable. Investigate the git-annex push failure and re-run.`,
-    );
-    process.exit(1);
+    pushSpinner.stop();
+    throw new PrepareStopped("git-annex-push-failed", pushResult.warning);
   }
   pushSpinner.succeed("Pushed to nemarDatasets");
 
@@ -2148,10 +2238,9 @@ async function prepareImportSteps(
  * reporter forwards it, the Worker classifies `upstream_inaccessible` and quarantines (retryable)
  * instead of rolling back, and the phrase keeps the job out of the fast first retry. One failure
  * of any other kind (a destination `AccessDenied`, a 5xx, a size mismatch) is ours or transient,
- * so the shard gets the plain line, with the count of refused objects as information only and
- * {@link MIXED_SHARD_PHRASE} in the summary, ahead of the per-object lines: only the first five
- * failed objects are printed and the reporter cuts at 600 characters, so the Worker's text rule
- * could otherwise see nothing but refused objects.
+ * so the shard gets the plain line with {@link MIXED_SHARD_PHRASE} and a count of refusals.
+ * The diagnostics carry the fixed refusal class for an all-refused shard. Per-object errors
+ * can contain private paths or keys and are shown only on local stderr.
  */
 export function formatCopyFailureMessage(
   tag: string,
@@ -2231,12 +2320,13 @@ export async function copyShard(
   }
   if (result.failed.length > 0) {
     spinner.fail(formatCopyFailureMessage(tag, result.failed, toCopy.length));
-    for (const f of result.failed.slice(0, 5)) {
-      console.error(chalk.red(`    ${f.key}: ${f.error}`));
-    }
-    if (result.failed.length > 5) {
-      console.error(chalk.red(`    ... and ${result.failed.length - 5} more`));
-    }
+    const detail = options.local
+      ? result.failed.map(({ key, error }) => `${key}: ${error}`).join("\n")
+      : undefined;
+    const word = result.failed.every(({ upstreamDenied }) => upstreamDenied)
+      ? COPY_OBJECT_REFUSED
+      : "copy-object-failed";
+    prepareDiagnostic(options.local, word, detail, { count: result.failed.length });
     console.error(chalk.red("Re-run this shard to resume (already-copied objects are skipped)."));
     process.exit(1);
   }
@@ -2308,6 +2398,69 @@ export function availabilityLine(verified: DataVerified): string {
 /** Attempts at reporting the data check, and the first pause between them (doubled each time). */
 export const REPORT_ATTEMPTS = 3;
 const REPORT_RETRY_MS = 2_000;
+
+/** Store the attestation before prepare pushes the tree or stages its manifest. */
+async function reportScrubUnchecked(
+  openneuroId: string,
+  nemarId: string,
+  unchecked: ReadonlyArray<ScrubUncheckedRecording>,
+  local: boolean,
+): Promise<void> {
+  const body = {
+    dataset_id: nemarId,
+    source: "openneuro",
+    source_id: openneuroId,
+    stage: "prepare",
+    status: "preparing",
+    scrub_unchecked: unchecked.slice(0, SCRUB_UNCHECKED_LIMIT),
+    scrub_unchecked_total: unchecked.length,
+  };
+  const invalid = validateScrubUnchecked(body);
+  if (invalid) throw new ImportScrubRefused("scrub-unverified", invalid);
+
+  const token = process.env.NEMAR_WEBHOOK_TOKEN;
+  if (!token) throw new ImportScrubRefused("scrub-unrecorded", "no NEMAR_WEBHOOK_TOKEN");
+
+  for (let attempt = 1; attempt <= REPORT_ATTEMPTS; attempt++) {
+    try {
+      const response = await fetch(`${getApiUrl()}/webhooks/import-state`, {
+        method: "POST",
+        redirect: "error",
+        headers: { "X-Webhook-Token": token, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(30_000),
+      });
+      // An older Worker may answer 200 to the preparing status while ignoring the attestation.
+      const receipt = response.ok ? await response.json() : null;
+      if (
+        receipt &&
+        typeof receipt === "object" &&
+        "scrub_unchecked_recorded" in receipt &&
+        receipt.scrub_unchecked_recorded === true
+      ) {
+        console.log(
+          `${unchecked.length} recording(s) were imported unchecked; administrators: nemar admin import status ${nemarId}`,
+        );
+        if (local) {
+          for (const { path, key, word } of unchecked)
+            console.error(`${path}  ${key ?? "-"}  ${word}`);
+        }
+        return;
+      }
+      const detail = local
+        ? `HTTP ${response.status}: ${response.ok ? JSON.stringify(receipt) : await response.text()}`
+        : undefined;
+      prepareDiagnostic(local, "scrub-attestation-post-failed", detail, { count: attempt });
+    } catch (err) {
+      prepareDiagnostic(local, "scrub-attestation-post-failed", err, { count: attempt });
+    }
+    if (attempt < REPORT_ATTEMPTS) await Bun.sleep(REPORT_RETRY_MS * 2 ** (attempt - 1));
+  }
+  throw new ImportScrubRefused(
+    "scrub-unrecorded",
+    "the server did not confirm the scrub attestation",
+  );
+}
 
 /** The words of a failed attempt: the status, or the error's class and message with its cause. */
 function reportFailureWords(err: unknown): string {
@@ -2489,13 +2642,89 @@ export async function finalizeImport(
     dataVerified = { commit: await headCommit(datasetPath), keys: 0 };
   }
   if (hasData) {
+    const cloneForRegistration = async () => {
+      // Re-clone, enable nemar-s3 (reuses the prepare uuid), register keys, push.
+      // useGitHubToken: this runs on a CI runner that has GH_TOKEN (HTTPS App
+      // token) but no SSH key, so a raw `git@github.com:` clone of the private
+      // NEMAR repo fails with "Permission denied (publickey)" (#768).
+      const cloneSpinner = ora("Re-cloning for git-annex finalize...").start();
+      const cloneResult = await cloneDataset(
+        `git@github.com:nemarDatasets/${nemarId}.git`,
+        datasetPath,
+        { useGitHubToken: true, autoenable: false },
+      );
+      if (!cloneResult.success) {
+        cloneSpinner.fail(`Failed to clone ${nemarId}: ${cloneResult.error}`);
+        process.exit(1);
+      }
+      cloneSpinner.succeed(`Cloned ${nemarId}`);
+
+      // CI's exported keys, or else the aws CLI's login session, refreshed as it nears expiry (#3069).
+      const s3Creds = importS3CredentialSource();
+      const nemarS3 = nemarS3RemoteConfig(nemarId, options.s3TestEndpoint);
+      const s3Result = await configureS3Remote(
+        datasetPath,
+        nemarS3,
+        await resolveS3CredentialSource(s3Creds),
+      );
+      if (!s3Result.success) {
+        console.error(chalk.red(`Failed to enable S3 remote: ${s3Result.error}`));
+        process.exit(1);
+      }
+      // Enabled from the branch prepare pushed: vouched for (#2675) only as the remote NEMAR
+      // configures, under the uuid prepare recorded, before the push below.
+      const expectedRemotes: ExpectedRemotes = {
+        [nemarS3.name]: {
+          ...expectedS3Remote(nemarS3, await s3EnvNow(s3Creds)),
+          ...(manifest.nemarUuid ? { uuid: manifest.nemarUuid } : {}),
+        },
+      };
+      const vouched = await verifyExpectedRemotes(datasetPath, expectedRemotes);
+      if (!vouched.ok) {
+        console.error(chalk.red(vouched.error));
+        process.exit(1);
+      }
+      const nemarUuid = await getRemoteUuid(datasetPath, "nemar-s3");
+      if (!nemarUuid) {
+        console.error(chalk.red("Failed to get NEMAR S3 remote UUID on finalize clone"));
+        process.exit(1);
+      }
+      // The finalize re-clone must resolve the SAME nemar-s3 uuid prepare created
+      // (enableremote reuses it from the pushed git-annex branch). A mismatch would
+      // register keys against a remote clones can't discover -> blobs unfindable.
+      if (manifest.nemarUuid && nemarUuid !== manifest.nemarUuid) {
+        console.error(
+          chalk.red(
+            `nemar-s3 uuid mismatch (prepare=${manifest.nemarUuid} finalize=${nemarUuid}). Aborting to avoid registering keys against the wrong remote.`,
+          ),
+        );
+        process.exit(1);
+      }
+      return { nemarUuid, nemarS3, s3Creds };
+    };
+
+    // A local claim needs the clone's location log to explain a missing object.
+    const localRegistration = manifest.items.some(isLocallyUploaded)
+      ? await cloneForRegistration()
+      : undefined;
+
     // Verify all data landed at its correct size by re-listing the destination
-    // against the manifest. This is the publish gate: a key that merely exists
-    // but is 0 bytes or truncated (a corrupt leftover from a failed copy, #967)
-    // counts as missing, same as a key that's absent entirely.
+    // against the manifest. A zero-length or truncated object counts as missing.
     const verifySpinner = ora("Verifying copied data...").start();
+    let heldByNemar: Set<string> | undefined;
+    if (localRegistration) {
+      try {
+        heldByNemar = await listImportedKeysAtRemote(datasetPath, localRegistration.nemarUuid);
+      } catch {
+        // A fixed line: git-annex's message can name a path, and this log is public.
+        verifySpinner.fail(
+          "Could not read the NEMAR location log of the finalize clone: refusing to verify the items the manifest claims as NEMAR's without it",
+        );
+        process.exit(1);
+      }
+    }
     const existing = await listExistingObjects(S3_BUCKET, `${nemarId}/objects/`, S3_REGION);
-    const verified = verifyManifestObjects(manifest.items, existing);
+    const verified = verifyManifestObjects(manifest.items, existing, heldByNemar);
     // The dataset's recorded content-recovery report (ADR 0164), read only when something is
     // missing. With one on record, a manifest gap is not decided here: the tree gate below says
     // whether the missing keys are exactly the ones recovery reported unrecoverable, and
@@ -2518,63 +2747,7 @@ export async function finalizeImport(
       verifySpinner.succeed(`Verified ${manifest.items.length} objects present`);
     }
 
-    // Re-clone, enable nemar-s3 (reuses the prepare uuid), register keys, push.
-    // useGitHubToken: this runs on a CI runner that has GH_TOKEN (HTTPS App
-    // token) but no SSH key, so a raw `git@github.com:` clone of the private
-    // NEMAR repo fails with "Permission denied (publickey)" (#768).
-    const cloneSpinner = ora("Re-cloning for git-annex finalize...").start();
-    const cloneResult = await cloneDataset(
-      `git@github.com:nemarDatasets/${nemarId}.git`,
-      datasetPath,
-      { useGitHubToken: true, autoenable: false },
-    );
-    if (!cloneResult.success) {
-      cloneSpinner.fail(`Failed to clone ${nemarId}: ${cloneResult.error}`);
-      process.exit(1);
-    }
-    cloneSpinner.succeed(`Cloned ${nemarId}`);
-
-    // CI's exported keys, or else the aws CLI's login session, refreshed as it nears expiry (#3069).
-    const s3Creds = importS3CredentialSource();
-    const nemarS3 = nemarS3RemoteConfig(nemarId, options.s3TestEndpoint);
-    const s3Result = await configureS3Remote(
-      datasetPath,
-      nemarS3,
-      await resolveS3CredentialSource(s3Creds),
-    );
-    if (!s3Result.success) {
-      console.error(chalk.red(`Failed to enable S3 remote: ${s3Result.error}`));
-      process.exit(1);
-    }
-    // Enabled from the branch prepare pushed: vouched for (#2675) only as the remote NEMAR
-    // configures, under the uuid prepare recorded, before the push below.
-    const expectedRemotes: ExpectedRemotes = {
-      [nemarS3.name]: {
-        ...expectedS3Remote(nemarS3, await s3EnvNow(s3Creds)),
-        ...(manifest.nemarUuid ? { uuid: manifest.nemarUuid } : {}),
-      },
-    };
-    const vouched = await verifyExpectedRemotes(datasetPath, expectedRemotes);
-    if (!vouched.ok) {
-      console.error(chalk.red(vouched.error));
-      process.exit(1);
-    }
-    const nemarUuid = await getRemoteUuid(datasetPath, "nemar-s3");
-    if (!nemarUuid) {
-      console.error(chalk.red("Failed to get NEMAR S3 remote UUID on finalize clone"));
-      process.exit(1);
-    }
-    // The finalize re-clone must resolve the SAME nemar-s3 uuid prepare created
-    // (enableremote reuses it from the pushed git-annex branch). A mismatch would
-    // register keys against a remote clones can't discover -> blobs unfindable.
-    if (manifest.nemarUuid && nemarUuid !== manifest.nemarUuid) {
-      console.error(
-        chalk.red(
-          `nemar-s3 uuid mismatch (prepare=${manifest.nemarUuid} finalize=${nemarUuid}). Aborting to avoid registering keys against the wrong remote.`,
-        ),
-      );
-      process.exit(1);
-    }
+    const { nemarUuid, nemarS3, s3Creds } = localRegistration ?? (await cloneForRegistration());
 
     // The gate is the TREE against the bucket, not the manifest against the
     // bucket (#1396; `treeGate` says why). `existing` is the listing from the

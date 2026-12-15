@@ -1,6 +1,7 @@
 # ADR 0020: Dataset automation runs from central shared workflows, not per-repo copies
 
-**Status:** accepted
+**Status:** superseded by ADR-0182
+(per-repository shims only)
 **Date:** 2026-05 (backfilled 2026-07-31)
 **Owner:** Seyed Yahya Shirazi
 

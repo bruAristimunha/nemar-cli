@@ -52,6 +52,8 @@ import {
   auditLogParams,
   auditLogStatement,
 } from "../db/audit-log.js";
+import { HANDLER_RETRY_POLICY, currentD1Counts, guardD1Env, trackD1 } from "../lib/d1-guard.js";
+import { D1_QUERIES_PER_INVOCATION } from "../lib/invocation-budget.js";
 import type { Bindings } from "../types/bindings.js";
 import { TERMINAL_STATES_SQL } from "./compute-jobs.js";
 import { settleFinal } from "./compute-ledger.js";
@@ -76,13 +78,12 @@ export const OBSERVER_RUN_MINUTES = 60;
 export const OBSERVER_BODY_MAX_BYTES = 1024 * 1024;
 export const OBSERVER_ROWS_MAX = 5000;
 
-/**
- * The most jobs one pass settles. Each is up to 6 D1 queries (the final settlement's write and read, its
- * batch, and a partner's pool reads; #2775), so a pass is up to about 900, against 1,000 D1 queries
- * (D1_QUERIES_PER_INVOCATION in lib/invocation-budget.ts) for the whole invocation; the subrequest
- * allowance once named here is the wrong one for statements.
- */
+/** Row cap for one pass. The D1 query allowance and the pass's share can stop it sooner. */
 export const OBSERVER_SETTLE_PER_PASS = 150;
+/** Measured calls before retries for a capped partner row with a different final figure on the ledger. */
+export const SETTLE_ROW_D1_WORST = 7;
+/** Room for caller work after the pass and retries on its last admitted row. */
+export const OBSERVER_D1_RESERVE = 25;
 
 /** Rows of `compute_sacct_rows` one INSERT carries: 13 bound values each, 7 rows under D1's 100. */
 const ROWS_PER_INSERT = 7;
@@ -298,6 +299,10 @@ export interface IngestResult {
   settled: number;
   mismatched: number;
   unmatched: number;
+  /** Settlement candidates left for the next pass by the D1 budget (log only, not on the wire). */
+  deferred: number;
+  /** `"budget"` when the D1 budget stopped the settle pass (log only, not on the wire). */
+  stopped: "budget" | null;
   /** The rows are stored but the settlement failed; the daily sweep settles them. */
   settlementFailed?: true;
 }
@@ -382,7 +387,7 @@ export async function ingestObserverPost(
   }
 
   // The rows are stored, so the post stands; a settlement that fails is the daily sweep's to do again.
-  let settled: SettlePassResult = { matched: 0, settled: 0, mismatched: 0 };
+  let settled = emptySettlePass();
   let settlementFailed = false;
   try {
     settled = await settleObservedRows(env);
@@ -404,6 +409,8 @@ export async function ingestObserverPost(
     settled: settled.settled,
     mismatched: settled.mismatched,
     unmatched: unmatched?.n ?? 0,
+    deferred: settled.deferred,
+    stopped: settled.stopped,
     ...(settlementFailed ? { settlementFailed: true } : {}),
   };
 }
@@ -474,23 +481,77 @@ export interface SettlePassResult {
   matched: number;
   settled: number;
   mismatched: number;
+  /** Candidates read but left unattempted when the D1 budget stops the pass. */
+  deferred: number;
+  stopped: "budget" | null;
 }
 
+const emptySettlePass = (): SettlePassResult => ({
+  matched: 0,
+  settled: 0,
+  mismatched: 0,
+  deferred: 0,
+  stopped: null,
+});
+
 /**
- * Match every stored row that has a job, then settle up to `limit` of the rows whose job can take Expanse's
- * figure. Idempotent: a row settled is `applied_at`, a job settled has `settled_final_at`, and the
- * ledger's own key makes a second `settleFinal` a replay.
+ * Match stored rows to jobs, then settle up to `limit` candidates within the pass and invocation's
+ * D1 query budgets. Each binding call is one query, including a batch or a retry. Applied rows and
+ * stamped jobs are skipped on the next pass, and the ledger key makes a second `settleFinal` a replay.
  */
-export async function settleObservedRows(
+export function settleObservedRows(
   env: Bindings,
-  limit: number = OBSERVER_SETTLE_PER_PASS,
+  {
+    limit = OBSERVER_SETTLE_PER_PASS,
+    d1Budget = Number.POSITIVE_INFINITY,
+    invocationAllowance = D1_QUERIES_PER_INVOCATION,
+  }: { limit?: number; d1Budget?: number; invocationAllowance?: number } = {},
 ): Promise<SettlePassResult> {
-  const out: SettlePassResult = { matched: 0, settled: 0, mismatched: 0 };
+  const guarded = guardD1Env(env);
+  // The pass reads the scope's live counter after its awaited setup queries.
+  const { result, counts } = trackD1<SettlePassResult>(() =>
+    runSettlePass(guarded, limit, d1Budget, invocationAllowance, (): number => counts.calls),
+  );
+  return result;
+}
+
+async function runSettlePass(
+  env: Bindings,
+  limit: number,
+  d1Budget: number,
+  invocationAllowance: number,
+  passCalls: () => number,
+): Promise<SettlePassResult> {
+  const out = emptySettlePass();
+  const invocationStart = currentD1Counts();
+  const invocationLimit = invocationAllowance - OBSERVER_D1_RESERVE;
+  // "A transient backend condition answers 503 with Retry-After". The daily handler has the longest
+  // retry schedule. The fixed setup has one write and two reads, and the worst row has four reads.
+  const retriesPerRead = invocationStart === null ? 0 : HANDLER_RETRY_POLICY.delaysMs.length;
+  const setupCalls = 3;
+  const setupWithRetries = setupCalls + 2 * retriesPerRead;
+  if (
+    setupWithRetries > d1Budget ||
+    (invocationStart !== null && invocationStart.calls + setupCalls > invocationLimit)
+  ) {
+    out.stopped = "budget";
+    return out;
+  }
   const matched = await env.DB.prepare(MATCH_ROWS_SQL).run();
   out.matched = matched.meta?.changes ?? 0;
   const { policy } = await getPolicy(env.DB);
   const rows = (await env.DB.prepare(CANDIDATE_ROWS_SQL).bind(limit).all<Candidate>()).results;
-  for (const c of rows) {
+  const rowWithRetries = SETTLE_ROW_D1_WORST + 4 * retriesPerRead;
+  for (const [index, c] of rows.entries()) {
+    const invocation = currentD1Counts();
+    if (
+      passCalls() + rowWithRetries > d1Budget ||
+      (invocation !== null && invocation.calls + SETTLE_ROW_D1_WORST > invocationLimit)
+    ) {
+      out.deferred = rows.length - index;
+      out.stopped = "budget";
+      break;
+    }
     const figure = expanseFigureMilli(c);
     if (figure === null) {
       // Cannot be priced: flag it once and judge the row, so it is not tried for ever.

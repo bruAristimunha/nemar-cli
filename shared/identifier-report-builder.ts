@@ -41,6 +41,7 @@ import {
   nameDigests,
 } from "./identifier-scan";
 import type { DatasetStatus, IncompleteReason, ReaderTally } from "./identifier-screen-report";
+import { eeglabLabelCandidates } from "./readers/eeglab";
 import { bidsSubjectLabel } from "./readers/snirf";
 
 // ---------------------------------------------------------------------------------------
@@ -148,6 +149,41 @@ async function constantNames(
     for (const member of rest) replacements.set(member, null);
   }
   return replacements;
+}
+
+/**
+ * Discard label digests shared by multiple BIDS subjects before counting each subject's candidates.
+ * Drop subjects with more than two distinct digests, then keep findings only if at least three
+ * subjects still qualify.
+ */
+async function subjectSpecificEeglabLabels(
+  paths: ReadonlyMap<Finding, string>,
+): Promise<Set<Finding>> {
+  const byDigest = new Map<string, { subjects: Set<string>; findings: Finding[] }>();
+  for (const [finding, path] of paths) {
+    const subject = bidsSubjectLabel(path);
+    const digest = await nameDigests.get(finding);
+    if (subject === null || digest === undefined) continue;
+
+    let group = byDigest.get(digest);
+    if (!group) {
+      group = { subjects: new Set(), findings: [] };
+      byDigest.set(digest, group);
+    }
+    group.subjects.add(subject);
+    group.findings.push(finding);
+  }
+
+  const bySubject = new Map<string, Finding[][]>();
+  for (const { subjects, findings } of byDigest.values()) {
+    const [subject] = subjects;
+    if (subjects.size !== 1 || subject === undefined) continue;
+    const groups = bySubject.get(subject) ?? [];
+    groups.push(findings);
+    bySubject.set(subject, groups);
+  }
+  const qualifying = [...bySubject.values()].filter((groups) => groups.length <= 2);
+  return qualifying.length >= 3 ? new Set(qualifying.flat(2)) : new Set();
 }
 
 /** What {@link readRecordings} needs to know about one entry. */
@@ -459,6 +495,7 @@ export async function readRecordings<E extends RecordingEntry>(
   }
   const work: { entry: E; reader: FormatReader }[] = [];
   const namePaths = new Map<Finding, string>();
+  const eeglabLabelPaths = new Map<Finding, string>();
   const edfFindings: { patient: string | null; findings: Finding[] }[] = [];
   for (const [reader, entries] of byReader) {
     const chosen = options.select ? options.select(reader, entries) : entries;
@@ -550,8 +587,12 @@ export async function readRecordings<E extends RecordingEntry>(
     const limited = source.limited;
     const complete = result.coverage === "complete" && lacking === 0 && !limited;
     for (const f of result.findings) {
-      out.findings.push(f);
-      if (complete && nameDigests.has(f)) namePaths.set(f, entry.path);
+      if (eeglabLabelCandidates.has(f)) {
+        eeglabLabelPaths.set(f, entry.path);
+      } else {
+        out.findings.push(f);
+        if (complete && nameDigests.has(f)) namePaths.set(f, entry.path);
+      }
     }
     if (reader.id === "edf") {
       const e = out.edf;
@@ -584,6 +625,12 @@ export async function readRecordings<E extends RecordingEntry>(
     ({ reader }) => classOfReader.get(reader.id) ?? -1,
     classLimits.map((limit) => Math.max(1, limit.concurrency)),
   );
+
+  if (eeglabLabelPaths.size > 0) {
+    for (const finding of await subjectSpecificEeglabLabels(eeglabLabelPaths)) {
+      out.findings.push(finding);
+    }
+  }
 
   // A reader other than EDF/BDF whose files did not all get a full or partial read: the EDF/BDF
   // shortfall has its own words (`edf-headers-unread`, `edf-headers-sampled`).

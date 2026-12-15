@@ -23,6 +23,7 @@ Command-line interface for [NEMAR](https://nemar.org) (Neuroelectromagnetic Data
 - **Collaborative**: Any NEMAR user can contribute to any dataset
 - **BIDS Validation**: Automatic validation before upload and on PRs
 - **Zarr Reading**: Read a time window of a public recording's Zarr data (`nemar zarr read`), cached on disk
+- **Derivatives**: List and download public derivatives from `derivatives.nemar.org` with `nemar derivatives list`, `files`, and `get`, with no sign-in and SHA-256 verification of every downloaded file
 - **DOI Integration**: Zenodo DOI creation for dataset versioning
 - **DataLad Backend**: Git-annex for large file management with S3 storage
 
@@ -316,6 +317,16 @@ nemar dataset invite <user> <id>           # Invite collaborator
 nemar dataset collaborators <id>           # List collaborators
 ```
 
+### Derivatives
+
+```bash
+nemar derivatives list [dataset]                                   # List datasets with derivatives or one dataset's derivatives
+nemar derivatives files <dataset> <folder>                         # List files, sizes, and SHA-256 digests
+nemar derivatives get <dataset> <folder> [--to <dir>] [--file <path>] # Download and verify files
+```
+
+The store defaults to the one for the API in use (`derivatives.nemar.org` for `api.nemar.org`), and `--store <url>` selects another.
+
 ### Publication Workflow
 
 ```bash
@@ -392,6 +403,7 @@ nemar admin users keys list <username>     # API keys of a service or test accou
 nemar admin dataset unpublish <id>         # Authors pull a published dataset back to private (DOIs untouched, can publish again)
 nemar admin dataset withdraw <id>          # Broken or removed dataset: private and DOIs tombstoned
 nemar admin dataset restore <id>           # Reverse a withdraw
+nemar admin dataset doctor purge-gate <id>        # Drop data.nemar.org's cached public answer now (retry of a failed purge)
 nemar admin dataset ci check <id>          # Check CI status
 nemar admin dataset ci add <id>            # Deploy CI workflows
 nemar admin dataset s3 lock <id>           # Apply S3 Object Lock to a dataset
@@ -423,7 +435,7 @@ nemar admin fleet summary check            # summary.json coverage; --apply disp
 nemar admin fleet e2e-test                 # End-to-end test against nm099999
 ```
 
-`nemar admin --help` lists the fourteen groups (ADR 0135).
+`nemar admin --help` lists seventeen groups, including the fourteen of ADR 0135 plus `mesh`, `heartbeats`, and `storage`.
 `--apply` is the one flag that makes a dry-run-by-default command write; the spellings commands had before (`--execute`, `--write`, `--fix`) still work as hidden aliases.
 A moved admin command, such as `nemar admin ci check`, exits 1 and names its new path; the CHANGELOG lists every one.
 

@@ -23,11 +23,14 @@ import {
   publicationInputDigest,
 } from "../scripts/ci/publication-review-prompt";
 import { LINEAGE_OUTCOMES } from "../shared/license-lineage";
+import { AUTO_DENY_REASON_CODES } from "../shared/publication-auto-deny";
 import {
   LINEAGE_UNCONFIRMED_OUTCOMES,
+  type LiveFacts,
   PREVIOUS_DENIAL_SENDABLE,
   PUBLICATION_REPORT_VERSION,
   type PublicationReviewEvidence,
+  REASONS,
   REASON_CODES,
   REVIEW_INPUTS,
   type RawDocument,
@@ -41,9 +44,13 @@ import {
   parseReviewInputs,
   previousDenialReasonsOf,
   reasonStatement,
+  reasonsOf,
   reportReasons,
+  reportShowedNote,
   reproducibilityOf,
+  storedVerdictWithPermission,
   verdictOf,
+  withNoteStanding,
 } from "../shared/publication-review";
 import { emptyInputs, fullInputs } from "./helpers/review-inputs";
 
@@ -442,6 +449,77 @@ describe("the note's answer (ADR 0139, decision 5)", () => {
     const report = reportOf(fullInputs(), { note_addresses_reasons: "not_asked" });
     expect(report.note_answer).toBe("unknown");
     expect(verdictOf(reportReasons(report))).toBe("action_required");
+  });
+});
+
+describe("the note's standing decides what its answer means (ADR 0139, amendment of 2026-12-14)", () => {
+  const report = reportOf(fullInputs({ previous_denial: null }), {
+    note_addresses_reasons: "unknown",
+  });
+
+  test("an inapplicable answer is removed and an unresolved link is a gap", () => {
+    const reasons = reportReasons(report);
+    expect(withNoteStanding(reasons, null)).toEqual(reasons);
+    expect(withNoteStanding(reasons, "linked")).toEqual(reasons);
+    expect(withNoteStanding(reasons, "none")).toEqual([]);
+    expect(withNoteStanding(reasons, "link_missing")).toEqual([
+      { code: "previous_denial_unresolved", detail: "link_missing" },
+    ]);
+  });
+
+  test("the reported verdict is still explained by the report's original reasons", () => {
+    const live: LiveFacts = {
+      request: { status: "requested", block_reason: null, anonymous: false },
+      screen: { gate: "clear", head: HEAD, acknowledged_by: null, head_current: null },
+      versions: {
+        version_row_exists: false,
+        prior_anonymous_request: false,
+        first_published: false,
+      },
+      doi: { concept_doi_present: false, concept_ezid_status: null },
+      license_permission: null,
+      previous_denial: null,
+    };
+    const codes = (standing: LiveFacts["previous_denial"]) =>
+      reasonsOf({
+        live: { ...live, previous_denial: standing },
+        row: { kind: "reported", report, stored: "action_required" },
+      }).map((r) => r.code);
+    expect(codes(null)).toEqual(["resubmission_note_unaddressed"]);
+    expect(codes("none")).toEqual([]);
+    expect(codes("link_not_a_denial")).toEqual(["previous_denial_unresolved"]);
+  });
+
+  test("only a verdict its report explains can be re-derived", () => {
+    expect(storedVerdictWithPermission("action_required", report, false, "none")).toBe("pass");
+    for (const standing of [null, "linked"] as const) {
+      expect(storedVerdictWithPermission("action_required", report, false, standing)).toBe(
+        "action_required",
+      );
+    }
+    const passed = reportOf(fullInputs(), { note_addresses_reasons: "pass" });
+    expect(storedVerdictWithPermission("pass", passed, false, "link_missing")).toBe(
+      "action_required",
+    );
+    expect(storedVerdictWithPermission("fail", report, false, "none")).toBe("fail");
+  });
+
+  test("the report says whether the reviewer saw a note", () => {
+    expect(reportShowedNote(reportOf(fullInputs()))).toBe(true);
+    expect(reportShowedNote(reportOf(fullInputs({ resubmission_note: null })))).toBe(false);
+  });
+
+  test("the gap is an overrideable, administrator-only review reason", () => {
+    const code = "previous_denial_unresolved";
+    expect(REASONS[code]).toMatchObject({ class: "unknown", clearedBy: "override" });
+    expect(PREVIOUS_DENIAL_SENDABLE).not.toContain(code);
+    expect(AUTO_DENY_REASON_CODES).not.toContain(code);
+    expect(REASON_CODES.indexOf(code)).toBe(
+      REASON_CODES.indexOf("resubmission_note_unaddressed") + 1,
+    );
+    expect(reasonStatement({ code, detail: "link_missing" }, null)).toBe(
+      "The denial that this request's resubmission note answers could not be found in the dataset's request history (the earlier request it records is not one of this dataset's requests).",
+    );
   });
 });
 
