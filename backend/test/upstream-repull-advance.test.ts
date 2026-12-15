@@ -9,7 +9,7 @@
  * and comment writes and every dispatch, and records each request; no dataset id here is asked of
  * the real GitHub. The happy paths run against the stand-in as well, as in every re-pull suite: the
  * organization is shared with production, so no suite asks the real GitHub, and what GitHub itself
- * answers is checked only by the first production runs. The Resend capture is armed around every
+ * answers is checked only by the first production runs. The binding capture is armed around every
  * test and must stay empty.
  *
  * The properties, each one mutated at the line that carries it, and failed by a test below (audit
@@ -79,6 +79,7 @@ import {
 } from "../src/services/upstream-repull-dispatch";
 import { REPULL_SCREEN_SQL } from "../src/services/upstream-repull-screen";
 import type { Bindings } from "../src/types/bindings";
+import { CAPTURE_EMAIL, type SentMail, withMailCapture } from "./helpers/cloudflare-email";
 import { freshDb, interceptingD1, realD1 } from "./helpers/d1";
 import { seedReview } from "./helpers/pr-queue-fixtures";
 import {
@@ -88,7 +89,6 @@ import {
   startRepullGitHub,
 } from "./helpers/repull-github-standin";
 import { type Row, rowAt } from "./helpers/repull-rows";
-import { type CapturedEmail, withFakeResend } from "./helpers/resend";
 import { insideOneUtcDay } from "./helpers/utc-day";
 
 const DS = "on098801";
@@ -101,7 +101,7 @@ const HALF_HOUR = ADVANCE_TICK_MINUTES * 60_000;
 let gh: RepullGitHub;
 let db: Database;
 let adminId = 0;
-let mail: CapturedEmail[] = [];
+let mail: SentMail[] = [];
 let releaseMail: (() => void) | null = null;
 let mailDone: Promise<void> | null = null;
 
@@ -123,7 +123,7 @@ beforeEach(async () => {
     .id;
   __resetRateLimitStateForTests();
   await new Promise<void>((armed) => {
-    mailDone = withFakeResend(
+    mailDone = withMailCapture(
       (captured) =>
         new Promise<void>((done) => {
           mail = captured;
@@ -156,7 +156,7 @@ function env(over: Record<string, string | undefined> = {}, d1?: D1Database): Bi
     PRESCREEN_CALLBACK_SECRET: "repull-advance-callback-secret",
     API_BASE_URL: API,
     GITHUB_ADMIN_PAT: "ghp_repull_advance_test",
-    RESEND_API_KEY: "re_test",
+    EMAIL: CAPTURE_EMAIL,
     FROM_EMAIL: "NEMAR <noreply@nemar.org>",
   };
   for (const [k, v] of Object.entries(over)) {

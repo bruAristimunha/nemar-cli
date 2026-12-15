@@ -2271,7 +2271,6 @@ async function stepNotifyUser(c: ApproveStepContext): Promise<RespondOutcome | u
         dataset.owner_username,
         datasetId,
         updatedDataset?.concept_doi || null,
-        c.env.RESEND_API_KEY,
         fromEmail,
         replyTo,
         isDev,

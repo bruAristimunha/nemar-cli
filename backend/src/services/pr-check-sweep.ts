@@ -4,6 +4,7 @@ import type { Bindings } from "../types/bindings.js";
 import { centralCheckDispatchOn } from "./central-check-dispatch.js";
 import {
   getAdminEmailsForCategory,
+  isMailConfigured,
   resolveEmailConfig,
   sendPrCheckRedispatchCappedEmail,
 } from "./email.js";
@@ -222,14 +223,13 @@ async function considerCheck(
 
 /** The audit rows are durable. Delivery failure does not re-arm an alert. */
 async function notifyCapped(env: Bindings, rows: CappedCheck[]): Promise<void> {
-  if (!env.RESEND_API_KEY) throw new Error("RESEND_API_KEY is unset");
+  if (!isMailConfigured(env)) throw new Error("the EMAIL send_email binding is not configured");
   const admins = await getAdminEmailsForCategory(env.DB, "publication_request", env);
   if (!admins.length) return;
   const { fromEmail, replyTo, isDev } = resolveEmailConfig(env);
   const delivered = await sendPrCheckRedispatchCappedEmail(
     admins,
     rows,
-    env.RESEND_API_KEY,
     fromEmail,
     replyTo,
     isDev,

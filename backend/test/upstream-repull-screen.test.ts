@@ -7,7 +7,7 @@
  * Real engine only: bun:sqlite behind realD1 with every migration applied, the real auth and admin
  * middleware with seeded keys, the real routers through Hono's `app.request()`, and a `Bun.serve()`
  * stand-in for api.github.com (NEMAR_GITHUB_API_URL) that records the dispatches it is sent, the
- * pattern of `identifier-sweep.test.ts`. The Resend capture is armed around every test and must
+ * pattern of `identifier-sweep.test.ts`. The binding capture is armed around every test and must
  * stay empty: nothing about a re-pull mails anyone.
  *
  * The properties, each one mutated at the line that carries it, and failed by a test below (audit
@@ -45,6 +45,7 @@ import { SCREEN_REPORT_DEADLINE_MINUTES } from "../src/services/identifier-scree
 import { hashApiKey } from "../src/services/token";
 import { REPULL_SCREEN_CALLBACK_PATH } from "../src/services/upstream-repull-screen";
 import type { Bindings, Variables } from "../src/types/bindings";
+import { CAPTURE_EMAIL, type SentMail, withMailCapture } from "./helpers/cloudflare-email";
 import { freshDb, realD1 } from "./helpers/d1";
 import { asVersion2 } from "./helpers/identifier-screen";
 import {
@@ -53,7 +54,6 @@ import {
   startRepullGitHub,
 } from "./helpers/repull-github-standin";
 import { type Row, rowAt } from "./helpers/repull-rows";
-import { type CapturedEmail, withFakeResend } from "./helpers/resend";
 
 const SECRET = "repull-screen-test-secret";
 const API_BASE = "https://api.test.nemar.org";
@@ -73,7 +73,7 @@ let db: Database;
 let app: Hono<{ Bindings: Bindings; Variables: Variables }>;
 let adminId = 0;
 let otherId = 0;
-let mail: CapturedEmail[] = [];
+let mail: SentMail[] = [];
 let releaseMail: (() => void) | null = null;
 let mailDone: Promise<void> | null = null;
 
@@ -94,9 +94,9 @@ beforeEach(async () => {
   app.route("/admin", admin);
   adminId = await seedAdmin("rpsadmin", ADMIN_KEY);
   otherId = await seedAdmin("rpsother", OTHER_KEY);
-  // Every test runs with Resend redirected to a capture that must stay empty.
+  // Every test runs with mail going through a recording binding that must stay empty.
   await new Promise<void>((armed) => {
-    mailDone = withFakeResend(
+    mailDone = withMailCapture(
       (calls) =>
         new Promise<void>((done) => {
           mail = calls;
@@ -140,7 +140,7 @@ function env(over: Partial<Bindings> = {}): Bindings {
     GITHUB_ADMIN_PAT: "ghp_repull_screen_test",
     PRESCREEN_CALLBACK_SECRET: SECRET,
     API_BASE_URL: API_BASE,
-    RESEND_API_KEY: "re_test",
+    EMAIL: CAPTURE_EMAIL,
     FROM_EMAIL: "NEMAR <noreply@nemar.org>",
     ...over,
   } as Bindings;
