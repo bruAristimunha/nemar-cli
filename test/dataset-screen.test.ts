@@ -434,7 +434,7 @@ describe("earlier commits", () => {
     });
     const text = renderLocalScreen(gone).body.join("\n");
     expect(text).toContain(LOCAL_COPY.supersededAbsent(1).statement);
-    expect(text).toContain("git annex get --all");
+    expect(text).toContain("nemar dataset get --all");
     // The clean twin says nothing of the kind.
     const none = await committed(make(true));
     expect(renderLocalScreen(none).body.join("\n")).not.toContain(

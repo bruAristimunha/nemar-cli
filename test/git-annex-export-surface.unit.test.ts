@@ -140,6 +140,7 @@ const MODULE_EXPORTS: Record<string, string[]> = {
   ],
   "clone-push": [
     "INTERRUPT_SIGNALS",
+    "PROTECTED_BRANCH_REJECTION",
     "clearStaleAssumeUnchanged",
     "clearStaleFlags",
     "cloneDataset",
@@ -191,6 +192,7 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "getRemoteUuid",
     "listAnnexedKeys",
     "parseCopyJson",
+    "parsePathKeys",
     "setKeyPresent",
   ],
   "repo-state": [
@@ -258,6 +260,9 @@ const INTERNAL_WIRING = [
   // retry and by the upload before validation (upload/integrate-remote.ts), and its message.
   "integrateRemoteIntoAdjustedBranch",
   "describeIntegrationFailure",
+  // #3102: the protected-branch rejection pattern, declared beside pushToGitHub and shared by
+  // dataset push and the re-pull push (src/lib/repull/execute/push.ts); postdates the split.
+  "PROTECTED_BRANCH_REJECTION",
   // policy.ts postdates the split (#1158). Its surface is consumed by sibling
   // git-annex modules and by import-openneuro, never by the CLI directly, so
   // none of it belongs to the pre-split monolith surface below.
@@ -277,6 +282,8 @@ const INTERNAL_WIRING = [
   "copyPathsToAnnexRemote",
   "getAnnexKeysForPaths",
   "listAnnexedKeys",
+  // The NUL-separated key and path pairs, shared by every key listing (#3116).
+  "parsePathKeys",
   // The content-byte bound of copyPathsToAnnexRemote's chunks under a refreshing credential
   // source (#3069), pure and exported for its unit test.
   "COPY_CHUNK_MAX_CONTENT_BYTES",
