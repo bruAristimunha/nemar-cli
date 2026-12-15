@@ -904,7 +904,6 @@
     "test/dataset-lookup-failure.unit.test.ts": 85,
     "test/dataset-metadata-columns.test.ts": 10,
     "test/dataset-push-cli.test.ts": 15164,
-    "test/dataset-push-gh013.test.ts": 6500,
     "test/dataset-reindex-signal-defaults.test.ts": 432,
     "test/dataset-reindex.test.ts": 17,
     "test/dataset-release-mirror-major.test.ts": 4090,

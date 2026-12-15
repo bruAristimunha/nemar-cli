@@ -1,4 +1,6 @@
 /**
+ * CI TIER: process. It spawns the CLI and git against a loopback stand-in.
+ *
  * #2115: a real receiving git hook rejects the push with GitHub's ruleset code.
  * The git executable and the CLI entry point are unchanged.
  */
