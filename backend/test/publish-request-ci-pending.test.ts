@@ -35,6 +35,7 @@ import {
 } from "../../test/helpers/pending-cli";
 import { adminRoutes } from "../src/routes/admin";
 import { datasetRoutes } from "../src/routes/datasets";
+import { MIN_REQUIREMENTS_RECHECK_MESSAGE } from "../src/routes/datasets/publication";
 import { readCheckRunAtRef } from "../src/services/github/branch-protection";
 import { VALIDATOR_VERSION } from "../src/services/github/shared";
 import {
@@ -981,7 +982,7 @@ describe("the bodies the CLI tests are answered with are the route's", () => {
     descriptionBody = SHORT_NAME;
     const { body } = await requestPublication();
     expect(Object.keys(body).sort()).toEqual(Object.keys(MINIMUMS_BODY).sort());
-    expect(body.message).toBe(MINIMUMS_BODY.message);
+    expect(body.message).toBe(MIN_REQUIREMENTS_RECHECK_MESSAGE);
     expect(body.policy_url).toBe(MINIMUMS_BODY.policy_url);
     expect(body.details).toEqual({ reasons: body.reasons, policy_url: body.policy_url });
   });
@@ -1691,7 +1692,9 @@ describe("minimums verdicts belong to a commit", () => {
     await requestPublication({ id: "nm000530" });
     head = "b".repeat(40);
     const again = await requestPublication({ id: "nm000530" });
-    expect(JSON.stringify(again.body)).toContain("new commit");
+    expect(JSON.stringify(again.body)).toContain(
+      "NEMAR checks the request again when main changes",
+    );
     expect(
       db
         .query<{ min_requirements_head: string }, []>(
@@ -1700,6 +1703,29 @@ describe("minimums verdicts belong to a commit", () => {
         .get()?.min_requirements_head,
     ).toBe(head);
     expect((await sweepBlockedBidsValidationRequests(env())).reblocked).toBe(0);
+  });
+
+  test("main moves and the new CI is red -> block_reason = 'bids_validation_failed'", async () => {
+    seedDataset("nm000531");
+    runs = "success";
+    descriptionBody = SHORT_NAME;
+    await requestPublication({ id: "nm000531" });
+    head = "b".repeat(40);
+    descriptionBody = JSON.stringify({
+      Name: "A valid dataset name",
+      BIDSVersion: "1.9.0",
+      License: "CC0",
+    });
+    runs = "failure";
+    const res = await sweepBlockedBidsValidationRequests(env());
+    expect(res.reblocked).toBe(1);
+    const row = db
+      .query<{ status: string; block_reason: string | null }, []>(
+        "SELECT status, block_reason FROM publication_requests WHERE dataset_id = 'nm000531'",
+      )
+      .get();
+    expect(row?.status).toBe("blocked");
+    expect(row?.block_reason).toBe("bids_validation_failed");
   });
 });
 
