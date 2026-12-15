@@ -76,6 +76,26 @@ function createMultifileFixture(): { dir: string; head: string; rawPaths: string
   return { dir, head, rawPaths };
 }
 
+/** A fresh git repo holding the given raw paths (a minimal BIDS root), for targeted cases. */
+function createPathsFixture(paths: string[]): { dir: string; head: string } {
+  const dir = mkdtempSync(join(tmpdir(), "nemar-2877-"));
+  tempDirs.push(dir);
+  writeFileSync(
+    join(dir, "dataset_description.json"),
+    JSON.stringify({ Name: "Split fixture", BIDSVersion: "1.9.0", License: "CC0" }),
+  );
+  writeFileSync(join(dir, "README"), "Split FIF recordings.\n");
+  for (const path of paths) {
+    const full = join(dir, path);
+    mkdirSync(join(full, ".."), { recursive: true });
+    writeFileSync(full, "header");
+  }
+  git(dir, "init", "-q");
+  git(dir, "add", "-A");
+  git(dir, "-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "fixture");
+  return { dir, head: git(dir, "rev-parse", "HEAD") };
+}
+
 describe("multi-file recording counts (#2877)", () => {
   test("groups companion files without changing identifier-screen file coverage", async () => {
     const { dir, head, rawPaths } = createMultifileFixture();
@@ -112,5 +132,25 @@ describe("multi-file recording counts (#2877)", () => {
       ".fif.gz": 2,
     });
     expect(formatCoverage(paths).byReader).toEqual({ edf: 1, brainvision: 1, fif: 5 });
+  });
+  test("strips the split entity from the file name only, never a directory named _split", async () => {
+    // The split pair lives inside a directory whose name carries `_split-01_`. Stripping that
+    // directory segment would leave the real split entities distinct and count two recordings.
+    const { dir, head } = createPathsFixture([
+      "sub-01/x_split-01_y/sub-01_task-a_split-01_meg.fif",
+      "sub-01/x_split-01_y/sub-01_task-a_split-02_meg.fif",
+    ]);
+    const summary = structuralSummary(dir, await readTree(dir, head));
+    expect(summary.recordings).toBe(1);
+    expect(summary.formats).toEqual({ ".fif": 1 });
+  });
+  test("groups a plain FIF and its gzip twin as one recording", async () => {
+    const { dir, head } = createPathsFixture([
+      "sub-01/meg/sub-01_task-a_meg.fif",
+      "sub-01/meg/sub-01_task-a_meg.fif.gz",
+    ]);
+    const summary = structuralSummary(dir, await readTree(dir, head));
+    expect(summary.recordings).toBe(1);
+    expect(summary.formats).toEqual({ ".fif": 1 });
   });
 });

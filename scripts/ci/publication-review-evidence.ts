@@ -513,10 +513,11 @@ function sidecarNumbers(sidecar: Record<string, unknown>): {
  * Subjects, sessions, recordings, datatypes, formats, the three `has_*` flags, and the sampling
  * rates and channel counts of a bounded sample of data sidecars, from the tree's paths and
  * {@link SIDECAR_SAMPLE} sidecars. Recordings are counted in the raw tree only (outside
- * `derivatives/`, `sourcedata/` and `code/`), by BIDS stem and the reader registry's companion declarations. Each recording is counted under
- * its anchor extension (EDF
- * and BDF as their own formats) and every format the Worker's closed list does not name folded into
- * `.other`, so no file name rides in a key. No path, label or sidecar value is in the result.
+ * `derivatives/`, `sourcedata/` and `code/`), by BIDS stem and the reader registry's companion
+ * declarations. FIF parts named `_split-NN` count as one recording. Each recording is counted
+ * under its anchor extension (EDF and BDF as their own formats) and every format the Worker's
+ * closed list does not name folded into `.other`, so no file name rides in a key. No path, label
+ * or sidecar value is in the result.
  */
 export function structuralSummary(dir: string, tree: Tree): StructuralSummary {
   const entries = tree.entries;
@@ -562,9 +563,11 @@ export function structuralSummary(dir: string, tree: Tree): StructuralSummary {
     for (const companion of reader.companions?.(path, siblings).claimed ?? []) {
       counted.add(companion);
     }
-    // BIDS split entities partition one FIF recording, including gzip-compressed parts.
+    // BIDS split entities partition one FIF recording, including gzip-compressed parts. The
+    // split entity is stripped from the file name only (anchored to the last path segment), so a
+    // directory named with `_split-NN_` is never what gets removed.
     if (reader.id === "fif") {
-      const stem = path.slice(0, -extension.length).replace(/_split-[a-z0-9]+(?=_|$)/i, "");
+      const stem = path.slice(0, -extension.length).replace(/_split-[a-z0-9]+(?=_[^/]*$)/i, "");
       if (splits.has(stem)) continue;
       splits.add(stem);
     }
