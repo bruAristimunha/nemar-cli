@@ -12,7 +12,11 @@
 
 import { D1_QUERIES_PER_INVOCATION } from "../lib/invocation-budget.js";
 import type { Bindings } from "../types/bindings.js";
-import { datasetHasVersionSql, resolveCurrentVersion } from "./archive-retry.js";
+import {
+  datasetHasVersionSql,
+  latestRecordedVersionSql,
+  resolveCurrentVersion,
+} from "./archive-retry.js";
 import { isNonProductionEnv } from "./environment.js";
 import { exemplarOrFragment } from "./exemplar.js";
 import { getDatasetsToken } from "./github-auth.js";
@@ -427,14 +431,24 @@ export function datasetAvailabilityParams(
 // Compare version identity, never updated_at: writing a stamp advances that timestamp.
 // Capture both version sources so anonymous releases (which have no DOI) are covered too.
 const AVAILABILITY_VERSION_SOURCE_SQL = `json_array(latest_version_doi,
-  (SELECT version FROM dataset_versions dv WHERE dv.dataset_id = datasets.dataset_id
-   ORDER BY created_at DESC LIMIT 1))`;
+  ${latestRecordedVersionSql("datasets")})`;
 
 const AVAILABILITY_REPORT_SWEEP_BASE_WHERE = `github_repo IS NOT NULL
      AND (is_sandbox = 0 OR is_sandbox IS NULL OR ${exemplarOrFragment("")})
      AND (
        json_extract(sweep_stamps, '$.availability_report_at') IS NULL
-       OR json_extract(sweep_stamps, '$.availability_report_version_source') IS NOT ${AVAILABILITY_VERSION_SOURCE_SQL}
+       OR (
+         json_extract(sweep_stamps, '$.availability_report_version_source') IS NULL
+         AND EXISTS (
+           SELECT 1 FROM dataset_versions dv
+            WHERE dv.dataset_id = datasets.dataset_id
+              AND dv.created_at > json_extract(sweep_stamps, '$.availability_report_at')
+         )
+       )
+       OR (
+         json_extract(sweep_stamps, '$.availability_report_version_source') IS NOT NULL
+         AND json_extract(sweep_stamps, '$.availability_report_version_source') IS NOT ${AVAILABILITY_VERSION_SOURCE_SQL}
+       )
      )
      AND ${datasetHasVersionSql("datasets")}`;
 
