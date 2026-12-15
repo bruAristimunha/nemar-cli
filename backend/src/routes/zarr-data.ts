@@ -513,7 +513,11 @@ function respondFromCache(
  * prefix). The full path is re-derived from the URL rather than the `*` param
  * so encoded segments survive intact.
  */
-async function serve(c: Context<{ Bindings: Bindings }>, isHead: boolean, deps: ZarrDataDeps) {
+async function serve(
+  c: Context<{ Bindings: Bindings }, "/:datasetId/zarr/*">,
+  isHead: boolean,
+  deps: ZarrDataDeps,
+) {
   const origin = c.req.header("origin") ?? null;
   const cors = corsHeaders(origin);
   const datasetId = c.req.param("datasetId");

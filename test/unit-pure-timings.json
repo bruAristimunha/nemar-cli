@@ -1321,6 +1321,8 @@
     "backend/test/central-check-dispatch-flag.test.ts": 21,
     "backend/test/webhook-github-central-checks.test.ts": 576,
     "backend/test/derivatives-host-config.test.ts": 81,
+    "backend/test/mcp-input-limits.test.ts": 1117,
+    "backend/test/hono-cors-credentials.test.ts": 9,
     "backend/test/archive-ready-anomaly.test.ts": 557,
     "backend/test/email-change-collision-race.test.ts": 67,
     "backend/test/pr-check-sweep.test.ts": 332

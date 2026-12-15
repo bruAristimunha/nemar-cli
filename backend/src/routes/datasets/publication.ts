@@ -200,7 +200,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
    * POST /datasets/:id/publish/request - Request publication of a dataset
    */
   datasetRoutes.post("/:id/publish/request", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const currentUser = c.get("user");
     const db = c.env.DB;
 
@@ -852,7 +852,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
    * GET /datasets/:id/publish/status - Get publication status
    */
   datasetRoutes.get("/:id/publish/status", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const currentUser = c.get("user");
     const db = c.env.DB;
 
@@ -1246,7 +1246,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
    * POST /datasets/:id/publish/resend - Resend publication request notification
    */
   datasetRoutes.post("/:id/publish/resend", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const currentUser = c.get("user");
     const db = c.env.DB;
 
@@ -1484,7 +1484,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
    * publication request flow for a dataset that has not been screened.
    */
   datasetRoutes.post("/:id/publish", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const user = c.get("user");
     const db = c.env.DB;
 

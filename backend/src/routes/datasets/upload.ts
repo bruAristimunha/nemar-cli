@@ -1345,7 +1345,7 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
    * already-public dataset, whose repo spec is owned by the publication flow.
    */
   datasetRoutes.post("/:id/finalize", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const user = c.get("user");
     const db = c.env.DB;
 
