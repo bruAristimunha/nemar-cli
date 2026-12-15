@@ -6078,6 +6078,7 @@ datasetCommand
   .option("-j, --jobs <number>", "Parallel download streams", "4")
   .option("--stimuli", "Include stimuli/ content (skipped by default; can be large)")
   .option("--derivatives", "Include derivatives/ content (skipped by default; can be large)")
+  .option("--all", "Fetch all annexed keys across all commits (including historical versions)")
   .option(
     "--skip-port-check",
     "Skip the porting-in-progress check (use if falsely blocked on an OpenNeuro-sourced dataset)",
@@ -6118,6 +6119,7 @@ Examples:
   $ nemar dataset get                       # Get all files (skips stimuli/derivatives)
   $ nemar dataset get --stimuli             # Get all files including stimuli/
   $ nemar dataset get --stimuli --derivatives  # Get everything
+  $ nemar dataset get --all                 # Every version's content (for screen --committed)
   $ nemar dataset get sub-01/eeg/           # Get specific directory
   $ nemar dataset get stimuli/              # Explicit path: fetches stimuli/
   $ nemar dataset get *.edf -j 8            # Get EDF files with 8 streams
@@ -6125,6 +6127,26 @@ Examples:
   )
   .action(async (files, options) => {
     const cwd = process.cwd();
+
+    const paths = files.length > 0 ? files : undefined;
+
+    // `--all` takes only options, so its invalid combinations are refused on the
+    // arguments alone, before any git, git-annex, dataset lookup or credential
+    // work. This keeps the refusal cheap and lets the CLI test exercise it
+    // without a git or git-annex repository on disk.
+    if (options.all) {
+      if (paths) {
+        console.error(chalk.red("Error: --all cannot be combined with specific file paths"));
+        process.exit(1);
+      }
+      // With --all git-annex reports keys, not files: --no-verify's size re-check
+      // has no path to re-stat, and the partial summary can name no file. Refuse
+      // the combination rather than silently run a get that drops the guarantee.
+      if (options.verify === false) {
+        console.error(chalk.red("Error: --all cannot be combined with --no-verify"));
+        process.exit(1);
+      }
+    }
 
     if (!(await isGitAnnexDataset(cwd))) {
       console.log(chalk.red("Error: Not inside a git-annex dataset directory"));
@@ -6265,8 +6287,6 @@ Examples:
       }
     }
 
-    const paths = files.length > 0 ? files : undefined;
-
     const filter = chooseGetFilter(paths, {
       stimuli: options.stimuli,
       derivatives: options.derivatives,
@@ -6275,13 +6295,24 @@ Examples:
 
     // Print skip/summary lines first so the user sees them even when the
     // filtered precount is empty (e.g., a dataset whose only annex content
-    // lives under stimuli/).
-    for (const line of filter.summary) {
-      console.log(chalk.dim(`  ${line}`));
+    // lives under stimuli/). --all applies no stimuli/derivatives filter, so in
+    // place of the filter summary it says so.
+    if (options.all) {
+      console.log(
+        chalk.dim(
+          "  --all gets every annexed key of every commit, stimuli/ and derivatives/ included.",
+        ),
+      );
+    } else {
+      for (const line of filter.summary) {
+        console.log(chalk.dim(`  ${line}`));
+      }
     }
 
     // Pre-count pending files+bytes scoped to the same paths the get will use.
-    const pending = await countPendingDownload(cwd, paths, matchArgs);
+    // `--all` fetches historical keys across all commits, which HEAD-scoped
+    // pre-counting cannot see; skip pre-count and early-return when `--all` is set.
+    const pending = options.all ? null : await countPendingDownload(cwd, paths, matchArgs);
 
     if (pending && pending.fileCount === 0) {
       console.log(chalk.green("All data files already present"));
@@ -6291,9 +6322,11 @@ Examples:
       return;
     }
 
-    const desc = paths
-      ? `Getting ${paths.length} path(s)${pending ? ` (${pending.fileCount} files, ${formatBytesCli(pending.totalBytes)})` : ""}...`
-      : `Getting all data files${pending ? ` (${pending.fileCount} files, ${formatBytesCli(pending.totalBytes)})` : ""}...`;
+    const desc = options.all
+      ? "Getting all annexed keys (including historical commits)..."
+      : paths
+        ? `Getting ${paths.length} path(s)${pending ? ` (${pending.fileCount} files, ${formatBytesCli(pending.totalBytes)})` : ""}...`
+        : `Getting all data files${pending ? ` (${pending.fileCount} files, ${formatBytesCli(pending.totalBytes)})` : ""}...`;
     console.log(chalk.bold(desc));
 
     const tracker = new DownloadProgressTracker(pending?.fileCount ?? 0, pending?.totalBytes ?? 0);
@@ -6308,6 +6341,7 @@ Examples:
       credentials: getS3Creds,
       extraArgs: matchArgs,
       requireComplete: Boolean(options.requireComplete),
+      all: Boolean(options.all),
       noVerify,
       onProgress: (line) => tracker.processLine(line),
     });
