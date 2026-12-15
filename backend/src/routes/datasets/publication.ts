@@ -147,6 +147,10 @@ const BLOCK_MESSAGES: Record<PublicationBlockReason, string> = {
     "The identifier screen found information that identifies a participant (a name, birth date or record number, for example in EDF/BDF headers or sidecar files). Remove it, push the change, and request publication again; that re-runs the screen. The kinds and counts it found are listed under the identifier screen below.",
 };
 
+/** Message shown when a minimum-requirements block recorded the commit it judged. */
+export const MIN_REQUIREMENTS_RECHECK_MESSAGE =
+  "The dataset does not meet the minimum submission requirements. Fix the stated items and push the fix to main: NEMAR checks the request again when main changes, or at once if you re-request publication.";
+
 /**
  * Message for a stored block_reason, or a generic one for an unknown value.
  *
@@ -157,7 +161,13 @@ const BLOCK_MESSAGES: Record<PublicationBlockReason, string> = {
  * a sentence. `??` cannot rescue that: the value is not nullish. The website's
  * own copy of this table caught it in their tests (nemarOrg/website#306).
  */
-function blockMessage(reason: string | null | undefined): string {
+function blockMessage(
+  reason: string | null | undefined,
+  minRequirementsHead?: string | null,
+): string {
+  if (reason === "min_requirements_failed" && minRequirementsHead) {
+    return MIN_REQUIREMENTS_RECHECK_MESSAGE;
+  }
   const key = reason ?? "";
   if (Object.hasOwn(BLOCK_MESSAGES, key)) {
     return (BLOCK_MESSAGES as Record<string, string>)[key];
@@ -544,6 +554,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     // at once and the verdict is re-recorded on every request.
     const ciOnlyPending = blocked && !ciCheckFailed && isCiPendingReason(blockReason);
     let minReasons: string[] | null = null;
+    let minHead: string | null = null;
     if (!blocked || ciOnlyPending) {
       const gate = await checkSubmissionGate({
         datasetId,
@@ -562,6 +573,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         blocked = true;
         blockReason = "min_requirements_failed";
         minReasons = gate.reasons;
+        minHead = gate.kind === "blocked" ? gate.head : null;
       }
     }
 
@@ -583,11 +595,12 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
             // `resubmission_note` is re-stated only when this request carries one: a re-request
             // that sends none keeps the words the depositor already gave, and a new one replaces
             // them.
-            `UPDATE publication_requests SET status = 'blocked', block_reason = ?, min_requirements_reasons = ?, anonymous = ?, resubmission_note = COALESCE(?, resubmission_note), ${RESET_SCREEN_COLUMNS_SQL}, updated_at = datetime('now') WHERE id = ?`,
+            `UPDATE publication_requests SET status = 'blocked', block_reason = ?, min_requirements_reasons = ?, min_requirements_head = ?, anonymous = ?, resubmission_note = COALESCE(?, resubmission_note), ${RESET_SCREEN_COLUMNS_SQL}, updated_at = datetime('now') WHERE id = ?`,
           )
           .bind(
             blockReason,
             minReasons ? JSON.stringify(minReasons) : null,
+            minHead,
             anonymousRequested ? 1 : 0,
             resubmissionNote,
             requestId,
@@ -608,7 +621,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
             // re-requests WITHOUT the flag is asking for a normal publication,
             // and a stale 1 here would silently give them an anonymous release
             // instead -- the one mistake this flow must not make quietly.
-            `UPDATE publication_requests SET status = 'requested', block_reason = NULL, min_requirements_reasons = NULL, prescreen_status = NULL, prescreen_nonce = NULL, prescreen_issue_url = NULL, prescreen_reasons = NULL, ${RESET_SCREEN_COLUMNS_SQL}, anonymous = ?, resubmission_note = COALESCE(?, resubmission_note), updated_at = datetime('now') WHERE id = ?`,
+            `UPDATE publication_requests SET status = 'requested', block_reason = NULL, min_requirements_reasons = NULL, min_requirements_head = NULL, prescreen_status = NULL, prescreen_nonce = NULL, prescreen_issue_url = NULL, prescreen_reasons = NULL, ${RESET_SCREEN_COLUMNS_SQL}, anonymous = ?, resubmission_note = COALESCE(?, resubmission_note), updated_at = datetime('now') WHERE id = ?`,
           )
           .bind(anonymousRequested ? 1 : 0, resubmissionNote, requestId)
           .run();
@@ -634,7 +647,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       const previousRequestId = last && isAnsweredDenial(last) ? last.id : null;
       const inserted = await db
         .prepare(
-          "INSERT INTO publication_requests (dataset_id, requested_by, status, block_reason, min_requirements_reasons, anonymous, resubmission_note, previous_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+          "INSERT INTO publication_requests (dataset_id, requested_by, status, block_reason, min_requirements_reasons, min_requirements_head, anonymous, resubmission_note, previous_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(
           datasetId,
@@ -642,6 +655,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
           blocked ? "blocked" : "requested",
           blockReason,
           minReasons ? JSON.stringify(minReasons) : null,
+          minHead,
           anonymousRequested ? 1 : 0,
           resubmissionNote,
           previousRequestId,
@@ -688,7 +702,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         {
           status: "blocked",
           block_reason: blockReason,
-          message: blockMessage(blockReason),
+          message: blockMessage(blockReason, minHead),
           dataset_id: datasetId,
           anonymous: anonymousRequested,
           ci_url: ciUrl,
@@ -893,6 +907,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         unpublished_at: string | null;
         block_reason: string | null;
         min_requirements_reasons: string | null;
+        min_requirements_head: string | null;
         prescreen_status: string | null;
         prescreen_reasons: string | null;
         prescreen_issue_url: string | null;
@@ -1090,7 +1105,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       // because without a repo there is no run to link.
       ...(request.status === "blocked"
         ? {
-            message: blockMessage(request.block_reason),
+            message: blockMessage(request.block_reason, request.min_requirements_head),
             ...(repoName ? { ci_url: `https://github.com/nemarDatasets/${repoName}/actions` } : {}),
           }
         : {}),
