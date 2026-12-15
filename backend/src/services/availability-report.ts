@@ -282,8 +282,7 @@ export async function writeAvailabilityReportDetailed(
 
   const dataset = await db
     .prepare(`SELECT dataset_id, github_repo, latest_version_doi,
-       (SELECT version FROM dataset_versions dv WHERE dv.dataset_id = datasets.dataset_id
-        ORDER BY created_at DESC LIMIT 1) AS recorded_version,
+       ${latestRecordedVersionSql("datasets")} AS recorded_version,
        ${AVAILABILITY_VERSION_SOURCE_SQL} AS version_source
        FROM datasets WHERE dataset_id = ?`)
     .bind(datasetId)
