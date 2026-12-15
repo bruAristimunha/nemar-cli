@@ -1727,6 +1727,63 @@ describe("minimums verdicts belong to a commit", () => {
     expect(row?.status).toBe("blocked");
     expect(row?.block_reason).toBe("bids_validation_failed");
   });
+
+  test("publish status for a minimums block with a recorded commit returns MIN_REQUIREMENTS_RECHECK_MESSAGE", async () => {
+    seedDataset("nm000532");
+    runs = "success";
+    descriptionBody = SHORT_NAME;
+    const req = await requestPublication({ id: "nm000532" });
+    expect(req.status).toBe(422);
+    expect(req.body.block_reason).toBe("min_requirements_failed");
+    expect(req.body.message).toBe(MIN_REQUIREMENTS_RECHECK_MESSAGE);
+
+    const statusRes = await app.request(
+      "/datasets/nm000532/publish/status",
+      { headers: { Authorization: `Bearer ${OWNER_KEY}` } },
+      env(),
+    );
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as {
+      status?: string;
+      block_reason?: string;
+      message?: string;
+    };
+    expect(statusJson.status).toBe("blocked");
+    expect(statusJson.block_reason).toBe("min_requirements_failed");
+    expect(statusJson.message).toBe(MIN_REQUIREMENTS_RECHECK_MESSAGE);
+  });
+
+  test("minimums block with no recorded commit returns today's sentence from both request and status", async () => {
+    seedDataset("nm000533");
+    runs = "success";
+    descriptionStatus = 500;
+    const req = await requestPublication({ id: "nm000533", anonymous: true });
+    expect(req.status).toBe(422);
+    expect(req.body.block_reason).toBe("min_requirements_failed");
+    expect(req.body.message).toBe(MINIMUMS_BODY.message);
+    expect(
+      db
+        .query<{ min_requirements_head: string | null }, []>(
+          "SELECT min_requirements_head FROM publication_requests WHERE dataset_id = 'nm000533'",
+        )
+        .get()?.min_requirements_head,
+    ).toBeNull();
+
+    const statusRes = await app.request(
+      "/datasets/nm000533/publish/status",
+      { headers: { Authorization: `Bearer ${OWNER_KEY}` } },
+      env(),
+    );
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as {
+      status?: string;
+      block_reason?: string;
+      message?: string;
+    };
+    expect(statusJson.status).toBe("blocked");
+    expect(statusJson.block_reason).toBe("min_requirements_failed");
+    expect(statusJson.message).toBe(MINIMUMS_BODY.message);
+  });
 });
 
 describe("central BIDS validation on main", () => {
