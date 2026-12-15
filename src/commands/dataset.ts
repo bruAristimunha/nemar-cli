@@ -6103,6 +6103,7 @@ Examples:
   $ nemar dataset get                       # Get all files (skips stimuli/derivatives)
   $ nemar dataset get --stimuli             # Get all files including stimuli/
   $ nemar dataset get --stimuli --derivatives  # Get everything
+  $ nemar dataset get --all   # Every version's content (for screen --committed)
   $ nemar dataset get sub-01/eeg/           # Get specific directory
   $ nemar dataset get stimuli/              # Explicit path: fetches stimuli/
   $ nemar dataset get *.edf -j 8            # Get EDF files with 8 streams
@@ -6110,6 +6111,26 @@ Examples:
   )
   .action(async (files, options) => {
     const cwd = process.cwd();
+
+    const paths = files.length > 0 ? files : undefined;
+
+    // `--all` takes only options, so its invalid combinations are refused on the
+    // arguments alone, before any git, git-annex, dataset lookup or credential
+    // work. This keeps the refusal cheap and lets the CLI test exercise it
+    // without a git or git-annex repository on disk.
+    if (options.all) {
+      if (paths) {
+        console.error(chalk.red("Error: --all cannot be combined with specific file paths"));
+        process.exit(1);
+      }
+      // With --all git-annex reports keys, not files: --no-verify's size re-check
+      // has no path to re-stat, and the partial summary can name no file. Refuse
+      // the combination rather than silently run a get that drops the guarantee.
+      if (options.verify === false) {
+        console.error(chalk.red("Error: --all cannot be combined with --no-verify"));
+        process.exit(1);
+      }
+    }
 
     if (!(await isGitAnnexDataset(cwd))) {
       console.log(chalk.red("Error: Not inside a git-annex dataset directory"));
@@ -6250,13 +6271,6 @@ Examples:
       }
     }
 
-    const paths = files.length > 0 ? files : undefined;
-
-    if (options.all && paths) {
-      console.error(chalk.red("Error: --all cannot be combined with specific file paths"));
-      process.exit(1);
-    }
-
     const filter = chooseGetFilter(paths, {
       stimuli: options.stimuli,
       derivatives: options.derivatives,
@@ -6265,8 +6279,15 @@ Examples:
 
     // Print skip/summary lines first so the user sees them even when the
     // filtered precount is empty (e.g., a dataset whose only annex content
-    // lives under stimuli/).
-    if (!options.all) {
+    // lives under stimuli/). --all applies no stimuli/derivatives filter, so in
+    // place of the filter summary it says so.
+    if (options.all) {
+      console.log(
+        chalk.dim(
+          "  --all gets every annexed key of every commit, stimuli/ and derivatives/ included.",
+        ),
+      );
+    } else {
       for (const line of filter.summary) {
         console.log(chalk.dim(`  ${line}`));
       }
