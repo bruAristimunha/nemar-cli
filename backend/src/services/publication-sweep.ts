@@ -31,6 +31,7 @@ import { centralCheckDispatchOn } from "./central-check-dispatch.js";
 import { DEV_OWNED_FIXTURE_IDS } from "./datasetId.js";
 import {
   getAdminEmailsForCategory,
+  isMailConfigured,
   resolveEmailConfig,
   sendBidsRedispatchCappedEmail,
 } from "./email.js";
@@ -395,14 +396,13 @@ async function notifyBidsRedispatchCapped(
   env: Bindings,
   rows: CappedBidsRedispatch[],
 ): Promise<void> {
-  if (!env.RESEND_API_KEY) throw new Error("RESEND_API_KEY is unset");
+  if (!isMailConfigured(env)) throw new Error("the EMAIL send_email binding is not configured");
   const adminEmails = await getAdminEmailsForCategory(env.DB, "publication_request", env);
   if (adminEmails.length === 0) return;
   const { fromEmail, replyTo, isDev } = resolveEmailConfig(env);
   const delivered = await sendBidsRedispatchCappedEmail(
     adminEmails,
     rows,
-    env.RESEND_API_KEY,
     fromEmail,
     replyTo,
     isDev,

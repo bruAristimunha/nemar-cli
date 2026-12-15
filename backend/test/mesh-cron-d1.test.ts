@@ -34,6 +34,7 @@ import {
   writeMeshSyncState,
 } from "../src/services/mesh/store";
 import type { Bindings } from "../src/types/bindings";
+import { CAPTURE_EMAIL, subjects, withMailCapture } from "./helpers/cloudflare-email";
 import { applyMigrations, migrationFiles } from "./helpers/miniflare-d1";
 import {
   MINIFLARE_START_BUDGET_MS,
@@ -44,7 +45,6 @@ import {
   type NlmMeshDownloadStandin,
   startNlmMeshDownloadStandin,
 } from "./helpers/nlm-mesh-download-standin";
-import { subjects, withFakeResend } from "./helpers/resend";
 
 const FIXTURE_XML = new Uint8Array(
   readFileSync(join(import.meta.dir, "fixtures/mesh/desc2026-excerpt.xml")),
@@ -286,11 +286,11 @@ async function seedAdmin(): Promise<void> {
     .run();
 }
 
-/** Production, with a Resend key the mail stand-in accepts and nothing else. */
+/** Production, with a recording EMAIL binding and nothing else. */
 function mailingEnv(): Bindings {
   return {
     ...env("production"),
-    RESEND_API_KEY: "re_test",
+    EMAIL: CAPTURE_EMAIL,
     FROM_EMAIL: "NEMAR <noreply@nemar.org>",
   } as Bindings;
 }
@@ -316,7 +316,7 @@ describe("the run's alert", () => {
       threeDaysAgo,
     );
     nlm.getOverride = { stall: "headers" };
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       const run = runMeshSyncCron(mailingEnv(), { now: NOW });
       // The chunk's GET stalls, as a run the platform ends mid-load would stop there.
       for (let i = 0; i < 500 && !nlm.log.some((q) => q.method === "GET"); i++) {
@@ -338,7 +338,7 @@ describe("the run's alert", () => {
     await seedAdmin();
     nlm.headStatus.set(YEAR, 503);
     nlm.headStatus.set(YEAR + 1, 503);
-    const { r, sent } = await withFakeResend(async (calls) => {
+    const { r, sent } = await withMailCapture(async (calls) => {
       // Before the steps no check has been attempted, so only the evaluation after them mails.
       const r = await runMeshSyncCron(mailingEnv(), { now: NOW });
       return { r, sent: subjects(calls) };

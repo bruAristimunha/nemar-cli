@@ -10,7 +10,7 @@
  *
  * The writers run unchanged against the local S3 stand-in (reached through `endpointUrl` and
  * `S3_ENDPOINT_URL`), so every assertion reads the policy the stand-in actually stored; D1 is bun:sqlite
- * with every migration behind realD1, and admin mail goes to the local Resend stand-in.
+ * with every migration behind realD1, and admin mail goes to the recording EMAIL binding.
  */
 
 import type { Database } from "bun:sqlite";
@@ -59,9 +59,9 @@ import {
 } from "../src/services/storage-policy-alert";
 import { hashApiKey } from "../src/services/token";
 import type { Bindings } from "../src/types/bindings";
+import { CAPTURE_EMAIL, sendsTo, withMailCapture } from "./helpers/cloudflare-email";
 import { freshDb, realD1 } from "./helpers/d1";
 import { makePrQueueApp } from "./helpers/pr-queue-app";
-import { sendsTo, withFakeResend } from "./helpers/resend";
 import { type S3ManifestStandin, startS3ManifestStandin } from "./helpers/s3-manifest-standin";
 
 const BUCKET = "nemar";
@@ -96,7 +96,7 @@ function env(): Bindings {
     S3_ENDPOINT_URL: s3.url,
     DEV_ADMIN_NOTIFICATIONS: "1",
     DEV_EMAIL_ALLOWLIST: ADMIN,
-    RESEND_API_KEY: "re_test",
+    EMAIL: CAPTURE_EMAIL,
     FROM_EMAIL: "NEMAR <noreply@nemar.org>",
   } as Bindings;
 }
@@ -348,7 +348,7 @@ describe("every policy write rebuilds the entries from D1", () => {
     ).toBeLessThanOrEqual(MAX_BUCKET_POLICY_BYTES);
     s3.setBucketPolicy(live);
 
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       const errors = await errorsDuring(() =>
         markDatasetPublic(opts(), "nm000201", policyWriteContext(env())),
       );
@@ -505,7 +505,7 @@ describe("a license-tier change rewrites the policy", () => {
     s3.setBucketPolicy(buildPublicAccessPolicy(BUCKET, []));
     s3.stop();
     try {
-      await withFakeResend(async (calls) => {
+      await withMailCapture(async (calls) => {
         const errors = await errorsDuring(() =>
           writeDatasetCatalogFields(env().DB, "nm000201", { license: "CC-BY-ND-4.0" }, env()),
         );
@@ -542,7 +542,7 @@ describe("a license-tier change rewrites the policy", () => {
         MAX_BUCKET_POLICY_BYTES,
     );
     s3.setBucketPolicy(live);
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       await writeDatasetCatalogFields(env().DB, "nm000201", { license: "CC-BY-ND-4.0" }, env());
       // The closed alert, beside the near-cap one the written size earns.
       expect(sendsTo(calls, ADMIN).map((m) => m.subject)).toContain(CLOSED_SUBJECT);
@@ -562,7 +562,7 @@ describe("a license-tier change rewrites the policy", () => {
     const live = paddedUntil([], (p) => policyByteSize(closedOf(p)) > MAX_BUCKET_POLICY_BYTES);
     s3.setBucketPolicy(live);
     const before = JSON.stringify(stored());
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       const changed = await writeDatasetCatalogFields(
         env().DB,
         "nm000201",
@@ -672,7 +672,7 @@ describe("the closed alert's daily stamp is its own", () => {
   test("a full alert sent today does not silence the closed alert", async () => {
     seedAdmin();
     s3.setBucketPolicy(closingPolicy());
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       await notifyStoragePolicyAlert(env(), {
         condition: "full",
         bytes: 20_500,
@@ -686,7 +686,7 @@ describe("the closed alert's daily stamp is its own", () => {
   test("a closed alert sent today does not silence the full alert", async () => {
     seedAdmin();
     s3.setBucketPolicy(closingPolicy());
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       await rewriteDerivativeCarveOuts(opts(), policyWriteContext(env()));
       await notifyStoragePolicyAlert(env(), {
         condition: "full",
@@ -701,7 +701,7 @@ describe("the closed alert's daily stamp is its own", () => {
     seedAdmin();
     const refused = new BucketPolicyFullError("refused", 20_600, "derivatives");
     const dataset = new BucketPolicyFullError("refused", 20_600);
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       await alertIfPolicyFull(env(), dataset);
       await alertIfPolicyFull(env(), refused);
       await alertIfPolicyFull(env(), refused);
@@ -770,7 +770,7 @@ describe("POST /admin/storage/policy/rewrite", () => {
     s3.setBucketPolicy(
       paddedUntil([], (p) => policyByteSize(closedOf(p)) > MAX_BUCKET_POLICY_BYTES),
     );
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       const res = await post("");
       expect(res.status).toBe(503);
       expect(((await res.json()) as { code: string }).code).toBe("policy_full");
@@ -790,7 +790,7 @@ describe("POST /admin/storage/policy/rewrite", () => {
           MAX_BUCKET_POLICY_BYTES * 0.85,
       ),
     );
-    await withFakeResend(async (calls) => {
+    await withMailCapture(async (calls) => {
       const res = await post("");
       expect(res.status).toBe(200);
       const answer = (await res.json()) as { written: boolean; audit_written: boolean | null };

@@ -5,7 +5,7 @@
  * Every answer a test reads is one the Worker itself made from rows seeded the way the Worker
  * leaves them: review reports go through the production parser, the screen's report through the
  * production screen parser, and the list, the detail and the start are the real routes behind
- * their real auth. GitHub (the dispatch a start sends) and Resend are the only stand-ins.
+ * their real auth. GitHub (the dispatch a start sends) and the EMAIL binding are the only stand-ins.
  *
  * What these tests hold the CLI to: it prints the Worker's words and decides nothing itself (which
  * requests need a person, which a start is offered for), what the model wrote is printed only under
@@ -24,7 +24,7 @@
  * when the review is off.
  *
  * CI TIER: unit-pure. Hermetic: an in-process backend over a local database, the CLI spawned
- * against it, stand-ins only at GitHub and Resend, no live network; it sets its own default
+ * against it, stand-ins only at GitHub and the EMAIL binding, no live network; it sets its own default
  * timeout.
  */
 

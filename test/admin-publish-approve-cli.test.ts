@@ -3,7 +3,7 @@
  *
  * The real command (`bun run src/index.ts ...`) against the real backend app, over a real D1
  * (`helpers/admin-publish-cli.ts`). What the command printed, what it posted and what the backend
- * recorded are all read from where they really are; GitHub and Resend are the only stand-ins, and
+ * recorded are all read from where they really are; GitHub and the EMAIL binding are the only stand-ins, and
  * no NEMAR answer is canned, so a refusal in these tests is one the Worker or the command made.
  *
  * Two kinds of test, named so a red one says what is missing:
@@ -28,7 +28,7 @@
  * (the "run is for the request the command read" rows).
  *
  * CI TIER: unit-pure. Hermetic: an in-process backend over a local database, the CLI spawned
- * against it, stand-ins only at GitHub and Resend, no live network; it sets its own default
+ * against it, stand-ins only at GitHub and the EMAIL binding, no live network; it sets its own default
  * timeout.
  */
 
