@@ -255,8 +255,8 @@ export const DERIVATIVE_STAMPS_PER_CALL = 20;
  *
  * Not in that sum: the held-mirror release sweep (`sweepHeldImports`, ADR 0156) runs in an invocation of its
  * own (`HELD_IMPORT_SWEEP_CRON`, "15,45 * * * *"), never on this tick. Its own worst case, from its row caps
- * where it states no figure (an estimate, not a measurement): 20 CI re-checks at about 15 requests each (a
- * workflow-run list, the submission gate, a screen dispatch and their statements), 20 releases at about 40 each
+ * where it states no figure (an estimate, not a measurement): 20 BIDS releases at about 15 requests each (a
+ * token, the submission gate, a screen dispatch and their statements), 20 releases at about 40 each
  * (an automatic acknowledgment's twenty-odd GitHub and registry reads, then `main`, a comparison, a token, the
  * dispatch and about fifteen statements) and 10 re-dispatches at about 15 each. That is about 1,250 subrequests,
  * inside the 10,000 of its own invocation.

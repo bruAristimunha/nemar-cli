@@ -34,6 +34,7 @@ import {
   REASONS,
   REASON_CODES,
   REVIEW_DOCUMENTS,
+  REVIEW_INPUTS,
   REVIEW_OVERDUE_VIEW_MINUTES,
   REVIEW_UNREADABLE_HEADLINE,
   type ReasonCode,
@@ -71,6 +72,7 @@ import {
   seedScreenedRequest,
   seedUser,
   setOverride,
+  v3PublicationReport,
 } from "./helpers/publication-review";
 
 const ADMIN_KEY = "review-admin-key-0123456789abcdef0123456789abcdef";
@@ -169,6 +171,206 @@ function startPublishing(requestId: number): void {
     requestId,
   ]);
 }
+
+const NOTE = "We expanded the README to describe the recordings.";
+
+function noteInputs(previousDenial: "sent" | "absent") {
+  return {
+    ...Object.fromEntries(REVIEW_INPUTS.map((input) => [input, "absent"])),
+    resubmission_note: "sent",
+    previous_denial: previousDenial,
+  };
+}
+
+function ended(kind: "denied" | "withdrawn" | "closed", over: Partial<SeedScreenedRequest> = {}) {
+  const earlier = request(over);
+  db.run(
+    `UPDATE publication_requests
+        SET status = 'denied', denied_at = datetime('now', '-2 days'),
+            denied_reason = '["question_failed"]',
+            withdrawn_at = CASE WHEN ? = 'withdrawn' THEN datetime('now', '-2 days') END,
+            closed_outcome = CASE WHEN ? = 'closed' THEN 'license_evidence_needed' END
+      WHERE id = ?`,
+    [kind, kind, earlier.requestId],
+  );
+  return earlier;
+}
+
+function noted(o: {
+  over?: Partial<SeedScreenedRequest>;
+  link?: number | null;
+  answer: "pass" | "fail" | "unknown";
+  previousDenial?: "sent" | "absent";
+  evidence?: Record<string, unknown>;
+}) {
+  const { requestId, datasetId } = request(o.over);
+  db.run(
+    "UPDATE publication_requests SET resubmission_note = ?, previous_request_id = ? WHERE id = ?",
+    [NOTE, o.link ?? null, requestId],
+  );
+  seedPublicationReview(db, {
+    requestId,
+    datasetId,
+    state: "reported",
+    report: v3PublicationReport(
+      { inputs: noteInputs(o.previousDenial ?? "absent"), ...o.evidence },
+      { note_answer: o.answer },
+    ),
+  });
+  return { requestId, datasetId };
+}
+
+describe("the denial a resubmission note answers is resolved before its answer counts (ADR 0139, amendment of 2026-12-14)", () => {
+  for (const answer of ["unknown", "fail"] as const) {
+    test(`a first request's ${answer} note answer holds nothing`, async () => {
+      const { datasetId } = noted({ answer });
+      const d = await detail(datasetId);
+      expect(d.reasons).toEqual([]);
+      expect(d.outcome).toBe("pass");
+      expect(d.previous_request_id).toBeNull();
+      expect(d.previous_denial).toEqual({ state: "none", request_id: null });
+      expect(await review(datasetId)).toMatchObject({ outcome: "pass", reasons: [] });
+    });
+  }
+
+  for (const kind of ["withdrawn", "closed"] as const) {
+    test(`a note after a ${kind} request answers no denial`, async () => {
+      const { datasetId } = ended(kind);
+      noted({ over: { datasetId }, answer: "unknown" });
+      const d = await detail(datasetId);
+      expect(d.reasons).toEqual([]);
+      expect(d.previous_denial).toEqual({ state: "none", request_id: null });
+    });
+  }
+
+  for (const answer of ["unknown", "pass"] as const) {
+    test(`a linked denial uses the note's ${answer} answer`, async () => {
+      const { requestId, datasetId } = ended("denied");
+      noted({ over: { datasetId }, link: requestId, previousDenial: "sent", answer });
+      const d = await detail(datasetId);
+      expect(d.reasons.map((r) => r.code)).toEqual(
+        answer === "unknown" ? ["resubmission_note_unaddressed"] : [],
+      );
+      expect(d.outcome).toBe(answer === "unknown" ? "action_required" : "pass");
+      expect(d.previous_request_id).toBe(requestId);
+      expect(d.previous_denial).toEqual({ state: "linked", request_id: requestId });
+    });
+  }
+
+  test("an unrecorded denial is resolved from the most recent earlier request", async () => {
+    const { requestId, datasetId } = ended("denied");
+    noted({ over: { datasetId }, link: null, answer: "unknown" });
+    const d = await detail(datasetId);
+    expect(d.previous_request_id).toBe(requestId);
+    expect(d.previous_denial).toEqual({ state: "linked", request_id: requestId });
+    expect(d.reasons.map((r) => r.code)).toEqual(["resubmission_note_unaddressed"]);
+  });
+
+  test("a missing reference is a gap in the review evidence", async () => {
+    const { datasetId } = noted({ link: 999999, answer: "unknown" });
+    const d = await detail(datasetId);
+    expect(d.previous_request_id).toBeNull();
+    expect(d.previous_denial).toEqual({ state: "link_missing", request_id: null });
+    expect(d.reasons.map((r) => [r.code, r.detail])).toEqual([
+      ["previous_denial_unresolved", "link_missing"],
+    ]);
+    expect(d.reasons[0]?.statement).toContain(
+      "could not be found in the dataset's request history",
+    );
+    expect(d.outcome).toBe("action_required");
+    expect((await review(datasetId)).reasons).toEqual(["previous_denial_unresolved"]);
+  });
+
+  test("a request removed during review stays held for missing evidence", async () => {
+    const { requestId, datasetId } = noted({ answer: "unknown" });
+    const bindings = env({
+      DB: interceptingD1(realD1(db), (sql, binds) => {
+        // Delete the real row after the route reads its context and before the resolver reads it.
+        if (
+          /^SELECT previous_request_id FROM publication_requests\b/.test(sql) &&
+          binds[0] === requestId
+        ) {
+          db.run("DELETE FROM publication_requests WHERE id = ?", [requestId]);
+        }
+      }),
+    });
+    const d = await detail(datasetId, bindings);
+    expect(d.outcome).toBe("action_required");
+    expect(d.previous_denial).toEqual({ state: "link_missing", request_id: null });
+    expect(d.reasons.map((r) => [r.code, r.detail])).toEqual([
+      ["previous_denial_unresolved", "link_missing"],
+    ]);
+  });
+
+  test("a reference to another dataset is a missing link and its id is never shown", async () => {
+    const { requestId } = ended("denied");
+    const { datasetId } = noted({ link: requestId, answer: "unknown" });
+    const d = await detail(datasetId);
+    expect(d.previous_denial).toEqual({ state: "link_missing", request_id: null });
+    expect(d.previous_request_id).toBeNull();
+    expect(d.reasons.map((r) => [r.code, r.detail])).toEqual([
+      ["previous_denial_unresolved", "link_missing"],
+    ]);
+  });
+
+  test("a link to a withdrawn request identifies a non-denial", async () => {
+    const { requestId, datasetId } = ended("withdrawn");
+    noted({ over: { datasetId }, link: requestId, answer: "unknown" });
+    const d = await detail(datasetId);
+    expect(d.reasons.map((r) => [r.code, r.detail])).toEqual([
+      ["previous_denial_unresolved", "link_not_a_denial"],
+    ]);
+    expect(d.previous_denial).toEqual({ state: "link_not_a_denial", request_id: requestId });
+    expect(d.previous_request_id).toBeNull();
+  });
+
+  test("a passed note answer does not hide a missing reference", async () => {
+    const { datasetId } = noted({ link: 999999, answer: "pass" });
+    const d = await detail(datasetId);
+    expect(d.outcome).toBe("action_required");
+    expect(d.reasons.map((r) => r.code)).toEqual(["previous_denial_unresolved"]);
+  });
+
+  test("a missing reference leaves BIDS, lineage and released-version reasons in force", async () => {
+    const { datasetId } = noted({
+      link: 999999,
+      answer: "unknown",
+      evidence: {
+        bids: "fail",
+        lineage: {
+          outcome: "needs_permission",
+          credited: false,
+          resolved_at: "2026-11-27 12:00:00",
+        },
+      },
+    });
+    addVersionRow(datasetId);
+    const d = await detail(datasetId);
+    const codes = d.reasons.map((r) => r.code);
+    expect(codes).toEqual(
+      expect.arrayContaining([
+        "bids_failed_at_review",
+        "license_lineage_unconfirmed",
+        "version_already_released",
+        "previous_denial_unresolved",
+      ]),
+    );
+    expect(codes).not.toContain("resubmission_note_unaddressed");
+    expect(d.outcome).toBe("fail");
+  });
+
+  test("a missing reference still requires a screen acknowledgment", async () => {
+    const { datasetId } = noted({ over: { status: "review" }, link: 999999, answer: "unknown" });
+    const d = await detail(datasetId);
+    expect(d.reasons.map((r) => r.code)).toEqual(
+      expect.arrayContaining([
+        "identifier_screen_needs_acknowledgment",
+        "previous_denial_unresolved",
+      ]),
+    );
+    expect(d.screen_gate).toBe("acknowledge");
+  });
+});
 
 // ============================================================================
 
@@ -810,6 +1012,59 @@ describe("GET /admin/publish/requests: the review of each request", () => {
 // ============================================================================
 
 describe("what the list carries", () => {
+  const expected: readonly string[] = [
+    "anonymous",
+    "approval_dispatched_at",
+    "approval_in_flight",
+    "approval_requested_by",
+    "approved_at",
+    "approved_by",
+    "auto_denied",
+    "auto_release_tried_at",
+    "block_reason",
+    "closed_outcome",
+    "current_step",
+    "dataset_id",
+    "dataset_name",
+    "denied_at",
+    "denied_by",
+    "denied_reason",
+    "held_at",
+    "held_cause",
+    "held_detail",
+    "held_since",
+    "id",
+    "identifier_screen",
+    "identifier_screen_ack_at",
+    "identifier_screen_ack_automated",
+    "identifier_screen_ack_by",
+    "identifier_screen_ack_reason",
+    "identifier_screen_at",
+    "identifier_screen_batch_id",
+    "identifier_screen_batch_settled_at",
+    "identifier_screen_dispatched_at",
+    "identifier_screen_emailed_at",
+    "identifier_screen_mail_claimed_at",
+    "identifier_screen_status",
+    "last_error",
+    "min_requirements_reasons",
+    "prescreen_at",
+    "prescreen_issue_url",
+    "prescreen_reasons",
+    "prescreen_status",
+    "publication_review",
+    "requested_at",
+    "requested_by",
+    "requested_by_email",
+    "requested_by_username",
+    "resubmission_note",
+    "status",
+    "steps_completed",
+    "unpublished_at",
+    "updated_at",
+    "withdrawn_at",
+  ];
+
   test("a row gains the review and the dataset name, and the other joined dataset columns and every nonce stay off the wire", async () => {
     const { requestId, datasetId } = request();
     seedPublicationReview(db, {
@@ -818,28 +1073,26 @@ describe("what the list carries", () => {
       state: "unreported",
       nonce: NONCE_SENTINEL,
     });
+    db.run("ALTER TABLE publication_requests ADD COLUMN zz_probe_column TEXT");
     db.run(
-      "UPDATE publication_requests SET prescreen_nonce = ?, identifier_screen_nonce = ? WHERE id = ?",
-      ["PRESCREEN-NONCE-SENTINEL", "SCREEN-NONCE-SENTINEL", requestId],
+      `UPDATE publication_requests
+       SET prescreen_nonce = ?, identifier_screen_nonce = ?, zz_probe_column = ?, previous_request_id = ?
+       WHERE id = ?`,
+      [
+        "PRESCREEN-NONCE-SENTINEL",
+        "SCREEN-NONCE-SENTINEL",
+        "PROBE-COLUMN-SENTINEL",
+        requestId + 1000,
+        requestId,
+      ],
     );
     const { text, rows } = await listBody();
     const row = rows.find((r) => r.dataset_id === datasetId) as ListRow;
 
-    const columns = db
-      .query<{ name: string }, []>("PRAGMA table_info(publication_requests)")
-      .all()
-      .map((c) => c.name);
-    const withheld = ["prescreen_nonce", "identifier_screen_nonce", "identifier_screen_report"];
-    const expected = [
-      ...columns.filter((c) => !withheld.includes(c)),
-      "requested_by_username",
-      "requested_by_email",
-      "dataset_name",
-      "approval_in_flight",
-      "identifier_screen",
-      "publication_review",
-    ].sort();
     expect(Object.keys(row).sort()).toEqual(expected);
+    expect(row).not.toHaveProperty("previous_request_id");
+    expect(row).not.toHaveProperty("zz_probe_column");
+    expect(text).not.toContain("PROBE-COLUMN-SENTINEL");
     expect(Object.keys(row.publication_review).sort()).toEqual(
       [
         "kind",
@@ -870,6 +1123,23 @@ describe("what the list carries", () => {
     expect(keys.filter((k) => /nonce/i.test(k))).toEqual([]);
     for (const sentinel of [NONCE_SENTINEL, "PRESCREEN-NONCE-SENTINEL", "SCREEN-NONCE-SENTINEL"]) {
       expect(text).not.toContain(sentinel);
+    }
+  });
+
+  test("every publication request column is accounted for in the list contract", async () => {
+    const withheld = db
+      .query<{ name: string }, []>("PRAGMA table_info(publication_requests)")
+      .all()
+      .map((c) => c.name)
+      .filter((c) => !expected.includes(c) && c !== "identifier_screen_report")
+      .sort();
+    expect(withheld).toEqual(["identifier_screen_nonce", "prescreen_nonce", "previous_request_id"]);
+
+    request();
+    const { rows } = await listBody();
+    expect(rows).toHaveLength(1);
+    for (const column of withheld) {
+      expect(rows[0]).not.toHaveProperty(column);
     }
   });
 
@@ -908,6 +1178,9 @@ describe("the list's cost and isolation", () => {
       reviewReads: count(/^SELECT .* FROM publication_reviews/),
       versionLookups: count(/FROM dataset_versions/),
       earlierAnonymous: count(/FROM publication_requests WHERE dataset_id = \? AND anonymous = 1/),
+      previousDenialReads: count(
+        /SELECT previous_request_id FROM publication_requests WHERE id = \? AND dataset_id = \?/,
+      ),
       mostBinds: Math.max(0, ...seen.map((x) => x.binds.length)),
     };
   }
@@ -924,6 +1197,12 @@ describe("the list's cost and isolation", () => {
     if (status === "approving") startPublishing(requestId);
     return datasetId;
   }
+
+  test("resolves a previous denial only for the review that showed a note", async () => {
+    for (let i = 0; i < 3; i++) listed("requested");
+    noted({ answer: "unknown" });
+    expect((await listStatements(4)).previousDenialReads).toBe(1);
+  });
 
   test("reads every review row in one query, and a version fact only for a request that could still be approved", async () => {
     // 22 rows: 8 over, 3 publishing, 2 approving that stopped before it published, 6 waiting, 3
@@ -1150,6 +1429,7 @@ describe("GET /admin/publish/:id/review", () => {
         "block_reason",
         "resubmission_note",
         "previous_request_id",
+        "previous_denial",
         "started_publishing",
         "total_files",
         "applies",
@@ -2389,6 +2669,22 @@ describe("the detail and the approval gate read one review as one", () => {
     expect(body.error).toBe("publication_review_not_clear");
     return body.reasons.map((r) => r.code);
   }
+
+  test("the approval gate and detail use the same standing for a note", async () => {
+    const gap = noted({ over: { requestStatus: "approving" }, link: 999999, answer: "unknown" });
+    const gapReasons = (await detail(gap.datasetId, gateEnv())).reasons.map((r) => r.code);
+    expect(gapReasons).toEqual(["previous_denial_unresolved"]);
+    expect(await refusedWith(gap.datasetId)).toEqual(gapReasons);
+
+    const first = noted({
+      over: { requestStatus: "approving" },
+      answer: "unknown",
+      evidence: { bids: "unconcluded" },
+    });
+    const firstReasons = (await detail(first.datasetId, gateEnv())).reasons.map((r) => r.code);
+    expect(firstReasons).toEqual(["bids_unconcluded_at_review"]);
+    expect(await refusedWith(first.datasetId)).toEqual(firstReasons);
+  });
 
   test("for one approving request the detail's reasons are the gate's refusal, young row or old", async () => {
     const { requestId, datasetId } = request({ requestStatus: "approving" });

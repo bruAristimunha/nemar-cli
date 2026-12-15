@@ -33,6 +33,7 @@ import {
   READER_IDS,
   READER_INCOMPLETE_REASONS,
   type RangeSource,
+  ZIP_READER,
   bufferSource,
   cachedSource,
   formatCoverage,
@@ -43,7 +44,6 @@ import { shapeOf } from "../shared/identifier-scan";
 import {
   INCOMPLETE_COPY,
   KIND_COPY,
-  NOTE_COPY,
   READ_FAILURE_COPY,
   SCREEN_DOCS_URL,
   STATUS_COPY,
@@ -64,6 +64,14 @@ import {
   parseScreenReport,
   screenGate,
 } from "../shared/identifier-screen-report";
+import { BRAINVISION_READER } from "../shared/readers/brainvision";
+import { EEGLAB_READER } from "../shared/readers/eeglab";
+import { FIF_READER } from "../shared/readers/fif";
+import { HOMER_NIRS_READER } from "../shared/readers/homer-nirs";
+import { MAT_GENERIC_READER } from "../shared/readers/mat-generic";
+import { MEF3_READER } from "../shared/readers/mef3";
+import { NIFTI_READER } from "../shared/readers/nifti";
+import { NIRX_READER } from "../shared/readers/nirx";
 import { overlapPaths, overlapRegistry } from "./helpers/overlap-readers";
 
 const HEAD = "a".repeat(40);
@@ -155,7 +163,8 @@ const bytes = (n: number) => new Uint8Array(n).fill(7);
 describe("recordings are read through the registry", () => {
   test("a clean v2 report with no EDF and one complete other reader is accepted", async () => {
     const files = { "sub-01/nirs/sub-01_task-a_nirs.snirf": bytes(4096), README: bytes(8) };
-    const { record, report } = await scan(files, [...WITHOUT_HDF5, stubReader()]);
+    const snirfReader = stubReader();
+    const { record, report } = await scan(files, [...WITHOUT_HDF5, snirfReader]);
     expect(record.status).toBe("clean");
     expect(report.version).toBe(2);
     expect(report.scan?.status).toBe("clean");
@@ -165,16 +174,16 @@ describe("recordings are read through the registry", () => {
     });
     expect(report.scan?.readers).toEqual({
       edf: EDF_READER.version,
-      brainvision: "1",
-      nirx: "1",
-      snirf: "test-1",
-      eeglab: "1",
-      "homer-nirs": "1",
-      mat: "1",
-      zip: "1",
-      fif: "3",
-      nifti: "1",
-      mef3: "1",
+      brainvision: BRAINVISION_READER.version,
+      nirx: NIRX_READER.version,
+      snirf: snirfReader.version,
+      eeglab: EEGLAB_READER.version,
+      "homer-nirs": HOMER_NIRS_READER.version,
+      mat: MAT_GENERIC_READER.version,
+      zip: ZIP_READER.version,
+      fif: FIF_READER.version,
+      nifti: NIFTI_READER.version,
+      mef3: MEF3_READER.version,
     });
     // The twin: without the reader the same file is a format nobody reads.
     const without = await scan(files, WITHOUT_HDF5);
@@ -305,26 +314,25 @@ describe("recordings are read through the registry", () => {
     expect(report.scan?.status).toBe("partially-screened");
   });
 
-  test("a note (phase A2) is counted and printed with its remedy, and never gates", async () => {
-    const noting = stubReader({
-      async scan(src: RangeSource) {
-        await src.read(0, 64);
-        return { findings: [], coverage: "complete", notes: ["companion-name-mismatch"] };
-      },
-    });
-    const { report } = await scan({ "sub-01/nirs/a.snirf": bytes(128) }, [...WITHOUT_HDF5, noting]);
+  test("an EEGLAB companion mismatch is counted and rendered without gating", async () => {
+    const set = await Bun.file(`${import.meta.dir}/fixtures/mat/eeglab-data.set`).bytes();
+    const { report } = await scan(
+      { "sub-01/eeg/recording.set": set, "sub-01/eeg/recording.fdt": bytes(64) },
+      READERS,
+    );
     expect(report.scan?.status).toBe("clean");
     expect(report.scan?.companion_name_mismatch).toBe(1);
     const lines = describeScreen("clean", report).lines;
-    const copy = NOTE_COPY["companion-name-mismatch"];
-    const at = lines.indexOf(`Note (x1): ${copy.statement}`);
-    expect(at).toBeGreaterThanOrEqual(0);
-    expect(lines[at + 1]).toBe(`What to do: ${copy.remedy}`);
-    // Without a note the key is absent, so a report reads as it did before.
-    const quiet = await scan({ "sub-01/nirs/a.snirf": bytes(128) }, [
-      ...WITHOUT_HDF5,
-      stubReader(),
+    const at = lines.findIndex((line) => line.startsWith("Note (x1): "));
+    expect(lines.slice(at, at + 2)).toEqual([
+      "Note (x1): A recording names a companion with a different base name from its own. A name mismatch alone does not change the verdict. A missing signal companion is reported separately as a read gap.",
+      "What to do: Correct the reference to match the companion's BIDS file name: BrainVision DataFile or MarkerFile, NIRx FileName, or the EEGLAB .set file's signal reference. Upload again.",
     ]);
+    // Without a note the key is absent, so a report reads as it did before.
+    const quiet = await scan(
+      { "sub-01/eeg/eeglab_data.set": set, "sub-01/eeg/eeglab_data.fdt": bytes(64) },
+      READERS,
+    );
     expect(quiet.report.scan).not.toHaveProperty("companion_name_mismatch");
   });
 
@@ -956,16 +964,31 @@ describe("seam review: the builder's own failure paths", () => {
         return { findings: [], coverage: "complete", needs: [`${path.split("/").pop()}.FDT`] };
       },
     };
-    const startedAt = performance.now();
-    const { report } = await scan(files, [...READERS.filter((r) => r.id !== "eeglab"), naming], {
-      fileConcurrency: 16,
+    // Count the lowercasings rather than time the scan: a wall-clock bound failed on a loaded
+    // machine with a linear build, while the count is the same on every run. The real method
+    // still runs; the wrapper only counts its calls.
+    const lowerCase = Object.getOwnPropertyDescriptor(String.prototype, "toLowerCase");
+    let lowered = 0;
+    Object.defineProperty(String.prototype, "toLowerCase", {
+      ...lowerCase,
+      value(this: string) {
+        lowered++;
+        return (lowerCase?.value as () => string).call(this);
+      },
     });
-    const elapsed = performance.now() - startedAt;
+    let report: Awaited<ReturnType<typeof scan>>["report"];
+    try {
+      ({ report } = await scan(files, [...READERS.filter((r) => r.id !== "eeglab"), naming], {
+        fileConcurrency: 16,
+      }));
+    } finally {
+      Object.defineProperty(String.prototype, "toLowerCase", lowerCase as PropertyDescriptor);
+    }
     expect(report.scan?.companion_missing).toBe(N);
     expect(report.scan?.read_by_format?.eeglab?.partial).toBe(N);
-    // Measured at about 100 ms with one lowercased set per dataset (and about 1,240 ms with one
-    // per file, the quadratic build this replaces); 5x the linear time is the bound.
-    expect(elapsed).toBeLessThan(500);
+    // One lowercased set per dataset is a few calls per file; one set per file, the quadratic
+    // build this replaces, is N calls per file (36 million here).
+    expect(lowered).toBeLessThan(20 * N);
   });
 });
 

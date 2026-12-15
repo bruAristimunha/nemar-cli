@@ -235,6 +235,15 @@ describe("nothing else writes the review ruleset, or asks the row alone", () => 
   });
 });
 
+test("every ensureRepoToSpec caller derives the BIDS gate from the publication predicate", () => {
+  const predicate = /\bbidsGatesRuleset\s*:\s*bidsValidationGatesPublication\s*\(/;
+  expect(
+    sites()
+      .filter((s) => !predicate.test(s.text))
+      .map((s) => s.where),
+  ).toEqual([]);
+});
+
 describe("every caller of ensureRepoToSpec decides the required review from the row", () => {
   test("none leaves it out, passes a literal, or skips the owner's switch", () => {
     const offenders = sites()

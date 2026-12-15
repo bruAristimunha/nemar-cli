@@ -5,12 +5,12 @@
  * ADR 0066 deferred this write on purpose, "pending a design for
  * purge-on-visibility-change". The amendment recorded alongside this module
  * IS that design, and its argument is short enough to repeat here: the
- * visibility gate (`loadPublishedDataset`) runs on every request, before
+ * visibility gate (`loadPublicGate`) runs on every request, before
  * this cache is ever consulted, exactly as it always ran before the token
- * was minted. So there is nothing to purge -- a dataset that goes private
- * stops being served from this cache on its very next request, because
- * there is no code path that reaches `matchGitFileCache` without re-proving
- * visibility first. The cache changes where the bytes come from; it never
+ * was minted. So there is nothing to purge here -- a dataset that goes private
+ * stops being served from this cache as soon as the gate refuses it (once the
+ * gate's own cached public answer is purged, ADR 0173), because there is no
+ * code path that reaches `matchGitFileCache` without passing the gate first. The cache changes where the bytes come from; it never
  * changes what the route is willing to answer for.
  *
  * WHY KEYED BY REQUEST URL, NEVER BY BLOB SHA. ADR 0066's rule for this

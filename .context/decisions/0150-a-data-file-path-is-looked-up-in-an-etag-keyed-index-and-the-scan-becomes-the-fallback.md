@@ -37,6 +37,7 @@ The order is: the per-isolate answer memo (unchanged), the path index, the per-p
 
 1. **The gate runs and the version is resolved first (unchanged).**
    `loadPublishedDataset` and `resolveVersion` run on every request; `latest` becomes a version tag before anything is keyed.
+   *Note (ADR 0173):* the gate is now `loadPublicGate`, whose public answer is cached until purged, and `latest` on the file path resolves through a 60-second alias (`resolveVersionCached`); this decision is otherwise unchanged.
 2. **The ETag is the edge copy's, vouched for as today.**
    `readManifest` reads the copy's ETag and trusts it only inside the 60-second window or after a 304; a 304 restamps the copy whichever layer then answers.
    The lookup key reaches `readManifest` from the query: `ResolvePathQuery` exposes the path it normalized, and `fileOrIndexHandler` passes that value on, so the route never normalizes a second time.

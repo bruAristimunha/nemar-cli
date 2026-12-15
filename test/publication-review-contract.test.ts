@@ -353,9 +353,9 @@ describe("one README list (shared/readme-candidates.ts)", () => {
       "backend/src/services/anonymity-sweep.ts":
         'import { README_CANDIDATES } from "../../../shared/readme-candidates.js";',
       "backend/src/services/enrich-dataset.ts":
-        'import { findReadmePath } from "../../../shared/readme-candidates.js";',
+        'import { LEGACY_README_NAME, README_CANDIDATES } from "../../../shared/readme-candidates.js";',
       "backend/src/services/dataset-reindex.ts":
-        'import { findReadmePath } from "../../../shared/readme-candidates.js";',
+        'import { LEGACY_README_NAME, README_CANDIDATES } from "../../../shared/readme-candidates.js";',
       "backend/src/routes/webhooks/github.ts":
         'import { isReadmePath } from "../../../../shared/readme-candidates.js";',
     };
@@ -365,6 +365,10 @@ describe("one README list (shared/readme-candidates.ts)", () => {
       expect(text, file).not.toMatch(/"README(\.[a-z]+)?"/);
       expect(text, file).not.toMatch(/"readme\.md"/);
     }
+    const enrichFile = "backend/src/services/enrich-dataset.ts";
+    expect(readFileSync(join(root, enrichFile), "utf8"), enrichFile).not.toMatch(
+      /["'`]readme(?:\.[\w.-]+)?["'`]/i,
+    );
   });
 });
 
@@ -1641,6 +1645,7 @@ describe("the reasons table", () => {
       "license_lineage_unconfirmed",
       "name_upstream_unconfirmed",
       "resubmission_note_unaddressed",
+      "previous_denial_unresolved",
       "bids_unconcluded_at_review",
       "version_missing",
       "doi_state_unexpected",
@@ -1811,6 +1816,7 @@ function* liveFacts(): Generator<LiveFacts> {
                         versions: { version_row_exists, prior_anonymous_request, first_published },
                         doi: { concept_doi_present, concept_ezid_status },
                         license_permission: null,
+                        previous_denial: null,
                       };
                     }
 }
@@ -1938,6 +1944,7 @@ describe("reasonsOf, over every row, screen, request, version and DOI fact", () 
       },
       doi: { concept_doi_present: false, concept_ezid_status: null },
       license_permission: null,
+      previous_denial: null,
     };
     const report = PARSED_REPORTS[0].report;
     expect(reasonsOf({ live: clean, row: { kind: "reported", report, stored: "pass" } })).toEqual(
@@ -2690,6 +2697,7 @@ const OVERRIDABLE: readonly ReasonCode[] = [
   "license_lineage_unconfirmed",
   "name_upstream_unconfirmed",
   "resubmission_note_unaddressed",
+  "previous_denial_unresolved",
   "bids_unconcluded_at_review",
   "version_missing",
   "doi_state_unexpected",
@@ -2887,6 +2895,7 @@ describe("the block reason a surface shows", () => {
       },
       doi: { concept_doi_present: false, concept_ezid_status: null },
       license_permission: null,
+      previous_denial: null,
     };
     for (const block_reason of ["min_requirements_failed", "Not A Word!", null, "x".repeat(70)]) {
       const live = { ...clean, request: { ...clean.request, block_reason } };

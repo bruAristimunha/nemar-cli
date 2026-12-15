@@ -455,6 +455,12 @@ export const INPUT_CHAR_CAPS: Record<ReviewInput, number> = {
   previous_denial: 1_000,
 };
 
+export const PREVIOUS_DENIAL_GAPS = ["link_missing", "link_not_a_denial"] as const;
+export type PreviousDenialGap = (typeof PREVIOUS_DENIAL_GAPS)[number];
+
+/** A resolved denial, no link and no applicable denial, or a recorded link that cannot resolve. */
+export type PreviousDenialState = "linked" | "none" | PreviousDenialGap;
+
 /** The fields of the enrichment the model is shown; every other field is left out unread. */
 export const ENRICHMENT_FIELDS_SHOWN = [
   "title",
@@ -1687,6 +1693,10 @@ function noteShown(evidence: PublicationReviewEvidence): boolean {
   return s === "sent" || s === "sent_cut";
 }
 
+export function reportShowedNote(report: PublicationReviewReport): boolean {
+  return noteShown(report.evidence);
+}
+
 /**
  * Validate a report. Accepts only the keys declared above, only members of the closed sets, and
  * only an evidence block {@link parsePublicationReviewEvidence} accepts. Free text (`note`,
@@ -2147,6 +2157,7 @@ export const REASON_CODES = [
   "license_lineage_unconfirmed",
   "name_upstream_unconfirmed",
   "resubmission_note_unaddressed",
+  "previous_denial_unresolved",
   "bids_unconcluded_at_review",
   "version_missing",
   "doi_state_unexpected",
@@ -2206,6 +2217,7 @@ export const COMMAND_SHOW = "nemar admin dataset publish show <dataset>";
 export const COMMAND_APPROVE = "nemar admin dataset publish approve <dataset>";
 export const COMMAND_DENY = "nemar admin dataset publish deny <dataset>";
 const COMMAND_LINEAGE = "nemar admin dataset publish license-lineage <dataset>";
+const COMMAND_REQUESTS = "nemar admin dataset publish list --all --search <dataset>";
 const ACKNOWLEDGE_FLAG = '--acknowledge-identifier-screen "<reason>"';
 export const COMMAND_ACKNOWLEDGE = `${COMMAND_APPROVE} ${ACKNOWLEDGE_FLAG}`;
 
@@ -2396,6 +2408,15 @@ export const REASONS: Record<ReasonCode, ReasonRule> = {
       "The reviewer could not confirm that the depositor's resubmission note addresses why the previous request was denied.",
     cure: `Read the note and the previous denial yourself. ${OVERRIDE}`,
   },
+  // ADR 0139, amendment of 2026-12-14: a gap in NEMAR's record, not the depositor's; never a ground for an automatic denial.
+  previous_denial_unresolved: {
+    class: "unknown",
+    clearedBy: "override",
+    sentence:
+      "The denial that this request's resubmission note answers could not be found in the dataset's request history.",
+    cure: `Read the dataset's earlier requests and the note yourself: ${COMMAND_REQUESTS}. The reviewer's answer about the note is not used. ${OVERRIDE}`,
+    command: COMMAND_REQUESTS,
+  },
   bids_unconcluded_at_review: {
     class: "unknown",
     clearedBy: "override",
@@ -2530,11 +2551,17 @@ export interface Reason {
   code: ReasonCode;
   /**
    * One closed word, or a list of them joined by ",": a {@link Question}, a {@link PublicationRunError},
-   * a {@link PublicationDeclineDetail}, the {@link ReviewDocument}s withheld, the
+   * a {@link PublicationDeclineDetail}, a {@link PreviousDenialGap}, the {@link ReviewDocument}s withheld, the
    * `MinimumFailure`s, or the request's block reason. Null when the code says it all.
    */
   detail: string | null;
 }
+
+export const PREVIOUS_DENIAL_GAP_WORDS: Record<PreviousDenialGap, string> = {
+  link_missing: "the earlier request it records is not one of this dataset's requests",
+  link_not_a_denial:
+    "the earlier request it records was not denied, or was withdrawn or closed for license evidence",
+};
 
 /** De-duplicate, and order by {@link REASON_CODES}; within one code, the order they were found. */
 function normalize(reasons: readonly Reason[]): Reason[] {
@@ -2631,6 +2658,12 @@ export interface LiveFacts {
    * reason. Who and when only; the evidence text is never part of the facts.
    */
   license_permission: { recorded_at: string; recorded_by: string | null; ticket_id: number } | null;
+  /**
+   * The state `resolvePreviousDenial` read now. Null leaves the report's note answer as it is.
+   * The Worker reads the state only for reviews whose report shows the note was sent
+   * ({@link reportShowedNote}).
+   */
+  previous_denial: PreviousDenialState | null;
 }
 
 /** The review in force as the reasons need it. `none`: no row of the screened head and flag. */
@@ -2734,9 +2767,14 @@ export function reasonsOf(input: { live: LiveFacts; row: ReviewRowView }): Reaso
         break;
       }
       const own = reportReasons(row.report);
-      // A recorded license permission clears the lineage reason, and only that one; the checks
-      // below still read the report's own reasons, so a stored verdict is explained as before.
-      out.push(...(live.license_permission === null ? own : withoutPermittedLineage(own)));
+      // The checks below read the report's own reasons, before applying the current permission
+      // and the note's standing, to check whether the report explains the stored verdict.
+      out.push(
+        ...withNoteStanding(
+          live.license_permission === null ? own : withoutPermittedLineage(own),
+          live.previous_denial,
+        ),
+      );
       if (row.stored === "fail" && !own.some((r) => REASONS[r.code].class === "fail")) {
         add("stored_verdict_fail");
       }
@@ -2757,22 +2795,34 @@ export function withoutPermittedLineage(reasons: readonly Reason[]): Reason[] {
   return reasons.filter((r) => r.code !== PERMISSION_CLEARED_REASON);
 }
 
+/** Apply the standing of the denial to a report that showed the note. */
+export function withNoteStanding(
+  reasons: readonly Reason[],
+  standing: PreviousDenialState | null,
+): Reason[] {
+  if (standing === null || standing === "linked") return [...reasons];
+  const applicable = reasons.filter((reason) => reason.code !== "resubmission_note_unaddressed");
+  if (standing !== "none")
+    applicable.push({ code: "previous_denial_unresolved", detail: standing });
+  return applicable;
+}
+
 /**
- * The stored verdict as a recorded license permission leaves it. The stored column was derived
- * from the report's reasons alone (`verdictOf(reportReasons(report))`); when it still equals that,
- * the column says nothing the reasons do not, so a covering permission derives it again without
- * the lineage reason. A column that disagrees with its report (an older rule, a hand edit) is kept
- * as stored, so a permission never raises what it cannot explain.
+ * Adjust the stored verdict for a recorded license permission and the note's standing. When the
+ * column still equals `verdictOf(reportReasons(report))`, derive it again with those live facts.
+ * A column that disagrees with its report (an older rule, a hand edit) is kept as stored.
  */
 export function storedVerdictWithPermission(
   stored: PublicationOutcome,
   report: PublicationReviewReport | null,
   permitted: boolean,
+  standing: PreviousDenialState | null,
 ): PublicationOutcome {
-  if (!permitted || report === null) return stored;
+  if (report === null) return stored;
+  if (!permitted && (standing === null || standing === "linked")) return stored;
   const own = reportReasons(report);
   if (verdictOf(own) !== stored) return stored;
-  return verdictOf(withoutPermittedLineage(own));
+  return verdictOf(withNoteStanding(permitted ? withoutPermittedLineage(own) : own, standing));
 }
 
 /** No reason is a pass; any reason of the fail class is a fail; anything else needs a person. */
@@ -2933,6 +2983,8 @@ function detailText(reason: Reason, report: PublicationReviewReport | null): str
       return isOneOf(LINEAGE_OUTCOMES, d) ? LINEAGE_OUTCOME_WORDS[d] : d;
     case "resubmission_note_unaddressed":
       return d === "fail" ? "the reviewer found it does not" : "the reviewer could not tell";
+    case "previous_denial_unresolved":
+      return isOneOf(PREVIOUS_DENIAL_GAPS, d) ? PREVIOUS_DENIAL_GAP_WORDS[d] : d;
     case "review_could_not_run":
       return isPublicationRunError(d) ? PUBLICATION_RUN_ERROR_TEXT[d] : d;
     case "review_limit_reached":

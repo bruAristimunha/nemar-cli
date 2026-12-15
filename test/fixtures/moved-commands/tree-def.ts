@@ -21,10 +21,9 @@ export const FIXTURE_STUB_PATHS: readonly string[] = ["fleet annex-policy", "s3"
 export function buildFixtureProgram(): { program: Command; admin: Command } {
   const program = new Command("nemar").version("9.9.9", "-v, --version").option("--debug");
   const admin = program.command("admin");
-  admin
-    .command("fleet")
-    .command("drift")
-    .action(() => console.log("LIVE fleet drift ran"));
+  const fleet = admin.command("fleet");
+  fleet.command("drift").action(() => console.log("LIVE fleet drift ran"));
+  fleet.command("mirror-rulesets").action(() => console.log("LIVE fleet mirror-rulesets ran"));
   admin
     .command("rework")
     .command("annex")

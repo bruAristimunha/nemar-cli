@@ -635,7 +635,7 @@ export const BRAINVISION_READER: FormatReader = {
   extensions: [VHDR, VMRK],
   limits: TEXT_HEADER_LIMITS,
   extensionLimits: { [VMRK]: MARKER_FILE_LIMITS },
-  version: "1",
+  version: "2",
   companions(path, siblings) {
     const lower = path.toLowerCase();
     if (lower.endsWith(VHDR)) return pairByName(stem(path, VHDR), [EEG, VMRK], [], siblings);

@@ -1825,7 +1825,7 @@ export function registerUsersRoutes(admin: AdminRouter): void {
     const db = c.env.DB;
     const owner = c.get("user");
 
-    const id = Number.parseInt(c.req.param("id"), 10);
+    const id = Number.parseInt(c.req.param("id") as string, 10);
     if (!Number.isInteger(id) || id <= 0 || id === SYSTEM_USER_ID) {
       return c.json({ error: "Invalid user id" }, 400);
     }
@@ -1958,7 +1958,7 @@ export function registerUsersRoutes(admin: AdminRouter): void {
     const db = c.env.DB;
     const adminUser = c.get("user");
 
-    const id = Number.parseInt(c.req.param("id"), 10);
+    const id = Number.parseInt(c.req.param("id") as string, 10);
     // Reject non-positive ids AND the system sentinel in one guard. (id <= 0
     // already covers SYSTEM_USER_ID = -1 today; the explicit term keeps the guard
     // correct if the sentinel is ever made a positive value.)

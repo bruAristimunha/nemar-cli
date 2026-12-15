@@ -29,9 +29,15 @@ import { SACCT_COLUMN_MAX, TRES_MAX } from "../../shared/contract/compute-observ
 import { ComputeObserverIngestResponseSchema } from "../../shared/contract/compute-responses";
 import dailyFixture from "../../test/fixtures/compute-observation/daily.v1.json";
 import quickFixture from "../../test/fixtures/compute-observation/quick.v1.json";
+import backend from "../src/index";
+import { countD1, currentD1Counts, guardD1Env, guardD1Rpc } from "../src/lib/d1-guard";
+import { settleFinal, settleProvisional } from "../src/services/compute-ledger";
 import { advanceComputeJob, submitComputeJob } from "../src/services/compute-lifecycle";
 import {
+  CANDIDATE_ROWS_SQL,
+  OBSERVER_D1_RESERVE,
   OBSERVER_ROWS_MAX,
+  SETTLE_ROW_D1_WORST,
   expanseFigureMilli,
   isRoutineDifference,
   mintObserverRun,
@@ -52,7 +58,9 @@ import {
   setTapisTimes,
   startLifecycleFixture,
 } from "./helpers/compute-lifecycle-fixture";
+import { buildPartnerWorld, newPartnerPerson, reserve } from "./helpers/compute-partner-world";
 import { type RoutesHandle, makeRoutesApp } from "./helpers/compute-routes-app";
+import { hookedDb } from "./helpers/db-hooks";
 
 let fx: LifecycleFixture;
 let routes: RoutesHandle;
@@ -195,6 +203,108 @@ async function counts() {
     audit: await one("SELECT COUNT(*) AS n FROM audit_log"),
   };
 }
+
+test("the Worker counts D1 calls inside the observer POST's settle pass", async () => {
+  const run = await mint();
+  const hook = hookedDb(env().DB);
+  const insidePass: Array<number | null> = [];
+  hook.armAfterAll(CANDIDATE_ROWS_SQL, () => {
+    insidePass.push(currentD1Counts()?.calls ?? null);
+  });
+  const request = new Request("http://worker.test/compute/observer", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${run.token}` },
+    body: JSON.stringify(quick({ shared: queue(1, 0) })),
+  });
+  const pending: Promise<unknown>[] = [];
+  const ctx = {
+    waitUntil: (work: Promise<unknown>) => pending.push(work),
+    passThroughOnException() {},
+  } as ExecutionContext;
+  const { value, calls } = await countD1(() =>
+    backend.fetch(request, fx.env({ DB: hook.db, ENVIRONMENT: "development" }), ctx),
+  );
+  await Promise.all(pending);
+  expect(value.status).toBe(200);
+  expect(await value.json()).toMatchObject({ ok: true, snapshots: 1, settled: 0 });
+  expect(insidePass).toEqual([7]);
+  expect(calls).toBe(8);
+});
+
+describe("settle pass D1 budgets", () => {
+  const setupCalls = 3;
+
+  async function seedCappedReplays(n: number) {
+    // Store the observer's rows before Slurm IDs are attached to the jobs so the POST leaves them pending.
+    const ids = Array.from({ length: n }, nextSlurm);
+    const run = await mint();
+    const res = await post(
+      run.token,
+      daily(ids.map((slurm) => acct(slurm, { elapsed_seconds: 10800 }))),
+    );
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.text)).toMatchObject({ sacct_rows: n, unmatched: n });
+    const world = await buildPartnerWorld(fx);
+    const person = await newPartnerPerson(world);
+    const db = env().DB;
+    for (const slurm of ids) {
+      const hold = await reserve(world, person);
+      const charge = await settleProvisional(db, { jobId: hold.job_id, chargeMilli: 4000 });
+      expect(charge).toMatchObject({ ok: true, holdMilli: 4000, chargedMilli: 4000 });
+      // The ledger has a final figure but the job's final stamp has yet to be written.
+      await db
+        .prepare(`UPDATE compute_jobs SET state = 'finished', ended_at = datetime('now'),
+        settled_provisional_at = datetime('now'), slurm_job_id = ?1, charged_milli = 4000 WHERE id = ?2`)
+        .bind(slurm, hold.job_id)
+        .run();
+      expect(await settleFinal(db, { jobId: hold.job_id, finalMilli: 3999 })).toMatchObject({
+        ok: true,
+        replayed: false,
+      });
+    }
+  }
+
+  test("the pass stops at its own D1 budget and the next pass resumes", async () => {
+    await seedCappedReplays(5);
+    const guarded = guardD1Env(env());
+    const d1Budget = setupCalls + 2 * SETTLE_ROW_D1_WORST;
+    const first = await countD1(() => settleObservedRows(guarded, { d1Budget }));
+    expect(first.calls).toBeLessThanOrEqual(d1Budget);
+    expect(first.value).toMatchObject({ matched: 5, settled: 2, deferred: 3, stopped: "budget" });
+    const second = await countD1(() => settleObservedRows(guarded));
+    expect(second.value).toMatchObject({ matched: 0, settled: 3, deferred: 0, stopped: null });
+    expect(first.calls).toBe(17);
+    expect(second.calls).toBe(24);
+  });
+
+  test("the pass leaves the invocation reserve after D1 calls already spent", async () => {
+    await seedCappedReplays(1);
+    const invocationAllowance = 60;
+    const measured = await countD1(() =>
+      guardD1Rpc(env(), async (guarded) => {
+        for (let i = 0; i < 30; i++) await guarded.DB.prepare("SELECT 1").first();
+        expect(currentD1Counts()?.calls).toBe(30);
+        const pass = await settleObservedRows(guarded, { invocationAllowance });
+        expect(currentD1Counts()?.calls).toBeLessThanOrEqual(
+          invocationAllowance - OBSERVER_D1_RESERVE,
+        );
+        return pass;
+      }),
+    );
+    expect(measured.value).toMatchObject({ settled: 0, deferred: 1, stopped: "budget" });
+    expect(measured.calls).toBe(33);
+  });
+
+  test("the measured capped partner replay pins the worst row's D1 calls", async () => {
+    const guarded = guardD1Env(env());
+    const emptyPass = await countD1(() => settleObservedRows(guarded));
+    expect(emptyPass.calls).toBe(setupCalls);
+    await seedCappedReplays(1);
+    const one = await countD1(() => settleObservedRows(guarded));
+    expect(one.value).toMatchObject({ matched: 1, settled: 1, mismatched: 1, stopped: null });
+    expect(one.calls - emptyPass.calls).toBe(SETTLE_ROW_D1_WORST);
+  });
+});
 
 describe("the token", () => {
   test("a wrong, an expired, a reused, an unknown, a tampered and a missing token get the same answer, and nothing is written (MUTATION: answer a reused token differently)", async () => {
@@ -812,6 +922,7 @@ describe("the mapping from the document to the rows", () => {
     }
     const all = lines.join("\n");
     expect(all).toContain("[compute-observer] ingested mode=daily");
+    expect(all).toMatch(/\[compute-observer\] ingested .* deferred=0 stopped=none/);
     for (const secret of ["Bearer", "5001", "prj001", "shared"]) expect(all).not.toContain(secret);
   });
 });

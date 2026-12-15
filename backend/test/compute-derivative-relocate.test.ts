@@ -64,6 +64,17 @@ const FLOOR_B5 = "1.0.0-b5";
 /** A floor version a case lists as `checked` (the global `NEMAR_SEPARATED_RECIPES`). */
 const CHECKED_VERSION = "1.0.0-b7";
 
+const ORIGINAL_FETCH = globalThis.fetch;
+let generation = 0;
+
+/** Stop a relocation from using the fixture at its next D1 call after a reset. */
+function currentGeneration(): () => void {
+  const startedIn = generation;
+  return () => {
+    if (generation !== startedIn) throw new Error("Relocation outlived its test");
+  };
+}
+
 let fx: LifecycleFixture;
 let standin: ComputeS3Standin;
 const admin = makeComputeApp();
@@ -139,6 +150,8 @@ beforeAll(async () => {
 }, 120_000);
 
 beforeEach(async () => {
+  generation++;
+  globalThis.fetch = ORIGINAL_FETCH;
   await fx.reset();
   useLiveBuckets();
   await emptyBucket(derivatives());
@@ -156,6 +169,8 @@ beforeEach(async () => {
 }, COMPUTE_RESET_BUDGET_MS);
 
 afterAll(async () => {
+  generation++;
+  globalThis.fetch = ORIGINAL_FETCH;
   seams.NEMAR_COMPUTE_S3_URL = previous.s3;
   seams.NEMAR_SEPARATED_RECIPES = undefined;
   seams.NEMAR_RELOCATE_CLOCK = undefined;
@@ -1058,49 +1073,65 @@ describe("a call that outlives its lease loses nothing (advisor ruling)", () => 
   /** The rows of a legacy row's folder, as a stored row must hold them: every file and the public description. */
   const whole = (d: Legacy) => d.files.size + 1;
 
+  // On 2026-12-12, 20 isolated runs with 14 CPU burners peaked at 17,974.18 ms.
   test("a delete batch still in flight when the lease passes is abandoned, so the call that took over keeps its whole folder (MUTATION: drop the request bound)", async () => {
     // The advisor's repro: A's fence passed and A listed the versions; its DeleteObjects is slow, its lease passes, B
     // takes the row over and switches. A request into a folder is abandoned after its bound (shortened here).
-    seams.NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS = 1_000;
+    const installedIn = generation;
+    const checkGeneration = currentGeneration();
     const d = await legacy({ recordings: 50 });
-    expect(d.files.size).toBe(152);
-    expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "copying", copied: 150 });
     const raw = d.env.DB;
+    const env = { ...d.env, DB: wrapD1(raw, checkGeneration, checkGeneration) };
+    expect(d.files.size).toBe(152);
+    expect((await relocate(env, d.key)).body).toMatchObject({ step: "copying", copied: 150 });
     let flipped = false;
     // A reads the row as due (a refusal B will not see), and the date goes away again once A has audited it.
-    const DB = wrapD1(raw, async (statement) => {
+    const beforeStatement = async (statement: string) => {
+      checkGeneration();
       if (!flipped && statement.startsWith("SELECT key, dataset_id")) {
-        await raw
-          .prepare(
-            "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 minutes') WHERE key = ?1",
-          )
+        await env.DB.prepare(
+          "UPDATE compute_derivatives SET expires_at = datetime('now', '-1 minutes') WHERE key = ?1",
+        )
           .bind(d.key)
           .run();
         flipped = true;
       } else if (flipped && statement.includes("INSERT INTO audit_log")) {
-        await raw
-          .prepare("UPDATE compute_derivatives SET expires_at = NULL WHERE key = ?1")
+        await env.DB.prepare("UPDATE compute_derivatives SET expires_at = NULL WHERE key = ?1")
           .bind(d.key)
           .run();
       }
-    });
-    const realFetch = globalThis.fetch;
+      checkGeneration();
+    };
+    const DB = wrapD1(raw, beforeStatement, checkGeneration);
     let b: Answer | null = null;
+    checkGeneration();
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (generation !== installedIn) return ORIGINAL_FETCH(input, init);
       const req = input instanceof Request ? input : new Request(input, init);
+      if (req.method === "GET" && new URL(req.url).searchParams.has("versions")) {
+        // The listing already has its signal. Shorten the bound for the delete that follows.
+        seams.NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS = 250;
+      }
       if (b === null && req.method === "POST" && req.url.includes("?delete")) {
-        globalThis.fetch = realFetch;
-        // The request is slow: it outlives its bound before it reaches S3.
-        await new Promise((resolve) => setTimeout(resolve, 1_300));
-        await raw
-          .prepare(
-            "UPDATE compute_derivatives SET relocating_until = datetime('now', '-1 seconds') WHERE key = ?1",
-          )
+        globalThis.fetch = ORIGINAL_FETCH;
+        // The delete already carries its bound. B's requests use the normal bound.
+        seams.NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS = undefined;
+        // The guard lets an unbounded request reach S3 in the mutation check.
+        const settled = AbortSignal.any([req.signal, AbortSignal.timeout(10_000)]);
+        if (!settled.aborted) {
+          await new Promise<void>((resolve) =>
+            settled.addEventListener("abort", () => resolve(), { once: true }),
+          );
+        }
+        await env.DB.prepare(
+          "UPDATE compute_derivatives SET relocating_until = datetime('now', '-1 seconds') WHERE key = ?1",
+        )
           .bind(d.key)
           .run();
-        b = await relocate(d.env, d.key);
+        b = await relocate(env, d.key);
+        checkGeneration();
       }
-      return realFetch(req);
+      return ORIGINAL_FETCH(req);
     }) as typeof fetch;
     let failed: unknown = null;
     try {
@@ -1108,15 +1139,18 @@ describe("a call that outlives its lease loses nothing (advisor ruling)", () => 
     } catch (err) {
       failed = err;
     } finally {
-      globalThis.fetch = realFetch;
+      if (generation === installedIn) {
+        globalThis.fetch = ORIGINAL_FETCH;
+        seams.NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS = undefined;
+      }
     }
-    expect(failed).not.toBeNull();
     expect((b as Answer | null)?.body).toMatchObject({ step: "switched" });
-    expect(await rowOf(d.env, d.key)).toMatchObject({ location: null, state: "stored" });
+    expect(await rowOf(env, d.key)).toMatchObject({ location: null, state: "stored" });
     expect(await keysUnder(pub(), d.publicPrefix)).toHaveLength(whole(d));
-    expect((await relocate(d.env, d.key)).body).toMatchObject({ step: "done" });
+    expect(failed).toMatchObject({ name: "TimeoutError" });
+    expect((await relocate(env, d.key)).body).toMatchObject({ step: "done" });
     expect(await keysUnder(pub(), d.publicPrefix)).toHaveLength(whole(d));
-  });
+  }, 54_000);
 
   test("a refusing call with under 90 seconds left on its lease deletes nothing (MUTATION: fence the delete on the lease value alone)", async () => {
     const d = await legacy({ recordings: 50 });
@@ -1173,45 +1207,49 @@ describe("a call that outlives its lease loses nothing (advisor ruling)", () => 
   test("a slow call's copies stop at its working budget: after a takeover's refusal no PUT of it starts, and the next refusal clears the rest (MUTATION: drop the budget)", async () => {
     // The advisor's second repro: A is slow; while its first PUT is in flight its lease passes (so its budget, two
     // minutes from its claim, is long spent), the dataset goes private, and B takes over and is refused.
+    const installedIn = generation;
+    const checkGeneration = currentGeneration();
     const d = await legacy({ recordings: 2 });
-    const raw = d.env.DB;
-    const realFetch = globalThis.fetch;
+    const env = { ...d.env, DB: wrapD1(d.env.DB, checkGeneration, checkGeneration) };
     let b: Answer | null = null;
     let putsAfter = 0;
+    checkGeneration();
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (generation !== installedIn) return ORIGINAL_FETCH(input, init);
       const req = input instanceof Request ? input : new Request(input, init);
       const isPut = req.method === "PUT" && req.url.includes("nemar-derivatives");
       if (isPut && b !== null) putsAfter++;
       if (isPut && b === null) {
-        await raw
-          .prepare(
-            "UPDATE compute_derivatives SET relocating_until = datetime('now', '-1 seconds') WHERE key = ?1",
-          )
+        await env.DB.prepare(
+          "UPDATE compute_derivatives SET relocating_until = datetime('now', '-1 seconds') WHERE key = ?1",
+        )
           .bind(d.key)
           .run();
-        await raw
-          .prepare("UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?1")
+        await env.DB.prepare("UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?1")
           .bind(d.dataset)
           .run();
-        b = await relocate(d.env, d.key);
+        b = await relocate(env, d.key);
+        checkGeneration();
         // As much time has passed for A as the lease's expiry took: its working budget is long spent.
         seams.NEMAR_RELOCATE_CLOCK = () => Date.now() + 6 * 60_000;
       }
-      return realFetch(req);
+      return ORIGINAL_FETCH(req);
     }) as typeof fetch;
     let a: unknown;
     try {
-      a = await relocateDerivative(d.env, { key: d.key, userId: 1 });
+      a = await relocateDerivative(env, { key: d.key, userId: 1 });
     } finally {
-      globalThis.fetch = realFetch;
-      seams.NEMAR_RELOCATE_CLOCK = undefined;
+      if (generation === installedIn) {
+        globalThis.fetch = ORIGINAL_FETCH;
+        seams.NEMAR_RELOCATE_CLOCK = undefined;
+      }
     }
     expect((b as Answer | null)?.body).toMatchObject({ code: "not_eligible" });
     expect(a).toMatchObject({ ok: true, step: "copying", copied: 1 });
     expect(putsAfter).toBe(0);
     // Only the one PUT that was in flight landed; the next refusal deletes it.
     expect(await keysUnder(pub(), d.publicPrefix)).toHaveLength(1);
-    expect((await relocate(d.env, d.key)).body).toMatchObject({ code: "not_eligible", done: true });
+    expect((await relocate(env, d.key)).body).toMatchObject({ code: "not_eligible", done: true });
     expect(versionsUnder(d)).toEqual([]);
   });
 
