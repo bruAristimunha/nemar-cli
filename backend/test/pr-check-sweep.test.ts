@@ -7,6 +7,7 @@ import validator from "../../validator-version.json";
 import { __resetRateLimitStateForTests } from "../src/services/github/transport";
 import { sweepStuckPullRequestChecks } from "../src/services/pr-check-sweep";
 import type { Bindings } from "../src/types/bindings";
+import { CAPTURE_EMAIL, sendsTo, withMailCapture } from "./helpers/cloudflare-email";
 import { freshDb, interceptingD1, realD1 } from "./helpers/d1";
 import { projectOnto } from "./helpers/graphql-select";
 import {
@@ -19,7 +20,6 @@ import {
   prNode,
   versionOk,
 } from "./helpers/pr-queue-fixtures";
-import { sendsTo, withFakeResend } from "./helpers/resend";
 
 const DATASET = "nm000901";
 const ADMIN = "check-admin@example.org";
@@ -159,7 +159,7 @@ function env(overrides: Partial<Bindings> = {}): Bindings {
     ENVIRONMENT: "production",
     CENTRAL_CHECK_DISPATCH: "1",
     GITHUB_ADMIN_PAT: "ghp_pr_check_sweep_test",
-    RESEND_API_KEY: "re_pr_check_sweep_test",
+    EMAIL: CAPTURE_EMAIL,
     ...overrides,
   } as Bindings;
 }
@@ -170,7 +170,7 @@ function run(
   readBudget?: number,
   clock?: () => number,
 ) {
-  return withFakeResend(() =>
+  return withMailCapture(() =>
     sweepStuckPullRequestChecks(env(overrides), budget, readBudget, clock),
   );
 }
@@ -274,7 +274,7 @@ test("caps at three attempts and records one audit and mail", async () => {
      VALUES ('checkadmin', ?, 'x', 'approved', 'admin', 'cli')`,
     [ADMIN],
   );
-  await withFakeResend(async (mail) => {
+  await withMailCapture(async (mail) => {
     for (let count = 1; count <= 3; count++) {
       ageLastAttempt();
       expect(await sweepStuckPullRequestChecks(env())).toMatchObject({
@@ -334,6 +334,34 @@ test("caps at three attempts and records one audit and mail", async () => {
     expect(audits()).toHaveLength(1);
     expect(mail).toHaveLength(1);
   });
+});
+
+test("a capped check without the EMAIL binding keeps its audit and reports the refusal", async () => {
+  for (let count = 1; count <= 3; count++) {
+    ageLastAttempt();
+    await run();
+  }
+  ageLastAttempt();
+
+  const refusals: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    refusals.push(args.map(String).join(" "));
+  };
+  try {
+    await withMailCapture(async (mail) => {
+      const summary = await sweepStuckPullRequestChecks(env({ EMAIL: undefined }));
+      expect(summary).toMatchObject({ capped: 1, redispatched: 0, errors: 1 });
+      expect(mail).toHaveLength(0);
+    });
+  } finally {
+    console.error = original;
+  }
+  expect(refusals.join("\n")).toContain("the EMAIL send_email binding is not configured");
+  expect(dispatches).toHaveLength(3);
+  expect(
+    db.query("SELECT 1 FROM audit_log WHERE action = 'pr_check_redispatch_capped'").all(),
+  ).toHaveLength(1);
 });
 
 test("starts at one on a new head after the old head capped", async () => {
