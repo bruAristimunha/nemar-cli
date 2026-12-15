@@ -1330,7 +1330,8 @@
     "backend/test/email-change-collision-race.test.ts": 67,
     "test/bids-validator-args-parity.unit.test.ts": 37,
     "test/upload-resume-adopt-uuid.test.ts": 14852,
-    "backend/test/network-guard.test.ts": 448
+    "backend/test/network-guard.test.ts": 448,
+    "backend/test/compute-stamp-merge-drop-migration.test.ts": 3146
   },
   "version": 1
 }
