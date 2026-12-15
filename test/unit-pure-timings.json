@@ -1326,7 +1326,8 @@
     "backend/test/archive-ready-anomaly.test.ts": 557,
     "backend/test/email-change-collision-race.test.ts": 67,
     "backend/test/pr-check-sweep.test.ts": 332,
-    "test/bids-validator-args-parity.unit.test.ts": 37
+    "test/bids-validator-args-parity.unit.test.ts": 37,
+    "test/upload-resume-adopt-uuid.test.ts": 14852
   },
   "version": 1
 }

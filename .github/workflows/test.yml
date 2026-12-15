@@ -1650,6 +1650,7 @@ jobs:
             test/git-annex-unverified-remote.test.ts
             test/download-unverified-remote.test.ts
             test/push-upload-unverified-remote.test.ts
+            test/upload-resume-adopt-uuid.test.ts
             test/dataset-update-copy-cli.test.ts
             test/upload-size-check.test.ts
             test/upload-size-check-stamp.unit.test.ts
