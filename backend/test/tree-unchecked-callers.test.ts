@@ -11,6 +11,7 @@ import { TreeUncheckedError, commitEnrichmentWithBidsignore } from "../src/servi
 import { generateManifest } from "../src/services/manifest";
 import { readBidsDescription, readRepoMetadata } from "../src/services/repo-metadata";
 import type { Bindings, Variables } from "../src/types/bindings";
+import { recordingBinding } from "./helpers/cloudflare-email";
 import { freshDb, realD1 } from "./helpers/d1";
 import {
   type RepositoryFiles,
@@ -80,6 +81,7 @@ function fixtureEnv(github: ReturnType<typeof githubTreeStandin>): Bindings {
   return {
     DB: realD1(db),
     ENVIRONMENT: "test",
+    EMAIL: recordingBinding().binding,
     GITHUB_RAW_BASE: github.url,
     GITHUB_ADMIN_PAT: PAT,
     AWS_REGION: "us-east-2",
@@ -558,7 +560,6 @@ describe("unchecked repository trees at their entry points", () => {
           [`POST /id/${id}`]: () => ezid(id),
           [`GET /id/${id}`]: () => ezid(id),
           [`PUT ${manifestPath}`]: () => new Response(null, { status: 200 }),
-          "POST /__resend/emails": () => json(200, { id: "tree-fixture-mail" }),
         },
       },
     );

@@ -21,6 +21,7 @@ import type { Bindings } from "../types/bindings.js";
 import { deleteDatasetCascade } from "./deletion.js";
 import {
   getAdminEmailsForCategory,
+  isMailConfigured,
   resolveEmailConfig,
   sendImportQuarantineEmail,
 } from "./email.js";
@@ -401,7 +402,7 @@ async function alertAdmins(
   reason: string,
   job: { source_id: string | null; stage: string | null; workflow_run_url: string | null } | null,
 ): Promise<void> {
-  if (!env.RESEND_API_KEY) return; // best-effort; audit_log is the durable record
+  if (!isMailConfigured(env)) return; // best-effort; audit_log is the durable record
   try {
     const adminEmails = await getAdminEmailsForCategory(db, "publication_request", env);
     if (adminEmails.length === 0) return;
@@ -415,7 +416,6 @@ async function alertAdmins(
         reason,
         workflowRunUrl: job?.workflow_run_url ?? null,
       },
-      env.RESEND_API_KEY,
       fromEmail,
       replyTo,
       isDev,

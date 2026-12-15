@@ -480,10 +480,10 @@ describe("approvePublication onProgress", () => {
   // -------------------------------------------------------------------------
 
   test("notify_user failure: orchestrator completes and returns warning (non-fatal)", async () => {
-    // Simulate a Resend outage: orchestrator completes all steps (including
+    // Simulate an EMAIL binding outage: orchestrator completes all steps (including
     // notify_user which recorded a failure) and returns HTTP 200 with a
     // warning field. The notify_user step_result has status="failed".
-    const notifyErrMsg = "Resend API returned 503: service unavailable";
+    const notifyErrMsg = "Email binding failed: service unavailable";
     fake = startFakeApproveServer(DATASET, [
       {
         message: "Dataset published successfully",
@@ -533,7 +533,7 @@ describe("approvePublication onProgress", () => {
     const notifyResult = result.step_results?.find((sr) => sr.step === "notify_user");
     expect(notifyResult).toBeDefined();
     expect(notifyResult?.status).toBe("failed");
-    expect(notifyResult?.error).toContain("Resend API");
+    expect(notifyResult?.error).toContain("Email binding");
 
     // 4. Response includes the warning for operator visibility.
     expect(result.warning).toBeDefined();

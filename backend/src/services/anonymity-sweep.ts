@@ -1767,14 +1767,18 @@ async function recordAndAnnounce(
     return { recipients: 0, mailFailures };
   }
 
-  if (!env.RESEND_API_KEY) {
+  const {
+    getAdminEmailsForCategory,
+    isMailConfigured,
+    resolveEmailConfig,
+    sendAnonymityFindingsEmail,
+  } = await import("./email.js");
+  if (!isMailConfigured(env)) {
     console.error(
-      `[anonymity-sweep] ${row.dataset_id}: findings were recorded but RESEND_API_KEY is unset, so nobody was told.`,
+      `[anonymity-sweep] ${row.dataset_id}: findings were recorded but the EMAIL send_email binding is not configured, so nobody was told.`,
     );
     return { recipients: 0, mailFailures };
   }
-  const { getAdminEmailsForCategory, resolveEmailConfig, sendAnonymityFindingsEmail } =
-    await import("./email.js");
   const { fromEmail, replyTo, isDev } = resolveEmailConfig(env);
   let recipients = 0;
 
@@ -1789,7 +1793,6 @@ async function recordAndAnnounce(
       scan.findings,
       scan.unchecked,
       { audience: "depositor" },
-      env.RESEND_API_KEY,
       fromEmail,
       replyTo,
       isDev,
@@ -1820,7 +1823,6 @@ async function recordAndAnnounce(
       scan.findings,
       scan.unchecked,
       { audience: "admin" },
-      env.RESEND_API_KEY,
       fromEmail,
       replyTo,
       isDev,

@@ -203,7 +203,6 @@ export async function notifyStoragePolicyAlert(
       delivered = await sendStoragePolicyAlertEmail(
         adminEmails,
         text,
-        env.RESEND_API_KEY ?? "",
         fromEmail,
         replyTo,
         isDev,

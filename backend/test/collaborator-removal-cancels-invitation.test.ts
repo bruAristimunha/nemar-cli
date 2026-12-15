@@ -147,7 +147,7 @@ function githubHolds(repo: string): { collaborator: number; invitations: number 
 const NOTHING_ON_GITHUB = { collaborator: 0, invitations: 0 };
 
 function env(d1: D1Database = realD1(db)): Bindings {
-  return { DB: d1, ENVIRONMENT: "test", GITHUB_ADMIN_PAT: PAT, RESEND_API_KEY: "" } as Bindings;
+  return { DB: d1, ENVIRONMENT: "test", GITHUB_ADMIN_PAT: PAT, EMAIL: undefined } as Bindings;
 }
 
 /**
