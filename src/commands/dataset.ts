@@ -190,6 +190,7 @@ import {
   formatExcludedUnknownNote,
 } from "../lib/facet-options.js";
 import {
+  PROTECTED_BRANCH_REJECTION,
   cloneDataset,
   pushAnnexBranchToGitHub,
   pushBranch,
@@ -6697,7 +6698,7 @@ Examples:
 
     if (!gitResult.success) {
       const err = gitResult.error || "";
-      if (err.includes("protected branch") || err.includes("GH006")) {
+      if (PROTECTED_BRANCH_REJECTION.test(err)) {
         spinner.fail("Push rejected: branch protection is enabled");
         console.log();
         console.log("  Public datasets require changes via pull request.");
