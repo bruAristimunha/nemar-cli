@@ -5,7 +5,7 @@
  * Shared by the two writers: ADR 0085's git plan (`scripts/scrub/plan/build-git-plan.ts`), which
  * corrects every commit of a published dataset, and the importer's prepare step (ADR 0089), which
  * scrubs a tree before its first push. One spelling, so a dataset corrected by either says the same
- * thing. Fixed words and a date only: no file name, no count, no value.
+ * thing. Fixed words, a date, and for the import attestation counts and reason words; never a file name or value.
  */
 
 /**
@@ -20,6 +20,18 @@ export const PROVENANCE_README_PATH = "sourcedata/README_sourcedata_provenance.m
 
 /** The top-level key whose sentence says the checksums describe the files before the correction. */
 export const PROVENANCE_NOTE_KEY = "privacy_correction";
+
+export const PROVENANCE_UNCHECKED_KEY = "import_unchecked";
+
+/** Public wording for the first-import attestation, shared by the README and JSON provenance. */
+export function uncheckedFifNote(words: ReadonlyMap<string, number>): string {
+  const entries = [...words].sort(([a], [b]) => a.localeCompare(b));
+  const total = entries.reduce((sum, [, count]) => sum + count, 0);
+  const reasons = entries.map(([word, count]) => `\`${word}\` x ${count}`).join(", ");
+  const recordings = total === 1 ? "recording is" : "recordings are";
+  const pronoun = total === 1 ? "it" : "them";
+  return `${total} FIF ${recordings} published as OpenNeuro holds ${pronoun}: NEMAR could not read ${pronoun} to check or scrub identifiers (${reasons}).`;
+}
 
 /**
  * What the scrub changed in the files a provenance file describes. There is no value for

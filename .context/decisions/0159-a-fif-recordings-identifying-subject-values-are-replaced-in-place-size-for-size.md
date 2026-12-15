@@ -1,6 +1,7 @@
 # ADR 0159: A FIF recording's identifying subject values are replaced in place, size for size, by the import and by every correction
 
 **Status:** accepted
+**Superseded in part by:** [A mirror's FIF recording the scrub cannot read is imported unchecked, with an attestation](0183-a-mirrors-unreadable-fif-recording-is-imported-with-an-attestation.md) (first imports of unread FIFs)
 **Date:** 2026-12-03
 **Owner:** Seyed Yahya Shirazi
 

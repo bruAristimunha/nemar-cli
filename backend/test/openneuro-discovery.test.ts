@@ -111,6 +111,7 @@ describe("parseDatasetsPage", () => {
     const page = parseDatasetsPage(json);
     expect(page.hasNextPage).toBe(false);
     expect(page.endCursor).toBeNull();
+    expect(page.unsettledIds).toEqual(["ds1", "ds2", "ds3"]);
     expect(page.datasets).toEqual([
       { id: "ds1", latestTag: null, latestCreated: null, modalities: [] },
       { id: "ds2", latestTag: "1.0.0", latestCreated: null, modalities: [] },
@@ -121,17 +122,23 @@ describe("parseDatasetsPage", () => {
   test("non-object / error payload -> empty terminal page", () => {
     expect(parseDatasetsPage(null)).toEqual({
       datasets: [],
+      nodeIds: [],
+      unsettledIds: [],
       hasNextPage: false,
       endCursor: null,
       count: null,
       edgeCount: 0,
+      unresolvedEdges: 0,
     });
     expect(parseDatasetsPage({ errors: [{ message: "boom" }] })).toEqual({
       datasets: [],
+      nodeIds: [],
+      unsettledIds: [],
       hasNextPage: false,
       endCursor: null,
       count: null,
       edgeCount: 0,
+      unresolvedEdges: 0,
     });
   });
 });
@@ -481,6 +488,81 @@ describe("discovery records snapshot times", () => {
     expect(scans()).toHaveLength(1);
   });
 
+  test("an inexact scan records one diagnostic and prunes only expired diagnostics", async () => {
+    const db = freshDb();
+    db.run(`INSERT INTO audit_log (action, resource_id, timestamp) VALUES
+      ('openneuro_discovery_inexact', 'expired', datetime('now', '-31 days')),
+      ('openneuro_discovery_inexact', 'recent', datetime('now', '-29 days')),
+      ('another_action', 'expired', datetime('now', '-31 days'))`);
+    const diagnostics = () =>
+      db
+        .query("SELECT resource_id, details FROM audit_log WHERE action = ? ORDER BY id")
+        .all("openneuro_discovery_inexact") as { resource_id: string; details: string | null }[];
+    await discoverOpenNeuroDatasets({ db: realD1(db), fetchImpl: async () => recordedAsOnePage() });
+    expect(diagnostics().map((row) => row.resource_id)).toEqual(["expired", "recent"]);
+    expect(db.query("SELECT * FROM openneuro_discovery_scans").all()).toHaveLength(1);
+
+    const page = (edges: unknown[], endCursor: string | null, paths: unknown[][]) =>
+      Response.json({
+        data: { datasets: { edges, pageInfo: { count: 25, hasNextPage: !!endCursor, endCursor } } },
+        errors: paths.map((path) => ({ path, message: "Not Found" })),
+      });
+    const noSnapshots = Array.from({ length: 21 }, (_, index) => ({
+      node: { id: `ds${String(24 - index).padStart(6, "0")}`, latestSnapshot: null },
+    }));
+    const snapshot = { tag: "1.0.0", created: null, summary: { modalities: ["mri"] } };
+    const pages = [
+      page([null, { node: { id: "ds000002", latestSnapshot: snapshot } }, ...noSnapshots], "next", [
+        ["datasets", "edges", 0, "node", "latestSnapshot"],
+        ["datasets", "edges", 1, "node", "latestSnapshot", "created"],
+      ]),
+      page([{ node: { id: "ds000001", latestSnapshot: snapshot } }], null, [
+        ["datasets", "edges", 0, "node", "latestSnapshot", "created"],
+      ]),
+    ];
+    let index = 0;
+    await discoverOpenNeuroDatasets({ db: realD1(db), fetchImpl: async () => pages[index++] });
+
+    const [recent, diagnostic] = diagnostics();
+    expect(diagnostics()).toHaveLength(2);
+    expect(recent.resource_id).toBe("recent");
+    expect(diagnostic.resource_id).toBe("auto-import");
+    expect(JSON.parse(diagnostic.details as string)).toEqual({
+      expected_total: 25,
+      scanned_total: 24,
+      error_pages: 2,
+      error_count: 3,
+      unresolved_errors: 2,
+      unsettled_ids: [
+        "ds000001",
+        "ds000002",
+        ...noSnapshots
+          .map((edge) => edge.node.id)
+          .reverse()
+          .slice(0, 18),
+      ],
+    });
+    expect(
+      db.query("SELECT resource_id FROM audit_log WHERE action = 'another_action'").all(),
+    ).toEqual([{ resource_id: "expired" }]);
+    expect(db.query("SELECT * FROM openneuro_discovery_scans").all()).toHaveLength(1);
+  });
+
+  test("an audit write failure still returns the completed inexact scan", async () => {
+    const db = freshDb();
+    db.run(`CREATE TRIGGER refuse_diagnostic BEFORE INSERT ON audit_log
+      WHEN NEW.action = 'openneuro_discovery_inexact'
+      BEGIN SELECT RAISE(ABORT, 'test diagnostic write refusal'); END`);
+    const datasets = RECORDED_PAGE.data.datasets;
+    const found = await discoverOpenNeuroDatasets({
+      db: realD1(db),
+      fetchImpl: async () => Response.json({ data: { datasets: { ...datasets, pageInfo: {} } } }),
+    });
+    expect(found.length).toBeGreaterThan(0);
+    expect(rows(db)).toHaveLength(found.length);
+    expect(db.query("SELECT * FROM openneuro_discovery_scans").all()).toHaveLength(0);
+  });
+
   test("only an exact scan records a scan row; an inexact one leaves the clock at created", async () => {
     const db = freshDb();
     const DAY = 86_400_000;
@@ -659,5 +741,8 @@ describe("discovery records snapshot times", () => {
     ).rejects.toThrow(/truncated/);
     await discoverOpenNeuroDatasets({ fetchImpl: async () => recordedAsOnePage() });
     expect(rows(db)).toEqual([]);
+    expect(
+      db.query("SELECT * FROM audit_log WHERE action = 'openneuro_discovery_inexact'").all(),
+    ).toEqual([]);
   });
 });

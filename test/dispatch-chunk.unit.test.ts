@@ -36,6 +36,7 @@ const api = {
 let apiServer: ReturnType<typeof Bun.serve>;
 beforeAll(() => {
   apiServer = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch: async (req) => {
       const url = new URL(req.url);
@@ -65,20 +66,28 @@ function standInGh(opts: {
   org: "live" | "old" | "unreadable";
   queued?: number;
   failOn?: string;
+  boundInput?: boolean;
+  failure?: string;
 }): void {
   const group =
     opts.org === "live"
       ? PER_DATASET_CONCURRENCY_GROUP
       : "onboard-openneuro-$" + "{{ github.ref }}";
-  writeFileSync(join(dir, "workflow.yml"), `concurrency:\n  group: ${group}\n`);
+  const workflow = opts.boundInput
+    ? readFileSync(
+        join(import.meta.dir, "..", ".github/dataset-workflows/onboard-openneuro.yml"),
+        "utf8",
+      )
+    : `concurrency:\n  group: ${group}\njobs:\n  parse-ids:\n    outputs:\n      normalize_max_gb: output\n`;
+  writeFileSync(join(dir, "workflow.yml"), workflow);
   const script = `#!/bin/sh
 case "$*" in
   *contents/.github/workflows/onboard-openneuro.yml*)
     ${opts.org === "unreadable" ? 'echo "HTTP 404" >&2; exit 1' : `cat "${dir}/workflow.yml"; exit 0`};;
   *actions/runs*) echo "${opts.queued ?? 0}"; exit 0;;
   "workflow run"*)
-    echo "$*" >> "${dir}/runs"
-    case "$*" in *"${opts.failOn ?? "__never__"}"*) echo "HTTP 422: refused" >&2; exit 1;; esac
+    { printf '%s\\t' "$@"; printf '\\n'; } >> "${dir}/runs"
+    case "$*" in *"${opts.failOn ?? "__never__"}"*) echo "${opts.failure ?? "HTTP 422: refused"}" >&2; exit 1;; esac
     exit 0;;
 esac
 echo "unexpected gh $*" >&2; exit 2
@@ -86,16 +95,17 @@ echo "unexpected gh $*" >&2; exit 2
   writeFileSync(join(dir, "gh"), script);
   chmodSync(join(dir, "gh"), 0o755);
 }
-const runs = () => {
+const runArgv = () => {
   try {
     return readFileSync(join(dir, "runs"), "utf8")
       .trim()
       .split("\n")
-      .map((l) => l.replace(/^.*openneuro_ids=/, ""));
+      .map((l) => l.trimEnd().split("\t"));
   } catch {
     return [];
   }
 };
+const runs = () => runArgv().map((argv) => argv.join(" ").replace(/^.*openneuro_ids=/, ""));
 const ids = (n: number) =>
   Array.from({ length: n }, (_, i) => `ds${String(i + 1).padStart(6, "0")}`);
 
@@ -182,6 +192,90 @@ describe("the per-dataset org copy is live", () => {
     standInGh({ org: "live" });
     await dispatchOpenNeuroImportWorkflow(["ds004362"], "1.0.1");
     expect(runs()).toEqual(["ds004362 --field openneuro_tag=1.0.1"]);
+  });
+});
+
+describe("dispatching an explicit scrub bound from the CLI", () => {
+  const dataset = "ds009152";
+  const missingInput = "the org copy of onboard-openneuro.yml has no normalize_max_gb input yet";
+
+  async function importWithBound(bound: string) {
+    const cli = join(import.meta.dir, "..", "src", "index.ts");
+    const proc = Bun.spawn(
+      [process.execPath, cli, "admin", "import", "openneuro", dataset, "--normalize-max-gb", bound],
+      {
+        cwd: dir,
+        env: {
+          PATH: process.env.PATH ?? "",
+          HOME: dir,
+          NEMAR_CONFIG_DIR: dir,
+          NEMAR_NO_UPDATE_CHECK: "1",
+          [API_URL_OVERRIDE_ENV]: `http://127.0.0.1:${apiServer.port}`,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+    return { code, stderr };
+  }
+
+  test("passes --normalize-max-gb 20 as a gh field", async () => {
+    standInGh({ org: "live", boundInput: true });
+    expect(await importWithBound("20")).toMatchObject({ code: 0 });
+    expect(runArgv()).toEqual([
+      [
+        "workflow",
+        "run",
+        "onboard-openneuro.yml",
+        "--repo",
+        "nemarDatasets/.github",
+        "--field",
+        `openneuro_ids=${dataset}`,
+        "--field",
+        "normalize_max_gb=20",
+      ],
+    ]);
+    expect(leases()).toEqual([[dataset]]);
+  });
+
+  test("refuses an out-of-range bound before dispatching", async () => {
+    standInGh({ org: "live", boundInput: true });
+    const { code, stderr } = await importWithBound("41");
+    expect(code).toBe(1);
+    expect(stderr).toContain("--normalize-max-gb must be an integer from 1 to 40 GiB");
+    expect(runArgv()).toEqual([]);
+    expect(leases()).toEqual([]);
+  });
+
+  test("refuses a missing workflow input before leasing", async () => {
+    standInGh({ org: "live" });
+    const { code, stderr } = await importWithBound("20");
+    expect(leases()).toEqual([]);
+    expect(runArgv()).toEqual([]);
+    expect(code).toBe(1);
+    expect(stderr).toContain(missingInput);
+  });
+
+  test("refuses an unreadable workflow before leasing", async () => {
+    standInGh({ org: "unreadable" });
+    const { code, stderr } = await importWithBound("20");
+    expect(leases()).toEqual([]);
+    expect(runArgv()).toEqual([]);
+    expect(code).toBe(1);
+    expect(stderr).toContain("could not verify the normalize_max_gb input");
+    expect(stderr).toContain("HTTP 404");
+  });
+
+  test.each([
+    ["HTTP 422: Unexpected inputs provided", `${missingInput}. `],
+    ["HTTP 422: refused", ""],
+    ["HTTP 403: Unexpected inputs provided", ""],
+  ])("reports the right prefix for %s", async (failure, prefix) => {
+    standInGh({ org: "live", boundInput: true, failOn: dataset, failure });
+    const { code, stderr } = await importWithBound("20");
+    expect(code).toBe(1);
+    expect(stderr).toContain(`${dataset} (run 1 of 1): ${prefix}${failure}`);
   });
 });
 

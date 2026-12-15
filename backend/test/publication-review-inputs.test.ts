@@ -111,10 +111,17 @@ async function logged<T>(run: () => Promise<T>): Promise<{ value: T; log: string
 describe("POST /webhooks/publication-review-inputs", () => {
   test("a claimed review gets its inputs: the note, the lineage, the coverage counts, the enrichment", async () => {
     const { requestId, reviewId } = review();
-    h.db.run("UPDATE publication_requests SET resubmission_note = ? WHERE id = ?", [
-      NOTE,
-      requestId,
-    ]);
+    const previous = h.db
+      .query<{ id: number }, [string, number, string]>(
+        `INSERT INTO publication_requests (dataset_id, requested_by, status, denied_reason)
+         VALUES (?, ?, 'denied', ?) RETURNING id`,
+      )
+      .get(PROD_DATASET, h.requestRow(requestId).requested_by as number, '["question_failed"]');
+    if (!previous) throw new Error("could not seed the earlier denial");
+    h.db.run(
+      "UPDATE publication_requests SET resubmission_note = ?, previous_request_id = ? WHERE id = ?",
+      [NOTE, previous.id, requestId],
+    );
     h.db.run(
       `UPDATE datasets SET enrichment_json = ?,
               sweep_stamps = json_set(COALESCE(sweep_stamps, '{}'), '$.enrichment_updated_at', '2026-11-20 10:00:00')
@@ -350,6 +357,67 @@ describe("the previous denial, as codes", () => {
     expect(parseReviewInputs((await inputs(reviewId)).body).previous_denial).toBeNull();
     h.db.run("UPDATE publication_requests SET previous_request_id = NULL");
     expect(parseReviewInputs((await inputs(reviewId)).body).previous_denial).toBeNull();
+  });
+});
+
+describe("the note is sent only with the denial it answers (ADR 0139, amendment of 2026-12-14)", () => {
+  function earlierRequest(withdrawn: boolean) {
+    const { requestId } = review();
+    h.db.run(
+      `UPDATE publication_requests
+          SET status = 'denied', denied_reason = '["question_failed"]', withdrawn_at = ?
+        WHERE id = ?`,
+      [withdrawn ? "2026-11-20 10:00:00" : null, requestId],
+    );
+    return requestId;
+  }
+
+  async function notedInputs(link: number | null = null) {
+    const { reviewId, requestId } = review();
+    h.db.run(
+      "UPDATE publication_requests SET resubmission_note = ?, previous_request_id = ? WHERE id = ?",
+      [NOTE, link, requestId],
+    );
+    const res = await inputs(reviewId);
+    expect(res.status).toBe(200);
+    return parseReviewInputs(res.body);
+  }
+
+  test("a first request's note is absent from the inputs", async () => {
+    const body = await notedInputs();
+    expect(body.resubmission_note).toBeNull();
+    expect(body.previous_denial).toBeNull();
+  });
+
+  test("a note after a withdrawal is absent from the inputs", async () => {
+    earlierRequest(true);
+    expect((await notedInputs()).resubmission_note).toBeNull();
+  });
+
+  test("an unrecorded earlier denial and the note are both sent", async () => {
+    const requestId = earlierRequest(false);
+    h.db.run(
+      `INSERT INTO audit_log (action, resource_type, resource_id, details)
+       VALUES ('auto_deny', 'dataset', ?, ?)`,
+      [PROD_DATASET, JSON.stringify({ request_id: requestId })],
+    );
+    const body = await notedInputs();
+    expect(body.previous_denial).toEqual({ automated: true, reasons: ["question_failed"] });
+    expect(body.resubmission_note).toBe(NOTE);
+  });
+
+  test("a missing link sends the note without a previous denial", async () => {
+    const body = await notedInputs(999999);
+    expect(body.resubmission_note).toBe(NOTE);
+    expect(body.previous_denial).toBeNull();
+  });
+
+  test("a link to another dataset sends the note without that dataset's denial", async () => {
+    const { requestId } = seedScreenedRequest(h.db, { datasetId: "nm000777" });
+    h.db.run("UPDATE publication_requests SET status = 'denied' WHERE id = ?", [requestId]);
+    const body = await notedInputs(requestId);
+    expect(body.resubmission_note).toBe(NOTE);
+    expect(body.previous_denial).toBeNull();
   });
 });
 

@@ -371,7 +371,7 @@ export function registerArchiveReadyRoutes(webhooks: WebhookRouter): void {
           // dispatch block below is a no-op. A dataset in this state is
           // never both 'failed' and over-policy at once -- skip supersedes.
           const result = await c.env.DB.prepare(ARCHIVE_SKIP_UPDATE_SQL)
-            .bind(sizePolicy.reason ?? "archive skipped (size policy)", body.dataset_id)
+            .bind(sizePolicy.reason, body.dataset_id)
             .run();
           changed = result.meta.changes ?? 0;
           console.log(

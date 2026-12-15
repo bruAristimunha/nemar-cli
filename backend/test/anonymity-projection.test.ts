@@ -49,7 +49,8 @@ function sourceFiles(dir: string): string[] {
 }
 
 /** A SQL statement, from SELECT to whatever terminates the literal holding it. */
-const SQL_STATEMENT = /SELECT[\s\S]{0,1200}?(?=`|"\s*\)|';)/gi;
+// A double-quoted statement may be followed by a trailing comma before its `)` (review of #3035).
+const SQL_STATEMENT = /SELECT[\s\S]{0,1200}?(?=`|"\s*,?\s*\)|';)/gi;
 /** Reads a username off `users`, under any alias or none. */
 const READS_OWNER = /\b(?:u|users)\.(?:username|github_username)\b/;
 /** Is this a dataset query at all? */

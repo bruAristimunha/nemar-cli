@@ -262,15 +262,18 @@ export async function initOrEnableSpecialRemote(
   name: string,
   params: string[],
   env: Record<string, string>,
+  warn = console.warn,
+  options?: { adoptUuid?: string },
 ): Promise<{ success: boolean; error?: string }> {
   if (await annexRemoteExists(path, name)) {
     return enableSpecialRemoteWithParams(path, name, params, env);
   }
 
-  const { stderr, exitCode } = await runCommand(["git", "annex", "initremote", name, ...params], {
-    cwd: path,
-    env,
-  });
+  const initParams = options?.adoptUuid ? [...params, `uuid=${options.adoptUuid}`] : params;
+  const { stderr, exitCode } = await runCommand(
+    ["git", "annex", "initremote", name, ...initParams],
+    { cwd: path, env },
+  );
 
   if (exitCode !== 0) {
     if (ANNEX_REMOTE_EXISTS_RE.test(stderr)) {
@@ -285,7 +288,7 @@ export async function initOrEnableSpecialRemote(
 
   const residual = filterAnnexInfoMessages(stderr);
   if (residual) {
-    console.warn(`  Warning during special remote setup: ${residual}`);
+    warn(`  Warning during special remote setup: ${residual}`);
   }
   return { success: true };
 }
@@ -317,6 +320,8 @@ export async function configureS3Remote(
   path: string,
   config: S3RemoteConfig,
   credentials: S3Credentials,
+  warn = console.warn,
+  options?: { adoptUuid?: string },
 ): Promise<{ success: boolean; error?: string }> {
   const env: Record<string, string> = {
     AWS_ACCESS_KEY_ID: credentials.accessKeyId,
@@ -333,9 +338,7 @@ export async function configureS3Remote(
     cwd: path,
   });
   if (configResult.exitCode !== 0) {
-    console.warn(
-      `Warning: could not set remote.origin.annex-ignore: ${configResult.stderr.trim()}`,
-    );
+    warn(`Warning: could not set remote.origin.annex-ignore: ${configResult.stderr.trim()}`);
   }
 
   try {
@@ -345,6 +348,8 @@ export async function configureS3Remote(
       config.name,
       configureS3RemoteArgs(config),
       env,
+      warn,
+      options,
     );
     if (!configured.success) return configured;
     // An existing remote was enabled (an upload resumed, a push from a clone): git-annex
@@ -675,9 +680,10 @@ export function uuidsNamedInRemoteLog(remoteLog: string, name: string): string[]
     .sort();
 }
 
-/** What the #1320 preflight found. */
+/** The bucket marker compared with the UUIDs recorded in Git. */
 export type AnnexUuidPreflight =
   | { kind: "clear"; bucketUuid: string | null }
+  | { kind: "adopt"; bucketUuid: string }
   /** The comparison could not be made; the caller proceeds as before the preflight existed. */
   | { kind: "unchecked"; reason: string }
   | { kind: "conflict"; bucketUuid: string; branchUuids: string[]; detail: string };
@@ -712,49 +718,52 @@ export async function fetchOriginAnnexBranch(
   return { state: "merged" };
 }
 
-/**
- * Pure decision of the #1320 preflight: proceed only when the bucket's prefix holds no annex-uuid,
- * or exactly one uuid the git-annex branch names `nemar-s3` matches it. Anything else would make
- * `initremote` (no branch uuid) or `enableremote` (a different one) fail with git-annex's "used by
- * a different special remote", on this attempt and every retry.
- *
- * The refusal names both sides and the recovery that fits:
- *   - the branch records none, and origin has no git-annex branch at all: the marker was most
- *     likely left by an attempt whose branch never reached the dataset. Removing it is safe once
- *     no clone records that uuid, because the objects are addressed by key, and the next prepare
- *     writes a new marker for its own remote. Only this complete case names a removal.
- *   - the branch records another uuid (or several): two histories disagree about which remote
- *     the bucket is. Nothing may be deleted until a person has reconciled them (#1320).
- * A branch that records none while origin HAS a git-annex branch is not a complete answer (the
- * branch that should name the remote exists and does not), so it is `unchecked`, never a conflict.
- */
+const ANNEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function manualAnnexUuidAdoption(
+  bucketUuid: string | null,
+  remoteArgs: string[],
+  name: string,
+): string {
+  if (bucketUuid !== null && !ANNEX_UUID_RE.test(bucketUuid)) {
+    return "Delete nothing. The marker is not a uuid. Reconcile per nemarOrg/nemar-cli#1320.";
+  }
+  const uuid = bucketUuid ?? "BUCKET_UUID";
+  const markerNeeded =
+    bucketUuid === null ? "If a marker exists, substitute its uuid for BUCKET_UUID. " : "";
+  return `${markerNeeded}Delete nothing. Once a person has confirmed that no clone records ${uuid} for another remote, adopt it by hand in a clone of origin with its git-annex branch fetched: git annex initremote ${name} ${remoteArgs.join(" ")} uuid=${uuid}, then git push origin git-annex, then re-run. Otherwise reconcile per nemarOrg/nemar-cli#1320.`;
+}
+
+/** The rules of “An orphaned annex-uuid marker is adopted, never deleted”. */
 function decideAnnexUuidPreflight(args: {
   bucketUuid: string | null;
   branchUuids: string[];
   originHasAnnexBranch: boolean;
-  uuidObject: string;
+  adopt: boolean;
+  remoteArgs: string[];
+  name: string;
 }): AnnexUuidPreflight {
-  const { bucketUuid, branchUuids, uuidObject } = args;
+  const { bucketUuid, branchUuids, remoteArgs, name } = args;
   if (bucketUuid === null) return { kind: "clear", bucketUuid: null };
   if (branchUuids.length === 1 && branchUuids[0] === bucketUuid) {
     return { kind: "clear", bucketUuid };
   }
+  const recovery = manualAnnexUuidAdoption(bucketUuid, remoteArgs, name);
   if (branchUuids.length === 0 && args.originHasAnnexBranch) {
     return {
       kind: "unchecked",
-      reason: `the bucket names ${bucketUuid}, and origin's git-annex branch exists but the merged branch records no ${NEMAR_S3_REMOTE_NAME} remote`,
+      reason: `Bucket ${bucketUuid}; branch none. Origin has a git-annex branch. ${recovery}`,
     };
   }
+  if (args.adopt && branchUuids.length === 0 && ANNEX_UUID_RE.test(bucketUuid)) {
+    return { kind: "adopt", bucketUuid };
+  }
   const branch = branchUuids.length === 0 ? "none" : branchUuids.join(",");
-  const recovery =
-    branchUuids.length === 0
-      ? `Neither the dataset's git-annex branch nor origin records a ${NEMAR_S3_REMOTE_NAME} remote, so the marker was most likely left by an attempt that never pushed one. Once no clone records ${bucketUuid}: aws s3 rm ${uuidObject} (the objects are key-addressed and stay), then re-run prepare.`
-      : `The bucket and the git-annex branch name different ${NEMAR_S3_REMOTE_NAME} remotes. Delete nothing; reconcile per nemarOrg/nemar-cli#1320.`;
   return {
     kind: "conflict",
     bucketUuid,
     branchUuids,
-    detail: `bucket ${bucketUuid}; branch ${branch}. ${recovery} Nothing was configured, copied or pushed.`,
+    detail: `bucket ${bucketUuid}; branch ${branch}. ${recovery}`,
   };
 }
 
@@ -971,43 +980,59 @@ export async function readBucketAnnexUuid(args: {
   return { uuid };
 }
 
-/**
- * The #1320 preflight, run before `configureS3Remote`: compare the annex-uuid git-annex keeps at
- * the S3 prefix with the `nemar-s3` uuids the dataset's git-annex branch records, after Step 4b
- * merged origin's (`originAnnex`). Listed first and read second, so an absent marker is told apart
- * from one this run cannot read. Whenever any part cannot be answered -- Step 4b failed, the bucket
- * cannot be listed or read, git cannot read the branch, or the branch that should name the remote
- * exists and does not -- the answer is `unchecked`, never clear or conflict, and prepare proceeds
- * as it did before the preflight existed.
- *
- * `env` carries the credentials the marker is read with, and for a test the stand-in's endpoint
- * (`readBucketAnnexUuid`).
- */
+interface AnnexUuidPreflightOptions {
+  bucket: string;
+  prefix: string;
+  region: string;
+  originAnnex: OriginAnnexState;
+  /** The remote the branch is asked about; absent is `nemar-s3`. */
+  remoteName?: string;
+  /** Allow adoption when origin lacks a git-annex branch and the tree records no named remote. */
+  adoptWhenNothingPushed?: true;
+  /** Credentials and, in a test, the loopback S3 endpoint. */
+  env?: Record<string, string>;
+}
+
+/** Compare the bucket marker with the remote recorded after merging origin's git-annex branch. */
+export function preflightBucketAnnexUuid(
+  datasetPath: string,
+  args: AnnexUuidPreflightOptions & { adoptWhenNothingPushed?: undefined },
+): Promise<Exclude<AnnexUuidPreflight, { kind: "adopt" }>>;
+export function preflightBucketAnnexUuid(
+  datasetPath: string,
+  args: AnnexUuidPreflightOptions,
+): Promise<AnnexUuidPreflight>;
 export async function preflightBucketAnnexUuid(
   datasetPath: string,
-  args: {
-    bucket: string;
-    prefix: string;
-    region: string;
-    originAnnex: OriginAnnexState;
-    /** The remote the branch is asked about; absent is `nemar-s3`. */
-    remoteName?: string;
-    env?: Record<string, string>;
-  },
+  args: AnnexUuidPreflightOptions,
 ): Promise<AnnexUuidPreflight> {
+  const { bucket, prefix, region } = args;
+  const name = args.remoteName ?? NEMAR_S3_REMOTE_NAME;
+  const remoteArgs = buildS3RemoteArgs({ name, bucket, prefix, region });
+  const read = await readBucketAnnexUuid(args);
   if (args.originAnnex === "failed") {
+    const uuid = "uuid" in read ? read.uuid : null;
+    const marker = "uuid" in read ? (uuid ?? "none") : "unknown";
     return {
       kind: "unchecked",
-      reason: "origin's git-annex branch could not be fetched or merged",
+      reason: `Bucket ${marker}; branch unknown (origin's git-annex branch could not be fetched or merged). ${manualAnnexUuidAdoption(uuid, remoteArgs, name)}`,
     };
   }
-  const uuidObject = `s3://${args.bucket}/${args.prefix.replace(/\/$/, "")}/annex-uuid`;
-  const read = await readBucketAnnexUuid(args);
-  if ("error" in read) return { kind: "unchecked", reason: read.error };
+  if ("error" in read) {
+    return {
+      kind: "unchecked",
+      reason: `Bucket uuid unknown; branch unchecked. ${read.error}. ${manualAnnexUuidAdoption(null, remoteArgs, name)}`,
+    };
+  }
   const bucketUuid = read.uuid;
 
-  const branch = await branchNemarS3Uuids(datasetPath, args.remoteName);
-  if ("error" in branch) return { kind: "unchecked", reason: branch.error };
+  const branch = await branchNemarS3Uuids(datasetPath, name);
+  if ("error" in branch) {
+    return {
+      kind: "unchecked",
+      reason: `Bucket ${bucketUuid ?? "none"}; branch unknown. ${branch.error}. ${manualAnnexUuidAdoption(bucketUuid, remoteArgs, name)}`,
+    };
+  }
   const originBranch = await runCommand(
     ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/git-annex"],
     { cwd: datasetPath },
@@ -1016,22 +1041,25 @@ export async function preflightBucketAnnexUuid(
     bucketUuid,
     branchUuids: branch.uuids,
     originHasAnnexBranch: args.originAnnex === "merged" || originBranch.exitCode === 0,
-    uuidObject,
+    adopt: args.adoptWhenNothingPushed === true && originBranch.exitCode === 1,
+    remoteArgs,
+    name,
   });
 }
 
 /**
  * What prepare does with a preflight answer: refuse a conflict with its detail (the caller raises
- * it as `[nemar-annex-uuid-conflict]`), warn on an unchecked one and configure the remote as
- * before, or say nothing. Pure, so the choice is tested apart from a run that reaches Step 5.
+ * it as `[nemar-annex-uuid-conflict]`), reuse an orphan's UUID, or configure the remote as
+ * before with a warning when the comparison was unchecked.
  */
 export function annexUuidPreflightAction(
   result: AnnexUuidPreflight,
-): { refuse: string } | { warn: string } | { proceed: true } {
+): { refuse: string } | { warn: string } | { adopt: string } | { proceed: true } {
   if (result.kind === "conflict") return { refuse: result.detail };
+  if (result.kind === "adopt") return { adopt: result.bucketUuid };
   if (result.kind === "unchecked") {
     return {
-      warn: `Warning: could not compare the bucket's annex-uuid with the git-annex branch (${result.reason}); configuring the remote as before`,
+      warn: `Warning: could not compare the bucket's annex-uuid with the git-annex branch. Configuring the remote as before. ${result.reason}`,
     };
   }
   return { proceed: true };

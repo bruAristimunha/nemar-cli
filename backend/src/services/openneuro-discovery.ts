@@ -14,6 +14,7 @@
  * its rate-signal back-off and its dispatches live in auto-import.ts (ADR 0158: no pace cap).
  */
 
+import { auditLogStatement } from "../db/audit-log";
 import { SYSTEM_USER_ID } from "../lib/constants";
 import { OPENNEURO_GRAPHQL_URL } from "./openneuro-endpoint";
 
@@ -64,6 +65,10 @@ export function keepByModality(modalities: string[]): boolean {
 
 interface DatasetsPage {
   datasets: DiscoveredDataset[];
+  /** Dataset ids by raw edge index, including holes for edges without a resolved id. */
+  nodeIds: (string | undefined)[];
+  unresolvedEdges: number;
+  unsettledIds: string[];
   hasNextPage: boolean;
   endCursor: string | null;
   /** OpenNeuro's reported TOTAL dataset count (pageInfo.count), or null if absent. */
@@ -86,17 +91,26 @@ export function parseDatasetsPage(json: unknown): DatasetsPage {
   const pageInfo = isRecord(conn.pageInfo) ? conn.pageInfo : {};
 
   const datasets: DiscoveredDataset[] = [];
-  for (const edge of edges) {
+  const nodeIds: (string | undefined)[] = [];
+  const unsettledIds: string[] = [];
+  let unresolvedEdges = 0;
+  for (const [index, edge] of edges.entries()) {
     const node = isRecord(edge) ? edge.node : undefined;
-    if (!isRecord(node) || typeof node.id !== "string") continue;
+    if (!isRecord(node) || typeof node.id !== "string") {
+      unresolvedEdges++;
+      continue;
+    }
+    nodeIds[index] = node.id;
     const snapshot = isRecord(node.latestSnapshot) ? node.latestSnapshot : undefined;
     const summary = snapshot && isRecord(snapshot.summary) ? snapshot.summary : undefined;
-    const rawModalities = summary && Array.isArray(summary.modalities) ? summary.modalities : [];
+    const latestTag = snapshot && typeof snapshot.tag === "string" ? snapshot.tag : null;
+    const rawModalities = summary && Array.isArray(summary.modalities) ? summary.modalities : null;
+    if (!latestTag || !rawModalities) unsettledIds.push(node.id);
     datasets.push({
       id: node.id,
-      latestTag: snapshot && typeof snapshot.tag === "string" ? snapshot.tag : null,
+      latestTag,
       latestCreated: snapshot && typeof snapshot.created === "string" ? snapshot.created : null,
-      modalities: rawModalities
+      modalities: (rawModalities ?? [])
         .filter((m): m is string => typeof m === "string")
         .map((m) => m.toLowerCase()),
     });
@@ -104,6 +118,9 @@ export function parseDatasetsPage(json: unknown): DatasetsPage {
 
   return {
     datasets,
+    nodeIds,
+    unresolvedEdges,
+    unsettledIds,
     hasNextPage: pageInfo.hasNextPage === true,
     endCursor: typeof pageInfo.endCursor === "string" ? pageInfo.endCursor : null,
     count: typeof pageInfo.count === "number" ? pageInfo.count : null,
@@ -143,6 +160,48 @@ const DATASETS_QUERY = `query Datasets($after: String) {
  */
 const MIN_COVERAGE = 0.9;
 
+export interface DiscoveryScan {
+  exact: boolean;
+  expectedTotal: number | null;
+  scannedTotal: number;
+  errorPages: number;
+  errorCount: number;
+  unresolvedErrors: number;
+  unsettledIds: string[];
+}
+
+/** A partial field error is attributable only if the original edge still names its node. */
+function datasetIdForError(error: unknown, nodeIds: DatasetsPage["nodeIds"]): string | undefined {
+  if (!isRecord(error) || !Array.isArray(error.path)) return undefined;
+  const [connection, edges, index, node] = error.path;
+  if (connection !== "datasets" || edges !== "edges" || node !== "node") return undefined;
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0) return undefined;
+  return nodeIds[index];
+}
+
+const DISCOVERY_INEXACT_ACTION = "openneuro_discovery_inexact";
+
+async function recordInexactScan(db: D1Database, scan: DiscoveryScan): Promise<void> {
+  await db.batch([
+    auditLogStatement(db, {
+      userId: null,
+      action: DISCOVERY_INEXACT_ACTION,
+      resourceId: "auto-import",
+      details: JSON.stringify({
+        expected_total: scan.expectedTotal,
+        scanned_total: scan.scannedTotal,
+        error_pages: scan.errorPages,
+        error_count: scan.errorCount,
+        unresolved_errors: scan.unresolvedErrors,
+        unsettled_ids: [...scan.unsettledIds].sort().slice(0, 20),
+      }),
+    }),
+    db
+      .prepare("DELETE FROM audit_log WHERE action = ? AND timestamp < datetime('now', '-30 days')")
+      .bind(DISCOVERY_INEXACT_ACTION),
+  ]);
+}
+
 /**
  * Discover every in-scope OpenNeuro dataset via the GraphQL API (no GitHub).
  * Paginates by `endCursor` until exhausted or `maxPages`, keeping only datasets
@@ -153,16 +212,15 @@ export async function discoverOpenNeuroDatasets(opts?: {
   fetchImpl?: typeof fetch;
   maxPages?: number;
   signal?: AbortSignal;
-  /** When given, a complete scan records every in-scope dataset's latest snapshot in
-   *  `openneuro_snapshot_times` ({@link recordSnapshotTimes}). A truncated or failed scan records
-   *  nothing, because it throws first. */
+  /** A completed scan records snapshot times and either exact coverage or an inexact audit row.
+   *  A truncated or failed scan throws before recording anything. */
   db?: D1Database;
   /** The instant written as `first_seen_at`; defaults to now. */
   now?: Date;
-  /** Filled in when the scan completes: `exact` is true only when the scan saw exactly as many
-   *  datasets as OpenNeuro counted and no page lost a dataset's fields to an error. Only such a
-   *  scan may say a dataset is absent (ADR 0158's `not_found_dataset` re-check). */
-  scan?: { exact: boolean };
+  /** Filled on completion. `exact` requires matching counts and no GraphQL error pages.
+   *  Quarantine recovery can use any in-scope listing. A note about an unlisted id needs matching
+   *  counts, zero unresolved errors, and a source id outside `unsettledIds`. */
+  scan?: DiscoveryScan;
 }): Promise<DiscoveredDataset[]> {
   const doFetch = opts?.fetchImpl ?? fetch;
   const maxPages = opts?.maxPages ?? DEFAULT_MAX_PAGES;
@@ -173,8 +231,10 @@ export async function discoverOpenNeuroDatasets(opts?: {
   // we sum the edges we actually see and cross-check at the end (see MIN_COVERAGE).
   let expectedTotal: number | null = null;
   let scannedTotal = 0;
-  // Any page that answered with per-dataset field errors: the scan may have missed a dataset.
-  let partialErrors = false;
+  let errorPages = 0;
+  let errorCount = 0;
+  let unresolvedErrors = 0;
+  const unsettled = new Set<string>();
 
   let page = 0;
   for (; page < maxPages; page++) {
@@ -194,8 +254,7 @@ export async function discoverOpenNeuroDatasets(opts?: {
     //   (b) PARTIAL: `data.datasets` is present but some per-dataset field errored
     //       (OpenNeuro returns `{message:"Not Found", path:[...,"latestSnapshot"]}`
     //       for a dataset whose snapshot is gone). That dataset's node still comes
-    //       back with the field nulled; parseDatasetsPage already skips nodes with
-    //       no usable snapshot, so the OTHER datasets on the page are fine. Throwing
+    //       back with the field nulled, so it has no in-scope modalities. Throwing
     //       here would abort the whole scan on one broken dataset and import nothing
     //       (the bug that left auto-import dead despite real candidates). Log + go on.
     const errors = isRecord(json) && Array.isArray(json.errors) ? json.errors : null;
@@ -211,8 +270,26 @@ export async function discoverOpenNeuroDatasets(opts?: {
         `OpenNeuro GraphQL returned no usable data.datasets on page ${page}: ${detail}`,
       );
     }
+    const {
+      datasets,
+      nodeIds,
+      unresolvedEdges,
+      unsettledIds,
+      hasNextPage,
+      endCursor,
+      count,
+      edgeCount,
+    } = parseDatasetsPage(json);
+    unresolvedErrors += unresolvedEdges;
+    for (const id of unsettledIds) unsettled.add(id);
     if (errors) {
-      partialErrors = true;
+      errorPages++;
+      errorCount += errors.length;
+      for (const error of errors) {
+        const id = datasetIdForError(error, nodeIds);
+        if (id) unsettled.add(id);
+        else unresolvedErrors++;
+      }
       const msg = errors
         .map((e) => (isRecord(e) && typeof e.message === "string" ? e.message : "unknown"))
         .join("; ");
@@ -220,7 +297,6 @@ export async function discoverOpenNeuroDatasets(opts?: {
         `[openneuro-discovery] page ${page} has ${errors.length} partial field error(s) (proceeding with valid data): ${msg.slice(0, 300)}`,
       );
     }
-    const { datasets, hasNextPage, endCursor, count, edgeCount } = parseDatasetsPage(json);
     if (expectedTotal === null && count !== null) expectedTotal = count;
     scannedTotal += edgeCount;
     for (const d of datasets) {
@@ -251,10 +327,18 @@ export async function discoverOpenNeuroDatasets(opts?: {
   console.log(
     `[openneuro-discovery] scan complete: ${page + 1} page(s), scanned ${scannedTotal}/${expectedTotal ?? "?"} datasets, ${out.length} in-scope`,
   );
-  // Only an EXACT scan may say what was not in scope: every dataset OpenNeuro counted was seen, and
-  // no page lost a dataset's fields to an error.
-  const exact = expectedTotal !== null && scannedTotal === expectedTotal && !partialErrors;
-  if (opts?.scan) opts.scan.exact = exact;
+  // Publish metrics uses only exact scans as evidence of past coverage.
+  const exact = expectedTotal !== null && scannedTotal === expectedTotal && errorPages === 0;
+  const scan: DiscoveryScan = {
+    exact,
+    expectedTotal,
+    scannedTotal,
+    errorPages,
+    errorCount,
+    unresolvedErrors,
+    unsettledIds: [...unsettled],
+  };
+  if (opts?.scan) Object.assign(opts.scan, scan);
   if (opts?.db) {
     // The time to publish is measured from these rows, but the scan is the importer's: a failed
     // write is logged loudly and the scan's answer still stands. A failed write records no scan
@@ -264,6 +348,13 @@ export async function discoverOpenNeuroDatasets(opts?: {
       await recordSnapshotTimes(opts.db, out, (opts.now ?? new Date()).toISOString(), { exact });
     } catch (err) {
       console.error("[openneuro-discovery] recording snapshot times failed:", err);
+    }
+    if (!exact) {
+      try {
+        await recordInexactScan(opts.db, scan);
+      } catch (err) {
+        console.error("[openneuro-discovery] recording inexact scan failed:", err);
+      }
     }
   }
   return out;

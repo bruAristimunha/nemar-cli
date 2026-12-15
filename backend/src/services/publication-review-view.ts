@@ -115,6 +115,7 @@ import {
   reasonLine,
   reasonStatement,
   reasonsOf,
+  reportShowedNote,
   reproducibilityOf,
   shownBlockReason,
   startOffered,
@@ -134,6 +135,7 @@ import {
   screenView,
 } from "./identifier-screen-stored.js";
 import { type CoveringPermission, permissionFactOf } from "./license-permission.js";
+import { resolvePreviousDenial } from "./previous-denial.js";
 import { SHA40, errorWords } from "./publication-review-log.js";
 import {
   MAX_KEYS_PER_READ,
@@ -334,7 +336,8 @@ function reviewKeyOf(
  * Everything a surface shows, re-derived now. Reads the review in force and, for a request whose
  * approval has written nothing yet ({@link LIVE_FACT_STATUSES}, or a run that stopped before it
  * published), three facts: a version row for the version an approval would publish, an earlier
- * anonymous request and the concept DOI. No GitHub call is made anywhere in this module, and the
+ * anonymous request and the concept DOI. When the reviewer saw a note, reads the standing of
+ * the denial it answers. No GitHub call is made anywhere in this module, and the
  * review's approval gate makes none either: `head_current` stays null for every caller, so
  * `identifier_screen_stale` is never derived here. Whether the screened commit is still `main` is
  * asked by the identifier screen's own gate (`verifyScreenHead`), and the stale refusal is its.
@@ -426,6 +429,11 @@ export async function derivePublicationReview(
     applies && assessed && row !== null && report !== null
       ? await permissionFactOf(db, request, row, report)
       : null;
+  // Read only for a review that showed the reviewer a note, so a row with none costs no statement.
+  const previousDenial =
+    applies && assessed && report !== null && reportShowedNote(report)
+      ? (await resolvePreviousDenial(db, { id: request.id, dataset_id: request.dataset_id })).state
+      : null;
 
   const live: LiveFacts = {
     request: { status: request.status, block_reason: request.block_reason, anonymous },
@@ -452,6 +460,7 @@ export async function derivePublicationReview(
             recorded_by: permission.recorded_by,
             ticket_id: permission.ticket_id,
           },
+    previous_denial: previousDenial,
   };
 
   if (!applies) {
@@ -515,13 +524,17 @@ export async function derivePublicationReview(
   // The stricter of the stored verdict and the outcome of the reasons just derived. `reasonsOf`
   // already says why a stored verdict is stricter than its report, so the two agree in practice;
   // taking the stricter keeps it true whatever a later rule change does to an old report.
-  // A covering license permission derives the stored verdict again without the lineage reason
-  // (`storedVerdictWithPermission`), so the review "continues": it never raises a verdict the
-  // report's other reasons do not explain.
+  // A covering license permission and the note's standing can re-derive an explained verdict
+  // (`storedVerdictWithPermission`). A verdict that disagrees with its report keeps its weight.
   let outcome = verdictOf(reasons);
   if (rowView.kind === "reported") {
     outcome = stricterOf(
-      storedVerdictWithPermission(rowView.stored, rowView.report, permission !== null),
+      storedVerdictWithPermission(
+        rowView.stored,
+        rowView.report,
+        permission !== null,
+        previousDenial,
+      ),
       outcome,
     );
   }
@@ -951,14 +964,16 @@ export async function publicationReviewDetail(
   if (!ctx) return null;
   const d = await derivePublicationReview({ env, nowMs, ...ctx });
   const past = await listReviewsOfRequest(env.DB, ctx.request.id, HISTORY_LIMIT + 1);
-  // The depositor's note and the denial this request answers (ADR 0139, decision 5). Read apart
-  // from the review context: they decide nothing the review derives, and keeping them out of the
-  // context's fields leaves every other reader of that context as it was.
+  // Show the depositor's note and resolve the denial it answers, even before a review reports.
   const resub = await env.DB.prepare(
-    "SELECT resubmission_note, previous_request_id FROM publication_requests WHERE id = ?",
+    "SELECT resubmission_note FROM publication_requests WHERE id = ?",
   )
     .bind(ctx.request.id)
-    .first<{ resubmission_note: string | null; previous_request_id: number | null }>();
+    .first<{ resubmission_note: string | null }>();
+  const previous = await resolvePreviousDenial(env.DB, {
+    id: ctx.request.id,
+    dataset_id: ctx.request.dataset_id,
+  });
   return {
     environment: isNonProductionEnv(env) ? "non-production" : "production",
     enabled: d.enabled,
@@ -985,7 +1000,8 @@ export async function publicationReviewDetail(
     // still be told apart.
     block_reason: shownBlockReason(ctx.request),
     resubmission_note: resub?.resubmission_note ?? null,
-    previous_request_id: resub?.previous_request_id ?? null,
+    previous_request_id: previous.state === "linked" ? previous.requestId : null,
+    previous_denial: { state: previous.state, request_id: previous.requestId },
     started_publishing: publishingStanding(ctx.request) === "publishing",
     total_files: ctx.dataset?.total_files ?? null,
     applies: d.applies,
@@ -1035,7 +1051,14 @@ function passedSection(
 ): PublicationReviewSection | null {
   if (!d.enabled || d.rowView.kind !== "reported") return null;
   const report = d.rowView.report;
-  if (storedVerdictWithPermission(d.rowView.stored, report, d.permission !== null) !== "pass") {
+  if (
+    storedVerdictWithPermission(
+      d.rowView.stored,
+      report,
+      d.permission !== null,
+      d.live.previous_denial,
+    ) !== "pass"
+  ) {
     return null;
   }
   if (report === null || report.evidence.minimums !== "met") return null;

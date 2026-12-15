@@ -147,13 +147,13 @@ const RULES: {
     label: "auth-invalid",
     summary:
       "GitHub rejected the credential. NEMAR_GITHUB_PAT (repo secret on nemarDatasets/.github) is expired, revoked, or lacks Contents: write.",
-    match: /Invalid username or token|Authentication failed for/i,
+    match: /Invalid username or token|Authentication failed for|^git-auth-invalid$/i,
   },
   {
     cause: "annex_uuid_conflict",
     label: "annex-uuid-conflict",
     summary:
-      "The S3 prefix already carries an annex-uuid that the dataset's git-annex branch does not record as nemar-s3, so initialising the special remote conflicts and every retry would too. Affects re-imports only. The preflight's refusal names both uuids: when the branch records none, the bucket's marker was left by a lost attempt and can be removed (`aws s3 rm s3://nemar/<id>/objects/annex-uuid`; the objects are key-addressed and stay), then prepare re-run; when it records a different uuid, delete nothing and reconcile per nemarOrg/nemar-cli#1320. The retry engine parks it, so after the bucket marker is fixed an operator restarts the import by hand (`nemar admin import retry <id>`, then `nemar admin import openneuro <ds>`).",
+      "The S3 prefix carries an annex-uuid that the dataset's git-annex branch does not record as nemar-s3. Prepare adopts an orphaned marker automatically. For a remaining conflict, delete nothing and adopt the marker by hand as the refusal describes, or reconcile per nemarOrg/nemar-cli#1320. Once reconciled, an operator restarts the import by hand (`nemar admin import retry <id>`, then `nemar admin import openneuro <ds>`).",
     // git-annex's own wording, from before the preflight existed, and the preflight's marker.
     match: new RegExp(
       `annex-uuid file indicates it is used by a different special remote|${escapeRegExp(NEMAR_ANNEX_UUID_CONFLICT_MARKER)}`,
@@ -171,14 +171,14 @@ const RULES: {
     // (force-push refused) and GH007 (private email blocked), none of which is a
     // protection rule -- and each would then be handed the summary below, which
     // would send triage to the wrong issue entirely.
-    match: /GH0(?:06|13):|Repository rule violations|protected branch/i,
+    match: /GH0(?:06|13):|Repository rule violations|protected branch|^git-branch-protection$/i,
   },
   {
     cause: "git_divergence",
     label: "git-divergence",
     summary:
       "The dataset repo's main has diverged from the import's history and auto-rebase failed. Needs a human to reconcile the two histories.",
-    match: /diverging commits|auto-rebase failed/i,
+    match: /diverging commits|auto-rebase failed|^git-divergence$/i,
   },
   {
     cause: "bids_validation",
@@ -191,14 +191,14 @@ const RULES: {
     label: "rate-limit",
     summary:
       "GitHub rate-limited the run. Retrying later is usually sufficient; a burst of dispatches is the usual trigger.",
-    match: /secondary rate limit|API rate limit exceeded/i,
+    match: /secondary rate limit|API rate limit exceeded|^github-rate-limit$/i,
   },
   {
     cause: "timeout",
     label: "timeout",
     summary:
       "The job hit its time limit or was cancelled. Large datasets may need sharding or a longer window.",
-    match: /timed out|exceeded the maximum execution time|The job was cancelled/i,
+    match: /timed out|exceeded the maximum execution time|The job was cancelled|^prepare-timeout$/i,
   },
 ];
 
@@ -221,7 +221,7 @@ export function classifyImportFailure(args: {
   stage: string;
   lastError: string | null | undefined;
 }): ClassifiedImportFailure {
-  const message = args.lastError?.trim();
+  const message = args.lastError?.trim().replace(/^prepare-failure:\s*/i, "");
   if (!message) return UNKNOWN;
   for (const rule of RULES) {
     if (rule.match.test(message)) {

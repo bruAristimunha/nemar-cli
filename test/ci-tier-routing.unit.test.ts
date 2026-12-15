@@ -184,6 +184,14 @@ describe("the workflow's routing can be read", () => {
 });
 
 describe("a header's tier claim is the tier the workflow gives the file", () => {
+  test("unit-pure files declare no live hosts", () => {
+    const call = /\b(?:allowLiveHosts|allowPublicReadHosts)\s*\(/;
+    const offending = files
+      .filter(({ text }) => claimedBy(text) === "unit-pure" && call.test(text))
+      .map(({ path }) => path);
+    expect(offending).toEqual([]);
+  });
+
   test("the guard reads claims from files at all, in every tier", () => {
     // A guard whose scan found nothing would pass for ever.
     expect(claimants.some((f) => f.claim === "unit-pure")).toBe(true);
