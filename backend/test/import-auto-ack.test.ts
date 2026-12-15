@@ -1,3 +1,4 @@
+import { recordingBinding } from "./helpers/cloudflare-email";
 /**
  * The server acknowledges an OpenNeuro mirror's unread formats and image or document files, and
  * every held mirror carries one cause (ADR 0157, epic #2713, #2715).
@@ -161,7 +162,7 @@ const github: Server = Bun.serve({
 let registries: StandIn;
 const refused: string[] = [];
 const realFetch = globalThis.fetch;
-let mails: string[] = [];
+let mail = recordingBinding();
 
 beforeAll(() => {
   (globalThis as { NEMAR_GITHUB_API_URL?: string }).NEMAR_GITHUB_API_URL =
@@ -169,10 +170,6 @@ beforeAll(() => {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init);
     const url = new URL(req.url);
-    if (url.hostname === "api.resend.com") {
-      mails.push(await req.text());
-      return Response.json({ id: "ok" });
-    }
     const target = standInUrlFor(url, registries.bases);
     if (target !== null) return realFetch(new Request(target, req));
     if (url.hostname === "localhost" || url.hostname === "127.0.0.1") return realFetch(req);
@@ -198,7 +195,7 @@ beforeEach(async () => {
   refused.length = 0;
   dispatches = [];
   screenDispatchStatus = 204;
-  mails = [];
+  mail = recordingBinding();
   heads.clear();
   trees.clear();
   files.clear();
@@ -231,7 +228,7 @@ function env(production = true, overrides: Partial<Bindings> = {}): Bindings {
     GITHUB_ADMIN_PAT: "ghp_import_auto_ack_test",
     PRESCREEN_CALLBACK_SECRET: "import-auto-ack-secret",
     API_BASE_URL: "https://api.test.nemar.org",
-    RESEND_API_KEY: "re_test",
+    EMAIL: mail.binding,
     FROM_EMAIL: "NEMAR <noreply@nemar.org>",
     ...overrides,
   } as Bindings;
@@ -1706,8 +1703,10 @@ describe("the queue and the mail", () => {
       id,
     ]);
     expect(await notifyAdminsOfScreen(env(), id)).toBe("sent");
-    expect(mails.some((m) => m.includes("This mirror may be published automatically"))).toBe(true);
-    expect(mails.some((m) => m.includes("see nemar admin import held"))).toBe(true);
+    expect(
+      mail.sent.some((m) => m.html?.includes("This mirror may be published automatically")),
+    ).toBe(true);
+    expect(mail.sent.some((m) => m.html?.includes("see nemar admin import held"))).toBe(true);
 
     // Outside production the release does not run: never said.
     expect(await mirrorMayAutoPublish(env(false), MIRROR)).toBe(false);
@@ -1717,14 +1716,14 @@ describe("the queue and the mail", () => {
        VALUES (?, ?, 'denied', ?, datetime('now'))`,
       [MIRROR, importerId, `${IMPORTER_HOLD_PREFIX} a header could not be scrubbed`],
     );
-    mails = [];
+    mail = recordingBinding();
     db.run(
       "UPDATE publication_requests SET identifier_screen_emailed_at = NULL, identifier_screen_mail_claimed_at = NULL WHERE id = ?",
       [id],
     );
     expect(await notifyAdminsOfScreen(env(), id)).toBe("sent");
-    expect(mails.length).toBeGreaterThan(0);
-    expect(mails.some((m) => m.includes("may be published automatically"))).toBe(false);
+    expect(mail.sent.length).toBeGreaterThan(0);
+    expect(mail.sent.some((m) => m.html?.includes("may be published automatically"))).toBe(false);
 
     // A screen the rule does not cover, or a deposit, is never said either.
     const freeText = report(MIRROR, "review", { kinds: { "local-user-path": 1 } });

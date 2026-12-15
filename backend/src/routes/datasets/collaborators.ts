@@ -253,7 +253,6 @@ export function registerCollaboratorRoutes(datasetRoutes: DatasetsRouter): void 
           datasetId,
           dataset.name,
           user.username,
-          c.env.RESEND_API_KEY,
           fromEmail,
           replyTo,
           isDev,

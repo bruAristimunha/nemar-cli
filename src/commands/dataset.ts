@@ -66,6 +66,8 @@ import {
   MODALITY_FILTER_CLI_HELP,
   MODALITY_VOCABULARY_NOTE,
 } from "../../shared/modality-filter.js";
+import { isOneOf } from "../../shared/pr-review.js";
+import { REASONS, REASON_CODES } from "../../shared/publication-review.js";
 import { stepsForRelease } from "../../shared/publication-steps.js";
 import { RangeParseError } from "../../shared/range.js";
 import { README_CANDIDATES } from "../../shared/readme-candidates.js";
@@ -5500,7 +5502,20 @@ Examples:
         // what to send is printed under "License evidence" below, in the server's words.
         console.log(`\n  ${chalk.yellow(`The request is ${LICENSE_EVIDENCE_CLOSED_LINE}.`)}`);
       } else if (result.status === "denied" && result.denied_reason) {
-        console.log(`\n  ${chalk.red("Reason:")} ${result.denied_reason}`);
+        // An agent denial writes its reason codes comma-joined; expand each known code with its
+        // sentence and keep unknown parts as they are. Any other denial (an administrator's) is
+        // free text, so print it exactly as stored rather than splitting it at its commas.
+        const reason =
+          result.denied_by_kind === "agent"
+            ? result.denied_reason
+                .split(",")
+                .map((part) => {
+                  const code = part.trim();
+                  return isOneOf(REASON_CODES, code) ? `${code} (${REASONS[code].sentence})` : code;
+                })
+                .join("; ")
+            : result.denied_reason;
+        console.log(`\n  ${chalk.red("Reason:")} ${reason}`);
       }
 
       // A request waiting on validation has had no screen yet, because the

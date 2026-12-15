@@ -19,6 +19,7 @@ import { inactiveAccountBody, isActiveAccountStatus } from "../services/account-
 import { revokeDocsCredentials } from "../services/docs-auth";
 import {
   getAdminEmailsForCategory,
+  isMailConfigured,
   resolveEmailConfig,
   sendAdminNotificationEmail,
   sendKeyReadyEmail,
@@ -317,25 +318,19 @@ authRoutes.get("/verify", async (c) => {
   //
   // Whether it actually went is tracked, because the success page below is
   // the ONLY other place this user is told how to get their key. Promising
-  // an email that was never sent (delivery fenced in dev, RESEND_API_KEY
-  // unset, Resend refusing) leaves them waiting on an inbox instead of
+  // an email that was never sent (delivery fenced in dev, EMAIL binding
+  // missing or refusing) leaves them waiting on an inbox instead of
   // running one command.
   let keyEmailSent = false;
   try {
-    if (c.env.RESEND_API_KEY) {
+    if (isMailConfigured(c.env)) {
       const { fromEmail, replyTo, isDev } = resolveEmailConfig(c.env);
-      await sendKeyReadyEmail(
-        user.email,
-        user.username,
-        c.env.RESEND_API_KEY,
-        fromEmail,
-        replyTo,
-        isDev,
-        c.env,
-      );
+      await sendKeyReadyEmail(user.email, user.username, fromEmail, replyTo, isDev, c.env);
       keyEmailSent = true;
     } else {
-      console.error(`RESEND_API_KEY unset; key-ready email not sent for user id=${user.id}`);
+      console.error(
+        `the EMAIL send_email binding is not configured; key-ready email not sent for user id=${user.id}`,
+      );
     }
   } catch (emailError) {
     // With the id: this runs per user, and a failure nobody can attribute to
@@ -357,7 +352,6 @@ authRoutes.get("/verify", async (c) => {
           github_username: user.github_username,
           description: user.description || "No description provided",
         },
-        c.env.RESEND_API_KEY,
         fromEmail,
         replyTo,
         isDev,
@@ -559,7 +553,6 @@ authRoutes.post("/resend-verification", zValidator("json", resendSchema), async 
     email,
     user.username,
     verificationUrl,
-    c.env.RESEND_API_KEY,
     fromEmail,
     replyTo,
     isDev,
@@ -626,7 +619,6 @@ authRoutes.post("/request-key-regeneration", zValidator("json", regenRequestSche
       user.email,
       user.username,
       confirmUrl,
-      c.env.RESEND_API_KEY,
       fromEmail,
       replyTo,
       isDev,
