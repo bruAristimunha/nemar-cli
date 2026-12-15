@@ -1585,9 +1585,14 @@ export interface EnforceResponse {
   };
 }
 
-export async function enforceDataset(datasetId: string, dryRun: boolean): Promise<EnforceResponse> {
+export async function enforceDataset(
+  datasetId: string,
+  dryRun: boolean,
+  force = false,
+): Promise<EnforceResponse> {
+  const qs = force ? "?force=true" : "";
   return request<EnforceResponse>(
-    `/admin/datasets/${datasetId}/enforce`,
+    `/admin/datasets/${datasetId}/enforce${qs}`,
     { method: "POST", body: JSON.stringify({ dry_run: dryRun }) },
     true,
   );

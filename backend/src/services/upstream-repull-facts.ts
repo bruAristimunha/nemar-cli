@@ -16,9 +16,7 @@
  *    still cannot pass another App's run or a person's. Measured 2026-10-25 on a central-flow
  *    repository (`nm000527#1`): both `Run BIDS Validation` and `version-check` are posted by App
  *    3679074; the dispatching shims' own job runs are GitHub Actions' and are named otherwise.
- *    `deriveContexts` leaves `version-check` unpinned for the rulesets, and its four legacy-inline
- *    repositories post `bids-validation` as GitHub Actions, so such a repository never reads green
- *    here, which is the safe direction (only `on` mirrors are re-pulled automatically).
+ *    `deriveContexts` leaves `version-check` unpinned for the rulesets.
  *  - The identifier screen: the row of `upstream_repull_screens` for N.0.0's head, read as
  *    `upstream-repull-screen.ts` reads it (its state at read time, `screenGate`, and the stored
  *    report naming that head), but stricter than the screen's own gate: an acknowledgment never

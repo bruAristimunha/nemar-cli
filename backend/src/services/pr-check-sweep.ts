@@ -1,8 +1,4 @@
-import {
-  BIDS_CHECK_NAME,
-  LEGACY_INLINE_BIDS_REPOS,
-  VERSION_CHECK_NAME,
-} from "../../../shared/dataset-checks.js";
+import { BIDS_CHECK_NAME, VERSION_CHECK_NAME } from "../../../shared/dataset-checks.js";
 import { applyEditWithAudit } from "../db/audit-log.js";
 import type { Bindings } from "../types/bindings.js";
 import { centralCheckDispatchOn } from "./central-check-dispatch.js";
@@ -70,8 +66,7 @@ function isCandidate(env: Bindings, pr: OpenPullRequest): boolean {
     console.warn(`[pr-check-sweep] Missing head ref for ${pr.datasetId}#${pr.prNumber}`);
     return false;
   }
-  // The queue reads the legacy inline BIDS check on these repositories.
-  return pr.bids !== "pass" || pr.version !== "pass" || LEGACY_INLINE_BIDS_REPOS.has(pr.datasetId);
+  return pr.bids !== "pass" || pr.version !== "pass";
 }
 
 async function considerCheck(

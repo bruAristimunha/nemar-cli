@@ -505,6 +505,21 @@ export function registerFleetRoutes(admin: AdminRouter): void {
       );
     }
 
+    if (!dryRun && isLiveDataset(datasetId)) {
+      const { id: userId, username: by } = c.get("user");
+      try {
+        await auditLogStatement(db, {
+          userId,
+          action: "fleet_enforce_forced",
+          resourceType: "dataset",
+          resourceId: datasetId,
+          details: JSON.stringify({ by, steps: result.steps }),
+        }).run();
+      } catch (auditError) {
+        console.error("Audit log write failed for enforce:", auditError);
+      }
+    }
+
     if (!dryRun) await mirrorReconcileRemovals(db, datasetId, result.reconcile);
     return c.json({ dataset_id: datasetId, dry_run: dryRun, result });
   });

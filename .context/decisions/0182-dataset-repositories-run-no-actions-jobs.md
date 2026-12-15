@@ -64,6 +64,13 @@ After the third attempt it stops for that check and commit, writes one `pr_check
 A new push to the pull request starts a new count; closing and reopening it dispatches both checks once more through the webhook, but the sweep does not retry that commit again.
 Publication's readers and the published ruleset are unchanged.
 
+## Amendment 2026-12-14 (#3105): the four early repositories are held to the same checks
+
+`LEGACY_INLINE_BIDS_REPOS` is removed: `nm000103`, `nm000105`, `nm000106` and `nm000107` are held to the App-pinned `Run BIDS Validation` and `version-check` like every other dataset repository, in the published ruleset, the review queue, the re-pull readers and the pull-request check job.
+No code reads `bids-validation` as a check name any more; this replaces the sentences on the four repositories in ADR 0093 (the queue's BIDS column) and ADR 0111 (Phase 7's reader).
+Their classic branch protection, which requires `bids-validation` that nothing posts, is removed by the owner after the release, one repository at a time: revalidate `main`, apply the published ruleset with `nemar admin fleet enforce <id> --apply --force` once `Run BIDS Validation` is green, confirm the ruleset is active, and only then delete the classic protection, so `main` is never unprotected.
+A repository whose check stays red keeps its classic protection until the owner decides.
+
 ## Rollout and rollback
 
 1. Merge the Worker and central workflow changes, then ship the release with the switch off.

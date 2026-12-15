@@ -10,12 +10,7 @@
  * it is the code that moved and that section is not.
  */
 
-import {
-  BIDS_CHECK_NAME,
-  LEGACY_BIDS_CHECK_NAME,
-  LEGACY_INLINE_BIDS_REPOS,
-  VERSION_CHECK_NAME,
-} from "../../../../shared/dataset-checks.js";
+import { BIDS_CHECK_NAME, VERSION_CHECK_NAME } from "../../../../shared/dataset-checks.js";
 import { NEMAR_APP_ID } from "../../../../shared/nemar-app.js";
 import { PR_REVIEW_CHECK_NAME } from "../../../../shared/pr-review.js";
 import { isDevOwnedDatasetId } from "../datasetId";
@@ -113,15 +108,6 @@ export {
 export const BRANCH_RULESET_NAME = "NEMAR branch protection";
 
 /**
- * Dataset repos created before the centralized-BIDS migration (#601) that still
- * run the OLD inline `bids-validation.yml`, whose check-run is literally named
- * `bids-validation`. Everything else is on the central shim that posts
- * `Run BIDS Validation`. Named once in `shared/dataset-checks.ts` with the two
- * check names, which the CLI's re-pull gates read too, and re-exported here.
- */
-export { LEGACY_INLINE_BIDS_REPOS } from "../../../../shared/dataset-checks.js";
-
-/**
  * A required status check. `integration_id` pins the check to a specific
  * GitHub App so only that App's check-run satisfies it (spoof-resistant); omit
  * it to accept the check from any source.
@@ -132,22 +118,16 @@ export interface RequiredCheck {
 }
 
 /**
- * Required status checks for a dataset repo's branch protection (published model
- * = BIDS green + version bump). Two checks:
- *  - BIDS: central-flow repos require `Run BIDS Validation`, posted cross-repo by
- *    the NEMAR App, so it is pinned to the App. The four legacy-inline repos still
- *    emit `bids-validation` from github-actions (not the App), so it is unpinned.
- *  - `version-check`: on central-flow repos the shim dispatches the central
- *    `run-version-check`, and the NEMAR App posts the check (measured on
- *    `nm000527#1`, 2026-10-25); the rulesets still leave it unpinned, a gap ADR
- *    0111's Phase 7 amendment names. The automatic re-pull's machine-clean reader
- *    pins both checks to the App itself (`upstream-repull-facts.ts`).
+ * Every dataset repository requires `Run BIDS Validation` pinned to the NEMAR App.
+ * The ruleset leaves `version-check` unpinned, as "An upstream re-pull is a reviewed
+ * delta on a release branch" records. The automatic re-pull's machine-clean reader
+ * pins both checks to the App itself (`upstream-repull-facts.ts`).
  */
-export function deriveContexts(repo: string): RequiredCheck[] {
-  const bids: RequiredCheck = LEGACY_INLINE_BIDS_REPOS.has(repo)
-    ? { context: LEGACY_BIDS_CHECK_NAME }
-    : { context: BIDS_CHECK_NAME, integration_id: NEMAR_APP_ID };
-  return [bids, { context: VERSION_CHECK_NAME }];
+export function deriveContexts(_repo: string): RequiredCheck[] {
+  return [
+    { context: BIDS_CHECK_NAME, integration_id: NEMAR_APP_ID },
+    { context: VERSION_CHECK_NAME },
+  ];
 }
 
 export interface BranchRulesetPayload {

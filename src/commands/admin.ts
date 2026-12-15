@@ -5853,11 +5853,16 @@ fleetCommand
   .argument("[dataset-id]", "Dataset to enforce (omit when using --all)")
   .option("--all", "Bulk enforce across a filtered set (owner-only)")
   .option("--apply", "Actually apply changes (default is a dry run)")
+  .option("--force", "Act on nm000103 to nm000107 too (refused otherwise)")
   .option("--prefix <prefix>", "Bulk: filter by id prefix")
   .option("--visibility <vis>", "Bulk: filter by visibility (public|private)")
   .option("--limit <n>", "Bulk: max repos (default 25, max 50)", "25")
   .option("--json", "Output raw JSON")
   .action(async (datasetId, options) => {
+    if (options.all && options.force) {
+      console.error(chalk.red("Error: --force applies to a single dataset"));
+      process.exit(1);
+    }
     if (!requireAuth()) return;
     if (!datasetId && !options.all) {
       console.log(chalk.red("Error: provide a dataset-id or use --all"));
@@ -5872,7 +5877,7 @@ fleetCommand
     const spinner = ora(`${tag}Enforcing spec...`).start();
     try {
       if (datasetId) {
-        const r = await enforceDataset(datasetId, dryRun);
+        const r = await enforceDataset(datasetId, dryRun, options.force === true);
         spinner.succeed(`${tag}${datasetId} (${r.result.visibility})`);
         if (options.json) {
           console.log(JSON.stringify(r, null, 2));
@@ -6362,7 +6367,7 @@ fleetCommand
           if (!doApply) {
             sp.succeed(`${id}: green (would lock; pass --apply)`);
           } else {
-            const en = await enforceDataset(id, false);
+            const en = await enforceDataset(id, false, options.force === true);
             if (en.result?.steps?.branch_ruleset?.status === "ok") {
               sp.succeed(`${id}: LOCKED`);
               tally.locked++;

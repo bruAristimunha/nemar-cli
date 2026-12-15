@@ -15,6 +15,7 @@ import {
   SHA_A,
   SHA_B,
   SHA_C,
+  bidsOk,
   prNode,
   versionOk,
 } from "./helpers/pr-queue-fixtures";
@@ -518,11 +519,10 @@ test("keeps a claimed attempt after dispatch returns 422", async () => {
   expect(row()).toMatchObject({ count: 1, last_reason: "stuck" });
 });
 
-test("reads the App BIDS check for a legacy repo", async () => {
-  pages = [[pr({ ds: "nm000103", checks: [versionOk] })]];
-  answer(SHA_A, completed(BIDS_CHECK_NAME), completed(VERSION_CHECK_NAME));
-  expect(await run()).toMatchObject({ candidates: 1, headsRead: 1, redispatched: 0, errors: 0 });
-  expect(reads).toMatchObject([{ repo: "nm000103", sha: SHA_A }]);
+test("skips the REST read for an early repository with both checks green", async () => {
+  pages = [[pr({ ds: "nm000103", checks: [bidsOk("nm000103"), versionOk] })]];
+  expect(await run()).toMatchObject({ candidates: 0, headsRead: 0, redispatched: 0, errors: 0 });
+  expect(reads).toEqual([]);
   expect(dispatches).toEqual([]);
 });
 
