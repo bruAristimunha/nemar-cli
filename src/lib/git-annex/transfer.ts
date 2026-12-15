@@ -203,10 +203,14 @@ function toGetDataResult(
 }
 
 /**
- * Signals that the object is genuinely absent from the remote: the request was
- * answered, and the answer was "no such object".
+ * Signals that the object is genuinely absent: either a remote was asked and
+ * answered "no such object", or git-annex itself found no remote that holds the
+ * key and reported it "not available". The latter is how `get --all` names a
+ * historical key that no configured remote carries, so it must read as absent
+ * content (partial, exit 0) rather than a transport fault -- see
+ * {@link classifyGetOutcome}.
  */
-const CONTENT_ABSENT_RE = /not found|nosuchkey|no such key|does not exist/i;
+const CONTENT_ABSENT_RE = /not found|nosuchkey|no such key|does not exist|not available/i;
 
 /**
  * Signals that point at credentials, permissions, or connectivity rather than
@@ -353,6 +357,8 @@ export async function getDatasetData(
     onProgress?: DownloadProgressCallback;
     /** Treat any unavailable file as a failure (CLI --require-complete). */
     requireComplete?: boolean;
+    /** Fetch all annexed keys across all commits (`git annex get --all`). */
+    all?: boolean;
     /**
      * Run this invocation with `-c annex.verify=false`: git-annex skips
      * hashing each file against its key on receipt. Passed as a one-off `-c`
@@ -403,8 +409,7 @@ export async function getDatasetData(
       "--json-progress",
       "-J",
       jobs.toString(),
-      ...extraArgs,
-      ...paths,
+      ...(options.all ? ["--all"] : [...extraArgs, ...paths]),
     ];
 
     const proc = spawn({

@@ -260,7 +260,6 @@ afterEach(() => {
   dispatches = 0;
   runReads = [];
   centralRuns = "none";
-  mainHead = MAIN_SHA;
   head = MAIN_SHA;
   appCheckRuns = undefined;
   centralRunsStatus = 200;
@@ -2395,8 +2394,7 @@ describe("a central check stuck queued or in progress", () => {
       });
       expect(bidsDispatches()).toEqual([]);
 
-      mainHead = "8".repeat(40);
-      head = mainHead;
+      head = "8".repeat(40);
       expect(await sweepBlockedBidsValidationRequests(central())).toMatchObject({
         redispatchCapped: 0,
         redispatched: 1,
