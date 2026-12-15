@@ -1552,7 +1552,8 @@ jobs:
           ' "${reports[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The process tier: test files whose header says `CI TIER: process`. They spawn child processes,
-  # serve the real Worker on a loopback port or need a host tool (`openssl`), so they run here, in
+  # serve the real Worker on a loopback port or need a host tool (`openssl`, and the distribution
+  # git-annex for a spawned `dataset` command), so they run here, in
   # one job of their own, and never inside a `unit-pure` shard: that tier is split across shards
   # and holds only tests that run inside the test process. The list comes from
   # scripts/ci/process-files.sh and `unit-pure-files.sh` skips exactly those files, so each file
@@ -1578,6 +1579,11 @@ jobs:
 
       - name: Install backend dependencies
         run: cd backend && bun install
+
+      # A spawned `dataset` command needs the distribution git-annex, as the other legs install it
+      # (not the gated build the annex-gate leg uses). See .github/actions/install-git-annex.
+      - name: Install git-annex
+        uses: ./.github/actions/install-git-annex
 
       - name: Tool versions
         run: openssl version

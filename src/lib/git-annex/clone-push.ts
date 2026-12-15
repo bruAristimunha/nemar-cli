@@ -1375,6 +1375,14 @@ export function describeIntegrationFailure(result: {
 }
 
 /**
+ * GitHub's wording when origin's own rule refuses a ref: a protected branch (`GH006`) or a
+ * repository ruleset (`GH013`, "Repository rule violations"). Declared once here and reused by
+ * `dataset push` and the re-pull push so both recognize every form.
+ */
+export const PROTECTED_BRANCH_REJECTION =
+  /protected branch|GH006|GH013|repository rule violations/i;
+
+/**
  * Push the current branch, then the git-annex branch, to `remoteName`.
  *
  * First, each special remote git-annex has not verified (git-annex 10.20261113 and later refuses
