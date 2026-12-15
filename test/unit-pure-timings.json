@@ -787,7 +787,6 @@
     "test/annex-key.unit.test.ts": 24,
     "test/annex-policy.test.ts": 1413,
     "test/annex-s3-request-shape.test.ts": 3409,
-    "test/api-client-429.test.ts": 36000,
     "test/api-client-error-message.test.ts": 49,
     "test/api-client-transient-retry.test.ts": 97,
     "test/api-export-surface.unit.test.ts": 42,

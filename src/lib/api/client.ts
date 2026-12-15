@@ -109,7 +109,7 @@ function boundErrorText(text: string): string {
  */
 const TRANSIENT_RETRY_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD"]);
 
-/** The longest `Retry-After` a read waits out before its next attempt, in seconds. */
+/** The longest Retry-After waited out before the next attempt (a 503 read or any 429), in seconds. */
 const TRANSIENT_RETRY_AFTER_CAP_SECONDS = 30;
 /** Retries after a transient 503 or short 429 refusal (at most three attempts). */
 const TRANSIENT_RETRY_AFTER_MAX_RETRIES = 2;
@@ -369,7 +369,10 @@ export async function request<T>(
     ({ response, rawBody, retryWaitSeconds } = await sendOnce(attempt));
   }
 
-  if (response.status === 429) {
+  // Only a caller that has NOT opted out hears the wait: one that runs its own retry ladder
+  // (the background completion refresh, the compute wait loop, the approval loop) passes
+  // `retryTransient: false` and already gets `retryAfterSeconds` on the thrown `ApiError`.
+  if (retryTransient && response.status === 429) {
     const wait = retryAfterSecondsOf(response);
     if (wait !== undefined) {
       process.stderr.write(`NEMAR answered 429; retry after ${wait} s.\n`);
