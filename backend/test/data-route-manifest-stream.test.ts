@@ -47,6 +47,7 @@ import {
   manifestCacheKey,
   resetManifestAnswerMemo,
 } from "../src/services/manifest-source";
+import { publicGateKey } from "../src/services/public-gate";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { DrainingCache, StalledCache } from "./helpers/cache";
 import { freshDb, realD1 } from "./helpers/d1";
@@ -155,6 +156,7 @@ function env(): Bindings {
     DB: realD1(db),
     ENVIRONMENT: "test",
     DATA_BASE_URL: "https://data.nemar.org",
+    DATA_HOSTNAME: "data.nemar.org",
     S3_ENDPOINT_URL: s3.url,
     S3_BUCKET: "nemar",
     AWS_REGION: "us-east-2",
@@ -562,12 +564,15 @@ describe("the manifest.json response cache sits behind the visibility gate", () 
     await get(`/${SMALL}/v1.1.1/manifest.json`);
     expect(cache.store.size).toBeGreaterThan(0);
     db.prepare("UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?").run(SMALL);
+    // What the flip's purge does at Cloudflare (ADR 0173): the cached public gate answer is gone.
+    cache.store.delete(publicGateKey(env(), SMALL));
     const matchesBefore = cache.matches;
     s3.log.length = 0;
     const res = await get(`/${SMALL}/v1.1.1/manifest.json`);
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: "Dataset not found" });
-    expect(cache.matches).toBe(matchesBefore);
+    // Only the gate's own lookup, which misses and reads D1; no response cache is asked.
+    expect(cache.matches).toBe(matchesBefore + 1);
     expect(readsOf(SMALL)).toEqual([]);
   });
 
@@ -861,6 +866,8 @@ describe("the edge cache sits behind the visibility gate", () => {
     await get(`/${SMALL}/v1.1.1/sub-001/`, JSON_ACCEPT);
     expect(cache.store.size).toBeGreaterThan(0);
     db.prepare("UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?").run(SMALL);
+    // What the flip's purge does at Cloudflare (ADR 0173): the cached public gate answer is gone.
+    cache.store.delete(publicGateKey(env(), SMALL));
     const matchesBefore = cache.matches;
     s3.log.length = 0;
     for (const path of ["sub-001/", "participants.tsv", "manifest.json"]) {
@@ -869,7 +876,8 @@ describe("the edge cache sits behind the visibility gate", () => {
       expect(await res.json()).toEqual({ error: "Dataset not found" });
     }
     expect((await get(`/${SMALL}/metadata.json`)).status).toBe(404);
-    expect(cache.matches).toBe(matchesBefore);
+    // One gate lookup per request, each a miss (a private answer is never stored), and nothing else.
+    expect(cache.matches).toBe(matchesBefore + 4);
     expect(readsOf(SMALL)).toEqual([]);
   });
 
@@ -1013,7 +1021,7 @@ describe("the trust window and answer memo at the route (#1494 amendment)", () =
     expect(readsOf(SMALL)).toEqual([`GET INM 304 ${SMALL_OBJECT}`]);
   });
 
-  test("a dataset flipped private is refused even with a warm memo and a fresh trust window", async () => {
+  test("a dataset flipped private is refused once its gate key is purged, even with a warm memo and a fresh trust window", async () => {
     // A git-tracked path this test fully controls (see `manifestWithRawStandinEntry`
     // and the raw-host stand-in above) rather than a real file fetched from
     // production -- this test issues a real GET, not a HEAD, so it actually
@@ -1038,12 +1046,25 @@ describe("the trust window and answer memo at the route (#1494 amendment)", () =
     expect(again.headers.get("Server-Timing")).toMatch(/manifest;dur=[\d.]+;desc="memo"/);
 
     db.prepare("UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?").run(SMALL);
+
+    // ADR 0173 supersedes ADR 0072's "refused on its very next request": a flip
+    // alone leaves the cached public gate answer in place, and the dataset is
+    // still served until that answer is purged (or its 7-day TTL runs out).
+    const unpurged = await app().request(
+      `https://data.nemar.org${path}`,
+      JSON_ACCEPT,
+      envWithRawStandin(),
+    );
+    expect(unpurged.status).toBe(200);
+
+    // What the flip's purge does at Cloudflare: the gate key is gone.
+    cache.store.delete(publicGateKey(envWithRawStandin(), SMALL));
     const matchesBefore = cache.matches;
     s3.log.length = 0;
 
     // Still well inside the trust window, and the memo still holds this
-    // exact answer -- neither matters, because `loadPublishedDataset` runs
-    // before either is ever consulted (ADR 0066, ADR 0072).
+    // exact answer -- neither matters, because the gate reads D1 again once
+    // its key is purged, before either is ever consulted (ADR 0066, ADR 0173).
     const after = await app().request(
       `https://data.nemar.org${path}`,
       JSON_ACCEPT,
@@ -1051,7 +1072,8 @@ describe("the trust window and answer memo at the route (#1494 amendment)", () =
     );
     expect(after.status).toBe(404);
     expect(await after.json()).toEqual({ error: "Dataset not found" });
-    expect(cache.matches).toBe(matchesBefore);
+    // Only the gate's own lookup, which misses.
+    expect(cache.matches).toBe(matchesBefore + 1);
     expect(readsOf(SMALL)).toEqual([]);
   });
 
@@ -1093,6 +1115,8 @@ describe("the trust window and answer memo at the route (#1494 amendment)", () =
     );
 
     db.prepare("UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?").run(SMALL);
+    // What the flip's purge does at Cloudflare (ADR 0173): the cached public gate answer is gone.
+    cache.store.delete(publicGateKey(envWithRawStandin(), SMALL));
     const matchesBefore = cache.matches;
     s3.log.length = 0;
 
@@ -1106,7 +1130,8 @@ describe("the trust window and answer memo at the route (#1494 amendment)", () =
       );
       expect(res.status).toBe(404);
     }
-    expect(cache.matches).toBe(matchesBefore);
+    // One gate lookup per request, each a miss; none of the three warm caches is asked.
+    expect(cache.matches).toBe(matchesBefore + 3);
     expect(readsOf(SMALL)).toEqual([]);
   });
 });
@@ -1162,7 +1187,8 @@ describe("a broken or stalled edge cache never breaks the route", () => {
     // Far under the 5 s stall bound: the wedged put was handed to waitUntil
     // instead of being waited for.
     expect(performance.now() - started).toBeLessThan(2000);
-    expect(cache.puts).toBe(1);
+    // The public gate answer (ADR 0173) and the manifest edge copy, both handed to waitUntil.
+    expect(cache.puts).toBe(2);
     expect(deferred.length).toBeGreaterThan(0);
   });
 

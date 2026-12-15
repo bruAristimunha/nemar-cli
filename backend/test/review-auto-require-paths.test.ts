@@ -33,12 +33,18 @@ import {
   buildPublicAccessPolicy,
   isDatasetPrivate,
 } from "../src/services/bucket-policy";
+import { PURGE_TIMEOUT_MS } from "../src/services/cloudflare";
 import {
   BRANCH_RULESET_NAME,
   REVIEW_RULESET_NAME,
   buildReviewRulesetPayload,
   ensureReviewRuleset,
 } from "../src/services/github";
+import {
+  GATE_PURGE_ATTEMPTS,
+  GATE_PURGE_BACKOFF_MS,
+  publicGateKey,
+} from "../src/services/public-gate";
 import { applyDatasetVisibility } from "../src/services/visibility";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { freshDb, realD1 } from "./helpers/d1";
@@ -220,6 +226,7 @@ function env(): Bindings {
   return {
     DB: realD1(db),
     ENVIRONMENT: "production",
+    DATA_HOSTNAME: "data.nemar.org",
     GITHUB_ADMIN_PAT: PAT,
     // The App this Worker posts the review check as, which is the one the ruleset requires it
     // from, with the key and installation it signs in with.
@@ -239,22 +246,28 @@ const switchOn = () => {
 
 function seedDataset(
   id: string,
-  o: { visibility?: "public" | "private"; first_published_at?: string | null } = {},
+  o: {
+    visibility?: "public" | "private";
+    first_published_at?: string | null;
+    source?: string;
+  } = {},
 ): void {
   const owner = db
     .query<{ id: number }, []>("SELECT id FROM users WHERE username = 'autoreqadmin'")
     .get();
   db.run(
     `INSERT INTO datasets (dataset_id, name, owner_user_id, is_sandbox, github_repo,
-                           status, visibility, anonymous, first_published_at)
-     VALUES (?, ?, ?, 0, ?, 'active', ?, 0, ?)`,
+                           status, visibility, anonymous, first_published_at, source)
+     VALUES (?, ?, ?, ?, ?, 'active', ?, 0, ?, ?)`,
     [
       id,
       `A sufficiently descriptive title for ${id}`,
       owner?.id,
+      id.startsWith("xx") ? 1 : 0,
       `nemarDatasets/${id}`,
       o.visibility ?? "private",
       o.first_published_at === undefined ? null : o.first_published_at,
+      o.source ?? null,
     ],
   );
 }
@@ -290,7 +303,12 @@ const visibilityPatches = () =>
     .filter((c) => c.method === "PATCH" && c.body !== null && "private" in c.body)
     .map((c) => c.body?.private);
 
-async function request(path: string, method: string, body?: unknown): Promise<Response> {
+async function request(
+  path: string,
+  method: string,
+  body?: unknown,
+  key = ADMIN_KEY,
+): Promise<Response> {
   // PATCH /admin/datasets/:id/visibility is retired (it answers 409, see fleet-visibility-route.test.ts),
   // so a bare visibility flip is driven through the service the route used to call, which is
   // what `unpublish` and `restore` run. Same answer shape as the route had.
@@ -310,7 +328,7 @@ async function request(path: string, method: string, body?: unknown): Promise<Re
     {
       method,
       headers: {
-        Authorization: `Bearer ${ADMIN_KEY}`,
+        Authorization: `Bearer ${key}`,
         "Content-Type": "application/json",
         "X-CLI-Version": "99.0.0",
       },
@@ -319,6 +337,99 @@ async function request(path: string, method: string, body?: unknown): Promise<Re
     env(),
   );
 }
+
+describe("repo-spec callers and central check dispatch", () => {
+  const production = ["nm000201", "xx000123"];
+  const retained = ["nm099999", "xx090123"];
+  const ids = [...production, ...retained];
+
+  function expectActionsDisabledFor(expected: string[]): void {
+    const puts = github.calls.filter(
+      ({ method, path }) => method === "PUT" && path.endsWith("/actions/permissions"),
+    );
+    expect(
+      puts.map(({ path, body }) => ({ path, body })).sort((a, b) => a.path.localeCompare(b.path)),
+    ).toEqual(
+      expected.map((id) => ({
+        path: `/repos/nemarDatasets/${id}/actions/permissions`,
+        body: { enabled: false },
+      })),
+    );
+  }
+
+  describe.each(["0", "1"])("CENTRAL_CHECK_DISPATCH=%s", (flag) => {
+    beforeEach(() => {
+      envOverrides = { CENTRAL_CHECK_DISPATCH: flag };
+    });
+
+    test.each(ids)("single fleet enforce for %s", async (id) => {
+      seedDataset(id);
+      const res = await request(`/admin/datasets/${id}/enforce?force=true`, "POST", {
+        dry_run: false,
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        result: { steps: { main_branch: { status: "ok" } } },
+      });
+      expectActionsDisabledFor(flag === "1" && production.includes(id) ? [id] : []);
+    });
+
+    test("bulk fleet enforce", async () => {
+      const ownerKey = "autoreq-fleet-owner-0123456789abcdef0123456789abcdef";
+      await seedUser(db, "autoreqowner", "owner", ownerKey);
+      for (const id of ids) seedDataset(id);
+      const res = await request(
+        "/admin/datasets/enforce/bulk",
+        "POST",
+        { dry_run: false },
+        ownerKey,
+      );
+      expect(res.status).toBe(200);
+      // Bulk enforcement excludes the shared fixture before repo-spec enforcement.
+      expect(await res.json()).toMatchObject({
+        results: ["nm000201", "xx000123", "xx090123"].map((dataset_id) => ({
+          dataset_id,
+          steps: { main_branch: { status: "ok" } },
+        })),
+      });
+      expectActionsDisabledFor(flag === "1" ? production : []);
+    });
+
+    test.each(ids)("applyDatasetVisibility for %s", async (id) => {
+      seedDataset(id);
+      s3.policy = buildPublicAccessPolicy(BUCKET, [id]);
+      const result = await applyDatasetVisibility(env(), id, "private");
+      expect(result).toMatchObject({
+        ok: true,
+        specEnforcement: { steps: { main_branch: { status: "ok" } } },
+      });
+      expectActionsDisabledFor(flag === "1" && production.includes(id) ? [id] : []);
+    });
+
+    test("direct publish", async () => {
+      const id = "nm000201";
+      seedDataset(id);
+      s3.policy = buildPublicAccessPolicy(BUCKET, [id]);
+      const res = await request(`/datasets/${id}/publish`, "POST");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        success: true,
+        spec_enforcement: { main_branch: { status: "ok" } },
+      });
+      expectActionsDisabledFor(flag === "1" ? [id] : []);
+    });
+
+    test("publication approval", async () => {
+      const id = "nm000201";
+      seedRunAtRepoPublic(id);
+      const res = await request(`/admin/publish/${id}/approve`, "POST", { resume: true });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ status: "published" });
+      expect(visibilityPatches()).toEqual([false]);
+      expectActionsDisabledFor(flag === "1" ? [id] : []);
+    });
+  });
+});
 
 describe("the guard on what reaches the S3 stand-in", () => {
   const policyGet: S3Call = {
@@ -455,50 +566,81 @@ describe("the visibility service (public and private)", () => {
     beforeEach(() => {
       purges.length = 0;
       purgeStatus = 200;
-      envOverrides = { CLOUDFLARE_API_TOKEN: "test-token", CLOUDFLARE_ZONE_ID: "zone123" };
+      envOverrides = { CLOUDFLARE_CACHE_PURGE_TOKEN: "test-token", CLOUDFLARE_ZONE_ID: "zone123" };
     });
 
-    test("making a dataset private (an unpublish, a withdrawal) purges nemar-dq-<id> after the row is private (MUTATION: drop the purge)", async () => {
+    test("making a dataset private (an unpublish, a withdrawal) purges nemar-dq-<id> and the public gate key after the row is private (MUTATION: drop either purge)", async () => {
       seedPublished();
       const r = await flip("private");
       expect(r.status).toBe(200);
-      expect(purges).toEqual([{ body: { tags: [`nemar-dq-${ID}`] }, rowAtPurge: "private" }]);
+      expect(purges).toEqual([
+        // ADR 0173: the data plane's cached public answer first, by URL, on the data host: it is what
+        // still serves files (review of #3035).
+        { body: { files: [publicGateKey(env(), ID)] }, rowAtPurge: "private" },
+        { body: { tags: [`nemar-dq-${ID}`] }, rowAtPurge: "private" },
+      ]);
     });
 
-    test("a refused purge neither fails nor undoes the flip", async () => {
+    test("a refused purge neither fails nor undoes the flip; the gate purge is retried and reported", async () => {
       purgeStatus = 500;
       seedPublished();
-      const r = await flip("private");
-      expect(r.status).toBe(200);
+      const lines = await logged(async () => {
+        const result = await applyDatasetVisibility(env(), ID, "private");
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.gatePurge).toMatchObject({
+            status: "failed",
+            attempts: GATE_PURGE_ATTEMPTS,
+            key: publicGateKey(env(), ID),
+          });
+        }
+      });
       expect(rowOf(ID)).toMatchObject({ visibility: "private" });
-      expect(purges).toHaveLength(1);
+      // Every attempt of the gate purge, then one quality-tag purge.
+      expect(purges).toHaveLength(GATE_PURGE_ATTEMPTS + 1);
+      expect(
+        lines.some((l) => l.startsWith(`[gate] purge_failed dataset=${ID} cause=private`)),
+      ).toBe(true);
     });
 
-    test("a purge API that never answers does not stall the flip: it is abandoned and logged (review of #2383)", async () => {
-      const silent = Bun.serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        fetch: () => new Promise<Response>(() => {}),
-      });
-      (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL =
-        `http://127.0.0.1:${silent.port}`;
-      try {
-        seedPublished();
-        const started = Date.now();
-        let status = 0;
-        const lines = await logged(async () => {
-          status = (await flip("private")).status;
+    // Bounded, not instant: the quality purge's one timeout, then every attempt of the gate purge
+    // (ADR 0173) with its backoff. Each request is abandoned at PURGE_TIMEOUT_MS.
+    const silentBoundMs =
+      PURGE_TIMEOUT_MS * (1 + GATE_PURGE_ATTEMPTS) +
+      GATE_PURGE_BACKOFF_MS * (2 ** (GATE_PURGE_ATTEMPTS - 1) - 1) +
+      5_000;
+    test(
+      "a purge API that never answers does not stall the flip: it is abandoned and logged (review of #2383)",
+      async () => {
+        const silent = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          fetch: () => new Promise<Response>(() => {}),
         });
-        expect(status).toBe(200);
-        expect(rowOf(ID)).toMatchObject({ visibility: "private" });
-        expect(Date.now() - started).toBeLessThan(10_000);
-        expect(lines).toContain(`[quality] cache_purge_failed dataset=${ID} cause=private`);
-      } finally {
         (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL =
-          `http://127.0.0.1:${purge.port}`;
-        silent.stop(true);
-      }
-    }, 20_000);
+          `http://127.0.0.1:${silent.port}`;
+        try {
+          seedPublished();
+          const started = Date.now();
+          let status = 0;
+          const lines = await logged(async () => {
+            status = (await flip("private")).status;
+          });
+          expect(status).toBe(200);
+          expect(rowOf(ID)).toMatchObject({ visibility: "private" });
+          expect(Date.now() - started).toBeLessThan(silentBoundMs);
+          expect(lines).toContain(`[quality] cache_purge_failed dataset=${ID} cause=private`);
+          expect(
+            lines.some((l) => l.startsWith(`[gate] purge_failed dataset=${ID} cause=private`)),
+          ).toBe(true);
+        } finally {
+          (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL =
+            `http://127.0.0.1:${purge.port}`;
+          silent.stop(true);
+        }
+      },
+      silentBoundMs + 10_000,
+    );
 
     test("making a dataset public purges nothing", async () => {
       seedPrivate();
@@ -566,31 +708,100 @@ describe("POST /datasets/:id/publish (the direct publish route)", () => {
   });
 });
 
+/**
+ * A request whose every step is done but `repo_public`, so the run is a resume that makes the
+ * dataset public and does nothing else: the steps before it (the S3 flip among them) and after it
+ * (the DOI among them) are the ones a run records as complete. A resume of a run that has started
+ * publishing skips the identifier screen and the publication review, as it does for a real run.
+ */
+function seedRunAtRepoPublic(datasetId: string, source?: string | null): number {
+  const { requestId } = seedScreenedRequest(db, { datasetId, source, requestStatus: "approving" });
+  db.run("UPDATE publication_requests SET steps_completed = ? WHERE id = ?", [
+    JSON.stringify(PUBLICATION_STEPS.filter((s) => s !== "repo_public")),
+    requestId,
+  ]);
+  return requestId;
+}
+
+function expectFullBranchRuleset(id: string): void {
+  const branch = github.rulesets.get(id)?.find((rule) => rule.name === BRANCH_RULESET_NAME);
+  expect(branch?.body.rules ?? []).toContainEqual(
+    expect.objectContaining({
+      type: "required_status_checks",
+      parameters: expect.objectContaining({
+        required_status_checks: [
+          expect.objectContaining({ context: "Run BIDS Validation" }),
+          expect.objectContaining({ context: "version-check" }),
+        ],
+      }),
+    }),
+  );
+}
+
+describe("red mirror enforcement", () => {
+  const id = "on000503";
+
+  beforeEach(() => {
+    github.bidsConclusion.set(id, "failure");
+  });
+
+  test("direct publish reads the mirror source", async () => {
+    seedDataset(id, { source: "openneuro" });
+    s3.policy = buildPublicAccessPolicy(BUCKET, [id]);
+    const res = await request(`/datasets/${id}/publish`, "POST");
+    expect(res.status).toBe(200);
+    expectFullBranchRuleset(id);
+  });
+
+  test("visibility service reads the mirror source", async () => {
+    seedDataset(id, { source: "openneuro" });
+    s3.policy = buildPublicAccessPolicy(BUCKET, [id]);
+    const result = await applyDatasetVisibility(env(), id, "public");
+    expect(result.ok).toBe(true);
+    expectFullBranchRuleset(id);
+  });
+
+  test("bulk enforce reads the mirror source", async () => {
+    seedDataset(id, { source: "openneuro", visibility: "public" });
+    const ownerKey = "autoreq-fleet-owner-0123456789abcdef0123456789abcdef";
+    await seedUser(db, "autoreqowner", "owner", ownerKey);
+    const res = await request("/admin/datasets/enforce/bulk", "POST", { dry_run: false }, ownerKey);
+    expect(res.status).toBe(200);
+    expectFullBranchRuleset(id);
+  });
+});
+
 describe("POST /admin/publish/:id/approve (the publication orchestrator)", () => {
   const ID = "nm000503";
-
-  /**
-   * A request whose every step is done but `repo_public`, so the run is a resume that makes the
-   * dataset public and does nothing else: the steps before it (the S3 flip among them) and after it
-   * (the DOI among them) are the ones a run records as complete. A resume of a run that has started
-   * publishing skips the identifier screen and the publication review, as it does for a real run.
-   */
-  function seedRunAtRepoPublic(): number {
-    const { requestId } = seedScreenedRequest(db, { datasetId: ID, requestStatus: "approving" });
-    db.run("UPDATE publication_requests SET steps_completed = ? WHERE id = ?", [
-      JSON.stringify(PUBLICATION_STEPS.filter((s) => s !== "repo_public")),
-      requestId,
-    ]);
-    return requestId;
-  }
 
   const approve = async () => {
     const res = await request(`/admin/publish/${ID}/approve`, "POST", { resume: true });
     return { status: res.status, body: (await res.json()) as Json };
   };
 
+  test.each([
+    ["openneuro", true],
+    [null, false],
+  ] as const)(
+    "an on dataset from %s with a red check follows the mirror predicate",
+    async (source, mirror) => {
+      const id = "on000503";
+      seedRunAtRepoPublic(id, source);
+      github.bidsConclusion.set(id, "failure");
+
+      const r = await request(`/admin/publish/${id}/approve`, "POST", { resume: true });
+
+      expect(r.status).toBe(200);
+      if (mirror) {
+        expectFullBranchRuleset(id);
+      } else {
+        expect(held(id)).not.toContain(BRANCH_RULESET_NAME);
+      }
+    },
+  );
+
   test("off, the run makes the dataset public and writes no review ruleset", async () => {
-    const requestId = seedRunAtRepoPublic();
+    const requestId = seedRunAtRepoPublic(ID);
 
     const r = await approve();
 
@@ -616,7 +827,7 @@ describe("POST /admin/publish/:id/approve (the publication orchestrator)", () =>
 
   test("on, the same run creates the review ruleset, with the pinned payload", async () => {
     switchOn();
-    seedRunAtRepoPublic();
+    seedRunAtRepoPublic(ID);
 
     const r = await approve();
 

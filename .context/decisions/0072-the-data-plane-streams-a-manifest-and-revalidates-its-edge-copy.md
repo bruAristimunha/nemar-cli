@@ -10,6 +10,10 @@ trust window says it does not need to.
 **Date:** 2026-09-24
 **Owner:** Seyed Yahya Shirazi
 
+Partially superseded by [ADR 0173](0173-the-data-planes-public-gate-answer-is-cached-and-purged-when-a-dataset-stops-being-public.md) (2026-12-10, issue #2975):
+a dataset flipped private is no longer refused on its very next request, but once the purge of its cached public gate answer lands (seconds), or at the latest when that answer's 7-day TTL ends.
+The rest of this ADR stands.
+
 ## Context
 
 Every data.nemar.org request that names a file, a directory, a tombstone or `metadata.json`
@@ -123,6 +127,7 @@ still calls `loadPublishedDataset` before the manifest is read, memoized or not,
 dataset flipped private is refused on its very next request regardless of how fresh the
 window or the memo is (`data-route-manifest-stream.test.ts`, "a dataset flipped private is
 refused even with a warm memo and a fresh trust window").
+_Partially superseded on 2026-12-10 by [ADR 0173](0173-the-data-planes-public-gate-answer-is-cached-and-purged-when-a-dataset-stops-being-public.md): the gate (now `loadPublicGate`) still runs first on every request, but its public answer is cached and purged on a change away from public, so the refusal comes once the purge lands; the test is now "a dataset flipped private is refused once its gate key is purged, even with a warm memo and a fresh trust window". The sentence is kept as the record._
 
 **A per-isolate answer memo removes the SCAN too, for a query this isolate has already run.**
 The trust window above still means a warm isolate re-tokenizes the whole cached body for

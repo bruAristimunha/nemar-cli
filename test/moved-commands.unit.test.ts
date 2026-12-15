@@ -239,10 +239,10 @@ describe("stubs under a live group and under a gone group", () => {
     expect(result.stdout).toBe("");
   });
 
-  test("the live sibling of a stub still runs", async () => {
-    const result = await run(TREE_FIXTURE, ["admin", "fleet", "drift"]);
+  test.each(["drift", "mirror-rulesets"])("the live fleet sibling %s still runs", async (leaf) => {
+    const result = await run(TREE_FIXTURE, ["admin", "fleet", leaf]);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain("LIVE fleet drift ran");
+    expect(result.stdout).toContain(`LIVE fleet ${leaf} ran`);
   });
 
   test("every stub registration creates, nested or not, is recognized as a stub", () => {

@@ -250,71 +250,154 @@ export interface TreeEntry {
   size?: number;
 }
 
+export const TREE_WALK_MAX_REQUESTS = 200;
+
+type TreeUncheckedReason = "walk-bound" | "listing-truncated";
+
+export type TreeRead = { repo: string; ref: string; treeRequests: number } & (
+  | { status: "complete"; entries: TreeEntry[] }
+  | { status: "unchecked"; reason: TreeUncheckedReason; read: TreeEntry[] }
+);
+
+export class TreeUncheckedError extends Error {
+  constructor(
+    public readonly repo: string,
+    public readonly ref: string,
+    public readonly reason: TreeUncheckedReason,
+    public readonly treeRequests: number,
+  ) {
+    super(`the tree of ${repo}@${ref} is unchecked: ${reason} after ${treeRequests} tree requests`);
+    this.name = "TreeUncheckedError";
+  }
+}
+
+export function requireCompleteTree(tree: TreeRead): TreeEntry[] {
+  if (tree.status === "unchecked") {
+    throw new TreeUncheckedError(tree.repo, tree.ref, tree.reason, tree.treeRequests);
+  }
+  return tree.entries;
+}
+
+export function findTreeBlob(
+  tree: TreeRead,
+  ...paths: string[]
+):
+  | { kind: "found"; entry: TreeEntry }
+  | { kind: "unknown"; reason: TreeUncheckedReason }
+  | { kind: "absent" } {
+  const entries = tree.status === "complete" ? tree.entries : tree.read;
+  for (const path of paths) {
+    const entry = entries.find((candidate) => candidate.path === path);
+    if (entry) return { kind: "found", entry };
+    if (tree.status === "unchecked") return { kind: "unknown", reason: tree.reason };
+  }
+  return tree.status === "unchecked"
+    ? { kind: "unknown", reason: tree.reason }
+    : { kind: "absent" };
+}
+
+interface TreeListing {
+  tree: Array<TreeEntry | (Omit<TreeEntry, "type"> & { type: "commit" })>;
+  truncated: boolean;
+}
+
+function appendBlobs(listing: TreeListing, prefix: string, entries: TreeEntry[]): void {
+  for (const entry of listing.tree) {
+    if (entry.type === "blob") {
+      entries.push(prefix ? { ...entry, path: `${prefix}/${entry.path}` } : entry);
+    }
+  }
+}
+
 /**
- * Get the recursive git tree at a given ref (tag, branch, or commit SHA).
- * Returns all entries (blobs and trees) in the repository at that ref.
- *
- * `refreshTokenOn401` (optional): when set, a one-off 401 from GitHub
- * triggers a fresh-mint of the bearer token before the call is retried
- * exactly once. Wire from `getDatasetsTokenWithRefresher` to make this
- * call self-heal across stale App-installation-token caches. Issue #596.
+ * List every blob at a ref, or return unchecked if the walk cannot finish.
+ * See "A repository tree read is complete or unchecked, never a partial list".
+ * When supplied, refreshTokenOn401 lets the shared transport refresh a stale
+ * GitHub App installation token and retry.
  */
 export async function getTreeAtRef(
   repo: string,
   ref: string,
   pat: string,
   refreshTokenOn401?: () => Promise<string>,
-): Promise<TreeEntry[]> {
-  // First resolve the ref to a commit SHA. retryOn404: callers that pass a
-  // ref they just created (a tag we wrote, "main" right after a merge) will
-  // see GitHub briefly 404 the new ref while caches catch up; we retry those.
+): Promise<TreeRead> {
+  const headers = {
+    Authorization: `Bearer ${pat}`,
+    Accept: "application/vnd.github.v3+json",
+    "User-Agent": "NEMAR-API",
+  };
+  // A newly written ref can briefly 404 while GitHub's caches catch up.
   const refResponse = await githubFetchWithRetry(
     `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/commits/${ref}`,
-    {
-      headers: {
-        Authorization: `Bearer ${pat}`,
-        Accept: "application/vnd.github.v3+json",
-        "User-Agent": "NEMAR-API",
-      },
-    },
+    { headers },
     { retryOn404: true, refreshTokenOn401 },
   );
-
   if (!refResponse.ok) {
     throw new HttpError(
       `Failed to resolve ref '${ref}': HTTP ${refResponse.status}`,
       refResponse.status,
     );
   }
+  const commit = await readResponseJson<{ commit: { tree: { sha: string } } }>(refResponse);
+  const rootSha = commit.commit.tree.sha;
 
-  const commit = await readResponseJson<{ sha: string; commit: { tree: { sha: string } } }>(
-    refResponse,
-  );
-  const treeSha = commit.commit.tree.sha;
-
-  // Get the tree recursively
-  const treeResponse = await githubFetchWithRetry(
-    `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/git/trees/${treeSha}?recursive=1`,
-    {
-      headers: {
-        Authorization: `Bearer ${pat}`,
-        Accept: "application/vnd.github.v3+json",
-        "User-Agent": "NEMAR-API",
-      },
-    },
-    { refreshTokenOn401 },
-  );
-
-  if (!treeResponse.ok) {
-    throw new HttpError(`Failed to get tree: HTTP ${treeResponse.status}`, treeResponse.status);
+  let treeRequests = 0;
+  async function readTree(sha: string, recursive: boolean): Promise<TreeListing> {
+    treeRequests++;
+    const response = await githubFetchWithRetry(
+      `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/git/trees/${sha}${recursive ? "?recursive=1" : ""}`,
+      { headers },
+      { refreshTokenOn401 },
+    );
+    if (!response.ok) {
+      throw new HttpError(`Failed to get tree: HTTP ${response.status}`, response.status);
+    }
+    return readResponseJson<TreeListing>(response);
   }
 
-  const tree = await readResponseJson<{ tree: TreeEntry[]; truncated: boolean }>(treeResponse);
-  if (tree.truncated) {
-    console.warn(`[manifest] Tree for ${repo}@${ref} was truncated (very large repo)`);
+  const initial = await readTree(rootSha, true);
+  const entries: TreeEntry[] = [];
+  if (!initial.truncated) {
+    appendBlobs(initial, "", entries);
+    return { status: "complete", repo, ref, entries, treeRequests };
   }
 
-  return tree.tree.filter((entry) => entry.type === "blob");
+  function unchecked(reason: TreeUncheckedReason): TreeRead {
+    console.warn(
+      `[tree] ${repo}@${ref}: recursive listing truncated; unchecked (${reason}) after ${treeRequests} tree requests`,
+    );
+    return { status: "unchecked", repo, ref, reason, read: entries, treeRequests };
+  }
+
+  const queue = [{ sha: rootSha, prefix: "" }];
+  for (let index = 0; index < queue.length; index++) {
+    const { sha, prefix } = queue[index];
+    if (treeRequests >= TREE_WALK_MAX_REQUESTS) return unchecked("walk-bound");
+    const listing = await readTree(sha, false);
+    if (listing.truncated) return unchecked("listing-truncated");
+    appendBlobs(listing, prefix, entries);
+    const subtrees = listing.tree.filter((entry) => entry.type === "tree");
+    let pending = queue.length - index - 1 + subtrees.length;
+    if (treeRequests + pending > TREE_WALK_MAX_REQUESTS) return unchecked("walk-bound");
+
+    for (const subtree of subtrees) {
+      if (treeRequests >= TREE_WALK_MAX_REQUESTS) return unchecked("walk-bound");
+      const path = prefix ? `${prefix}/${subtree.path}` : subtree.path;
+      const recursive = await readTree(subtree.sha, true);
+      pending--;
+      if (recursive.truncated) {
+        queue.push({ sha: subtree.sha, prefix: path });
+        pending++;
+        if (treeRequests + pending > TREE_WALK_MAX_REQUESTS) return unchecked("walk-bound");
+      } else {
+        appendBlobs(recursive, path, entries);
+      }
+    }
+  }
+  console.warn(
+    `[tree] ${repo}@${ref}: recursive listing truncated; complete after ${treeRequests} tree requests`,
+  );
+  return { status: "complete", repo, ref, entries, treeRequests };
 }
 
 /**
@@ -873,9 +956,12 @@ export async function commitEnrichmentWithBidsignore(
   let bidsignoreReadError: string | undefined;
   try {
     const tree = await getTreeAtRef(repo, branch, pat);
-    const bidsignoreFile = tree.find((f) => f.path === ".bidsignore");
-    if (bidsignoreFile) {
-      bidsignoreContent = await getBlobContent(repo, bidsignoreFile.sha, pat);
+    const bidsignoreFile = findTreeBlob(tree, ".bidsignore");
+    if (bidsignoreFile.kind === "unknown") {
+      throw new TreeUncheckedError(tree.repo, tree.ref, bidsignoreFile.reason, tree.treeRequests);
+    }
+    if (bidsignoreFile.kind === "found") {
+      bidsignoreContent = await getBlobContent(repo, bidsignoreFile.entry.sha, pat);
     }
     for (const entry of bidsignoreEntriesToIgnore) {
       const step = withBidsignoreEntry(bidsignoreContent, entry);

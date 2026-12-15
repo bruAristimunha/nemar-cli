@@ -230,7 +230,7 @@ authKeysRoutes.delete("/keys/:id", webSessionMiddleware, async (c) => {
   const actor = resolved.actor;
 
   const db = c.env.DB;
-  const idParam = c.req.param("id");
+  const idParam = c.req.param("id") as string;
 
   if (idParam === "current") {
     // Only meaningful on the bearer path: a cookie authenticates no key, so

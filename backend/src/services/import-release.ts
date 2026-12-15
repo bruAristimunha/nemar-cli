@@ -62,6 +62,7 @@ import { readStoredReport, readStoredState } from "./identifier-screen-stored";
 import {
   ACKNOWLEDGE_STATES_SQL,
   IMPORTER_HOLD_PREFIX,
+  LEGACY_NO_SNAPSHOT_DETAIL_PREFIX,
   MIRROR_ID_RE,
   RETRY_DETAIL_PREFIX,
   autoAcknowledgeMirror,
@@ -944,11 +945,15 @@ export async function sweepHeldImports(env: Bindings): Promise<HeldImportSweepRe
                -- cause was stamped before the screen it now holds (as heldCauseOf reads it), or
                -- that could not be decided because a read failed (a detail that starts 'retry:'),
                -- at most every six hours. A refusal on what was read is final until the screen
-               -- changes, which clears or outdates the cause.
+               -- changes, which clears or outdates the cause; a license-unknown hold stamped
+               -- before the recorded OpenNeuro snapshots were read is the exception ("An OpenNeuro
+               -- mirror's license is its upstream's"), evaluated again once.
                OR (pr.identifier_screen_status IN (${ACKNOWLEDGE_STATES_SQL})
                    AND pr.identifier_screen_ack_at IS NULL
                    AND (pr.held_cause IS NULL
                         OR pr.held_at < pr.identifier_screen_at
+                        OR (pr.held_cause = 'license-unknown'
+                            AND pr.held_detail LIKE '${LEGACY_NO_SNAPSHOT_DETAIL_PREFIX}%')
                         OR (substr(pr.held_detail, 1, ${RETRY_DETAIL_PREFIX.length}) = '${RETRY_DETAIL_PREFIX}'
                             AND (pr.auto_release_tried_at IS NULL
                                  OR pr.auto_release_tried_at < datetime('now', '-${AUTO_ACK_RETRY_HOURS} hours')))))

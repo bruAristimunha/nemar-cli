@@ -175,6 +175,7 @@ export const NOT_ELIGIBLE_REASONS = [
   "finding_kind",
   "screen_incomplete",
   "person_field_unread",
+  "annotations_budget",
   "screen_stale",
   "head_unverified",
   "tree_unreadable",
@@ -349,6 +350,11 @@ export const UPSTREAM_ACK_COPY: Record<UpstreamAckEntry, Copy> = {
     "A recording field that can name a person (a name, an id, a comment or a description) was not read, or was read only in part. No acknowledgment covers it, and running the screen again will not clear it.",
     READ_SCREEN,
     "Check that field by hand in the recording's header, then review the request individually: nemar admin dataset publish show <dataset-id>.",
+  ),
+  "not_eligible:annotations_budget": ack(
+    "The screen stopped at its read or byte limit before reading every EDF+/BDF+ annotation of a recording, and the annotations it did not read may name a person. No acknowledgment covers it, and running the screen again reads the same bytes and stops at the same limit.",
+    READ_SCREEN,
+    "Read the remaining annotations of that recording by hand (for example with MNE-Python's mne.read_annotations), then review the request individually: nemar admin dataset publish show <dataset-id>.",
   ),
   "not_eligible:screen_stale": ack(
     "The screen read a commit that is no longer the repository's main branch.",
@@ -554,6 +560,11 @@ export function screenEligibility(f: ScreenFacts): Eligibility<{ credited: Credi
     // mirror's one re-screen is not spent on it.
     if (listed.includes("person-field-unread")) {
       return { eligible: false, reason: "person_field_unread" };
+    }
+    // "The server acknowledges a mirror's unread formats and names every held cause":
+    // the annotation budget is fixed, so the unread annotations need a manual check.
+    if (listed.includes("annotations-budget")) {
+      return { eligible: false, reason: "annotations_budget" };
     }
     const passes = (r: string) => ACK_CREDITED_INCOMPLETE.has(r) || f.rereadable?.has(r) === true;
     if (listed.length === 0 || !listed.every(passes)) {

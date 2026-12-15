@@ -367,7 +367,14 @@ describe("what the verdict means", () => {
     seed(db, "nm000930", { authors: "Lovelace, Ada" });
     const seams = { ...cleanSeams() };
     seams.getIdentifierImpl = undefined;
-    seams.fetchZarrIndexImpl = undefined;
+    served.set("zarr/index.json", { body: "", status: 403 });
+    seams.fetchZarrIndexImpl = async (id) => {
+      const index = await fetch(
+        `http://127.0.0.1:${fileServer.port}/fixture/${id}/main/zarr/index.json`,
+      );
+      if (!index.ok) throw new Error(`zarr index GET ${index.status}`);
+      return index.text();
+    };
     const res = await runAnonymitySweep(env(db), { seams });
     expect(res.results[0].status).toBe("findings");
     expect(res.results[0].unchecked).toContain("zarr_index");

@@ -1948,6 +1948,26 @@ describe("the weekly reliability ledger", () => {
     );
   });
 
+  test("a GitHub job that was on time at a fresh pull is on time between pulls", async () => {
+    using db = freshDb();
+    ledgerFixture(db);
+    const recent = sqliteUtc(new Date(LEDGER_NOW.getTime() - 60_000));
+    db.run("UPDATE job_heartbeats SET last_ok_at = ? WHERE job_id = 'tick-30m'", [recent]);
+    // Pulled ten hours before the report; its last run ended ten minutes before that pull.
+    db.run(
+      `UPDATE job_heartbeats SET last_finished_at = ?2, last_ok_at = ?2, updated_at = ?3
+        WHERE job_id = ?1`,
+      ["observability-health-monitor", "2026-11-29 16:50:00", "2026-11-29 17:00:00"],
+    );
+
+    const report = await reportLedger(db);
+    expect(
+      report.facts?.heartbeats?.rows.find(({ id }) => id === "observability-health-monitor")
+        ?.status,
+    ).toBe("on_time");
+    expect(report.facts?.heartbeats?.late).toBe(0);
+  });
+
   test("missing production ticks ask for attention and stale credentials are counted separately", async () => {
     using db = freshDb();
     ledgerFixture(db);

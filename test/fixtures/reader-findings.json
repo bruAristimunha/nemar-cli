@@ -1,0 +1,150 @@
+{
+  "edf": {
+    "version": "4",
+    "files": [
+      "bids-minimal/sub-01/eeg/sub-01_task-rest_eeg.edf",
+      "identifier-scan/clean.edf",
+      "identifier-scan/flagged.edf"
+    ],
+    "digest": "ece6f0eda6a5af064c9518be04c857ba70a7f2d31e5c7b8f646332d1a7563b5e"
+  },
+  "brainvision": {
+    "version": "2",
+    "files": [
+      "text-headers/brainvision/edited-comment-name.vhdr",
+      "text-headers/brainvision/test.vhdr",
+      "text-headers/brainvision/test.vmrk",
+      "text-headers/brainvision/test_old_layout_latin1_software_filter.vhdr",
+      "text-headers/brainvision/test_old_layout_latin1_software_filter.vmrk",
+      "text-headers/brainvision/testv2.vhdr",
+      "text-headers/brainvision/testv2.vmrk"
+    ],
+    "digest": "af1ce33330467b5919bc15652cb9036be7f4e083139e50078644e149da4dac41"
+  },
+  "nirx": {
+    "version": "2",
+    "files": [
+      "text-headers/analyze/analyze.hdr",
+      "text-headers/nirx/2025-10-29_002_config.hdr",
+      "text-headers/nirx/NIRS-2019-10-02_003.hdr",
+      "text-headers/nirx/NIRS-2019-10-02_003.inf",
+      "text-headers/nirx/NIRS-2020-12-02_018.inf",
+      "text-headers/nirx/edited-name.inf"
+    ],
+    "digest": "fb4f9a06482c675bc42d0c2c159eda20a0157ec8e1fb5dc4bfe3d3a6c3dded75"
+  },
+  "snirf": {
+    "version": "2",
+    "files": [
+      "hdf5/homer3-neuro-run02.snirf",
+      "hdf5/snirf-operator.snirf",
+      "hdf5/snirf-samples-simple-probe.snirf",
+      "hdf5/snirf-subject-name.snirf",
+      "hdf5/snirf-tag-external.snirf",
+      "hdf5/snirf-tag-filtered.snirf",
+      "hdf5/snirf-tag-long-comment.snirf",
+      "hdf5/snirf-tag-mrn-unread.snirf",
+      "hdf5/snirf-two-groups.snirf"
+    ],
+    "digest": "da11562fad98334a09d9e1ba089d64daab911a5764e7dbf2e897c9b9ca99f243"
+  },
+  "hdf5": {
+    "version": "1",
+    "files": [
+      "hdf5/chunked-strings.h5",
+      "hdf5/dense-latest.h5",
+      "hdf5/identifier-fields.h5",
+      "hdf5/numeric-identifiers.h5",
+      "hdf5/skipped-identifier.h5",
+      "hdf5/unscanned-strings.h5",
+      "hdf5/unsupported-filter.h5",
+      "hdf5/unsupported-type.h5"
+    ],
+    "digest": "4637a98f0e8d8fb4384c553dc5d70bebf4e1f4598c7faba050f59055cdf4dfa1"
+  },
+  "eeglab": {
+    "version": "2",
+    "files": [
+      "hdf5/eeglab-data-v73.set",
+      "mat/eeglab-data-edited.set",
+      "mat/eeglab-data-v73-edited.set",
+      "mat/eeglab-data.set",
+      "mat/eeglab-labels.set",
+      "mat/sub-001_task-Rest_eeg.set"
+    ],
+    "digest": "201fd50a22733ec8912e775a666107db2c2cdad54c8e0d599d9d684404f01909"
+  },
+  "homer-nirs": {
+    "version": "1",
+    "files": [
+      "mat/homer2-simple-probe.nirs"
+    ],
+    "digest": "51b8972b88bb7615a546bcbba0ff20f6ef44915163e661a456925957428ceed6"
+  },
+  "mat": {
+    "version": "1",
+    "files": [
+      "mat/oddball-onoff.mat"
+    ],
+    "digest": "a711fe642bcedc2db4b2a8d847963340543330b035135717225980b15bc2cd2f"
+  },
+  "zip": {
+    "version": "2",
+    "files": [
+      "zip/bomb.zip",
+      "zip/edf-and-xdf.zip",
+      "zip/encrypted.zip",
+      "zip/nested.zip",
+      "zip/zip64.zip"
+    ],
+    "digest": "38206a24e6f82452e0e6e180e9bb7e27d507506ec978f1bd0b72840177019f09"
+  },
+  "fif": {
+    "version": "3",
+    "files": [
+      "fif/sub-003_edited-gzip-header_proc-ICA.fif.gz",
+      "fif/sub-003_ses-01_task-AversiveLearningReplay_proc-ICA.fif.gz",
+      "fif/sub-01_task-audiovisual_run-01_meg.fif",
+      "fif/sub-A0523_edited-anonymized_meg.fif",
+      "fif/sub-A0523_edited_meg.fif",
+      "fif/sub-A0523_ses-02_task-lexicaldecision_split-02_meg.fif",
+      "fif/sub-A0523_task-edited_split-01_meg.fif",
+      "fif/sub-A0523_task-edited_split-02_meg.fif"
+    ],
+    "digest": "42646e067802584ca36f28d739b80c491e8810b5426b08836f5fc4056f5426be"
+  },
+  "nifti": {
+    "version": "1",
+    "files": [
+      "nifti/anatomical-header.nii",
+      "nifti/dicom-anonymized.nii",
+      "nifti/dicom-bigendian-nometa.nii",
+      "nifti/dicom-bigendian.nii",
+      "nifti/dicom-edited-be.nii",
+      "nifti/dicom-edited.nii",
+      "nifti/dicom-jpeg.nii",
+      "nifti/dicom-part10.nii",
+      "nifti/dicom-sequence.nii",
+      "nifti/ds008462-T1w-header.nii.gz",
+      "nifti/example4d.nii.gz",
+      "nifti/example_nifti2.nii.gz",
+      "nifti/freetext-edited.nii.gz",
+      "nifti/nifti2-bigendian.nii",
+      "nifti/row_major.dconn.nii"
+    ],
+    "digest": "1c578f97160befab109441f58ff7590a15cfeeda150688e3d0dc18372792d520"
+  },
+  "mef3": {
+    "version": "2",
+    "files": [
+      "mef3/edited/sub-c02_ses-Longterm_task-Stimulation_acq-Stim612001_run-72_ieeg.mefd/encrypted.timd/encrypted-000000.segd/encrypted-000000.tmet",
+      "mef3/edited/sub-c02_ses-Longterm_task-Stimulation_acq-Stim612001_run-72_ieeg.mefd/freetext.timd/freetext-000000.segd/freetext-000000.tmet",
+      "mef3/edited/sub-c02_ses-Longterm_task-Stimulation_acq-Stim612001_run-72_ieeg.mefd/offset.timd/offset-000000.segd/offset-000000.tmet",
+      "mef3/edited/sub-c02_ses-Longterm_task-Stimulation_acq-Stim612001_run-72_ieeg.mefd/subject.timd/subject-000000.segd/subject-000000.tmet",
+      "mef3/edited/sub-c02_ses-Longterm_task-Stimulation_acq-Stim612001_run-72_ieeg.mefd/utf8.timd/utf8-000000.segd/utf8-000000.tmet",
+      "mef3/sub-2_ses-ieeg01_task-ccep_run-12_ieeg.mefd/DigitalInput10.timd/DigitalInput10-000000.segd/DigitalInput10-000000.tmet",
+      "mef3/sub-c02_ses-Longterm_task-Stimulation_acq-Stim612001_run-72_ieeg.mefd/state_ImplantStimulation.timd/state_ImplantStimulation-000000.segd/state_ImplantStimulation-000000.tmet"
+    ],
+    "digest": "73d7b83af1030bc63e736d031c37fd3061eac8203b934c6b26806d717a51c1ad"
+  }
+}

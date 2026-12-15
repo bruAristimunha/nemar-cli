@@ -995,14 +995,14 @@ export interface QuarantineRecoveryResult {
 }
 
 /**
- * The quarantine-recovery pass (ADR 0158): every quarantined job is retried, reclassified as
- * reached, or listed with an upstream cause, by {@link classifyQuarantineCause}:
+ * Under "The importer has no pace cap, and quarantined imports recover by cause", this pass
+ * retries, reclassifies, or annotates quarantined jobs by {@link classifyQuarantineCause}:
  *   - `reached_complete` -> `incomplete` with `integrity_checked_at` cleared and `next_retry_at`
  *     now, so the daily engine reads the bucket (the import verify path) and recovers it or
  *     re-sends it; never straight to `complete`;
- *   - `not_found_dataset` -> once, against this tick's discovery (`discovered`, the in-scope source
- *     ids; null skips the cause): listed now -> `failed`, into the retry lane; not listed -> the
- *     text " (not found upstream on YYYY-MM-DD)" (UTC) APPENDED to `last_error` (ADR 0051);
+ *   - `not_found_dataset` -> a listing from any completed scan moves the job to `failed`.
+ *     An unlisted id gets the discovery note appended only with matching counts, zero unresolved
+ *     GraphQL errors, and no uncertainty about that id. Other jobs stay eligible for a later scan.
  *   - `upstream_object_refused` -> {@link UPSTREAM_OBJECT_REFUSAL_NOTE} appended;
  *   - `no_failure_line` -> `failed`, into the retry lane;
  *   - `stays`, `listed` -> nothing.
@@ -1012,7 +1012,16 @@ export interface QuarantineRecoveryResult {
  */
 export async function recoverQuarantinedImports(
   db: D1Database,
-  opts: { now: number; discovered: ReadonlySet<string> | null; limit?: number },
+  opts: {
+    now: number;
+    discovered: {
+      listed: ReadonlySet<string>;
+      unsettled: ReadonlySet<string>;
+      countsExact: boolean;
+      unresolvedErrors: number;
+    } | null;
+    limit?: number;
+  },
 ): Promise<QuarantineRecoveryResult> {
   const result: QuarantineRecoveryResult = {
     toVerify: 0,
@@ -1051,8 +1060,12 @@ export async function recoverQuarantinedImports(
         .bind(row.dataset_id, nowSql);
     } else if (cause === "no_failure_line" || cause === "not_found_dataset") {
       if (cause === "not_found_dataset") {
-        if (opts.discovered === null) continue;
-        if (!row.source_id || !opts.discovered.has(row.source_id)) {
+        const { discovered } = opts;
+        if (!row.source_id || discovered === null) continue;
+        if (!discovered.listed.has(row.source_id)) {
+          if (!discovered.countsExact) continue;
+          if (discovered.unresolvedErrors > 0) continue;
+          if (discovered.unsettled.has(row.source_id)) continue;
           action = "notFoundUpstream";
           stmt = appendNote(db, row.dataset_id, " ", notFoundUpstreamNote(new Date(opts.now)));
         }

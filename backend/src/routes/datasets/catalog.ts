@@ -1439,7 +1439,7 @@ export function registerCatalogRoutes(datasetRoutes: DatasetsRouter): void {
     // a dataset could publish moments later and we don't want CF to keep
     // serving the negative answer through the s-maxage + SWR window.
     c.header("Cache-Control", "no-store");
-    const sourceId = c.req.param("sourceId");
+    const sourceId = c.req.param("sourceId") as string;
 
     if (!/^ds\d{6}$/.test(sourceId)) {
       return c.json({ error: "Invalid source ID format. Expected ds followed by 6 digits." }, 400);
@@ -1508,7 +1508,7 @@ export function registerCatalogRoutes(datasetRoutes: DatasetsRouter): void {
     // below with `public + Vary: Authorization`. Hono replaces same-named
     // headers, so the later set wins. Issue #639.
     c.header("Cache-Control", "no-store");
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const user = c.get("user");
     const db = c.env.DB;
 

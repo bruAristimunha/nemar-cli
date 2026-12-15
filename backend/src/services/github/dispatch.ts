@@ -10,6 +10,8 @@
 import { isOpenNeuroTag, sameUpstreamTag } from "../../../../shared/openneuro-tag";
 import { DISPATCH_ID_MAX } from "../../../../shared/repull-state";
 import { GITHUB_API, VALIDATOR_VERSION } from "./shared";
+import { ghHeaders } from "./shared";
+import { githubFetchWithRetry } from "./transport";
 
 /**
  * Trigger archive generation via repository_dispatch event.
@@ -488,28 +490,71 @@ export async function triggerUpstreamRepullRun(
   return "unknown";
 }
 
+export interface CentralCheckDispatch {
+  event_type: "run-bids-validation" | "run-version-check" | "run-pr-merge";
+  client_payload: Record<string, string>;
+}
+
 /**
- * Pure builder for the `run-bids-validation` repository_dispatch payload sent to
- * `nemarDatasets/.github`. Mirrors the per-repo shim's dispatch
- * (`getWorkflowTemplates`) so a manual re-validation produces the same central
- * check-run. Extracted as a pure function so the shape is unit-testable without
- * a network call. `pr_number` is empty for branch-level (non-PR) revalidation.
+ * Build the same `run-bids-validation` payload as the per-repository shim.
+ * Branch-level validation sends an empty `pr_number`.
  */
 export function buildBidsValidationDispatch(
   datasetId: string,
   headSha: string,
   ref = "main",
-): { event_type: string; client_payload: Record<string, string> } {
+  prNumber = "",
+): CentralCheckDispatch {
   return {
     event_type: "run-bids-validation",
     client_payload: {
       dataset_id: datasetId,
       ref,
       head_sha: headSha,
-      pr_number: "",
+      pr_number: prNumber,
       validator_version: VALIDATOR_VERSION,
     },
   };
+}
+
+export function buildVersionCheckDispatch(
+  datasetId: string,
+  headSha: string,
+  ref: string,
+  prNumber: string,
+): CentralCheckDispatch {
+  return {
+    event_type: "run-version-check",
+    client_payload: { dataset_id: datasetId, ref, head_sha: headSha, pr_number: prNumber },
+  };
+}
+
+export function buildPrMergeDispatch(datasetId: string, prNumber: string): CentralCheckDispatch {
+  return {
+    event_type: "run-pr-merge",
+    client_payload: { dataset_id: datasetId, pr_number: prNumber },
+  };
+}
+
+/**
+ * Return only the HTTP status. GitHub error bodies can echo untrusted payload fields.
+ * Sent while a webhook delivery waits, so a nearly spent quota throws at once and a failing
+ * endpoint is tried twice: either lands in the delivery's recorded errors instead of a sleep.
+ */
+export async function sendCentralCheck(
+  dispatch: CentralCheckDispatch,
+  pat: string,
+): Promise<number> {
+  const response = await githubFetchWithRetry(
+    `${GITHUB_API()}/repos/${CENTRAL_WORKFLOW_REPO}/dispatches`,
+    {
+      method: "POST",
+      headers: { ...ghHeaders(pat), "Content-Type": "application/json" },
+      body: JSON.stringify(dispatch),
+    },
+    { kind: "interactive", maxAttempts: 2 },
+  );
+  return response.status;
 }
 
 /**

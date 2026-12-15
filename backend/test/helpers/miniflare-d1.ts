@@ -53,12 +53,14 @@ export async function applyMigrations(d1: MiniflareD1, files: string[]): Promise
 }
 
 /**
- * The file's Miniflare D1: one `DB` with every migration applied and then `seed` run on it, kept by
+ * The file's Miniflare D1: one `DB` with the selected migrations applied and then `seed` run on it, kept by
  * `keepMiniflareForFile`, so a test abandoned at its timeout takes workerd with it and the next test
  * gets a new instance with the same database built again. Read `d1` in each test (or in a `beforeEach`
  * registered after this call), never once in `beforeAll`.
  */
 export interface MiniflareD1Options {
+  /** Migration files in apply order. Defaults to every migration. */
+  files?: string[];
   /** Runs after the migrations on every start, so a replacement instance is seeded again. */
   seed?: (d1: MiniflareD1) => Promise<void>;
 }
@@ -76,7 +78,7 @@ export function miniflareD1ForFile(options: MiniflareD1Options = {}): { readonly
           }),
         async (mf) => {
           const d1 = await mf.getD1Database("DB");
-          await applyMigrations(d1, migrationFiles());
+          await applyMigrations(d1, options.files ?? migrationFiles());
           await options.seed?.(d1);
           return { d1 };
         },

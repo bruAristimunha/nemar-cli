@@ -172,7 +172,7 @@ export function registerUserKeyRoutes(admin: AdminRouter): void {
    */
   admin.get("/users/:username/keys", ownerMiddleware, async (c) => {
     c.header("Cache-Control", "no-store");
-    const username = c.req.param("username");
+    const username = c.req.param("username") as string;
     const db = c.env.DB;
 
     const target = await loadTarget(db, username);
@@ -201,7 +201,7 @@ export function registerUserKeyRoutes(admin: AdminRouter): void {
    */
   admin.delete("/users/:username/keys/:id", ownerMiddleware, async (c) => {
     c.header("Cache-Control", "no-store");
-    const username = c.req.param("username");
+    const username = c.req.param("username") as string;
     const db = c.env.DB;
     const adminUser = c.get("user");
 
@@ -210,7 +210,7 @@ export function registerUserKeyRoutes(admin: AdminRouter): void {
       return c.json({ error: "User not found" }, 404);
     }
 
-    const idParam = c.req.param("id");
+    const idParam = c.req.param("id") as string;
     if (!/^\d+$/.test(idParam)) {
       return keyNotFound(c);
     }

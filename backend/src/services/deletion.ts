@@ -8,12 +8,19 @@
 
 import { SYSTEM_USER_ID } from "../lib/constants.js";
 import type { Bindings } from "../types/bindings.js";
+import { purgeQualityCache } from "./cloudflare.js";
 import { PURGE_OWE_SQL, PURGE_PREFLIGHT_SQL } from "./compute-derivatives.js";
 import { type LocatedDerivative, derivativePublicPrefixOf } from "./compute-product-location.js";
 import { isDevOwnedDatasetId, isValidDatasetId } from "./datasetId.js";
 import { isNonProductionEnv } from "./environment.js";
 import { getDatasetsToken } from "./github-auth.js";
 import { deleteRepository } from "./github.js";
+import {
+  type GateDefer,
+  type GatePurgeOutcome,
+  gatePurgeError,
+  purgePublicGate,
+} from "./public-gate.js";
 import {
   type DeleteResult,
   deleteDatasetObjects,
@@ -34,6 +41,12 @@ export interface DeletionSteps {
   };
   /** #646 Phase 4: Vectorize vector removal (skipped when VECTORIZE unbound). */
   vectorize: { success: boolean; skipped?: boolean; error?: string };
+  /**
+   * The purge of the data plane's cached public gate answer (ADR 0173), after the row is gone. Skipped
+   * (`not-public`) only for a row read as not public; a row already absent is purged (a retry).
+   * Absent when the D1 delete did not run to success.
+   */
+  gatePurge?: GatePurgeOutcome;
 }
 
 export interface DeletionResult {
@@ -60,6 +73,8 @@ export interface DeletionResult {
  * 3. Delete D1 records (dataset_versions, publication_requests,
  *    dataset_collaborators, datasets) in a single atomic batch, which also
  *    records the derivative purge the dataset owes, before it deletes the stamps
+ * 3b. Purge the public gate and, best effort, the quality and derivative cache tag
+ *     when the removed row was public or already absent
  */
 /**
  * Thrown when a non-production worker attempts to cascade-delete a dataset
@@ -105,7 +120,12 @@ export async function deleteDatasetCascade(
   db: D1Database,
   env: Bindings,
   datasetId: string,
-  options: { skipS3?: boolean; bypassGovernance?: boolean } = {},
+  options: {
+    skipS3?: boolean;
+    bypassGovernance?: boolean;
+    /** The request's `waitUntil`, for the gate purge's delayed second attempt (ADR 0173). */
+    defer?: GateDefer;
+  } = {},
 ): Promise<DeletionResult> {
   if (!isValidDatasetId(datasetId)) {
     throw new Error(`Invalid dataset ID: "${datasetId}"`);
@@ -255,6 +275,9 @@ export async function deleteDatasetCascade(
 
   // Step 3: Delete D1 records (batched for atomicity)
   let publishedDerivativesHeld = 0;
+  // The visibility of the row the batch's DELETE removed, or null when it removed none: the purge in
+  // step 3b is decided from this, not from the read above, which a write between the two can outdate.
+  let removedVisibility: string | null = null;
   try {
     // The count of kept derivatives is read from the batch by the statement that asked for it, never by a
     // position that the next statement added to the batch would move.
@@ -262,6 +285,9 @@ export async function deleteDatasetCascade(
       .prepare(
         "SELECT COUNT(*) AS n FROM compute_derivatives WHERE dataset_id = ? AND retention = 'published'",
       )
+      .bind(datasetId);
+    const removedRow = db
+      .prepare("DELETE FROM datasets WHERE dataset_id = ? RETURNING visibility")
       .bind(datasetId);
     const statements = [
       db.prepare("DELETE FROM dataset_versions WHERE dataset_id = ?").bind(datasetId),
@@ -329,13 +355,19 @@ export async function deleteDatasetCascade(
         )
         .bind(datasetId),
       heldDerivatives,
-      db.prepare("DELETE FROM datasets WHERE dataset_id = ?").bind(datasetId),
+      removedRow,
     ];
     const batchResults = await db.batch(statements);
 
     steps.d1.versionsDeleted = batchResults[0].meta.changes ?? 0;
     steps.d1.pubRequestsDeleted = batchResults[1].meta.changes ?? 0;
     steps.d1.s3PermsDeleted = batchResults[3].meta.changes ?? 0;
+    removedVisibility =
+      (
+        batchResults[statements.indexOf(removedRow)]?.results?.[0] as
+          | { visibility?: string }
+          | undefined
+      )?.visibility ?? null;
     publishedDerivativesHeld = Number(
       (
         batchResults[statements.indexOf(heldDerivatives)]?.results?.[0] as
@@ -347,6 +379,25 @@ export async function deleteDatasetCascade(
   } catch (err) {
     steps.d1.error = err instanceof Error ? err.message : String(err);
     warnings.push(`D1 cleanup failed: ${steps.d1.error}`);
+  }
+
+  // Step 3b: the row is gone, so drop the data plane's cached public answer for it (ADR 0173). A
+  // failed purge is retried and recorded inside, and the deletion is not reported as complete.
+  // Skipped only when the batch's DELETE removed a row that was not public, as the row stood when it
+  // was removed (RETURNING), so a row made public after the read above is still purged. A row that
+  // was ALREADY absent may be a retry of a deletion whose purge failed (an import rollback, review
+  // of #3035), so it is purged again rather than reported clean.
+  if (steps.d1.success) {
+    const purgePublicCaches = removedVisibility === null || removedVisibility === "public";
+    steps.gatePurge = purgePublicCaches
+      ? await purgePublicGate(env, datasetId, "delete", { defer: options.defer })
+      : { status: "skipped", reason: "not-public" };
+    const purgeError = gatePurgeError(steps.gatePurge);
+    if (purgeError) warnings.push(purgeError);
+    // The quality views and the derivative host share the tag (ADR "The public derivative host is
+    // the Zarr host's twin, and lists only stored derivatives"). This best-effort purge runs after
+    // the batch, never throws, and logs failure without changing deleted, steps or warnings.
+    if (purgePublicCaches) await purgeQualityCache(env, datasetId, "delete");
   }
 
   // Step 4: remove the Vectorize vector (#646 Phase 4) so a deleted dataset
@@ -367,7 +418,10 @@ export async function deleteDatasetCascade(
   return {
     datasetId,
     deleted:
-      steps.d1.success && steps.github.success && (options.skipS3 || steps.s3.failed.length === 0),
+      steps.d1.success &&
+      steps.github.success &&
+      (options.skipS3 || steps.s3.failed.length === 0) &&
+      steps.gatePurge?.status !== "failed",
     steps,
     warnings,
     published_derivatives_held: publishedDerivativesHeld,
