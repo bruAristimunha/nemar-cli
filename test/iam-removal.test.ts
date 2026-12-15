@@ -13,12 +13,15 @@
 
 import { beforeAll, describe, expect, test } from "bun:test";
 import { version as cliVersion } from "../package.json";
+import { allowLiveHosts } from "./helpers/network-guard";
 import {
   EXPECTED_S3_BUCKET,
   LIVE_TARGET_BLOCKED,
   TEST_CONFIG,
   testRequest as baseTestRequest,
 } from "./setup";
+
+allowLiveHosts(["nemar-dev.s3.us-east-2.amazonaws.com"], "PUT to a signed staging bucket URL.");
 
 const adminKey = TEST_CONFIG.adminApiKey;
 const userKey = TEST_CONFIG.userApiKey;

@@ -1327,7 +1327,8 @@
     "backend/test/email-change-collision-race.test.ts": 67,
     "backend/test/pr-check-sweep.test.ts": 332,
     "test/bids-validator-args-parity.unit.test.ts": 37,
-    "test/upload-resume-adopt-uuid.test.ts": 14852
+    "test/upload-resume-adopt-uuid.test.ts": 14852,
+    "backend/test/network-guard.test.ts": 448
   },
   "version": 1
 }

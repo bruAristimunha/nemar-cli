@@ -334,7 +334,10 @@ describe("GitHub fails during the revoke", () => {
 describe("what a repeat says", () => {
   test("GitHub still down: the answer names how many removals are still owed, not 'finished'", async () => {
     github.failEverything = 500;
-    expect((await revoke()).status).toBe(200);
+    await withFakeResend(async (calls) => {
+      expect((await revoke()).status).toBe(200);
+      expect(revocationEmails(calls)).toHaveLength(1);
+    });
 
     const repeat = await revoke();
 
@@ -352,7 +355,10 @@ describe("what a repeat says", () => {
        VALUES (?, 'Owned Fixture', ?, ?, 0, 'private', 'active')`,
     ).run(owned, targetId, `nemarDatasets/${owned}`);
     github.addCollaborator(owned, TARGET_LOGIN, "maintain");
-    expect((await revoke()).status).toBe(200);
+    await withFakeResend(async (calls) => {
+      expect((await revoke()).status).toBe(200);
+      expect(revocationEmails(calls)).toHaveLength(1);
+    });
     expect(openOwed()).toBe(0);
 
     const repeat = await revoke();
