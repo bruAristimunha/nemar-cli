@@ -21,6 +21,7 @@ import {
   MAX_COLLECTION_MEMBERS,
   NO_RETRY,
   type ResolveOptions,
+  type SourceRecord,
   githubRepoOfUrl,
   isAccessRightsUri,
   licenseStatedInFile,
@@ -1049,11 +1050,17 @@ describe("Figshare collections of up to 100 members and the DataCite rightsList 
     const memberId = 990101;
     const memberDoi = "10.6084/m9.figshare.990101.v1";
     const colDoi = setupCollectionPages(8887530, [memberId]);
-    overrideFigshareArticle(memberId, figshareArticleBody(memberId, { doi: memberDoi, license: null }));
+    overrideFigshareArticle(
+      memberId,
+      figshareArticleBody(memberId, { doi: memberDoi, license: null }),
+    );
     standIn.override(`datacite /dois/${memberDoi}?`, {
       status: 200,
       body: dataciteRights([
-        { rights: "Copyright (C) 2026 The Authors.", rightsUri: "http://rightsstatements.org/vocab/InC/1.0/" },
+        {
+          rights: "Copyright (C) 2026 The Authors.",
+          rightsUri: "http://rightsstatements.org/vocab/InC/1.0/",
+        },
       ]),
     });
     const r = await run(inputs("CC-BY-4.0", [{ DOI: colDoi }]));
@@ -1065,7 +1072,10 @@ describe("Figshare collections of up to 100 members and the DataCite rightsList 
     const memberId = 990102;
     const memberDoi = "10.6084/m9.figshare.990102.v1";
     const colDoi = setupCollectionPages(8887531, [memberId]);
-    overrideFigshareArticle(memberId, figshareArticleBody(memberId, { doi: memberDoi, license: null }));
+    overrideFigshareArticle(
+      memberId,
+      figshareArticleBody(memberId, { doi: memberDoi, license: null }),
+    );
     standIn.override(`datacite /dois/${memberDoi}?`, { status: 503, body: "unavailable" });
     const cache = new Map<string, SourceRecord>();
     const r = await resolveLicenseLineage(inputs("CC-BY-4.0", [{ DOI: colDoi }]), {
@@ -1083,7 +1093,10 @@ describe("Figshare collections of up to 100 members and the DataCite rightsList 
     const memberId = 990103;
     const memberDoi = "10.6084/m9.figshare.990103.v1";
     const colDoi = setupCollectionPages(8887532, [memberId]);
-    overrideFigshareArticle(memberId, figshareArticleBody(memberId, { doi: memberDoi, license: null }));
+    overrideFigshareArticle(
+      memberId,
+      figshareArticleBody(memberId, { doi: memberDoi, license: null }),
+    );
     standIn.override(`datacite /dois/${memberDoi}?`, { status: 404, body: "{}" });
     const r = await run(inputs("CC-BY-4.0", [{ DOI: colDoi }]));
     expect(r.outcome).toBe("unresolved");
@@ -1094,15 +1107,26 @@ describe("Figshare collections of up to 100 members and the DataCite rightsList 
     const memberId = 990104;
     const memberDoi = "10.6084/m9.figshare.990104.v1";
     const colDoi = setupCollectionPages(8887533, [memberId]);
-    overrideFigshareArticle(memberId, figshareArticleBody(memberId, { doi: memberDoi, license: null }));
+    overrideFigshareArticle(
+      memberId,
+      figshareArticleBody(memberId, { doi: memberDoi, license: null }),
+    );
     standIn.override(`datacite /dois/${memberDoi}?`, {
       status: 200,
       body: dataciteRights([
-        { rightsIdentifier: "CC0-1.0", rightsIdentifierScheme: "SPDX", rightsUri: "https://creativecommons.org/publicdomain/zero/1.0/" },
+        {
+          rightsIdentifier: "CC0-1.0",
+          rightsIdentifierScheme: "SPDX",
+          rightsUri: "https://creativecommons.org/publicdomain/zero/1.0/",
+        },
       ]),
     });
     const r = await run(inputs("CC-BY-4.0", [{ DOI: colDoi }]));
     expect(r.outcome).toBe("compatible");
-    expect(r.sources[0]).toMatchObject({ resolver: "figshare", license: "cc0", status: "resolved" });
+    expect(r.sources[0]).toMatchObject({
+      resolver: "figshare",
+      license: "cc0",
+      status: "resolved",
+    });
   });
 });
