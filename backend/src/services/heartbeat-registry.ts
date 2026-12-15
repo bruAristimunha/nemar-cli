@@ -243,6 +243,7 @@ const ENTRIES: HeartbeatEntry[] = [
   // `[compute-tenant]` tags the live sweep here and the week sweep below.
   worker("compute-tenant-live", "30m"),
   worker("oidc-logout", "30m"),
+  worker("zarr-stale-conversion-sweep", "30m"),
   worker("heartbeat-check", "30m", "production", DAY),
 
   // `scheduled()`, the daily trigger, in call order.

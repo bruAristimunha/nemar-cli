@@ -200,6 +200,16 @@ const DYNAMIC: Readonly<Record<string, { count: number; reason: string }>> = {
     reason:
       "the fidelity sweep's verdict stamp: the interpolation is its logic version, a value inside `sweep_stamps`",
   },
+  "services/zarr-stale-conversion-sweep.ts": {
+    count: 2,
+    reason:
+      "both stale-conversion updates interpolate Zarr failure columns and values inside `sweep_stamps`, never visibility",
+  },
+  "routes/callbacks/zarr-ready.ts": {
+    count: 2,
+    reason:
+      "the ready and failed callbacks interpolate only the value assigned to `sweep_stamps`, never visibility",
+  },
 };
 
 /** Literals holding a `visibility =` outside a condition or a classified statement, each judged by hand. */

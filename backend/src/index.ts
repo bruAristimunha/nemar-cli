@@ -176,6 +176,7 @@ import {
 import { setWorkerRouteSource } from "./services/worker-route-table";
 import { publishZarrCatalog } from "./services/zarr-catalog";
 import { runZarrFidelitySweep } from "./services/zarr-fidelity-sweep";
+import { runZarrStaleConversionSweep } from "./services/zarr-stale-conversion-sweep";
 import type { Bindings, Variables } from "./types/bindings";
 
 // Create the API app with all routes
@@ -1532,6 +1533,24 @@ const workerHandlers = recordHandlerFailures({
             .catch((err) =>
               console.error(
                 "[oidc-logout] tick failed:",
+                err instanceof Error ? (err.stack ?? err.message) : err,
+              ),
+            ),
+        );
+        // Production-only by AGENTS.md's default and absent from DEV_CRON_ALLOWLIST.
+        // The sweep also skips non-production itself and only writes D1 (no mail, GitHub or bucket).
+        ctx.waitUntil(
+          beat("zarr-stale-conversion-sweep", () => runZarrStaleConversionSweep(env))
+            .then((r) => {
+              if (r && r.seen + r.failed > 0) {
+                console.log(
+                  `[zarr-stale-conversion-sweep] seen=${r.seen} failed=${r.failed} requeued=${r.requeued}`,
+                );
+              }
+            })
+            .catch((err) =>
+              console.error(
+                "[zarr-stale-conversion-sweep] sweep failed:",
                 err instanceof Error ? (err.stack ?? err.message) : err,
               ),
             ),

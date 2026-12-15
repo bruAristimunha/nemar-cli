@@ -115,6 +115,8 @@ const SWEEP_WIRING: Record<
   runSignalDefaultsSweep: "cron-wrapped",
   runSignalDefaultsSweepCron: "prod-only",
   runZarrFidelitySweep: "all-envs",
+  // Silent Zarr conversions are checked on the 30-minute production tick.
+  runZarrStaleConversionSweep: "tick-prod-only",
   // #1409: mints a GitHub App token against the shared nemarDatasets org
   // to read PRIVATE dataset repositories, and emails a real depositor when
   // it finds something. Either disqualifies it from the dev tick.

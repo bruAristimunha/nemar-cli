@@ -122,6 +122,15 @@ export const ANONYMITY_ATTEMPTED_AT_PATH = "$.anonymity_attempted_at";
  */
 export const ZARR_REQUEUE_AT_PATH = "$.zarr_requeue_at";
 
+/** When the last converting callback arrived or the sweep first saw an unstamped pending row. */
+export const ZARR_CONVERTING_AT_PATH = "$.zarr_converting_at";
+
+/** When the sweep failed a silent conversion, also used as the stamp for any requeue it issued. */
+export const ZARR_SILENT_AT_PATH = "$.zarr_silent_at";
+
+/** Consecutive silent conversions with no terminal callback between them. */
+export const ZARR_SILENT_COUNT_PATH = "$.zarr_silent_count";
+
 // ============================================================================
 // Four sweeps' resumability markers
 // ============================================================================

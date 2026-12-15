@@ -67,7 +67,9 @@ import shutil
 import signal
 import subprocess
 import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -1402,7 +1404,10 @@ def test_a_subject_info_refusal_stops_the_drain_and_fails_nothing(ack_run) -> No
     assert _calls_for(qpy_calls, "done") == []
 
 
-def test_a_refusal_still_posts_the_drivers_callback(ack_run, tmp_path: Path) -> None:
+@pytest.mark.parametrize("terminal_exit", [0, 22], ids=["posted", "undelivered"])
+def test_a_refusal_still_posts_the_drivers_callback(
+    ack_run, tmp_path: Path, terminal_exit: int
+) -> None:
     """Deliberate: the `converting` POST at the start of the attempt already set
     the dataset's zarr_status to pending and cleared its failure detail, so
     skipping the refusal's callback would keep nothing and leave the dashboard
@@ -1410,7 +1415,11 @@ def test_a_refusal_still_posts_the_drivers_callback(ack_run, tmp_path: Path) -> 
     goes out on exit 78 as on any other outcome."""
     run, _qpy_calls, _ack_file, _log = ack_run
     curl_log = tmp_path / "curl.log"
-    _write_exec(tmp_path / "fakebin" / "curl", '#!/bin/sh\necho "$@" >> "$CURL_LOG"\nexit 0\n')
+    _write_exec(
+        tmp_path / "fakebin" / "curl",
+        '#!/bin/sh\necho "$@" >> "$CURL_LOG"\n'
+        'case "$*" in *.callback.json) exit "$TERMINAL_POST_EXIT";; esac\nexit 0\n',
+    )
 
     proc = run(
         extra_env={
@@ -1419,13 +1428,20 @@ def test_a_refusal_still_posts_the_drivers_callback(ack_run, tmp_path: Path) -> 
             "FAKE_DRIVER_CALLBACK": '{"dataset_id": "nm000901", "status": "failed"}',
             "NEMAR_WEBHOOK_TOKEN": "test-token",
             "CURL_LOG": str(curl_log),
+            "TERMINAL_POST_EXIT": str(terminal_exit),
         }
     )
 
     assert proc.returncode == 78, proc.stdout + proc.stderr
     calls = curl_log.read_text().splitlines()
-    assert any('"status":"converting"' in c for c in calls), calls
-    assert any("--data @" in c and c.rstrip().endswith(".callback.json") for c in calls), calls
+    (converting,) = [c for c in calls if '"status":"converting"' in c]
+    (terminal,) = [c for c in calls if "--data @" in c and c.rstrip().endswith(".callback.json")]
+    assert "--fail" not in converting.split()
+    assert "--retry" not in converting.split()
+    assert "--fail" in terminal.split()
+    assert "--retry" in terminal.split()
+    undelivered = "terminal callback not delivered after retries (curl exit 22)"
+    assert (undelivered in proc.stderr) == (terminal_exit == 22)
     assert "zarr_status in D1 reads failed" in proc.stderr
 
 
@@ -1784,6 +1800,57 @@ def _function_source(name: str) -> str:
     start = lines.index(f"{name}() {{")
     end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
     return "\n".join(lines[start : end + 1])
+
+
+@pytest.mark.parametrize(
+    ("statuses", "exit_code"), [([500, 500, 200], 0), ([404], 22)], ids=["retry-500", "fail-404"]
+)
+def test_terminal_callback_delivery(tmp_path: Path, statuses: list[int], exit_code: int) -> None:
+    callback = tmp_path / "dataset.callback.json"
+    payload = b'{"dataset_id":"nm000901", "status":"failed","error":"would_remove_every_store"}'
+    callback.write_bytes(payload)
+    log = tmp_path / "curl.log"
+    received: list[bytes] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            assert self.path == "/zarr-ready"
+            assert self.headers["X-Webhook-Token"] == "test-token"
+            received.append(self.rfile.read(int(self.headers["Content-Length"])))
+            index = len(received) - 1
+            self.send_response(statuses[min(index, len(statuses) - 1)])
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            proc = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"set -uo pipefail\n{_function_source('post_terminal_callback')}\n"
+                    'post_terminal_callback "$1"',
+                    "bash",
+                    str(callback),
+                ],
+                env={
+                    **base_env(tmp_path, tmp_path),
+                    "CALLBACK_URL": f"http://127.0.0.1:{server.server_port}/zarr-ready",
+                    "NEMAR_WEBHOOK_TOKEN": "test-token",
+                    "LOG_FILE": str(log),
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert proc.returncode == exit_code, proc.stderr + log.read_text()
+    assert received == [payload] * len(statuses)
 
 
 def _driver_argv(tmp_path: Path, *call_args: str) -> list[str]:
