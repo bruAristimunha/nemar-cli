@@ -28,6 +28,9 @@ import {
 export const D1_TICK_STATEMENT_THRESHOLD = 800;
 
 const JOB_ID = "heartbeat-check";
+const checkEntry = HEARTBEAT_REGISTRY.find(({ id }) => id === JOB_ID);
+if (!checkEntry) throw new Error("Missing heartbeat-check registry entry");
+const PULL_FRESHNESS_MS = (checkEntry.everyMinutes + checkEntry.graceMinutes) * 60_000;
 const TRACKING_REPO = "nemarDatasets/.github";
 const TRACKING_LABEL = "scheduled-late";
 const TRACKING_TITLE = "Scheduled jobs late or failing";
@@ -49,24 +52,41 @@ const UPDATE_WORKFLOW = `UPDATE job_heartbeats SET
   last_run_url = COALESCE(?9, last_run_url),
   updated_at = ?10
   WHERE job_id = ?1`;
+// A pull that finds no completed runs still records when it looked.
+const STAMP_PULL = "UPDATE job_heartbeats SET updated_at = ?2 WHERE job_id = ?1";
 
 // Include every stored trigger, including "unknown", while using the (cron, started_at) index.
 export const TICK_INDEX_PREFIX = "cron IN (SELECT DISTINCT cron FROM scheduled_tick_runs)";
 
-type EvaluationRow = Pick<JobHeartbeatRow, "first_seen_at" | "last_ok_at" | "last_outcome">;
+type EvaluationRow = Pick<
+  JobHeartbeatRow,
+  "first_seen_at" | "last_finished_at" | "last_ok_at" | "last_outcome" | "updated_at"
+>;
 type JobStatus = "on_time" | "late" | "failing" | "unreadable" | "not_wired";
 
-/** An unavailable pull is passed independently of any historical row. */
+/**
+ * `clock: "current"` judges every row at `now` (the daily check, which decides the tracking issue).
+ * `clock: "pull"` judges a GitHub row at its last pull while that pull is fresh (the admin list and
+ * the weekly report). A row counts as pulled only once a pull recorded a finished run
+ * (`last_finished_at`); after that every pull, including one that finds no runs, stamps
+ * `updated_at`. A seed-only row's `updated_at` is its seeding time, not a pull, so it is judged at
+ * `now`: a missing pull never makes a late job look on time.
+ */
 export function evaluateJob(
   entry: HeartbeatEntry,
   row: EvaluationRow | null,
   now: Date,
-  unreadable = false,
+  { unreadable = false, clock }: { unreadable?: boolean; clock: "pull" | "current" },
 ): JobStatus {
   if (!entry.wired) return "not_wired";
   if (unreadable || row === null) return "unreadable";
   const anchor = Date.parse(`${(row.last_ok_at ?? row.first_seen_at).replace(" ", "T")}Z`);
-  if (now.getTime() - anchor > (entry.everyMinutes + entry.graceMinutes) * 60_000) {
+  let evaluatedAt = now.getTime();
+  if (clock === "pull" && entry.source === "github" && row.last_finished_at !== null) {
+    const pulledAt = Date.parse(`${row.updated_at.replace(" ", "T")}Z`);
+    if (evaluatedAt - pulledAt <= PULL_FRESHNESS_MS) evaluatedAt = pulledAt;
+  }
+  if (evaluatedAt - anchor > (entry.everyMinutes + entry.graceMinutes) * 60_000) {
     return "late";
   }
   return row.last_outcome && row.last_outcome !== "ok" ? "failing" : "on_time";
@@ -210,7 +230,7 @@ async function privateReader(env: Bindings): Promise<GitHubRead | null> {
 
 type WorkflowObservation =
   | { kind: "unavailable" }
-  | { kind: "absent" }
+  | { kind: "absent"; write: D1PreparedStatement }
   | { kind: "present"; write: D1PreparedStatement };
 
 async function pullWorkflow(
@@ -232,7 +252,9 @@ async function pullWorkflow(
   runs.sort((a, b) => b.created_at.localeCompare(a.created_at));
   const newest = runs[0];
   const disabled = workflow.state !== "active";
-  if (!newest && !disabled) return { kind: "absent" };
+  if (!newest && !disabled) {
+    return { kind: "absent", write: db.prepare(STAMP_PULL).bind(entry.id, now) };
+  }
   const outcome = disabled ? "disabled" : outcomes[newest.conclusion];
   const successIndex = runs.findIndex((run) => run.conclusion === "success");
   const success = runs[successIndex];
@@ -513,7 +535,7 @@ export async function runHeartbeatCheckCron(
   const unreadableIds = new Set<string>();
   const writes: D1PreparedStatement[] = [];
   for (const [i, pull] of pulls.entries()) {
-    if (pull.kind === "present") writes.push(pull.write);
+    if (pull.kind !== "unavailable") writes.push(pull.write);
     if (pull.kind === "unavailable") unreadableIds.add(wired[i].id);
   }
   if (writes.length) await db.batch(writes);
@@ -550,7 +572,14 @@ export async function runHeartbeatCheckCron(
   const byId = new Map(rows.map((row) => [row.job_id, row]));
   const jobs = registry.map((entry) => {
     const row = byId.get(entry.id) ?? null;
-    return { entry, row, status: evaluateJob(entry, row, now, unreadableIds.has(entry.id)) };
+    return {
+      entry,
+      row,
+      status: evaluateJob(entry, row, now, {
+        unreadable: unreadableIds.has(entry.id),
+        clock: "current",
+      }),
+    };
   });
   const { results: ticks } = await db
     .prepare(

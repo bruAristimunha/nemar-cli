@@ -247,9 +247,7 @@ export async function archiveRetrySweep(env: Bindings): Promise<void> {
     const policy = shouldSkipArchive({ totalBytes: row.file_size, totalFiles: row.total_files });
     if (policy.skip) {
       try {
-        await env.DB.prepare(ARCHIVE_SKIP_UPDATE_SQL)
-          .bind(policy.reason ?? "archive skipped (size policy)", row.dataset_id)
-          .run();
+        await env.DB.prepare(ARCHIVE_SKIP_UPDATE_SQL).bind(policy.reason, row.dataset_id).run();
         overPolicy++;
       } catch (err) {
         console.error(

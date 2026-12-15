@@ -8,7 +8,8 @@ interface HeartbeatLedger {
   jobs: {
     id: string;
     status: string;
-    row: { last_ok_at: string | null; last_outcome: string | null } | null;
+    source: string;
+    row: { last_ok_at: string | null; last_outcome: string | null; updated_at: string } | null;
   }[];
   ticks: {
     cron: string;
@@ -29,9 +30,10 @@ function printLedger(ledger: HeartbeatLedger, lateOnly: boolean): void {
   console.log("Jobs (UTC)");
   if (jobs.length === 0)
     console.log(lateOnly ? "  No late, failing or never reported jobs." : "  No jobs.");
-  for (const { id, status, row } of jobs) {
+  for (const { id, source, status, row } of jobs) {
+    const pulled = source === "github" ? `  pulled: ${plain(row?.updated_at) || "never"}` : "";
     console.log(
-      `  ${plain(id)}  ${plain(status)}  last ok: ${plain(row?.last_ok_at) || "never"}  last outcome: ${plain(row?.last_outcome) || "none"}`,
+      `  ${plain(id)}  ${plain(status)}  last ok: ${plain(row?.last_ok_at) || "never"}  last outcome: ${plain(row?.last_outcome) || "none"}${pulled}`,
     );
   }
 

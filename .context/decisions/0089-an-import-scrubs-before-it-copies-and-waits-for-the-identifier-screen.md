@@ -2,6 +2,7 @@
 
 **Status:** accepted
 **Superseded in part by:** ADR 0156 (finalize's wait)
+**Superseded in part by:** [A mirror's FIF recording the scrub cannot read is imported unchecked, with an attestation](0183-a-mirrors-unreadable-fif-recording-is-imported-with-an-attestation.md) (first imports of unread FIFs)
 **Amended by:** ADR 0157 (an OpenNeuro mirror's screen may be acknowledged by the server)
 **Date:** 2026-10-06
 **Owner:** Seyed Yahya Shirazi

@@ -189,11 +189,9 @@ export interface Bindings {
    *  is unchanged; staging sets mcp-test.nemar.org so the one dev worker
    *  answers on the -test host. See index.ts host fork and routes/mcp.ts. */
   MCP_HOSTNAME?: string;
-  /** Hostname of the public derivative host (plan derivative-store-direct, card D5; ADR 0178). Unlike the
-   *  hosts above it has no default that lights it: the host fork sends `derivatives.nemar.org` to the sub-app
-   *  when this is unset, and the sub-app answers 404 to every request until this is set. Only staging's
-   *  `[env.dev.vars]` sets it (`derivatives-test.nemar.org`); production's is card D5P's. See
-   *  routes/derivatives-host.ts. */
+  /** Hostname set in production and staging (ADR "The public derivative host is the Zarr host's twin,
+   *  and lists only stored derivatives"). If unset, the host fork sends `derivatives.nemar.org` to the
+   *  sub-app and the sub-app answers 404 to every request. See routes/derivatives-host.ts. */
   DERIVATIVES_HOSTNAME?: string;
   /** Base origin for data-plane bytes_url links embedded in served manifests
    *  (epic #923), no trailing slash. Defaults to https://data.nemar.org so prod
@@ -205,10 +203,8 @@ export interface Bindings {
   MAINTENANCE_MODE?: MaintenanceMode;
   /** Sender for outbound emails, e.g. "NEMAR Archive <noreply@nemar.org>".
    *  Falls back to DEFAULT_FROM_EMAIL in email.ts if unset/empty.
-   *  The domain must be verified with the provider the worker sends through
-   *  (the Resend account tied to RESEND_API_KEY, or the Cloudflare Email
-   *  Service for EMAIL_PROVIDER=cloudflare), otherwise the send is rejected
-   *  (caught and logged per-site). */
+   *  The address must be allowed by the EMAIL binding and its domain verified by the
+   *  Cloudflare Email Service, or the send is rejected (caught and logged per-site). */
   FROM_EMAIL?: string;
   /** Days a support ticket's raw record is kept before the retention purge (epic #1893 phase 6a,
    *  ADR 0112): 730 in production, 30 on staging. A whole number from 1 to 36500; unset, empty or
@@ -217,19 +213,7 @@ export interface Bindings {
   /** Inbound messages one sender address may send per hour before further ones are filed quietly
    *  as `rate_limited` (ADR 0113). A whole number from 1 to 100000; unset or invalid means 20. */
   MAIL_SENDER_HOURLY_CAP?: string;
-  /** Which provider sends mail (epic #1893, ADR 0110): "cloudflare"
-   *  (case-insensitive) sends through the EMAIL binding; unset, empty or
-   *  "resend" is Resend. Set only in [env.dev] while staging proves the move.
-   *  Any other value, and "cloudflare" with no EMAIL binding, is a
-   *  configuration error, never a silent fallback to Resend
-   *  (services/email.ts resolveEmailProvider). */
-  EMAIL_PROVIDER?: string;
-  /** "resend" lets a send that Cloudflare refused for a quota or account
-   *  reason (services/email.ts RESEND_FALLBACK_CODES) go out once through
-   *  Resend. Unset or anything else: no fallback. Never set in [env.dev], so
-   *  staging cannot reach Resend. Also needs a non-blank RESEND_API_KEY. */
-  EMAIL_FALLBACK?: string;
-  /** Cloudflare Email Service `send_email` binding. In [env.dev] it is
+  /** Outbound mail uses this Cloudflare Email Service `send_email` binding. In [env.dev] it is
    *  restricted to the staging sender addresses, so the dev worker cannot
    *  send as nemar.org. Optional: absent on every other worker. */
   EMAIL?: CloudflareSendEmail;
@@ -251,8 +235,8 @@ export interface Bindings {
    *  .example, .invalid or .localhost; a real-domain entry admits nothing
    *  (issue #1280). Dev D1 is not
    *  purged of the `users` table (roughly 609 real emails, see AGENTS.md)
-   *  and the dev worker holds a live RESEND_API_KEY, so every send in a
-   *  non-production ENVIRONMENT is refused unless the recipient matches an
+   *  and the dev worker holds a live EMAIL binding that restricts senders, not recipients.
+   *  A send in a non-production ENVIRONMENT is refused unless the recipient matches an
    *  entry here (services/email.ts's sendEmail / services/broadcast.ts's
    *  sendBroadcast). Unset means nothing is allow-listed -- every
    *  non-production send is refused, fail-closed. Ignored in production. */
@@ -310,7 +294,6 @@ export interface Bindings {
   GITHUB_ADMIN_PAT: string;
   AWS_ACCESS_KEY_ID: string;
   AWS_SECRET_ACCESS_KEY: string;
-  RESEND_API_KEY: string;
   ZENODO_API_KEY: string;
   ZENODO_SANDBOX_API_KEY?: string; // Optional - for sandbox testing
   EZID_USERNAME: string; // EZID DOI service credentials (production)
@@ -486,6 +469,7 @@ export interface Bindings {
   // deploy and does not show in the file, so the review-ruleset routes report what the Worker
   // reads as `auto_require`.
   PR_REVIEW_AUTO_REQUIRE?: string; // "1" lets the automatic paths put the review ruleset on
+  CENTRAL_CHECK_DISPATCH?: string;
 
   // Publication review (ADR 0102). When PUBLICATION_REVIEW_ENABLED is exactly "1", a stored
   // identifier-screen result whose gate is clear or acknowledge starts a model review of the
@@ -568,7 +552,7 @@ export interface Bindings {
   // objects (index.json, a store's zarr.json) on re-conversion. All optional:
   // unset => the trigger/callback still work, the purge degrades to TTL-only.
   ZARR_CACHE_BASE_URL?: string; // e.g. "https://zarr.nemar.org" (cache host, no trailing slash needed)
-  CLOUDFLARE_API_TOKEN?: string; // Workers secret; scoped token with Zone.Cache Purge on the SCCN zone
+  CLOUDFLARE_CACHE_PURGE_TOKEN?: string; // Workers secret; scoped token with Zone.Cache Purge on the SCCN zone
   CLOUDFLARE_ZONE_ID?: string; // SCCN zone id for the cache host
 }
 

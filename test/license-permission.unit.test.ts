@@ -378,6 +378,7 @@ describe("what a permission clears in the derivation", () => {
     license_permission: permitted
       ? { recorded_at: "2026-11-25 18:30:00", recorded_by: "yahya", ticket_id: 412 }
       : null,
+    previous_denial: null,
   });
   const codes = (permitted: boolean, fail: boolean) => {
     const r = report(fail);
@@ -391,16 +392,16 @@ describe("what a permission clears in the derivation", () => {
     expect(codes(false, false)).toEqual(["license_lineage_unconfirmed"]);
     expect(codes(true, false)).toEqual([]);
     const r = report(false);
-    expect(storedVerdictWithPermission("action_required", r, true)).toBe("pass");
-    expect(storedVerdictWithPermission("action_required", r, false)).toBe("action_required");
+    expect(storedVerdictWithPermission("action_required", r, true, null)).toBe("pass");
+    expect(storedVerdictWithPermission("action_required", r, false, null)).toBe("action_required");
     // A stored column its report does not explain is kept: a permission never raises it.
-    expect(storedVerdictWithPermission("fail", r, true)).toBe("fail");
+    expect(storedVerdictWithPermission("fail", r, true, null)).toBe("fail");
   });
 
   test("it never clears another reason: a failed question stands, and so does the fail", () => {
     expect(codes(false, true)).toEqual(["question_failed", "license_lineage_unconfirmed"]);
     expect(codes(true, true)).toEqual(["question_failed"]);
-    expect(storedVerdictWithPermission("fail", report(true), true)).toBe("fail");
+    expect(storedVerdictWithPermission("fail", report(true), true, null)).toBe("fail");
   });
 });
 

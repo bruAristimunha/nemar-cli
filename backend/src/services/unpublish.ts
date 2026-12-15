@@ -42,6 +42,7 @@ import { auditLogStatement } from "../db/audit-log.js";
 import type { Bindings } from "../types/bindings.js";
 import { OPEN_REQUEST_STATUSES_SQL } from "./approval-dispatch.js";
 import { isReservedFixtureId } from "./datasetId.js";
+import { type GateDefer, gatePurgeError } from "./public-gate.js";
 import { applyDatasetVisibility } from "./visibility.js";
 import { toFailedVisibilityStep } from "./withdraw.js";
 import type { VisibilityStepResult } from "./withdraw.js";
@@ -73,10 +74,18 @@ export type UnpublishResult =
        * reset. The dataset is private; re-running unpublish finishes the reset.
        */
       record_error?: string;
+      /**
+       * Set when the dataset is private everywhere but the data plane's cached public answer could not
+       * be purged (ADR 0173): its files can still be served until the entry is purged or expires. The
+       * unpublish stands; this is a failure, never reported as success.
+       */
+      gate_purge_error?: string;
     };
 
 export interface UnpublishOptions {
   dryRun?: boolean;
+  /** The request's `waitUntil`, for the gate purge's delayed second attempt (ADR 0173). */
+  defer?: GateDefer;
   /** Acting admin user id for the audit-log row. */
   actorUserId?: number | null;
 }
@@ -214,7 +223,7 @@ export async function unpublishDataset(
     };
   }
 
-  const flip = await applyDatasetVisibility(env, datasetId, "private");
+  const flip = await applyDatasetVisibility(env, datasetId, "private", { defer: opts.defer });
   if (!flip.ok) {
     // Nothing else was written: the publication record still describes the dataset as it is,
     // and a retry starts from the same state.
@@ -227,6 +236,8 @@ export async function unpublishDataset(
       dois_untouched,
     };
   }
+
+  const gate_purge_error = gatePurgeError(flip.gatePurge);
 
   // The visibility change is made and cannot be rolled back from here, so a failure of the
   // record reset is reported as exactly that, with the way out, and not as a bare 500.
@@ -255,6 +266,7 @@ export async function unpublishDataset(
       publication_requests_reset: 0,
       dois_untouched,
       record_error: `Visibility applied, publication record not reset (${errMsg(resetError)}); re-run unpublish to finish`,
+      ...(gate_purge_error ? { gate_purge_error } : {}),
     };
   }
 
@@ -270,6 +282,7 @@ export async function unpublishDataset(
         case: decision.case,
         publication_requests_reset: resetChanges,
         spec_warning: flip.specWarning ?? null,
+        gate_purge: flip.gatePurge?.status ?? null,
         concept_doi: dataset.concept_doi,
         version_dois: dois_untouched.versions,
         ezid_called: false,
@@ -290,5 +303,6 @@ export async function unpublishDataset(
     publication_requests_reset: resetChanges,
     dois_untouched,
     warning,
+    ...(gate_purge_error ? { gate_purge_error } : {}),
   };
 }

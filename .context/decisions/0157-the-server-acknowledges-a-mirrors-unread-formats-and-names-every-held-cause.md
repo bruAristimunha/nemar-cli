@@ -3,6 +3,7 @@
 **Status:** accepted
 **Date:** 2026-12-03
 **Owner:** Seyed Yahya Shirazi
+**Superseded in part by:** [An OpenNeuro mirror's license is its upstream's](0181-an-openneuro-mirrors-license-is-its-upstreams.md) (the `license-unknown` hold when neither mirror record supplies a tag)
 **Amends:** ADR 0086 (the batch acknowledgment is an administrator's act; and, by the lead ruling of 2026-12-03, its credited partial reads, which no longer include `time` or `recordings-unread`) and ADR 0089 (a held import is published only by a person), for OpenNeuro mirrors (`on` ids) only
 
 Epic #2713, issue #2715.
@@ -75,6 +76,11 @@ The per-screen admin mail says a mirror may be published automatically when it i
 - A mirror whose history holds an image the screen counted but the tree does not is held for a person even if the file is a harmless figure: unnamed is not assumed harmless.
 - Every mirror screened before the screen reported `bids_photo_files` is held as `photo-or-face` until it is screened again.
 - `scrub-needed` waits for an administrator with the correction tooling; nothing retries it.
+
+**Amendment 2026-12-12:** Both acknowledgments refuse `annotations-budget` as `annotations_budget`, alongside the existing `person_field_unread` refusal.
+When both reasons are present, `person_field_unread` takes precedence.
+The remaining EDF+/BDF+ annotations are in the recording's data records and require manual review because a re-run stops at the same read or byte limit.
+A mirror records the cause `no-rule` and held detail `annotations_budget`.
 
 ## Alternatives considered
 

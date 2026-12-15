@@ -43,6 +43,7 @@ import {
   pathAnswerCacheKey,
   resetManifestAnswerMemo,
 } from "../src/services/manifest-source";
+import { latestAliasKey, publicGateKey } from "../src/services/public-gate";
 import type { Bindings, Variables } from "../src/types/bindings";
 import { DrainingCache, keyFor } from "./helpers/cache";
 import { freshDb, realD1 } from "./helpers/d1";
@@ -76,6 +77,8 @@ const PRIOR_TEXT = JSON.stringify(PRIOR, null, 2);
 const SMALL = "nm000132";
 const SMALL_OBJECT = `/${SMALL}/version/v1.1.1.json`;
 const ORIGIN = "https://data.nemar.org";
+/** The public gate's own entries (ADR 0173), which every request looks up before any manifest layer. */
+const notGate = (key: string) => !key.includes("/__nemar-internal/public-gate/");
 const ANSWER_PREFIX = `${ORIGIN}/__nemar-internal/manifest-answer/`;
 const BYPASS = "path-answer-suite-bypass";
 const T0 = Date.parse("2026-12-02T12:00:00.000Z");
@@ -180,6 +183,7 @@ function env(): Bindings {
     DB: realD1(db),
     ENVIRONMENT: "test",
     DATA_BASE_URL: ORIGIN,
+    DATA_HOSTNAME: "data.nemar.org",
     S3_ENDPOINT_URL: s3.url,
     S3_BUCKET: "nemar",
     AWS_REGION: "us-east-2",
@@ -496,7 +500,7 @@ describe("(b) a rewritten manifest is never answered from the old entry", () => 
 });
 
 describe("(c) the visibility gate runs before the per-path cache", () => {
-  test("a dataset flipped private with a warm entry is refused without a match", async () => {
+  test("a dataset flipped private with a warm entry is refused without a per-path match once its gate key is purged", async () => {
     const path = "participants.tsv";
     const url = urlOf(SMALL, "v1.1.1", path);
     await send(url, { method: "HEAD" });
@@ -505,15 +509,20 @@ describe("(c) the visibility gate runs before the per-path cache", () => {
     expect(cache.answerKeysStored().length).toBe(1);
 
     db.prepare("UPDATE datasets SET visibility = 'private' WHERE dataset_id = ?").run(SMALL);
+    // What the flip's purge does at Cloudflare (ADR 0173): the cached public gate answer is gone.
+    cache.store.delete(publicGateKey(env(), SMALL));
     resetManifestAnswerMemo();
     const matchesBefore = cache.matches;
+    const keysBefore = cache.matchedKeys.length;
     s3.log.length = 0;
     for (const init of [{}, { method: "HEAD" }, { headers: { Range: "bytes=0-99" } }]) {
       const res = await send(url, init);
       expect(res.status).toBe(404);
       if (init.method !== "HEAD") expect(await res.json()).toEqual({ error: "Dataset not found" });
     }
-    expect(cache.matches).toBe(matchesBefore);
+    // Only the gate's own lookups, each a miss; the per-path entry is never asked.
+    expect(cache.matches).toBe(matchesBefore + 3);
+    expect(cache.matchedKeys.slice(keysBefore).filter(notGate)).toEqual([]);
     expect(readsOf(SMALL)).toEqual([]);
   });
 });
@@ -530,8 +539,10 @@ describe("(d) latest is keyed by the version it resolves to", () => {
       expect(manifestDesc(res)).toBe("answer");
       expect(await snapshot(res)).toEqual(expected);
     }
+    // The one key that names `latest` is the file path's own 60 s alias (ADR 0173), not a manifest layer.
+    const alias = latestAliasKey(env(), SMALL);
     const keys = [...cache.store.keys(), ...cache.matchedKeys, ...cache.putKeys];
-    expect(keys.filter((k) => k.includes("latest"))).toEqual([]);
+    expect(keys.filter((k) => k.includes("latest") && k !== alias)).toEqual([]);
     const key = pathAnswerCacheKey(ORIGIN, SMALL, "v1.1.1", etagOf(SMALL_OBJECT), path);
     expect(cache.answerKeysStored()).toEqual([key]);
     // Stored for the edge copy's own lifetime.
@@ -625,7 +636,7 @@ describe("(f) the 256 KiB floor, counted from the bytes the scan read", () => {
       expect(manifestDesc(res)).toBe("fresh");
       // Exactly one match, the edge copy's: the isolate knows the manifest
       // is under the floor, and a HEAD never reads the git-file cache.
-      expect(cache.matchedKeys.slice(before)).toEqual([edgeKey]);
+      expect(cache.matchedKeys.slice(before).filter(notGate)).toEqual([edgeKey]);
     }
 
     // A memo reset forgets the floor too; the layer is then asked (and has
@@ -655,7 +666,7 @@ describe("(f) the 256 KiB floor, counted from the bytes the scan read", () => {
     // Above the floor a new path IS looked up (and misses) before the scan.
     const before = cache.matchedKeys.length;
     expect(manifestDesc(await send(urlOf(id, "v1.0.0", B), head))).toBe("fresh");
-    expect(cache.matchedKeys.slice(before)).toEqual([
+    expect(cache.matchedKeys.slice(before).filter(notGate)).toEqual([
       edgeKey,
       pathAnswerCacheKey(ORIGIN, id, "v1.0.0", etag, B),
     ]);

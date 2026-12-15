@@ -104,6 +104,9 @@ const GOLDEN: Record<string, { startable: string; notStartable?: string }> = {
   resubmission_note_unaddressed: {
     startable: `Read the note and the previous denial yourself. ${TERM_OVERRIDE}`,
   },
+  previous_denial_unresolved: {
+    startable: `Read the dataset's earlier requests and the note yourself: nemar admin dataset publish list --all --search nm000123. The reviewer's answer about the note is not used. ${TERM_OVERRIDE}`,
+  },
   bids_unconcluded_at_review: {
     startable: `Check the validation run of that commit. ${TERM_OVERRIDE}`,
   },
@@ -253,6 +256,9 @@ const NEUTRAL: Record<string, { startable: string; notStartable?: string }> = {
   resubmission_note_unaddressed: {
     startable: `Read the note and the previous denial yourself. ${NEUTRAL_OVERRIDE}`,
   },
+  previous_denial_unresolved: {
+    startable: `Read the dataset's earlier requests and the note yourself. The reviewer's answer about the note is not used. ${NEUTRAL_OVERRIDE}`,
+  },
   bids_unconcluded_at_review: {
     startable: `Check the validation run of that commit. ${NEUTRAL_OVERRIDE}`,
   },
@@ -279,6 +285,7 @@ const COMMANDS: Record<string, string> = {
   review_limit_reached: START_CMD,
   review_could_not_run: START_CMD,
   license_lineage_unconfirmed: "nemar admin dataset publish license-lineage nm000123",
+  previous_denial_unresolved: "nemar admin dataset publish list --all --search nm000123",
 };
 
 const neutralExpected = (code: string, startable: boolean): string => {
@@ -328,14 +335,14 @@ describe("the neutral cure is what a page prints", () => {
 });
 
 describe("the command is what a terminal runs", () => {
-  test("commandOf is the pinned command for the nine cures that name one, and null for the rest", () => {
+  test("commandOf is the pinned command for the ten cures that name one, and null for the rest", () => {
     let named = 0;
     for (const code of REASON_CODES) {
       const want = COMMANDS[code] ?? null;
       expect(commandOf(code, ID, true)).toBe(want);
       if (want !== null) named++;
     }
-    expect(named).toBe(9);
+    expect(named).toBe(10);
   });
 
   test("the four start codes name no command for a request no start can reach", () => {

@@ -426,7 +426,7 @@ export const NIRX_READER: FormatReader = {
   id: "nirx",
   extensions: [HDR, INF],
   limits: TEXT_HEADER_LIMITS,
-  version: "1",
+  version: "2",
   companions(path, siblings) {
     const base = nirxBase(path);
     if (path.toLowerCase().endsWith(HDR)) {

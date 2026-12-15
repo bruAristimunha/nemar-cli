@@ -80,6 +80,9 @@ export const RESUBMISSION_NOTE_OFFER =
 export const RESUBMISSION_NOTE_RECORDED =
   "Your note is recorded with the request and shown to the administrators.";
 
+export const RESUBMISSION_NOTE_NO_DENIAL =
+  "It answers no earlier denial, so the review does not ask whether it addresses one.";
+
 /** The sentence under the label in the administrator's views, saying what the text is. */
 export const RESUBMISSION_NOTE_PROVENANCE =
   "Written by the depositor. It is not verified and it is not NEMAR's.";

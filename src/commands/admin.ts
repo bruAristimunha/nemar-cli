@@ -126,6 +126,7 @@ import {
   type NeurobagelStatus,
   type NeurobagelVerification,
   type NeurobagelVerifyResult,
+  type PurgeGateResponse,
   type RecordingStatsSweepBatchResponse,
   type ReindexBulkOptions,
   type ReindexBulkResponse,
@@ -176,6 +177,7 @@ import {
   getDoiInfo,
   getEmailPreferences,
   getFleetDrift,
+  getFleetMirrorRulesets,
   getImportStatus,
   getNeurobagelStatus,
   getSummaryCoverage,
@@ -191,6 +193,7 @@ import {
   neurobagelRegenerate,
   neurobagelVerify,
   publishZarrCatalog,
+  purgeDatasetGate,
   readRevokeFailure,
   reconcileCollaborators,
   recordingStatsSweep,
@@ -3743,6 +3746,9 @@ function printTransitionResult(
   if (result.warning) {
     console.log(chalk.yellow(`    warning: ${result.warning}`));
   }
+  if (result.gate_purge_error) {
+    console.log(chalk.red(`    ${result.gate_purge_error}`));
+  }
 }
 
 /** Print one unpublish result (the plan on a dry run, the outcome on an --apply run). */
@@ -3775,6 +3781,7 @@ function printUnpublishResult(tag: string, result: UnpublishResponse): void {
   );
   if (result.warning) console.log(chalk.yellow(`    warning: ${result.warning}`));
   if (result.record_error) console.log(chalk.red(`    ${result.record_error}`));
+  if (result.gate_purge_error) console.log(chalk.red(`    ${result.gate_purge_error}`));
   // Only an execute changed anything: a dry run has nothing to wait for.
   if (!tag && result.visibility.status !== "failed")
     console.log(chalk.dim(`    ${UNPUBLISH_CACHE_NOTE}`));
@@ -3857,6 +3864,8 @@ Examples:
         }
       }
       if (!("skipped" in result) && result.visibility.status === "failed") process.exit(1);
+      // The unpublish stands, but the data plane may keep serving the dataset (ADR 0173).
+      if (!("skipped" in result) && result.gate_purge_error) process.exit(1);
     },
   );
 
@@ -3962,6 +3971,14 @@ addApplyOption(
         } catch (error) {
           results.push({ dataset_id: t.datasetId, error: errorDetail(error) });
         }
+      }
+
+      // A withdrawal whose data-plane purge failed stands, but the dataset may still be served
+      // (ADR 0173): exit 1, with or without --json.
+      if (
+        results.some((r) => r.result && "gate_purge_error" in r.result && r.result.gate_purge_error)
+      ) {
+        process.exitCode = 1;
       }
 
       if (options.json) {
@@ -4083,15 +4100,19 @@ addApplyOption(
 // ============================================================================
 
 /**
- * The `--field` arguments of one `gh workflow run onboard-openneuro.yml`. `openneuro_tag` only when
- * a tag is given: a workflow older than the tag pin has no such input and GitHub answers 422 for an
- * unknown one, so a dispatch without `--tag` keeps its old shape. Exported for the test.
+ * The `--field` arguments of one `gh workflow run onboard-openneuro.yml`.
+ * Omit optional fields unless requested, since older workflows reject unknown inputs.
  */
-export function openNeuroDispatchFields(chunk: string[], tag?: string): string[] {
+export function openNeuroDispatchFields(
+  chunk: string[],
+  tag?: string,
+  normalizeMaxGb?: string,
+): string[] {
   return [
     "--field",
     `openneuro_ids=${chunk.join(",")}`,
     ...(tag !== undefined ? ["--field", `openneuro_tag=${tag}`] : []),
+    ...(normalizeMaxGb !== undefined ? ["--field", `normalize_max_gb=${normalizeMaxGb}`] : []),
   ];
 }
 
@@ -4114,6 +4135,22 @@ export function importTagOptionError(
   return null;
 }
 
+/** Workflow dispatch has a tighter disk budget than an in-process import. */
+export function importBoundOptionError(
+  normalizeMaxGb: string | undefined,
+  ids: string[],
+  local: boolean | undefined,
+  phase: string | undefined,
+): string | null {
+  if (normalizeMaxGb === undefined || local || phase !== undefined) return null;
+  if (!/^[1-9][0-9]?$/.test(normalizeMaxGb) || Number(normalizeMaxGb) > 40) {
+    return "When dispatching, --normalize-max-gb must be an integer from 1 to 40 GiB";
+  }
+  if (ids.length !== 1)
+    return "When dispatching, --normalize-max-gb applies to a single dataset ID";
+  return null;
+}
+
 /**
  * The concurrency group the org copy of onboard-openneuro.yml carries once it runs each dataset in
  * its own group (ADR 0158). The Worker reads the same line (`PER_DATASET_CONCURRENCY_GROUP` in
@@ -4125,6 +4162,8 @@ export const PER_DATASET_CONCURRENCY_GROUP =
 /** The org's onboard workflow, read on `main` (ADR 0158). */
 const ORG_WORKFLOW_CONTENTS =
   "repos/nemarDatasets/.github/contents/.github/workflows/onboard-openneuro.yml?ref=main";
+const MISSING_NORMALIZE_BOUND_INPUT =
+  "the org copy of onboard-openneuro.yml has no normalize_max_gb input yet";
 
 /** More queued runs than this is a rate signal for the server, and the CLI's ceiling per call. */
 export const ONBOARD_QUEUE_LIMIT = 40;
@@ -4171,6 +4210,7 @@ export async function dispatchOpenNeuroImportWorkflow(
   dsIds: string[],
   tag?: string,
   opts: { force?: boolean; overLimitAdvice?: string } = {},
+  normalizeMaxGb?: string,
 ): Promise<OpenNeuroDispatchResult> {
   const { runCommand } = await import("../lib/git-annex/run-command.js");
   const { recordDispatchLease } = await import("../lib/api/admin.js");
@@ -4182,6 +4222,18 @@ export async function dispatchOpenNeuroImportWorkflow(
     "Accept: application/vnd.github.raw+json",
     ORG_WORKFLOW_CONTENTS,
   ]);
+  if (normalizeMaxGb !== undefined) {
+    if (workflow.exitCode !== 0) {
+      return {
+        ok: false,
+        error: `could not verify the normalize_max_gb input in the org copy of onboard-openneuro.yml: ${workflow.stderr.trim() || workflow.stdout.trim()}`,
+      };
+    }
+    // The input declaration has no inline value, unlike the parse job's output of the same name.
+    if (!/^ {6}normalize_max_gb:[ \t]*(?:#.*)?$/m.test(workflow.stdout)) {
+      return { ok: false, error: MISSING_NORMALIZE_BOUND_INPUT };
+    }
+  }
   const perDataset =
     workflow.exitCode === 0 &&
     workflow.stdout.split("\n").some((l) => l.trim() === `group: ${PER_DATASET_CONCURRENCY_GROUP}`);
@@ -4246,13 +4298,20 @@ export async function dispatchOpenNeuroImportWorkflow(
       "onboard-openneuro.yml",
       "--repo",
       "nemarDatasets/.github",
-      ...openNeuroDispatchFields(run, tag),
+      ...openNeuroDispatchFields(run, tag, normalizeMaxGb),
     ]);
     if (result.exitCode !== 0) {
       const rest = [...runs.slice(i + 1).flat(), ...notSent];
+      const stderr = result.stderr.trim();
+      const missingBound =
+        normalizeMaxGb !== undefined &&
+        /\bHTTP 422\b/i.test(stderr) &&
+        /Unexpected inputs/.test(stderr)
+          ? `${MISSING_NORMALIZE_BOUND_INPUT}. `
+          : "";
       return {
         ok: false,
-        error: `${run.join(",")} (run ${i + 1} of ${runs.length}): ${result.stderr.trim()}${rest.length > 0 ? `; not sent: ${rest.join(",")}` : ""}`,
+        error: `${run.join(",")} (run ${i + 1} of ${runs.length}): ${missingBound}${stderr}${rest.length > 0 ? `; not sent: ${rest.join(",")}` : ""}`,
       };
     }
     sent.push(...run);
@@ -4459,7 +4518,7 @@ const importOpenneuroCommand = new Command("openneuro")
   .option("--skip-data", "Skip S3 data copy, metadata only (requires --local)")
   .option(
     "--trust-upstream",
-    "If BIDS validation does not register within the bounded poll, fall back to skip_ci_check=true at approval. OpenNeuro data is pre-validated upstream so this is the recommended setting for OpenNeuro imports (#431).",
+    "For an import id that is not an OpenNeuro mirror: if BIDS validation does not register within the bounded poll, request publication instead of aborting (#431). An `on` mirror skips BIDS validation and is never polled (ADR 0179).",
   )
   .option(
     "--phase <phase>",
@@ -4471,7 +4530,7 @@ const importOpenneuroCommand = new Command("openneuro")
   )
   .option(
     "--normalize-max-gb <n>",
-    "Raise the ceiling on how much data the prepare phase will move from this host (default 5 GiB): data git holds, and recordings the identifier scrub downloads to rewrite their headers. The import aborts rather than silently spending hours on it (ADR 0060, ADR 0089). Recordings whose only change would be their acquisition date are downloaded only if they all fit, and otherwise keep the date (ADR 0091).",
+    "Set the prepare phase data ceiling (default 5 GiB) for data held in git and recordings downloaded for the identifier scrub. When dispatching, the bound is sent to the workflow (1 to 40 GiB, one dataset). The org copy of onboard-openneuro.yml must accept normalize_max_gb. Recordings that only need an acquisition date rewrite keep their date unless they all fit.",
   )
   .option(
     "--tag <tag>",
@@ -4524,6 +4583,17 @@ const importOpenneuroCommand = new Command("openneuro")
         process.exit(1);
       }
 
+      const boundError = importBoundOptionError(
+        options.normalizeMaxGb,
+        ids,
+        options.local,
+        options.phase,
+      );
+      if (boundError !== null) {
+        console.error(chalk.red(boundError));
+        process.exit(1);
+      }
+
       let normalizeMaxBytes: number | undefined;
       if (options.normalizeMaxGb !== undefined) {
         const gb = Number(options.normalizeMaxGb);
@@ -4566,6 +4636,7 @@ const importOpenneuroCommand = new Command("openneuro")
         const { parseShardArg } = await import("../lib/s3-server-copy.js");
         const opts = {
           workDir: options.dir,
+          local: options.local === true,
           skipData: options.skipData,
           trustUpstream: options.trustUpstream,
           persistStaging: true,
@@ -4598,6 +4669,7 @@ const importOpenneuroCommand = new Command("openneuro")
         try {
           await importOpenNeuro(ids[0], {
             workDir: options.dir,
+            local: true,
             skipData: options.skipData,
             trustUpstream: options.trustUpstream,
             normalizeMaxBytes,
@@ -4619,10 +4691,15 @@ const importOpenneuroCommand = new Command("openneuro")
         ),
       );
 
-      const dispatch = await dispatchOpenNeuroImportWorkflow(ids, options.tag, {
-        force: options.force,
-        overLimitAdvice: "send fewer, or pass --force to send them all past the queue's headroom",
-      });
+      const dispatch = await dispatchOpenNeuroImportWorkflow(
+        ids,
+        options.tag,
+        {
+          force: options.force,
+          overLimitAdvice: "send fewer, or pass --force to send them all past the queue's headroom",
+        },
+        options.normalizeMaxGb,
+      );
       if (!dispatch.ok) {
         console.error(chalk.red(`Failed to dispatch workflow: ${dispatch.error}`));
         console.error(
@@ -4799,6 +4876,14 @@ importCommand
             `  ${r.dataset_id.padEnd(12)} ${(r.source_id || "-").padEnd(12)} ${r.stage.padEnd(10)} ${color(r.status.padEnd(12))} ${updated}`,
           );
           if (r.last_error) console.log(chalk.red(`    ${r.last_error}`));
+          if (r.scrub_unchecked && r.scrub_unchecked_total != null) {
+            console.log(
+              `    unchecked recordings (${r.scrub_unchecked.length} of ${r.scrub_unchecked_total}):`,
+            );
+            for (const { path, key, word } of r.scrub_unchecked) {
+              console.log(`      ${plain(path)}  ${plain(key ?? "-")}  ${plain(word)}`);
+            }
+          }
           if (r.workflow_run_url) console.log(chalk.dim(`    run: ${r.workflow_run_url}`));
           if (r.blocklisted) {
             console.log(
@@ -5671,6 +5756,9 @@ fleetCommand
           );
         }
       }
+      for (const repo of r.repos) {
+        if (repo.note) console.log(chalk.dim(`  ${repo.dataset_id}: ${repo.note}`));
+      }
       console.log();
     } catch (error) {
       if (error instanceof ApiError) spinner.fail(error.message);
@@ -5683,16 +5771,96 @@ fleetCommand
   });
 
 fleetCommand
+  .command("mirror-rulesets")
+  .description("List missing published mirror branch rulesets and optionally backfill them")
+  .option("--after <id>", "Continue after this dataset ID")
+  .option("--limit <n>", "Max repos to scan (default 25, max 50)", "25")
+  .option("--apply", "Backfill missing branch rulesets on this page")
+  .option("--json", "Output JSON")
+  .action(async (options) => {
+    if (!requireAuth()) return;
+    try {
+      const page = await getFleetMirrorRulesets({
+        after: options.after,
+        limit: Number.parseInt(options.limit, 10) || 25,
+      });
+      const applied: Array<{
+        dataset_id: string;
+        branch_ruleset: { status: string; detail?: string };
+        tag_ruleset: { status: string; detail?: string };
+      }> = [];
+      if (options.apply) {
+        for (const datasetId of page.missing) {
+          try {
+            const response = await enforceDataset(datasetId, false);
+            const { branch_ruleset, tag_ruleset } = response.result.steps;
+            applied.push({
+              dataset_id: datasetId,
+              branch_ruleset: branch_ruleset ?? {
+                status: "failed",
+                detail: "enforcement returned no branch_ruleset step",
+              },
+              tag_ruleset:
+                tag_ruleset ??
+                (branch_ruleset?.status === "ok"
+                  ? { status: "failed", detail: "enforcement returned no tag_ruleset step" }
+                  : { status: "not attempted" }),
+            });
+          } catch (error) {
+            const failure = { status: "failed", detail: errorDetail(error) };
+            applied.push({
+              dataset_id: datasetId,
+              branch_ruleset: failure,
+              tag_ruleset: failure,
+            });
+          }
+        }
+      }
+
+      if (options.json) {
+        console.log(JSON.stringify(options.apply ? { ...page, applied } : page, null, 2));
+      } else {
+        console.log(
+          `Scanned ${page.scanned}: ${page.present} present, ${page.missing.length} missing, ${page.unknown.length} unknown`,
+        );
+        for (const id of page.missing) console.log(`  Missing: ${id}`);
+        for (const id of page.unknown) console.log(`  Unknown: ${id}`);
+        for (const result of applied) {
+          for (const step of ["branch_ruleset", "tag_ruleset"] as const) {
+            const { status, detail } = result[step];
+            console.log(`  ${result.dataset_id} ${step}: ${status}${detail ? ` (${detail})` : ""}`);
+          }
+        }
+        if (page.next_after) console.log(`Next page: --after ${page.next_after}`);
+      }
+      if (
+        page.unknown.length ||
+        applied.some((r) => r.branch_ruleset.status !== "ok" || r.tag_ruleset.status !== "ok")
+      ) {
+        process.exitCode = 1;
+      }
+    } catch (error) {
+      console.error(chalk.red(errorDetail(error)));
+      process.exitCode = 1;
+    }
+  });
+
+fleetCommand
   .command("enforce")
   .description("Bring dataset repos to the governance spec (single or --all). Dry-run by default.")
   .argument("[dataset-id]", "Dataset to enforce (omit when using --all)")
   .option("--all", "Bulk enforce across a filtered set (owner-only)")
   .option("--apply", "Actually apply changes (default is a dry run)")
+  .option("--force", "Act on nm000103 to nm000107 too (refused otherwise)")
   .option("--prefix <prefix>", "Bulk: filter by id prefix")
   .option("--visibility <vis>", "Bulk: filter by visibility (public|private)")
   .option("--limit <n>", "Bulk: max repos (default 25, max 50)", "25")
   .option("--json", "Output raw JSON")
   .action(async (datasetId, options) => {
+    if (options.all && options.force) {
+      console.error(chalk.red("Error: --force applies to a single dataset"));
+      process.exit(1);
+    }
     if (!requireAuth()) return;
     if (!datasetId && !options.all) {
       console.log(chalk.red("Error: provide a dataset-id or use --all"));
@@ -5707,7 +5875,7 @@ fleetCommand
     const spinner = ora(`${tag}Enforcing spec...`).start();
     try {
       if (datasetId) {
-        const r = await enforceDataset(datasetId, dryRun);
+        const r = await enforceDataset(datasetId, dryRun, options.force === true);
         spinner.succeed(`${tag}${datasetId} (${r.result.visibility})`);
         if (options.json) {
           await writeJson(r, 2);
@@ -6197,7 +6365,7 @@ fleetCommand
           if (!doApply) {
             sp.succeed(`${id}: green (would lock; pass --apply)`);
           } else {
-            const en = await enforceDataset(id, false);
+            const en = await enforceDataset(id, false, options.force === true);
             if (en.result?.steps?.branch_ruleset?.status === "ok") {
               sp.succeed(`${id}: LOCKED`);
               tally.locked++;
@@ -6908,7 +7076,7 @@ Examples:
     const { isVersionTag } = await import("../../shared/contract/version.js");
 
     if (options.version !== undefined && !isVersionTag(options.version)) {
-      console.log(chalk.red("Error: --version must be a canonical release tag such as v1.0.0."));
+      console.error(chalk.red("Error: --version must be a canonical release tag such as v1.0.0."));
       process.exit(1);
     }
 
@@ -8783,6 +8951,49 @@ adminUsersCommand
       spinner.fail("Account kind check failed");
       console.error(chalk.red(errorDetail(err)));
       process.exit(1);
+    }
+  });
+
+// The gate purge's retry is a heal, so it sits with the dataset checks: `admin dataset` is at
+// ADR 0135's cap of twelve visible children.
+datasetDoctorCommand
+  .command("purge-gate")
+  .description(
+    "Purge one dataset's cached public answer on data.nemar.org, so its next request reads the catalog row again. The retry when an unpublish, withdraw or delete reported that the purge failed.",
+  )
+  .argument("<dataset-id>", "Dataset id (e.g., nm000104)")
+  .option("--json", "Output raw JSON")
+  .addHelpText(
+    "after",
+    `
+The data plane keeps a public dataset's answer for up to 7 days and drops it when the dataset
+stops being public (ADR 0173). This asks Cloudflare to drop it now. It is safe on any dataset:
+a public one only pays one catalog read on its next request. Exits 1 when the purge failed.`,
+  )
+  .action(async (datasetId: string, options: { json?: boolean }) => {
+    if (!requireAuth()) return;
+    if (!checkedDatasetId(datasetId, options.json)) return;
+    const spinner = options.json ? null : ora(`Purging the gate of ${datasetId}...`).start();
+    let result: PurgeGateResponse;
+    try {
+      result = await purgeDatasetGate(datasetId);
+    } catch (error) {
+      failWith(error, spinner, "The gate purge failed", { 400: "Invalid dataset id" }, options);
+      return;
+    }
+    if (options.json) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    const outcome = result.gate_purge;
+    if (outcome.status === "purged") {
+      spinner?.succeed(`Purged ${result.key}`);
+    } else if (outcome.status === "skipped") {
+      spinner?.info(`Nothing to purge (${outcome.reason})${result.key ? `: ${result.key}` : ""}`);
+    } else {
+      // A 502 is thrown above; a failed outcome in a 2xx would be a Worker bug, and still a failure.
+      spinner?.fail(`The gate purge failed: ${outcome.error}`);
+      process.exitCode = 1;
     }
   });
 

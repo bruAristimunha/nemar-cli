@@ -340,7 +340,7 @@ describe("a refusal clears the staging an earlier attempt left", () => {
         expect(standin.current("nemar", "on000001/objects/SHA256E-s2--ab.edf")).toBeDefined();
         // The refusal is still the last failure line, after the cleanup's own output.
         const failures = (out + err).split("\n").filter((l) => l.includes("✖"));
-        expect(failures.at(-1)).toContain(`${OPENNEURO_MIRROR_LAG_MARKER} ds000001: test`);
+        expect(failures.at(-1)).toBe(`✖ prepare-failure: ${OPENNEURO_MIRROR_LAG_MARKER}`);
       } finally {
         standin.stop();
       }

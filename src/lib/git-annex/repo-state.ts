@@ -232,13 +232,14 @@ export async function getCurrentBranch(datasetPath: string): Promise<string | nu
  */
 export async function ensureLocalMainBranch(
   datasetPath: string,
-  options: { yes?: boolean } = {},
+  options: { yes?: boolean; log?: (line: string) => void } = {},
 ): Promise<boolean> {
+  const log = options.log ?? console.log;
   const currentBranch = await getCurrentBranch(datasetPath);
 
   if (!currentBranch) {
-    console.log(chalk.yellow("\n  Warning: Could not determine current branch name."));
-    console.log(chalk.yellow("  Proceeding with upload; ensure your branch is named 'main'."));
+    log(chalk.yellow("\n  Warning: Could not determine current branch name."));
+    log(chalk.yellow("  Proceeding with upload; ensure your branch is named 'main'."));
     return true;
   }
 
@@ -248,12 +249,12 @@ export async function ensureLocalMainBranch(
     return true;
   }
 
-  console.log(
+  log(
     chalk.yellow(
       `\n  Warning: Your current branch is "${currentBranch}", but NEMAR requires "main".`,
     ),
   );
-  console.log(
+  log(
     chalk.yellow(
       "  Without renaming, CI validation, branch protection, and metadata pipelines will not work.",
     ),
@@ -270,13 +271,13 @@ export async function ensureLocalMainBranch(
     cwd: datasetPath,
   });
   if (exitCode !== 0) {
-    console.log(chalk.red(`  Failed to rename branch "${currentBranch}" to "main".`));
+    log(chalk.red(`  Failed to rename branch "${currentBranch}" to "main".`));
     if (stderr.trim()) {
-      console.log(chalk.red(`  Git error: ${stderr.trim()}`));
+      log(chalk.red(`  Git error: ${stderr.trim()}`));
     }
     return false;
   }
-  console.log(chalk.green(`  Renamed branch "${currentBranch}" to "main".`));
+  log(chalk.green(`  Renamed branch "${currentBranch}" to "main".`));
   return true;
 }
 

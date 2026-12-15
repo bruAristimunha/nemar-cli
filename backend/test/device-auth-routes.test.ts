@@ -1,3 +1,4 @@
+import { CAPTURE_EMAIL } from "./helpers/cloudflare-email";
 /**
  * Real route tests for the device authorization grant (RFC 8628; epic #1272
  * phase 1, #1281; ADR 0047).
@@ -84,7 +85,7 @@ function env(): Bindings {
     ORCID_PUB_API_BASE: orcid.url,
     APP_BASE_URL: APP,
     WEB_SESSION_COOKIE_DOMAIN: "",
-    RESEND_API_KEY: "test-resend-key",
+    EMAIL: CAPTURE_EMAIL,
     FROM_EMAIL: "NEMAR <noreply@nemar.test>",
     DEV_EMAIL_ALLOWLIST: "@nemar.test",
     GITHUB_ADMIN_PAT: "test-pat-not-used-against-a-real-host",
