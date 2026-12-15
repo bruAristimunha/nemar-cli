@@ -1133,7 +1133,14 @@ describe("what the list carries", () => {
       .map((c) => c.name)
       .filter((c) => !expected.includes(c) && c !== "identifier_screen_report")
       .sort();
-    expect(withheld).toEqual(["identifier_screen_nonce", "prescreen_nonce", "previous_request_id"]);
+    // min_requirements_head is the commit the minimums were judged against: the sweep reads
+    // it to tell a changed head from an unchanged one, so it stays off the admin list.
+    expect(withheld).toEqual([
+      "identifier_screen_nonce",
+      "min_requirements_head",
+      "prescreen_nonce",
+      "previous_request_id",
+    ]);
 
     request();
     const { rows } = await listBody();
