@@ -32,6 +32,7 @@ import { isDeterministicScrubRefusal } from "../backend/src/services/import-fail
 import { isDead, locationLogs } from "../scripts/scrub/git/git-lib";
 import { readLedger } from "../scripts/scrub/ledger";
 import { bufferSource } from "../shared/identifier-readers";
+import { PROVENANCE_PATH, uncheckedFifNote } from "../shared/privacy-correction-text";
 import { FIF_READER, readFif } from "../shared/readers/fif";
 import { applyPatchRanges, planFifPatch } from "../shared/scrub/fif-patch";
 import { screenLocalDataset } from "../src/lib/dataset-screen";
@@ -41,6 +42,7 @@ import { annexCopyUpload } from "../src/lib/import-normalize";
 import { buildManifestItems } from "../src/lib/import-openneuro";
 import {
   ImportScrubRefused,
+  type UpstreamReader,
   httpUpstreamReader,
   prepareImportedTreeForCopy,
   scrubImportedTree,
@@ -85,6 +87,7 @@ const stalls = new Map<string, number>();
 const stallsOnce = new Map<string, number>();
 let server: ReturnType<typeof Bun.serve>;
 let baseUrl: string;
+const shortRanges = new Set<string>();
 
 beforeAll(() => {
   server = Bun.serve({
@@ -102,7 +105,7 @@ beforeAll(() => {
       if (m) {
         const start = Number(m[1]);
         const end = Math.min(Number(m[2]), bytes.length - 1);
-        return new Response(bytes.slice(start, end + 1), {
+        return new Response(bytes.slice(start, shortRanges.has(path) ? end : end + 1), {
           status: 206,
           headers: { "Content-Range": `bytes ${start}-${end}/${bytes.length}` },
         });
@@ -121,6 +124,7 @@ afterEach(() => {
   ignoresRange.clear();
   stalls.clear();
   stallsOnce.clear();
+  shortRanges.clear();
   while (scratch.length > 0) {
     const dir = scratch.pop();
     if (!dir || !existsSync(dir)) continue;
@@ -201,7 +205,13 @@ async function cloneForImport(upstream: string): Promise<{ clone: string; store:
   return { clone, store };
 }
 
-async function prepare(clone: string, fifReadTimeMs?: number, reimport = false) {
+async function prepare(
+  clone: string,
+  fifReadTimeMs?: number,
+  reimport = false,
+  unannexedData: Array<{ path: string; size: number }> = [],
+  options: { retryingFirstImport?: true; reader?: UpstreamReader } = {},
+) {
   const { urlMap } = await getAnnexWhereisAll(clone);
   return prepareImportedTreeForCopy({
     datasetPath: clone,
@@ -210,10 +220,11 @@ async function prepare(clone: string, fifReadTimeMs?: number, reimport = false) 
     remoteName: "nemar-s3",
     keyUrlMap: urlMap,
     upstreamItems: buildManifestItems(urlMap, NEMAR_ID).items,
-    unannexedData: [],
+    unannexedData,
     reimport,
+    retryingFirstImport: options.retryingFirstImport,
     skipData: false,
-    reader: httpUpstreamReader({ baseUrl, retryDelayMs: 1 }),
+    reader: options.reader ?? httpUpstreamReader({ baseUrl, retryDelayMs: 1 }),
     upload: annexCopyUpload({ credentials: "inherit" }),
     now: new Date("2026-12-03T12:00:00.000Z"),
     actor: "fixture-actor",
@@ -502,28 +513,266 @@ async function refusal(
   return err as ImportScrubRefused;
 }
 
-describe("the import refuses every FIF it cannot scrub, and says why", () => {
-  test("a read that stops short refuses, with or without a name found, and parks", async () => {
+describe("the import attests only eligible unchecked FIFs", () => {
+  async function cloneWithReadme(name: string, original: Uint8Array | string): Promise<string> {
+    const upstream = await buildUpstream([
+      DESCRIPTION,
+      { path: ANNEXED, bytes: builtFif([], false) },
+    ]);
+    const { clone } = await cloneForImport(upstream);
+    writeFileSync(join(clone, name), original);
+    await run(["git", "-c", "annex.largefiles=nothing", "add", "--", name], clone);
+    await run(["git", "commit", "-qm", "Upstream README"], clone);
+    return clone;
+  }
+
+  test("the unchecked FIF note is ASCII", () => {
+    const words = new Map([["fif-corrupt", 1]]);
+    for (const note of [
+      uncheckedFifNote(words),
+      uncheckedFifNote(new Map([...words, ["fif-person-field-unread", 2]])),
+    ]) {
+      expect(Buffer.byteLength(note, "utf8")).toBe(note.length);
+    }
+  });
+
+  test("unchecked paths retain their bytes and keys, with a public count and a private list", async () => {
+    const corrupt = builtFif([], false);
+    const heldCorrupt = join2(corrupt, new Uint8Array([1]));
+    const many = Array.from({ length: 20_001 }, () => tagOf(998, 3, new Uint8Array(0)));
+    const paths = [
+      "sub-01/meg/sub-01_task-a_meg.fif",
+      "sub-01/meg/sub-01_task-b_meg.fif",
+      "sub-02/meg/sub-02_task-missed_meg.fif",
+    ];
+    const upstream = await buildUpstream([
+      DESCRIPTION,
+      { path: PROVENANCE_PATH, bytes: text('{"files":[]}\n') },
+      { path: paths[0], bytes: corrupt },
+      { path: paths[1], bytes: corrupt },
+      { path: paths[2], bytes: builtFif(many) },
+      { path: HELD, bytes: heldCorrupt },
+    ]);
+    const { clone, store } = await cloneForImport(upstream);
+    const keys = await listAnnexedKeys(clone);
+    expect(keys.size).toBe(3);
+    const result = await prepare(clone, undefined, false, [
+      { path: HELD, size: heldCorrupt.length },
+    ]);
+    const heldKey = (await listAnnexedKeys(clone)).get(HELD);
+    if (!heldKey) throw new Error("prepare left the unread FIF in Git");
+    expect(result.scrub.unchecked).toEqual([
+      { path: paths[0], key: keys.get(paths[0]) ?? null, word: "fif-corrupt" },
+      { path: paths[1], key: keys.get(paths[1]) ?? null, word: "fif-corrupt" },
+      { path: paths[2], key: keys.get(paths[2]) ?? null, word: "fif-person-field-unread" },
+      { path: HELD, key: heldKey, word: "fif-corrupt" },
+    ]);
+    expect(result.scrub.counts.fif_unchecked).toBe(4);
+    expect(result.manifest.items.map(({ key }) => key).sort()).toEqual(
+      [...new Set([...keys.values(), heldKey])].sort(),
+    );
+    expect(await listAnnexedKeys(clone)).toEqual(new Map([...keys, [HELD, heldKey]]));
+    expect(readFileSync(join(clone, HELD))).toEqual(Buffer.from(heldCorrupt));
+    expect(storedBytes(store, heldKey)).toEqual(heldCorrupt);
+    const ledger = readLedger(join(clone, ".nemar/corrections.jsonl"));
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]).toMatchObject({
+      action: "import-scrubbed",
+      verification: "none",
+      counts: {
+        fif_unchecked: 4,
+        fif_unchecked_fif_corrupt: 3,
+        fif_unchecked_fif_person_field_unread: 1,
+      },
+    });
+    const note =
+      "4 FIF recordings are published as OpenNeuro holds them: NEMAR could not read them to check or scrub identifiers (`fif-corrupt` x 3, `fif-person-field-unread` x 1).";
+    const commit = (
+      await run(["git", "log", "-1", "--format=%H", "--", ".nemar/corrections.jsonl"], clone)
+    ).trim();
+    const written = await run(
+      ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", commit],
+      clone,
+    );
+    expect(written).toContain("README.md");
+    expect(readFileSync(join(clone, "README.md"), "utf8")).toContain(note);
+    expect(JSON.parse(readFileSync(join(clone, PROVENANCE_PATH), "utf8")).import_unchecked).toBe(
+      note,
+    );
+    for (const path of written.trim().split("\n")) {
+      const content = readFileSync(join(clone, path), "utf8");
+      for (const privateValue of [...paths, HELD, ...keys.values(), heldKey])
+        expect(content).not.toContain(privateValue);
+    }
+
+    const { clone: repull } = await cloneForImport(upstream);
+    const { urlMap } = await getAnnexWhereisAll(repull);
+    await expect(
+      scrubImportedTree({
+        datasetPath: repull,
+        nemarId: NEMAR_ID,
+        bucket: "nemar",
+        remoteName: "nemar-s3",
+        keyUrlMap: new Map(),
+        unannexedData: [],
+        reimport: false,
+        skipData: false,
+        reader: httpUpstreamReader({ baseUrl, retryDelayMs: 1 }),
+        scope: new Set(paths),
+        sourceOf: (key) => ({
+          kind: "url",
+          url: `${baseUrl}/${new URL(urlMap.get(key) as string).pathname.slice(1)}`,
+        }),
+        ledgerAction: "repull-scrubbed",
+      }),
+    ).rejects.toThrow(/scrub-unverified.*fif-corrupt x1/);
+  }, 120_000);
+
+  test("attests a FIF with an overlong numeric last name and keeps the upstream key", async () => {
+    const bytes = builtFif([tagOf(403, 10, latin("1".repeat(4097)))]);
+    const upstream = await buildUpstream([DESCRIPTION, { path: ANNEXED, bytes }]);
+    const { clone } = await cloneForImport(upstream);
+    const key = (await listAnnexedKeys(clone)).get(ANNEXED);
+    if (!key) throw new Error("the text-bound fixture has no upstream annex key");
+
+    const result = await prepare(clone);
+    expect(result.scrub.unchecked).toEqual([
+      { path: ANNEXED, key, word: "fif-person-field-unread" },
+    ]);
+    expect(result.manifest.items.map((item) => item.key)).toEqual([key]);
+  }, 120_000);
+
+  test("refuses a FIF with an identifier in an overlong last name", async () => {
+    const bytes = builtFif([tagOf(403, 10, latin(`Marlow${" ".repeat(4091)}`))]);
+    const err = await refusal([{ path: ANNEXED, bytes }]);
+    expect(err.code).toBe("scrub-unverified");
+    expect(err.message).toContain("fif-person-field-unread x1");
+  }, 120_000);
+
+  test("a released re-import refuses an unread FIF and an unreleased retry attests it", async () => {
+    const upstream = await buildUpstream([
+      DESCRIPTION,
+      { path: ANNEXED, bytes: builtFif([], false) },
+    ]);
+    const { clone: released } = await cloneForImport(upstream);
+    await expect(prepare(released, undefined, true)).rejects.toThrow(
+      /scrub-unverified.*fif-corrupt x1/,
+    );
+    expect(existsSync(join(released, ".nemar/corrections.jsonl"))).toBe(false);
+
+    const { clone: retry } = await cloneForImport(upstream);
+    const key = (await listAnnexedKeys(retry)).get(ANNEXED);
+    if (!key) throw new Error("the retry fixture has no upstream annex key");
+    const prepared = await prepare(retry, undefined, true, [], { retryingFirstImport: true });
+    expect(prepared.scrub.unchecked).toEqual([{ path: ANNEXED, key, word: "fif-corrupt" }]);
+    expect(prepared.manifest.items.map((item) => item.key)).toEqual([key]);
+  }, 120_000);
+
+  test.each(["readme", "Readme.md"])(
+    "attests in the upstream %s that publication will keep",
+    async (name) => {
+      const original = "Acquisition notes written by the upstream authors.\n";
+      const clone = await cloneWithReadme(name, original);
+
+      const prepared = await prepare(clone);
+      expect(prepared.scrub.attestationReadmeToRename).toBe(name);
+      const readme = await run(["git", "show", `HEAD:${name}`], clone);
+      expect(readme).toStartWith(original);
+      expect(readme).toContain("1 FIF recording is published as OpenNeuro holds it");
+      expect(readdirSync(clone).filter((file) => /^readme/i.test(file))).toEqual([name]);
+    },
+    120_000,
+  );
+
+  test.each([
+    { name: "README.pdf", original: Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n") },
+    { name: "readme.txt", original: Buffer.from("Acquisition\x00notes") },
+  ])(
+    "writes the attestation in a stub and leaves $name intact",
+    async ({ name, original }) => {
+      const clone = await cloneWithReadme(name, original);
+      const prepared = await prepare(clone);
+      expect(prepared.scrub.attestationReadmeToRename).toBeUndefined();
+      expect(readFileSync(join(clone, name))).toEqual(original);
+      const stub = await run(["git", "show", "HEAD:README.md"], clone);
+      expect(stub).toContain("1 FIF recording is published as OpenNeuro holds it");
+    },
+    120_000,
+  );
+
+  test("appends the attestation to a Latin-1 readme.txt without changing the original bytes", async () => {
+    const original = Buffer.from("Acquisition notes: séance MEG", "latin1");
+    const clone = await cloneWithReadme("readme.txt", original);
+    const prepared = await prepare(clone);
+    expect(prepared.scrub.attestationReadmeToRename).toBe("readme.txt");
+    const readme = readFileSync(join(clone, "readme.txt"));
+    expect(readme.subarray(0, original.length)).toEqual(original);
+    expect(readme.subarray(original.length).toString("ascii")).toBe(
+      `\n\n${uncheckedFifNote(new Map([["fif-corrupt", 1]]))}\n`,
+    );
+  }, 120_000);
+
+  test.each([
+    { order: "LE", original: Buffer.from([0xff, 0xfe, 0x61, 0x01]) },
+    { order: "BE", original: Buffer.from([0xfe, 0xff, 0x01, 0x61]) },
+  ])(
+    "refuses an exact UTF-16 $order README",
+    async ({ original }) => {
+      const clone = await cloneWithReadme("README", original);
+      await expect(prepare(clone)).rejects.toThrow(
+        /scrub-unverified \(the attestation README could not be annotated\)/,
+      );
+      expect(readFileSync(join(clone, "README"))).toEqual(original);
+      expect(existsSync(join(clone, "README.md"))).toBe(false);
+    },
+    120_000,
+  );
+
+  test("a thrown FIF reader failure refuses instead of attesting an unchecked file", async () => {
+    const upstream = await buildUpstream([
+      DESCRIPTION,
+      { path: ANNEXED, bytes: builtFif([], false) },
+    ]);
+    const { clone, store } = await cloneForImport(upstream);
+    shortRanges.add(`${BUCKET_PATH}/${ANNEXED}`);
+    const http = httpUpstreamReader({ baseUrl, retryDelayMs: 1 });
+    const reader: UpstreamReader = {
+      ...http,
+      async range(...args) {
+        const result = await http.range(...args);
+        if (!result.ok && result.failure === "short-read")
+          throw new Error("fixture range ended early");
+        return result;
+      },
+    };
+    await expect(prepare(clone, undefined, false, [], { reader })).rejects.toThrow(
+      /scrub-unverified.*fif-read-failed x1/,
+    );
+    expect(existsSync(join(clone, ".nemar/corrections.jsonl"))).toBe(false);
+    expect(readdirSync(store).filter((n) => !n.startsWith("."))).toEqual([]);
+  }, 120_000);
+
+  test("a read that found a name before stopping short still refuses and parks", async () => {
     const name = tagOf(403, 10, latin("Marlow"));
     const err = await refusal([
       { path: "sub-01/meg/sub-01_task-a_meg.fif", bytes: builtFif([name], false) },
       { path: "sub-02/meg/sub-02_task-a_meg.fif", bytes: builtFif([], false) },
     ]);
     expect(err.code).toBe("scrub-unverified");
-    expect(err.message).toContain("2 FIF recording(s)");
-    expect(err.message).toContain("fif-corrupt x2");
+    expect(err.message).toContain("1 FIF recording(s)");
+    expect(err.message).toContain("fif-corrupt x1");
     // A retry repeats it: the import parks rather than re-dispatching.
     expect(isDeterministicScrubRefusal(err.message)).toBe(true);
   }, 120_000);
 
-  test("a structural bound (20,001 tags before the measurement info closes) refuses and parks", async () => {
-    const many = Array.from({ length: 20_001 }, () => tagOf(998, 3, new Uint8Array(0)));
+  test("one corrupt key that has an identifier under only one subject label still disagrees", async () => {
+    const bytes = builtFif([tagOf(403, 10, latin("Marlow"))], false);
     const err = await refusal([
-      { path: "sub-01/meg/sub-01_task-a_meg.fif", bytes: builtFif(many) },
+      { path: "sub-01/meg/sub-01_task-a_meg.fif", bytes },
+      { path: "sub-Marlow/meg/sub-Marlow_task-b_meg.fif", bytes },
     ]);
     expect(err.code).toBe("scrub-unverified");
-    expect(err.message).toContain("fif-person-field-unread x1");
-    expect(isDeterministicScrubRefusal(err.message)).toBe(true);
+    expect(err.message).toContain("fif-labels-disagree x1");
   }, 120_000);
 
   test("a birthday that is no Julian day refuses, by its word", async () => {

@@ -1692,27 +1692,21 @@ function defaultZarrIndexReader(env: Bindings): AnonymitySweepSeams["fetchZarrIn
  * run, so a sweep reading through the barrel could see no files and report a clean deposit it never
  * looked at.
  *
- * A truncated tree (GitHub's cap, ~100k entries) is not distinguished here.
- * Every file this scan prioritizes is at the repository root, and a recursive
- * tree lists the root first, so truncation cannot hide one.
+ * If the tree walk cannot finish, the sweep records deposit_files as unchecked.
+ * Even with some prioritized files in hand, the sweep has no complete file listing.
  */
 function defaultGitFileLister(token: string | null): AnonymitySweepSeams["listGitFilesImpl"] {
   return async (repo: string) => {
     if (!token) return null;
     const { getTreeAtRef } = await import("./github/contents.js");
     const tree = await getTreeAtRef(repo, "main", token);
-    // Blobs only: `getTreeAtRef` returns directory entries too, and counting
-    // those as files would inflate the listed total against which scope is
-    // judged. `mode` is carried because 120000 is a git-annex symlink, whose
-    // body is a pointer rather than the content.
-    return tree
-      .filter((entry) => entry.type === "blob")
-      .map((entry) => ({
-        path: entry.path,
-        sha: entry.sha,
-        size: entry.size,
-        mode: entry.mode,
-      }));
+    if (tree.status === "unchecked") {
+      console.error(
+        `[anonymity-sweep] ${repo}: the repository tree is unchecked (${tree.reason}, ${tree.treeRequests} tree requests)`,
+      );
+      return null;
+    }
+    return tree.entries;
   };
 }
 
@@ -1773,14 +1767,18 @@ async function recordAndAnnounce(
     return { recipients: 0, mailFailures };
   }
 
-  if (!env.RESEND_API_KEY) {
+  const {
+    getAdminEmailsForCategory,
+    isMailConfigured,
+    resolveEmailConfig,
+    sendAnonymityFindingsEmail,
+  } = await import("./email.js");
+  if (!isMailConfigured(env)) {
     console.error(
-      `[anonymity-sweep] ${row.dataset_id}: findings were recorded but RESEND_API_KEY is unset, so nobody was told.`,
+      `[anonymity-sweep] ${row.dataset_id}: findings were recorded but the EMAIL send_email binding is not configured, so nobody was told.`,
     );
     return { recipients: 0, mailFailures };
   }
-  const { getAdminEmailsForCategory, resolveEmailConfig, sendAnonymityFindingsEmail } =
-    await import("./email.js");
   const { fromEmail, replyTo, isDev } = resolveEmailConfig(env);
   let recipients = 0;
 
@@ -1795,7 +1793,6 @@ async function recordAndAnnounce(
       scan.findings,
       scan.unchecked,
       { audience: "depositor" },
-      env.RESEND_API_KEY,
       fromEmail,
       replyTo,
       isDev,
@@ -1826,7 +1823,6 @@ async function recordAndAnnounce(
       scan.findings,
       scan.unchecked,
       { audience: "admin" },
-      env.RESEND_API_KEY,
       fromEmail,
       replyTo,
       isDev,

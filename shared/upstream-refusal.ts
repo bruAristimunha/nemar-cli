@@ -70,6 +70,9 @@ export const UPSTREAM_OBJECT_REFUSAL_TEXTS: readonly string[] = [
  */
 export const MIXED_SHARD_PHRASE = "the others failed for another reason";
 
+/** Public diagnostic for a shard whose failures were all refused by OpenNeuro. The Worker classifies by the upstream marker line. */
+export const COPY_OBJECT_REFUSED = "copy-object-refused";
+
 /**
  * True when a copy shard's failure line names only objects OpenNeuro refuses: the message is a
  * copy shard's (`[copy i/n] k of m files failed ...`), every failed object in it carries one of

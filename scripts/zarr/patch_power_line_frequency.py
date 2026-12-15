@@ -146,9 +146,15 @@ def s3_get_text(bucket: str, key: str) -> str | None:
 def s3_put_text(bucket: str, key: str, text: str, content_type: str) -> None:
     subprocess.run(
         [
-            "aws", "s3", "cp", "-", f"s3://{bucket}/{key}",
-            "--content-type", content_type,
-            "--cache-control", "public, max-age=86400",
+            "aws",
+            "s3",
+            "cp",
+            "-",
+            f"s3://{bucket}/{key}",
+            "--content-type",
+            content_type,
+            "--cache-control",
+            "public, max-age=86400",
             "--only-show-errors",
         ],
         check=True,
@@ -314,7 +320,9 @@ def patch_dataset(
                 e["power_line_frequency"] = plf
                 changed_index = True
         if changed_index and apply:
-            s3_put_text(bucket, f"{dataset_id}/zarr/index.json", json.dumps(index), "application/json")
+            s3_put_text(
+                bucket, f"{dataset_id}/zarr/index.json", json.dumps(index), "application/json"
+            )
             urls.append(f"{purge_base.rstrip('/')}/{dataset_id}/zarr/index.json")
 
     if apply and urls:
@@ -331,10 +339,14 @@ def patch_dataset(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Backfill power_line_frequency into converted zarr stores")
+    ap = argparse.ArgumentParser(
+        description="Backfill power_line_frequency into converted zarr stores"
+    )
     ap.add_argument("--bucket", default=os.environ.get("ZARR_BUCKET", "nemar"))
     ap.add_argument("--api-base", default=os.environ.get("NEMAR_API_BASE", "https://api.nemar.org"))
-    ap.add_argument("--purge-base", default=os.environ.get("ZARR_CACHE_BASE_URL", "https://zarr.nemar.org"))
+    ap.add_argument(
+        "--purge-base", default=os.environ.get("ZARR_CACHE_BASE_URL", "https://zarr.nemar.org")
+    )
     ap.add_argument("--dataset", action="append", default=[], help="dataset id (repeatable)")
     ap.add_argument("--all", action="store_true", help="every public converted dataset")
     ap.add_argument("--apply", action="store_true", help="write changes (default: dry run)")

@@ -39,6 +39,7 @@ import {
 } from "../../shared/publication-review.js";
 import {
   RESUBMISSION_NOTE_LABEL,
+  RESUBMISSION_NOTE_NO_DENIAL,
   RESUBMISSION_NOTE_PROVENANCE,
 } from "../../shared/resubmission-note.js";
 import { type IdentifierScreenView, identifierScreenLines } from "./identifier-screen-display.js";
@@ -395,6 +396,8 @@ export function resubmissionNoteLines(d: PublicationReviewDetail): string[] {
     out.push(
       chalk.dim(`  It answers the denial of request ${plain(String(d.previous_request_id))}.`),
     );
+  } else if (d.previous_denial?.state === "none") {
+    out.push(chalk.dim(`  ${RESUBMISSION_NOTE_NO_DENIAL}`));
   }
   return out;
 }

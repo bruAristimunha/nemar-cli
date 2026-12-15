@@ -17,7 +17,9 @@
  *    delivery-event consumer (`email-events.ts`, `handleEmailEventBatch`) retries, gives up on, or
  *    acknowledges after an error, written by `recordQueueMessageFailure`: one point per message, status
  *    500, kind `queue`, blob3 the batch's queue name, a `queue-*` reason. It is written after the
- *    message's ack or retry is decided and never changes it.
+ *    message's ack or retry is decided and never changes it;
+ *  - a purge of a dataset's cached public gate answer that failed (ADR 0173), written by
+ *    `purgePublicGate` (`services/public-gate.ts`): one point, status 500, reason `gate-purge-failed`.
  *
  * POINT LAYOUT. A contract with whoever reads the dataset; change it only together with them.
  *
@@ -80,6 +82,13 @@
  *   full-list-refused  that list cannot be built from the version's manifest: its keys do not strictly
  *                      ascend, an entry is unusable, the document is not valid JSON, or it has no usable
  *                      file list; answered 500; counted under the response cap
+ *   gate-purge-failed  a write took a dataset away from public and the purge of its cached public gate
+ *                      answer (ADR 0173, `services/public-gate.ts`) failed every attempt, or is not
+ *                      configured where a Cache API exists; written by `purgePublicGate` itself, not from
+ *                      a response: kind `api`, method empty, blob3 `gate-purge:<cause>` (`private`,
+ *                      `delete`, `e2e-reset` or `operator`, with `:second` for the delayed second purge), status
+ *                      500; and, from a response, the 502 of the operator's
+ *                      `POST /admin/datasets/:id/purge-gate`; counted under a cap of its own, `gate`
  *   maintenance        the maintenance mode refused the request (`respond503`)
  *   d1-export          D1 refused a statement while a long-running export held it, and the request's
  *                      failure became a 503 (`lib/d1-guard.ts`, "A transient backend condition answers
@@ -104,8 +113,9 @@
  *   unclassified       a 5xx no code labeled
  *
  * THE CAPS. Each isolate writes at most, per clock minute: 120 points for request responses, 5 for
- * `maintenance` refusals, 20 for `d1-*` responses, 10 for `s3-manifest-unavailable` responses, and 20
- * each for `queue`, `email` and `scheduled` failures. Each kind has its own cap, so a flood of one (a
+ * `maintenance` refusals, 20 for `d1-*` responses, 10 for `s3-manifest-unavailable` responses, 5 for
+ * `gate-purge-failed` (written by `purgePublicGate` or answered by the operator's re-purge, ADR 0173),
+ * and 20 each for `queue`, `email` and `scheduled` failures. Each kind has its own cap, so a flood of one (a
  * broken dataset, the maintenance mode, which answers every request with 503, a D1 export, which refuses
  * every statement while it runs, an S3 outage, which makes every manifest read fail) cannot starve the
  * others. Past a cap the failures are counted instead of written, and the next point of
@@ -118,8 +128,8 @@
  * `_sample_interval` says how many written points it stands for, and their carried counts need not equal
  * its own. A count still held when an isolate is evicted is lost.
  *
- * THE FLEET BOUND. The caps are per isolate. One isolate held at every cap writes 215 points a minute,
- * about 9.3M in a 30-day month (computed); at the response cap alone, about 5.2M. The Worker as a whole
+ * THE FLEET BOUND. The caps are per isolate. One isolate held at every cap writes 220 points a minute,
+ * about 9.5M in a 30-day month (computed); at the response cap alone, about 5.2M. The Worker as a whole
  * writes at most that times the number of isolates failing at once, against the 10M points a month the
  * account includes across every dataset. Without a cap, an incident like nm000254's (8k 503s an hour)
  * would alone write about 5.8M points a month.
@@ -176,6 +186,7 @@ export type ErrorReason =
   | "full-list-store-failed"
   | "full-list-store-refused"
   | "full-list-refused"
+  | "gate-purge-failed"
   | "maintenance"
   | D1UnavailableReason
   | QueueMessageFailureReason
@@ -191,6 +202,7 @@ export type CapKind =
   | "maintenance"
   | "d1"
   | "manifest"
+  | "gate"
   | "queue"
   | "email"
   | "scheduled";
@@ -201,6 +213,7 @@ export const ERROR_POINTS_PER_MINUTE: Readonly<Record<CapKind, number>> = {
   maintenance: 5,
   d1: 20,
   manifest: 10,
+  gate: 5,
   queue: 20,
   email: 20,
   scheduled: 20,
@@ -225,6 +238,7 @@ const FIXED_REASONS: ReadonlySet<string> = new Set<ErrorReason>([
   "full-list-store-failed",
   "full-list-store-refused",
   "full-list-refused",
+  "gate-purge-failed",
   "maintenance",
   "d1-export",
   "d1-reset",
@@ -316,6 +330,8 @@ export function capKindOf(record: Pick<FailureRecord, "kind" | "reason">): CapKi
     return "d1";
   }
   if (record.reason === "s3-manifest-unavailable") return "manifest";
+  // Its own cap, so a flood of 5xx responses cannot leave a lost purge unrecorded (ADR 0173).
+  if (record.reason === "gate-purge-failed") return "gate";
   return "response";
 }
 

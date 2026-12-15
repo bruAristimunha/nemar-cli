@@ -228,6 +228,67 @@ describe("filters", () => {
     ).toEqual([]);
   });
 
+  test("DataCite companion InC/1.0 copyright notice is dropped beside a license granted by the copyright holder, kept alone", () => {
+    const companion = dataciteLicenses([
+      {
+        rightsIdentifier: "cc-by-4.0",
+        rightsIdentifierScheme: "SPDX",
+        rightsUri: "https://creativecommons.org/licenses/by/4.0/legalcode",
+      },
+      {
+        rights: "Copyright (C) 2026 The Authors.",
+        rightsUri: "http://rightsstatements.org/vocab/InC/1.0/",
+      },
+    ]);
+    expect(companion.values.map((v) => v.license)).toEqual(["cc-by"]);
+
+    // Alone, InC/1.0 is preserved as unrecognized ("other"), never treated as open.
+    const alone = dataciteLicenses([
+      {
+        rights: "Copyright (C) 2026 The Authors.",
+        rightsUri: "http://rightsstatements.org/vocab/InC/1.0/",
+      },
+    ]);
+    expect(alone.values.map((v) => v.license)).toEqual(["other"]);
+
+    // Restrictive ND license paired with InC/1.0 remains restrictive.
+    const ndWithInC = dataciteLicenses([
+      { rightsIdentifier: "cc-by-nd-4.0" },
+      { rightsUri: "https://rightsstatements.org/vocab/InC/1.0" },
+    ]);
+    expect(ndWithInC.values.map((v) => v.license)).toEqual(["cc-by-nd"]);
+  });
+
+  test.each([
+    ["cc-by-4.0", "cc-by", "compatible_attribution"],
+    ["cc-by-nd-4.0", "cc-by-nd", "needs_permission"],
+    ["cc0-1.0", "other", "needs_permission"],
+    ["pddl-1.0", "other", "needs_permission"],
+  ] as const)(
+    "DataCite %s + InC resolves as %s through lineage",
+    async (license, expected, outcome) => {
+      // Vary the recorded rights to distinguish holder grants from contradictory waivers.
+      const record = JSON.parse(
+        readFileSync(join(FIXTURES, "16-datacite-zenodo-cc-by.json"), "utf-8"),
+      );
+      record.data.attributes.rightsList = [
+        { rightsIdentifier: license },
+        {
+          rights: "Copyright (C) 2026 The Authors.",
+          rightsUri: "http://rightsstatements.org/vocab/InC/1.0/",
+        },
+      ];
+      standIn.override("datacite /dois/10.5281/zenodo.24539621", {
+        status: 200,
+        body: JSON.stringify(record),
+      });
+      const r = await run(inputs({ license: "CC-BY-4.0", sources: [ZENODO_BY] }));
+      expect(r.sources[0]).toMatchObject({ resolver: "datacite", license: expected });
+      expect(r.outcome).toBe(outcome);
+      expect(standIn.misses).toEqual([]);
+    },
+  );
+
   test("Crossref keeps only vor or unspecified, never TDM or STM-ASF terms (real record)", () => {
     const rec = fixture("18-crossref-article.json") as { message: { license: unknown } };
     const { raws } = crossrefLicenses(rec.message.license);

@@ -17,6 +17,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { createHash, createHmac } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -307,19 +308,70 @@ const uriEncode = (s: string) =>
 const hmac = (key: string | Uint8Array, data: string) =>
   createHmac("sha256", key).update(data).digest();
 
+/** A batch of requests that have arrived but cannot respond until the test releases them. */
+class RecordingReadHold {
+  private count = 0;
+  private closed = false;
+  private releaseGate = Promise.withResolvers<void>();
+  private change = Promise.withResolvers<void>();
+
+  arrive(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    this.count++;
+    this.change.resolve();
+    this.change = Promise.withResolvers<void>();
+    return this.releaseGate.promise;
+  }
+
+  async waitFor(count: number): Promise<boolean> {
+    while (!this.closed && this.count < count) await this.change.promise;
+    return !this.closed;
+  }
+
+  release(): number {
+    const count = this.count;
+    this.count = 0;
+    this.releaseGate.resolve();
+    this.releaseGate = Promise.withResolvers<void>();
+    return count;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.releaseGate.resolve();
+    this.change.resolve();
+  }
+}
+
 class S3StandIn {
   readonly objects = new Map<string, S3Object>();
   readonly requests: { key: string; range: string | null; signed: boolean; expires: number }[] = [];
   readonly signatures = new Set<string>();
-  maxInflight = 0;
-  private inflight = 0;
-  private readonly hits = new Map<string, number>();
+  private generation = 0;
+  private counts = { inflight: 0, max: 0 };
+  private hits = new Map<string, number>();
+  private heldReads?: RecordingReadHold;
   private readonly server: ReturnType<typeof Bun.serve>;
-  readonly url: string;
+
+  get maxInflight(): number {
+    return this.counts.max;
+  }
+
+  get inflight(): number {
+    return this.counts.inflight;
+  }
+
+  get url(): string {
+    return `http://127.0.0.1:${this.server.port}/generation-${this.generation}`;
+  }
+
+  holdRecordingReads(): RecordingReadHold {
+    this.heldReads = new RecordingReadHold();
+    return this.heldReads;
+  }
 
   constructor(private secret = SECRET_KEY) {
     this.server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => this.handle(req) });
-    this.url = `http://127.0.0.1:${this.server.port}`;
   }
 
   stop(): void {
@@ -330,8 +382,10 @@ class S3StandIn {
     this.objects.clear();
     this.requests.length = 0;
     this.signatures.clear();
-    this.hits.clear();
-    this.maxInflight = 0;
+    this.hits = new Map();
+    this.generation++;
+    this.counts = { inflight: 0, max: 0 };
+    this.heldReads = undefined;
   }
 
   /** SigV4 query authentication, checked the way S3 checks it. */
@@ -378,7 +432,12 @@ class S3StandIn {
 
   private async handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
-    const key = decodeURIComponent(url.pathname.split("/").slice(2).join("/"));
+    const [, generation, , ...keyParts] = url.pathname.split("/");
+    // A previous screen can arrive after reset, even with the same annex key.
+    if (generation !== `generation-${this.generation}`) {
+      return new Response("NoSuchKey", { status: 404 });
+    }
+    const key = decodeURIComponent(keyParts.join("/"));
     const signed = this.verify(req, url);
     this.requests.push({
       key,
@@ -391,12 +450,15 @@ class S3StandIn {
     if (!signed) return new Response("SignatureDoesNotMatch", { status: 403 });
     const object = this.objects.get(key);
     if (!object) return new Response("NoSuchKey", { status: 404 });
-    this.inflight++;
-    this.maxInflight = Math.max(this.maxInflight, this.inflight);
+    // Capture the generation's state before an await lets reset start the next test.
+    const { counts, hits, heldReads } = this;
+    counts.inflight++;
+    counts.max = Math.max(counts.max, counts.inflight);
     try {
+      if (heldReads) await heldReads.arrive();
       if (object.delayMs) await Bun.sleep(object.delayMs);
-      const seen = (this.hits.get(key) ?? 0) + 1;
-      this.hits.set(key, seen);
+      const seen = (hits.get(key) ?? 0) + 1;
+      hits.set(key, seen);
       if (object.failFirst && seen <= object.failFirst.n) {
         return new Response("", { status: object.failFirst.status });
       }
@@ -413,7 +475,7 @@ class S3StandIn {
         },
       });
     } finally {
-      this.inflight--;
+      counts.inflight--;
     }
   }
 }
@@ -1049,6 +1111,43 @@ describe("EDF+ and BDF+ annotation readers", () => {
       "bytes=256-767",
       "bytes=768-959",
     ]);
+  });
+
+  test("a read held across a reset leaves the next generation's in-flight count alone", async () => {
+    fresh();
+    const data = recording("P01 F X X");
+    const oldRepo = new Repo();
+    const oldKey = oldRepo.annexed(`${path}.edf`, data, s3);
+    const oldHold = s3.holdRecordingReads();
+    const oldPresign = createPresigner(inProcessConfig(oldRepo));
+    if (!oldPresign) throw new Error("Expected a local S3 presigner");
+    const oldRead = readHead(oldPresign(oldKey), 256);
+    expect(await oldHold.waitFor(1)).toBe(true);
+    expect(s3.inflight).toBe(1);
+
+    fresh();
+    const repo = new Repo();
+    const keys = [1, 2].map((n) =>
+      repo.annexed(`sub-0${n}/eeg/sub-0${n}_task-rest_eeg.edf`, data, s3),
+    );
+    const hold = s3.holdRecordingReads();
+    const presign = createPresigner(inProcessConfig(repo));
+    if (!presign) throw new Error("Expected a local S3 presigner");
+    const reads = keys.map((key) => readHead(presign(key), 256));
+    expect(await hold.waitFor(2)).toBe(true);
+    expect(s3.maxInflight).toBe(2);
+    expect(s3.inflight).toBe(2);
+
+    // The old generation's read finishes while this generation's two are still held.
+    oldHold.release();
+    expect((await oldRead).length).toBe(256);
+    expect(s3.inflight).toBe(2);
+    expect(s3.maxInflight).toBe(2);
+
+    hold.release();
+    for (const bytes of await Promise.all(reads)) expect(bytes.length).toBe(256);
+    expect(s3.inflight).toBe(0);
+    expect(s3.maxInflight).toBe(2);
   });
 
   test("the byte plan charges bridged gaps and stops at the last whole record", async () => {
@@ -1872,24 +1971,87 @@ function gitArgvShim(): { dir: string; log: string } {
 /**
  * The argument list of every process on the machine, sampled while `during` runs. Async on
  * purpose: the stand-ins live on this event loop, so a blocking `ps` would stall the run.
+ * A `ps` that fails (a sandbox can refuse it with EPERM) stops the sampling, and its error is
+ * thrown only after `during` has settled, so the run it samples is never abandoned midway.
  */
 async function sampleProcessArgv<T>(during: () => Promise<T>): Promise<{ value: T; argv: string }> {
   let running = true;
+  let failure: { error: unknown } | undefined;
   const samples: string[] = [];
   const poller = (async () => {
     while (running) {
-      const proc = Bun.spawn(["ps", "axww", "-o", "args="], { stdout: "pipe", stderr: "ignore" });
-      samples.push(await new Response(proc.stdout).text());
+      // The current environment, so the PATH that resolves `ps` is the one in force now.
+      const proc = Bun.spawn(["ps", "axww", "-o", "args="], {
+        env: { ...process.env },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [out, err, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      // An empty sample would make "never on any argv" pass without looking.
+      if (code !== 0) throw new Error(`ps exited ${code}: ${err.trim()}`);
+      samples.push(out);
       await Bun.sleep(25);
     }
-  })();
+  })().catch((error: unknown) => {
+    failure = { error };
+  });
+  let value: T;
   try {
-    return { value: await during(), argv: samples.join("\n") };
+    value = await during();
   } finally {
     running = false;
     await poller;
   }
+  if (failure) throw failure.error;
+  return { value, argv: samples.join("\n") };
 }
+
+describe("process sampling", () => {
+  test("a failing ps is reported only after the sampled run has settled", async () => {
+    const dir = tempDir("ps-shim");
+    const calls = join(dir, "calls.log");
+    writeFileSync(
+      join(dir, "ps"),
+      `#!/bin/sh\necho x >> "${calls}"\necho "ps: Operation not permitted" >&2\nexit 1\n`,
+    );
+    chmodSync(join(dir, "ps"), 0o755);
+    const savedPath = process.env.PATH;
+    const gate = Promise.withResolvers<string>();
+    let settled = false;
+    let outcome: unknown;
+    process.env.PATH = `${dir}:${savedPath}`;
+    const sampled = sampleProcessArgv(() => gate.promise)
+      .then(
+        (result) => {
+          outcome = result;
+        },
+        (error: unknown) => {
+          outcome = error;
+        },
+      )
+      .finally(() => {
+        settled = true;
+      });
+    try {
+      for (let i = 0; i < 400 && !existsSync(calls); i++) await Bun.sleep(10);
+    } finally {
+      if (savedPath === undefined) Reflect.deleteProperty(process.env, "PATH");
+      else process.env.PATH = savedPath;
+    }
+    expect(existsSync(calls)).toBe(true);
+    // The failed ps has had time to surface, yet the sampler waits for the run it samples.
+    await Bun.sleep(100);
+    expect(settled).toBe(false);
+    gate.resolve("done");
+    await sampled;
+    expect(outcome).toBeInstanceOf(Error);
+    expect(String(outcome)).toContain("ps exited 1: ps: Operation not permitted");
+  });
+});
 
 class GitHttpServer {
   authenticated = 0;
@@ -2073,8 +2235,23 @@ describe("the screen: concurrency", () => {
         );
       }
       repo.commit("twelve");
-      for (const object of s3.objects.values()) object.delayMs = 60;
-      const scan = scanOf(await runScript(repo, { args: ["--concurrency", "3"] }));
+      const held = s3.holdRecordingReads();
+      const run = runScript(repo, { args: ["--concurrency", "3"] }).finally(() => held.close());
+      // This fixture needs one range read per file. The final batch can contain fewer than
+      // three if an overrun made an earlier batch larger.
+      let remaining = s3.objects.size;
+      // A serialized limiter never holds a second read: stop holding after a bound, so the
+      // "more than one" assertion below reports it instead of the test timing out. The bound
+      // stays under Bun.serve's 10 s idle timeout, which would drop the held read first.
+      await held.waitFor(1);
+      const second = await Promise.race([held.waitFor(2), Bun.sleep(5_000).then(() => false)]);
+      if (!second) held.close();
+      while (await held.waitFor(Math.max(1, Math.min(remaining, 3)))) {
+        // Give a fourth read a chance to arrive while all three responses are still held.
+        if (remaining >= 3) await Bun.sleep(500);
+        remaining -= held.release();
+      }
+      const scan = scanOf(await run);
       expect(scan.files?.header_read).toBe(12);
       expect(s3.maxInflight).toBeLessThanOrEqual(3);
       expect(s3.maxInflight).toBeGreaterThan(1);

@@ -101,6 +101,14 @@ The retry engine still clears the recorded check when it dispatches, because the
 One run does not: a finalize that answers `already-published` (the dataset is public) posts no data check.
 After a retry dispatch has cleared the recorded check, that mirror's `complete` finds no check and its quarantine is not lifted; this is fail-closed, and a person decides it.
 
+## Note of 2026-12-12: prepare carries over keys recorded at NEMAR
+
+When a re-import merges the existing `git-annex` branch, prepare carries a key without an upstream copy URL into the manifest as NEMAR's only when the location log records it at `nemar-s3`.
+Keys without either source go to finalize's tree check, where a recorded content recovery must cover any missing key.
+If the branch could not be merged, prepare warns and conservatively carries all unaccounted keys over.
+Finalize still refuses a missing key that the manifest names as local, even when a recovery report covers it.
+An earlier manifest that claimed a key without a source must be rebuilt by re-running prepare.
+
 ## Alternatives considered
 
 - **Keep ADR 0064 for mirrors:** withdraw below 90% after the notice period. It lost because it hides usable content and breaks the expectation that NEMAR lists every OpenNeuro dataset.

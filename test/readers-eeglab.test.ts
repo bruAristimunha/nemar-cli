@@ -1,6 +1,5 @@
 /**
- * The EEGLAB `.set` reader (`shared/readers/eeglab.ts`, card A5 of the publication-queue plan),
- * and the companion its content names (`ReaderResult.needs`).
+ * The EEGLAB `.set` reader, its dataset-level label rule, and its signal companion.
  *
  * The files read here are real public `.set` files, or copies with made-up values
  * (`test/fixtures/mat/README.md`): classic with an `.fdt`, classic with the signal inside, and
@@ -25,8 +24,8 @@ import {
   namedCompanionsMissing,
   readerFor,
 } from "../shared/identifier-readers";
-import { readRecordings } from "../shared/identifier-report-builder";
-import { DIRECT_KINDS, type Finding } from "../shared/identifier-scan";
+import { coverageFields, readRecordings } from "../shared/identifier-report-builder";
+import { DIRECT_KINDS, type Finding, nameDigests, nameFinding } from "../shared/identifier-scan";
 import { KIND_COPY } from "../shared/identifier-screen-copy";
 import type { MatEntry } from "../shared/mat-meta";
 import {
@@ -46,6 +45,18 @@ const MAT = join(import.meta.dir, "fixtures", "mat");
 const HDF5 = join(import.meta.dir, "fixtures", "hdf5");
 const load = (dir: string, name: string) => new Uint8Array(readFileSync(join(dir, name)));
 const PATH = "sub-01/eeg/sub-01_task-rest_eeg.set";
+
+/** In-place MATLAB character-array rewrite, preserving its dimensions and byte offsets. */
+function replaceUtf16(bytes: Buffer, from: string, to: string): void {
+  expect(to.length).toBe(from.length);
+  const needle = Buffer.from(from, "utf16le");
+  let copies = 0;
+  for (let at = bytes.indexOf(needle); at !== -1; at = bytes.indexOf(needle, at + needle.length)) {
+    bytes.write(to, at, needle.length, "utf16le");
+    copies++;
+  }
+  expect(copies).toBeGreaterThan(0);
+}
 
 /** Scan bytes through the registry's page cache, recording every range asked. */
 async function scan(bytes: Uint8Array, options: { path?: string; limits?: ReaderLimits } = {}) {
@@ -182,10 +193,12 @@ describe("real files", () => {
     expect(text).not.toContain("qmarlow");
   });
 
-  test("the .fdt the content names is needed; a set with its signal inside needs none", async () => {
-    expect((await scan(load(MAT, "eeglab-data.set"))).result.needs).toEqual(["eeglab_data.fdt"]);
+  test("the signal extension is needed under the set's name; embedded signal needs none", async () => {
+    expect((await scan(load(MAT, "eeglab-data.set"))).result.needs).toEqual([
+      "sub-01_task-rest_eeg.fdt",
+    ]);
     expect((await scan(load(HDF5, "eeglab-data-v73.set"))).result.needs).toEqual([
-      "eeglab_data.fdt",
+      "sub-01_task-rest_eeg.fdt",
     ]);
     expect((await scan(load(MAT, "sub-001_task-Rest_eeg.set"))).result.needs).toBeUndefined();
   });
@@ -456,25 +469,29 @@ describe("the .fdt companion", () => {
     expect(present.companionMissing).toBe(0);
   });
 
-  test("a datfile with a path separator is not followed: partial, though the file exists", async () => {
-    const bytes = load(MAT, "eeglab-data.set").slice();
-    // The .fdt's name as UTF-16 text, rewritten in place to a name of the same length with a `/`.
-    const from = "eeglab_data.fdt";
-    const to = "../lab_data.fdt";
-    const needle = new Uint8Array(from.length * 2);
-    for (let i = 0; i < from.length; i++) needle[i * 2] = from.charCodeAt(i);
-    // Every copy of it: the file names its .fdt in `data` and in `datfile`.
-    let copies = 0;
-    for (let at = 0; at + needle.length <= bytes.length; at++) {
-      if (!needle.every((b, j) => bytes[at + j] === b)) continue;
-      for (let i = 0; i < to.length; i++) bytes[at + i * 2] = to.charCodeAt(i);
-      copies++;
-    }
-    expect(copies).toBeGreaterThan(0);
-    expect((await scan(bytes)).result.needs).toEqual([to]);
-    const read = await screen(bytes, ["sub-01/lab_data.fdt", "sub-01/eeg/eeglab_data.fdt"]);
-    expect(read.tallies.eeglab.partial).toBe(1);
-    expect(read.companionMissing).toBe(1);
+  test("a datfile with a path separator is never followed and the own-name sibling completes it", async () => {
+    const bytes = Buffer.from(load(MAT, "eeglab-data.set"));
+    replaceUtf16(bytes, "eeglab_data.fdt", "../lab_data.fdt");
+    const { result } = await scan(bytes, { path: "sub-01/eeg/eeglab_data.set" });
+    expect(result.needs).toEqual(["eeglab_data.fdt"]);
+    expect(result.notes).toEqual(["companion-name-mismatch"]);
+    const namedOnly = await screen(bytes, ["sub-01/lab_data.fdt", "sub-01/eeg/lab_data.fdt"]);
+    expect(namedOnly.tallies.eeglab.partial).toBe(1);
+    expect(namedOnly.companionMissing).toBe(1);
+    const own = await screen(bytes, ["sub-01/eeg/eeglab_data.fdt"]);
+    expect(own.tallies.eeglab.read).toBe(1);
+    expect(own.companionMissing).toBe(0);
+    expect(own.companionNameMismatch).toBe(1);
+  });
+
+  test("a named .dat requires the set's .dat sibling", async () => {
+    const bytes = Buffer.from(load(MAT, "eeglab-data.set"));
+    replaceUtf16(bytes, "eeglab_data.fdt", "other_datax.dat");
+    const fdt = await screen(bytes, ["sub-01/eeg/eeglab_data.fdt"]);
+    expect(fdt.tallies.eeglab.partial).toBe(1);
+    const dat = await screen(bytes, ["sub-01/eeg/eeglab_data.dat"]);
+    expect(dat.tallies.eeglab.read).toBe(1);
+    expect(dat.companionNameMismatch).toBe(1);
   });
 
   test("the local screen counts a .set whose .fdt is missing, and the twin with it is complete", async () => {
@@ -496,5 +513,252 @@ describe("the .fdt companion", () => {
     expect(whole.report.scan?.companion_missing).toBe(0);
     expect(whole.report.scan?.incomplete).toBe(false);
     expect(whole.report.scan?.status).toBe("clean");
+    expect(whole.report.scan?.readers?.eeglab).toBe("2");
+  });
+});
+
+describe("subject-specific EEGLAB labels", () => {
+  const tokens = ["quillfeathermarlow", "zentrovaskel", "brimhollowen", "tarvelquist"];
+  const labels = load(MAT, "eeglab-labels.set");
+  const expected = {
+    "eeglab.setname": "eeglab-setname-name",
+    "eeglab.comments": "eeglab-setname-name",
+    "eeglab.history": "eeglab-history-name",
+  };
+
+  function labelledSet(
+    label: string,
+    subject: string,
+    options: {
+      file?: string;
+      datfile?: string;
+      companion?: boolean;
+      comments?: string;
+      history?: string;
+    } = {},
+  ) {
+    const file = options.file ?? "eeglab_data";
+    const path = `${subject}/eeg/${file}.set`;
+    const bytes = Buffer.from(labels);
+    replaceUtf16(bytes, "s".repeat(48), `${label} -N pruned with ICA`.padEnd(48));
+    const comments = options.comments ?? `pArEnT DaTaSeT: ${label} -N`;
+    replaceUtf16(bytes, "c".repeat(72), comments.padEnd(72));
+    const history = options.history ?? `EEG.setname='${label} -N';`;
+    replaceUtf16(bytes, "h".repeat(320), history.padEnd(320));
+    if (options.datfile !== undefined) replaceUtf16(bytes, "eeglab_data.fdt", options.datfile);
+    return {
+      path,
+      size: bytes.length,
+      bytes,
+      companions: options.companion === false ? [] : [`${subject}/eeg/${file}.fdt`],
+    };
+  }
+
+  function screen(sets: ReturnType<typeof labelledSet>[]) {
+    return readRecordings({
+      entries: sets,
+      paths: sets.flatMap((set) => [set.path, ...set.companions]),
+      open: (set) => bufferSource(set.bytes),
+      concurrency: 2,
+      now: () => 0,
+      datasetTimeMs: 60_000,
+      failureClass: () => "unexpected",
+    });
+  }
+
+  const subject = (n: number) => `sub-0${n + 1}`;
+
+  async function expectSetnames(findings: Finding[], labels: readonly string[]) {
+    const kind = "eeglab-setname-name";
+    const field = "eeglab.setname";
+    expect(findings).toEqual(
+      labels.map(() => expect.objectContaining({ kind, field, severity: "review" })),
+    );
+    const digests = await Promise.all(findings.map((finding) => nameDigests.get(finding)));
+    const expectedDigests = await Promise.all(
+      labels.map((label) => nameDigests.get(nameFinding(kind, "review", field, label))),
+    );
+    expect(digests.sort()).toEqual(expectedDigests.sort());
+  }
+
+  test("finds all three fields on four sets and pairs two renamed companions", async () => {
+    // A shared study label is mixed in with the subject-specific labels in the same field.
+    // The fold must distinguish them even when both came from one line.
+    const sets = tokens.map((token, i) =>
+      labelledSet(token, subject(i), {
+        datfile: i < 2 ? "other_datax.fdt" : undefined,
+        history: `EEG.setname='${token} -N'; EEG.setname = 'auditorystudy';`,
+      }),
+    );
+    const read = await screen(sets);
+    expect(read.tallies.eeglab).toEqual({ files: 4, read: 4, partial: 0, failed: 0 });
+    expect(coverageFields(read).companion_name_mismatch).toBe(2);
+    expect(read.findings).toHaveLength(12);
+    for (const [field, kind] of Object.entries(expected)) {
+      expect(read.findings.filter((f) => f.field === field)).toEqual(
+        tokens.map(() => expect.objectContaining({ kind, severity: "review" })),
+      );
+    }
+  });
+
+  test("keeps a subject's label findings when neither companion name exists", async () => {
+    const sets = tokens.slice(0, 3).map((token, i) =>
+      labelledSet(token, subject(i), {
+        datfile: i === 0 ? "other_datax.fdt" : undefined,
+        companion: i !== 0,
+      }),
+    );
+    const read = await screen(sets);
+    expect(read.tallies.eeglab).toEqual({ files: 3, read: 2, partial: 1, failed: 0 });
+    expect(read.companionMissing).toBe(1);
+    expect([...read.reasons]).toEqual(["companion-missing"]);
+    expect(read.findings.filter((f) => f.field === "eeglab.setname")).toHaveLength(3);
+  });
+
+  test("accepts pop_editset's quoted setname and skips a line with a capitalized name", async () => {
+    const sets = tokens.map((token, i) =>
+      labelledSet("continuous", subject(i), {
+        comments: `Parent dataset: ${token} Quillfeather Marlow`,
+        history: `EEG = pop_editset(ALLEEG(ids(1, 2)), 'comments', 'setname', 'setname', '${token} -N');`,
+      }),
+    );
+    const read = await screen(sets);
+    expect(read.findings).toEqual(
+      tokens.map(() => expect.objectContaining({ field: "eeglab.history", severity: "review" })),
+    );
+  });
+
+  test.each([
+    ["initial uppercase", (token: string) => token.charAt(0).toUpperCase() + token.slice(1)],
+    [
+      "mixed case",
+      (token: string) => token.slice(0, 6) + token.charAt(6).toUpperCase() + token.slice(7),
+    ],
+    ["underscore", (token: string) => `${token.slice(0, 4)}_${token.slice(4)}`],
+    ["hyphen", (token: string) => `${token.slice(0, 4)}-${token.slice(4)}`],
+    ["leading code", (token: string, i: number) => `s0${i + 1} ${i === 0 ? "" : "eeg "}${token}`],
+  ] as const)("normalizes a setname with %s", async (_form, format) => {
+    const sets = tokens.map((token, i) =>
+      labelledSet(format(token, i), subject(i), { comments: "", history: "" }),
+    );
+    await expectSetnames((await screen(sets)).findings, tokens);
+  });
+
+  test("reads the quoted parent label written by pop_epoch", async () => {
+    const sets = tokens.map((token, i) =>
+      labelledSet("continuous", subject(i), {
+        comments: `Parent dataset "${token} -N": ----------`,
+        history: "",
+      }),
+    );
+    expect((await screen(sets)).findings).toEqual(
+      tokens.map(() =>
+        expect.objectContaining({
+          kind: "eeglab-setname-name",
+          field: "eeglab.comments",
+          severity: "review",
+        }),
+      ),
+    );
+  });
+
+  test.each([
+    ["month", ["January", "February", "September", "October"]],
+    ["weekday", ["Monday", "Tuesday", "Friday", "Saturday"]],
+    ["abbreviated month", ["Jan", "Feb", "Sep", "Oct"]],
+    ["abbreviated weekday", ["Mon", "Tue", "Fri", "Sat"]],
+  ])("ignores distinct %s names across subjects", async (_form, calendar) => {
+    const sets = calendar.map((word, i) => labelledSet(word, subject(i)));
+    expect((await screen(sets)).findings).toEqual([]);
+  });
+
+  test("ignores a shared study word, processing words and BIDS entities", async () => {
+    const controls = [
+      tokens.map(() => "auditorystudy"),
+      ["pruned", "filtered", "resampled", "rereferenced"],
+      tokens.map((_, i) => `${subject(i)}_task-rest`),
+    ];
+    for (const labels of controls) {
+      const read = await screen(labels.map((label, i) => labelledSet(label, subject(i))));
+      expect(read.findings).toEqual([]);
+    }
+    const subjectLabels = tokens.map((token) => labelledSet(token, `sub-${token.toUpperCase()}`));
+    expect((await screen(subjectLabels)).findings).toEqual([]);
+    const taskLabels = tokens.map((token, i) =>
+      labelledSet(token, subject(i), { file: `${subject(i)}_task-${token}_eeg` }),
+    );
+    expect((await screen(taskLabels)).findings).toEqual([]);
+  });
+
+  test.each([
+    ["processing words", ["eeg_filtered", "eeg_epochs", "eeg_cleaned", "eeg_icaclean"]],
+    ["rest conditions", ["rest_eyesopen", "rest_eyesclosed", "rest_baseline", "rest_postnap"]],
+    ["task names", ["task_oddball", "task_nback", "task_flanker", "task_stroop"]],
+  ])("does not join a processing prefix to the next word (%s)", async (_form, varied) => {
+    const sets = varied.map((label, i) => labelledSet(label, subject(i)));
+    expect((await screen(sets)).findings).toEqual([]);
+  });
+
+  test("joins two name runs across subjects", async () => {
+    const names = ["anna_kowalski", "brim_hollowen", "zent-rovaskel", "tarv_elquist"];
+    const sets = names.map((label, i) =>
+      labelledSet(label, subject(i), { comments: "", history: "" }),
+    );
+    const joined = names.map((name) => name.replace(/[_-]/u, ""));
+    await expectSetnames((await screen(sets)).findings, joined);
+  });
+
+  test.each([
+    ["underscore", (token: string, i: number) => `s0${i + 1}_${token}`],
+    ["hyphen", (token: string, i: number) => `sub0${i + 1}-${token}`],
+  ] as const)("skips a subject code joined with %s", async (_form, format) => {
+    const sets = tokens.map((token, i) =>
+      labelledSet(format(token, i), subject(i), { comments: "", history: "" }),
+    );
+    await expectSetnames((await screen(sets)).findings, tokens);
+  });
+
+  test("ignores a subject code followed only by processing words", async () => {
+    for (const label of ["subj01_preproc", "sub-01_task-rest_eeg"]) {
+      const sets = tokens.map((_, i) => labelledSet(label.replace("01", `0${i + 1}`), subject(i)));
+      expect((await screen(sets)).findings).toEqual([]);
+    }
+  });
+
+  test("requires three BIDS subjects and drops candidates without a subject", async () => {
+    const two = tokens.slice(0, 2).map((token, i) => labelledSet(token, subject(i)));
+    const noSubject = labelledSet(tokens[2] as string, "derivatives");
+    expect((await screen(two)).findings).toEqual([]);
+    expect((await screen([...two, noSubject])).findings).toEqual([]);
+    const three = [...two, labelledSet(tokens[3] as string, subject(2))];
+    expect((await screen([...three, noSubject])).findings).toHaveLength(9);
+  });
+
+  const setsWithStudyWords = () =>
+    tokens.map((token, i) =>
+      labelledSet(token, subject(i), {
+        comments: "Parent dataset: auditorystudy",
+        history: "EEG.setname='visionstudy';",
+      }),
+    );
+
+  test("discards two shared study words before applying the per-subject cap", async () => {
+    await expectSetnames((await screen(setsWithStudyWords())).findings, tokens);
+  });
+
+  test("drops only the subject with more than two distinct candidates", async () => {
+    const sets = setsWithStudyWords();
+    const other = labelledSet("kevrastollen", subject(0), {
+      file: "first",
+      comments: "",
+      history: "",
+    });
+    const third = labelledSet("voxelbrindle", subject(0), {
+      file: "second",
+      comments: "",
+      history: "",
+    });
+    await expectSetnames((await screen([...sets, other])).findings, [...tokens, "kevrastollen"]);
+    await expectSetnames((await screen([...sets, other, third])).findings, tokens.slice(1));
   });
 });

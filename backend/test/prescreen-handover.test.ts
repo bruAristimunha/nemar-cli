@@ -23,9 +23,9 @@ import { datasetRoutes } from "../src/routes/datasets";
 import webhooks from "../src/routes/webhooks";
 import { hashApiKey } from "../src/services/token";
 import type { Bindings, Variables } from "../src/types/bindings";
+import { CAPTURE_EMAIL, withMailCapture } from "./helpers/cloudflare-email";
 import { freshDb, realD1 } from "./helpers/d1";
 import { cleanScreenReportBody } from "./helpers/identifier-screen";
-import { withFakeResend } from "./helpers/resend";
 
 const SECRET = "handover-test-secret";
 const OWNER_KEY = "handover-owner-key-0123456789abcdef0123456789abcdef";
@@ -119,7 +119,7 @@ function env(): Bindings {
     PRESCREEN_CALLBACK_SECRET: SECRET,
     PRESCREEN_ENABLED: "true",
     API_BASE_URL: "https://api.test.nemar.org",
-    RESEND_API_KEY: "re_test",
+    EMAIL: CAPTURE_EMAIL,
     FROM_EMAIL: "NEMAR <noreply@nemar.org>",
     ...envOverrides,
   } as Bindings;
@@ -231,7 +231,7 @@ describe("the request route and the pre-screen", () => {
     // The pre-screen is out of the way, the secret it was named for is not: the screen's token is
     // signed with it, and the stored result starts the review, whose token it signs too.
     envOverrides = { PUBLICATION_REVIEW_ENABLED: "1" };
-    await withFakeResend(async () => {
+    await withMailCapture(async () => {
       expect((await requestPublication()).status).toBe(200);
       const screen = dispatches.find((d) => d.event_type === "run-identifier-screen");
       expect(screen).toBeDefined();

@@ -63,7 +63,7 @@ The band table, the fixture gate and the fixtures: [`.rules/datasets-and-fixture
 
 ### Dev D1 shares production users and the GitHub org
 
-Dev D1 `users` still holds roughly 609 real email addresses behind a live `RESEND_API_KEY`, and the `nemarDatasets` org is shared between prod and dev:
+Dev D1 `users` still holds roughly 609 real email addresses behind a live `send_email` binding (`EMAIL`, which restricts the senders to `test.nemar.org` but not the recipients), and the `nemarDatasets` org is shared between prod and dev:
 a dev job that selects users by a generic predicate can email real people, and a cascade delete can destroy a real repo.
 
 - Do not re-seed production `nm`/`ds` rows into dev D1 (ADR 0009).
@@ -115,6 +115,8 @@ Detail: [`.rules/release-and-repull.md`](.rules/release-and-repull.md).
 only the owner changes one, in a reviewed pull request that edits that test.
 The derivative store's two switches, `COMPUTE_DERIVATIVES_CRON` (automatic keying and copying) and `COMPUTE_PRODUCT_DIRECT` (a pipeline product uploaded straight into the public S3 store, ADR 0175), are the owner's too: they stay out of every table of `backend/wrangler-sccn.toml` (`backend/test/compute-derivatives-cron-switch-flag.test.ts`, `backend/test/compute-product-direct-flag.test.ts`).
 Compute crons are production-only (ADR 0118).
+
+`CENTRAL_CHECK_DISPATCH` is the owner's switch. `backend/test/central-check-dispatch-flag.test.ts` fails any other change.
 
 ### Account copy and the profile-gap matrix are declared once
 

@@ -17,7 +17,10 @@
  * (`scheduledCleanup` gives `scheduled-cleanup`); two jobs that share a tag carry a suffix
  * (`compute-tenant-live` and `compute-tenant-week`). Ids are `[a-z0-9-]`, at most 64 characters, unique.
  *
- * LATE AND GRACE. A job is late when `now - (last_ok_at ?? first_seen_at) > everyMinutes + graceMinutes`.
+ * LATE AND GRACE. A job is late when the evaluation time minus `last_ok_at ?? first_seen_at` exceeds
+ * `everyMinutes + graceMinutes`. The admin list and weekly report evaluate a GitHub row at its pull
+ * time while the pull is within heartbeat-check's cadence plus grace. After that they use read time.
+ * The daily check and all evaluations of Worker and host entries use the current time.
  * Grace is 90 minutes for a 30-minute job, 6 hours for a daily one, a day for a weekly one and two days
  * for a monthly one; a GitHub workflow or a host line gets the larger of 2 hours and a quarter of its
  * cadence. A monthly cadence is counted as 31 days, the longest month.
@@ -241,6 +244,7 @@ const ENTRIES: HeartbeatEntry[] = [
   // `[compute-tenant]` tags the live sweep here and the week sweep below.
   worker("compute-tenant-live", "30m"),
   worker("oidc-logout", "30m"),
+  worker("zarr-stale-conversion-sweep", "30m"),
   worker("heartbeat-check", "30m", "production", DAY),
 
   // `scheduled()`, the daily trigger, in call order.
@@ -252,6 +256,7 @@ const ENTRIES: HeartbeatEntry[] = [
   worker("auto-deny-digest", "daily"),
   worker("repull-dispatch", "daily"),
   worker("repull-scheduler", "daily"),
+  worker("pr-check-sweep", "daily"),
   worker("compute-pipeline-dispatch", "daily"),
   worker("compute-tenant-week", "daily"),
   worker("compute-retention", "daily"),

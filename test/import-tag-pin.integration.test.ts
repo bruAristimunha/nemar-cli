@@ -13,10 +13,14 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { isOpenNeuroTag } from "../shared/openneuro-tag";
+import { OPENNEURO_MIRROR_LAG_MARKER } from "../src/lib/import-markers";
 import { cloneOpenNeuroAtTag, openNeuroMirrorUrl } from "../src/lib/import-openneuro";
 import { fetchOpenNeuroLatestTag } from "../src/lib/openneuro";
 import { makeScratch, run } from "./helpers/annex-repo";
 import { useTestGitIdentity } from "./helpers/git-identity";
+import { allowLiveHosts } from "./helpers/network-guard";
+
+allowLiveHosts(["openneuro.org"], "Read the latest snapshot tag from the OpenNeuro API.");
 
 const DATASET = "ds000001";
 const scratch = makeScratch("import-tag-pin-live");
@@ -35,6 +39,7 @@ afterAll(() => {
 /**
  * A clone destination of its own for each attempt: the integration tier reruns a failed test
  * (`--retry`), and a rerun into the directory a failed attempt left would fail on that instead.
+ * Both Prepare cases use a fresh work directory for the same reason.
  */
 function freshCloneDir(name: string): string {
   return join(mkdtempSync(join(scratch.root, `${name}-`)), DATASET);
@@ -84,7 +89,7 @@ describe("prepareImport refuses a tag the mirror lacks, before it creates anythi
       script,
       [
         `import { prepareImport } from ${JSON.stringify(join(import.meta.dir, "..", "src/lib/import-openneuro.ts"))};`,
-        `await prepareImport(${JSON.stringify(DATASET)}, { tag: "0.0.0-nemar-absent", workDir: ${JSON.stringify(join(scratch.root, "prepare"))} });`,
+        `await prepareImport(${JSON.stringify(DATASET)}, { tag: "0.0.0-nemar-absent", workDir: ${JSON.stringify(join(mkdtempSync(join(scratch.root, "prepare-")), "work"))} });`,
         'console.log("UNREACHABLE: prepare returned");',
       ].join("\n"),
     );
@@ -102,12 +107,11 @@ describe("prepareImport refuses a tag the mirror lacks, before it creates anythi
     expect(log).not.toContain("UNREACHABLE");
     expect(log).not.toContain("Creating NEMAR dataset record");
     const failures = log.split("\n").filter((l) => l.includes("✖"));
-    // The ANSI colour codes ora adds, removed as the workflow's reporter removes them.
+    // The ANSI color codes ora adds, removed as the workflow's reporter removes them.
     const ansi = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
     const last = (failures.at(-1) ?? "").replace(ansi, "").replace("✖", "").trim();
-    expect(
-      last.startsWith(`[openneuro-mirror-lag] ${DATASET}: upstream tag 0.0.0-nemar-absent`),
-    ).toBe(true);
+    // Prepare prints only its fixed failure class on the public line (#3130).
+    expect(last).toBe(`prepare-failure: ${OPENNEURO_MIRROR_LAG_MARKER}`);
   }, 120_000);
 });
 
@@ -137,7 +141,7 @@ describe("the CLI's --tag reaches prepare", () => {
         "--tag",
         "0.0.0-nemar-absent",
         "--dir",
-        join(scratch.root, "cli-prepare"),
+        join(mkdtempSync(join(scratch.root, "cli-prepare-")), "work"),
       ],
       {
         env: {
@@ -156,8 +160,6 @@ describe("the CLI's --tag reaches prepare", () => {
     ]);
     expect(await child.exited).toBe(1);
     const failures = (out + err).split("\n").filter((l) => l.includes("✖"));
-    expect(failures.at(-1)).toContain(
-      `[openneuro-mirror-lag] ${DATASET}: upstream tag 0.0.0-nemar-absent`,
-    );
+    expect(failures.at(-1)).toBe(`✖ prepare-failure: ${OPENNEURO_MIRROR_LAG_MARKER}`);
   }, 120_000);
 });

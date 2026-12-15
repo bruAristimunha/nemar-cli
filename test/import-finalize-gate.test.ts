@@ -162,6 +162,22 @@ describe.skipIf(!awsInstalled)("the finalize publish gate", () => {
     expect(verifyManifestObjects([item(keys.a)], existing).message).toBeNull();
   }, 60_000);
 
+  test("the location log splits missing local items without changing the refusal count", () => {
+    const items = [item(keys.a, "local"), item(keys.b, "local")];
+    const verified = verifyManifestObjects(items, new Map(), new Set([keys.a]));
+    expect(verified.missingLocal).toBe(2);
+    expect(verified.message).toContain(
+      "1 recorded at nemar-s3: NEMAR uploaded or copied it and the bucket no longer holds it: re-run PREPARE, not copy",
+    );
+    expect(verified.message).toContain(
+      "1 carried into the manifest by an earlier prepare, but neither NEMAR nor any upstream URL ever held it: no source ever served it",
+    );
+
+    const neverHeld = verifyManifestObjects(items.slice(1), new Map(), new Set());
+    expect(neverHeld.message).toContain("no source ever served it");
+    expect(neverHeld.message).not.toContain("re-run PREPARE");
+  });
+
   test("a tree key with no object refuses with the availability figure the Worker classifies", async () => {
     put(keys.a, 100);
     put(keys.b, 10);
