@@ -26,6 +26,7 @@ import {
 } from "./import-retry";
 import {
   type DiscoveredDataset,
+  type DiscoveryScan,
   diffNewDatasets,
   discoverOpenNeuroDatasets,
   getActiveImportSourceIds,
@@ -562,10 +563,15 @@ export async function autoImportTick(
     );
   }
 
-  // `db`: the scan also records each in-scope snapshot's time, from which the time to publish is
-  // measured (epic #2713). It writes only `openneuro_snapshot_times`; the set-diff stays id-only.
-  // `scan`: whether OpenNeuro's count was met exactly, the only scan that may say a dataset is gone.
-  const scan = { exact: false };
+  const scan: DiscoveryScan = {
+    exact: false,
+    expectedTotal: null,
+    scannedTotal: 0,
+    errorPages: 0,
+    errorCount: 0,
+    unresolvedErrors: 0,
+    unsettledIds: [],
+  };
   let discovered: DiscoveredDataset[];
   try {
     discovered = await discoverOpenNeuroDatasets({
@@ -580,13 +586,18 @@ export async function autoImportTick(
     return { ...result, skipped: "backoff" };
   }
 
-  // Quarantined imports by cause (ADR 0158), before the candidates are read: a `not_found_dataset`
-  // discovery lists again becomes `failed`, a candidate of this very tick. Only an exact scan may
-  // decide `not_found_dataset` either way; any other scan passes no ids.
+  // "A quarantined import that discovery lists is retried whatever the scan's exactness":
+  // any in-scope listing re-admits a `not_found_dataset` import before candidate selection.
+  // An unlisted id can be noted only when the count matches and uncertainties exclude that id.
   try {
     const recovered = await recoverQuarantinedImports(env.DB, {
       now,
-      discovered: scan.exact ? new Set(discovered.map((d) => d.id)) : null,
+      discovered: {
+        listed: new Set(discovered.map((d) => d.id)),
+        unsettled: new Set(scan.unsettledIds),
+        countsExact: scan.expectedTotal !== null && scan.scannedTotal === scan.expectedTotal,
+        unresolvedErrors: scan.unresolvedErrors,
+      },
     });
     if (Object.values(recovered).some((n) => n > 0)) {
       console.log(`[auto-import] quarantine recovery: ${JSON.stringify(recovered)}`);

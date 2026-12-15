@@ -30,14 +30,14 @@ import { type S3CredentialSource, isRefreshingCredentialSource } from "./aws-cre
 import { configureLargefiles, gitAnnexAdd, unstageTrackedPaths } from "./git-annex/init.js";
 import { buildLargefilesExpression } from "./git-annex/policy.js";
 import { runCommand } from "./git-annex/run-command.js";
-import type { S3Credentials } from "./git-annex/s3-remote.js";
+import type { OriginAnnexState, S3Credentials } from "./git-annex/s3-remote.js";
 import {
   copyPathsToAnnexRemote,
   getAnnexKeysForPaths,
   listAnnexedKeys,
 } from "./git-annex/transfer.js";
 import type { ImportManifestItem } from "./s3-server-copy.js";
-import { listAnnexedPaths } from "./upload/transfer.js";
+import { listAnnexedPaths, listImportedKeysAtRemote } from "./upload/transfer.js";
 
 /** A file that was moved from plain git into the annex, with the key now holding it. */
 export interface NormalizedFile {
@@ -499,16 +499,55 @@ export function annexCopyUpload(options: {
   };
 }
 
+export type NemarLocationLog = "read" | "unavailable";
+
+/**
+ * Whether a re-import may read NEMAR's location log, from what prepare's step 4b got from origin's
+ * git-annex branch. Only a merged branch says which keys NEMAR holds: an absent one says nothing,
+ * and a failed merge leaves the clone's branch unreliable, so reading it then would leave out keys
+ * NEMAR uploaded and let finalize pass without them.
+ */
+export function locationLogFor(state: OriginAnnexState): NemarLocationLog {
+  return state === "merged" ? "read" : "unavailable";
+}
+
+/**
+ * Prepare's public lines about the carry-over, after {@link NormalizeImportResult.locationLogWarning}:
+ * counts and fixed words only, because the log is public and a path can be the identifier.
+ */
+export function carryOverLines(
+  result: Pick<NormalizeImportResult, "carriedOver" | "unsourced">,
+  locationLog: NemarLocationLog,
+): string[] {
+  const lines: string[] = [];
+  if (result.carriedOver.length > 0) {
+    const held = locationLog === "read" ? "NEMAR already holds" : "already in this tree";
+    lines.push(
+      `Carried ${result.carriedOver.length} key(s) ${held} into the manifest so finalize verifies them`,
+    );
+  }
+  if (result.unsourced.length > 0) {
+    lines.push(
+      `${result.unsourced.length} key(s) in this tree have no upstream URL and no NEMAR copy: left out of the copy manifest; finalize's tree check decides them (an OpenNeuro mirror passes only with a recorded content recovery)`,
+    );
+  }
+  return lines;
+}
+
 /** What {@link normalizeImportedTree} did, for the caller to report and to manifest. */
 export interface NormalizeImportResult {
   policy: AnnexPolicyResult;
   /** Null when the caller passed no files (metadata-only, or `--skip-data`). */
   data: NormalizeDataResult | null;
   /**
-   * Keys this tree already carries that no upstream source can account for, so
-   * the manifest must claim them as locally uploaded or nothing will verify them.
+   * Keys without an upstream URL recorded at NEMAR's remote, or all candidates
+   * when the location log is unavailable and finalize must verify them conservatively.
    */
   carriedOver: ImportManifestItem[];
+  /** Distinct, sorted keys with neither an upstream URL nor a NEMAR location claim. */
+  unsourced: string[];
+  /** Public prepare warning when origin's location log was unavailable and some key was carried unchecked. */
+  locationLogWarning: string | null;
   /** Manifest entries to append: the newly uploaded keys plus the carried-over ones. */
   items: ImportManifestItem[];
   /** True when the step made a commit. False means it had nothing to change. */
@@ -531,11 +570,10 @@ export interface NormalizeImportResult {
  * `carryOverUnaccountedKeys` asks for the re-import behavior: on a second
  * prepare, this tree's own previously-normalized recordings are already annexed,
  * so nothing is re-uploaded and `upstreamKeys` cannot describe them -- without
- * carrying them over, finalize's size gate and its key registration would skip
- * exactly the keys this feature introduced, and a dataset whose only data is
- * normalized would hit the empty-manifest publish guard forever. It is off for a
- * first import, where an unaccounted key means something else entirely (an
- * upstream whereis that yielded no usable URL) and is already reported as such.
+ * carrying them over, a dataset whose only data is normalized would hit the
+ * empty-manifest publish guard. Per "An OpenNeuro mirror stays listed and shows
+ * what is missing", keys without a known source go to finalize's tree check.
+ * If the location log could not be merged, keep the old conservative carry-over.
  */
 export async function normalizeImportedTree(args: {
   datasetPath: string;
@@ -546,6 +584,8 @@ export async function normalizeImportedTree(args: {
   unannexedData: Array<{ path: string; size: number }>;
   upstreamKeys: Set<string>;
   carryOverUnaccountedKeys: boolean;
+  /** Defaults to "unavailable" for callers without a merged origin location log. */
+  nemarLocationLog?: NemarLocationLog;
   maxBytes?: number;
   /**
    * How the annexed content reaches `remoteName`. Required, and only consulted
@@ -570,12 +610,28 @@ export async function normalizeImportedTree(args: {
       : null;
 
   const carriedOver: ImportManifestItem[] = [];
+  const unsourced: string[] = [];
+  let locationLogWarning: string | null = null;
   if (args.carryOverUnaccountedKeys) {
     const freshKeys = new Set((data?.items ?? []).map((it) => it.key));
-    const seen = new Set<string>();
-    for (const key of (await listAnnexedKeys(args.datasetPath)).values()) {
-      if (args.upstreamKeys.has(key) || freshKeys.has(key) || seen.has(key)) continue;
-      seen.add(key);
+    const treeKeys = new Set((await listAnnexedKeys(args.datasetPath)).values());
+    const candidates = [...treeKeys].filter(
+      (key) => !args.upstreamKeys.has(key) && !freshKeys.has(key),
+    );
+    const readLocationLog = args.nemarLocationLog === "read";
+    const heldByNemar =
+      readLocationLog && candidates.length > 0
+        ? await listImportedKeysAtRemote(args.datasetPath, args.remoteName)
+        : null;
+    if (!readLocationLog && candidates.length > 0) {
+      locationLogWarning =
+        "Warning: the NEMAR location log was not read. Carrying all unaccounted keys into the manifest so finalize refuses any missing object.";
+    }
+    for (const key of candidates) {
+      if (heldByNemar !== null && !heldByNemar.has(key)) {
+        unsourced.push(key);
+        continue;
+      }
       carriedOver.push({
         key,
         sourceUrl: null,
@@ -633,6 +689,8 @@ export async function normalizeImportedTree(args: {
     policy,
     data,
     carriedOver,
+    unsourced: unsourced.sort(),
+    locationLogWarning,
     items: [...(data?.items ?? []), ...carriedOver],
     committed,
     notes,

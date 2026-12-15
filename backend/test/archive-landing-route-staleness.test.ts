@@ -7,7 +7,7 @@
  *
  * `buildLandingPayload`'s own staleness logic is covered purely in
  * `landing-payload-archive.test.ts`; this test exercises the ENTRY POINT
- * (`loadPublishedDataset` -> `buildLandingPayload`) end to end against real
+ * (`loadPublishedDatasetWithArchive` -> `buildLandingPayload`) end to end against real
  * D1, so a wiring mistake in `data.ts` (e.g. forgetting to pass
  * `archive_checked_at` through) fails here even though the pure function
  * would still pass on its own.

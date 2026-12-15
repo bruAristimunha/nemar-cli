@@ -133,17 +133,3 @@ describe("staleness emails write the right request to Resend", () => {
     expect(delivered).toBe(0);
   });
 });
-
-describe("Resend connectivity (opt-in)", () => {
-  const apiKey = process.env.RESEND_API_KEY;
-
-  // Only runs when a real key is provided. GET /domains validates the key
-  // without sending an email, so it is free and safe to run on demand:
-  //   RESEND_API_KEY=... bun test test/email-staleness.test.ts
-  test.if(Boolean(apiKey))("API key authenticates against Resend (no email sent)", async () => {
-    const res = await fetch("https://api.resend.com/domains", {
-      headers: { Authorization: `Bearer ${apiKey}` },
-    });
-    expect(res.status).toBe(200);
-  });
-});

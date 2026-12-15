@@ -38,6 +38,7 @@ PRODUCTION_HOSTS=(
   data.nemar.org
   zarr.nemar.org
   mcp.nemar.org
+  derivatives.nemar.org
   private.nemar.org
   nemar-api.sccn-org.workers.dev
   api.osc.earth

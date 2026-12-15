@@ -1,7 +1,8 @@
 # ADR 0176: A derivative signal is one packed biosig-zarr file per recording, and the floor's cleaned EEG is the only one for now
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-10
+**Accepted:** 2026-12-14
 **Owner:** Seyed Yahya Shirazi
 
 Card SIG0 of the derivative-store-direct plan.

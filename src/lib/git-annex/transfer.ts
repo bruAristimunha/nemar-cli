@@ -1277,6 +1277,10 @@ export function extractWhereisKeyUrl(line: string, keyUrlMap: Map<string, string
 
 export async function getAnnexWhereisAll(
   datasetPath: string,
+  onMissingLocation: (count: number) => void = (count) =>
+    console.warn(
+      `  Warning: ${count} files had no location info (continuing with available files)`,
+    ),
 ): Promise<{ urlMap: Map<string, string>; fileCount: number }> {
   // STREAM the output, never buffering it whole. A large dataset (e.g. ds006110
   // = 66k annexed files) emits ~100MB+ of JSON; collecting that into one string
@@ -1340,9 +1344,7 @@ export async function getAnnexWhereisAll(
     // known location). Any other non-zero exit is an unexpected error.
     const failMatch = stderr.match(/whereis:\s*(\d+)\s*failed/);
     if (failMatch) {
-      console.warn(
-        `  Warning: ${failMatch[1]} files had no location info (continuing with available files)`,
-      );
+      onMissingLocation(Number(failMatch[1]));
     } else {
       throw new Error(`git annex whereis failed (exit ${exitCode}): ${stderr}`);
     }

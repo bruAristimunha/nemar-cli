@@ -189,11 +189,9 @@ export interface Bindings {
    *  is unchanged; staging sets mcp-test.nemar.org so the one dev worker
    *  answers on the -test host. See index.ts host fork and routes/mcp.ts. */
   MCP_HOSTNAME?: string;
-  /** Hostname of the public derivative host (plan derivative-store-direct, card D5; ADR 0178). Unlike the
-   *  hosts above it has no default that lights it: the host fork sends `derivatives.nemar.org` to the sub-app
-   *  when this is unset, and the sub-app answers 404 to every request until this is set. Only staging's
-   *  `[env.dev.vars]` sets it (`derivatives-test.nemar.org`); production's is card D5P's. See
-   *  routes/derivatives-host.ts. */
+  /** Hostname set in production and staging (ADR "The public derivative host is the Zarr host's twin,
+   *  and lists only stored derivatives"). If unset, the host fork sends `derivatives.nemar.org` to the
+   *  sub-app and the sub-app answers 404 to every request. See routes/derivatives-host.ts. */
   DERIVATIVES_HOSTNAME?: string;
   /** Base origin for data-plane bytes_url links embedded in served manifests
    *  (epic #923), no trailing slash. Defaults to https://data.nemar.org so prod
@@ -486,6 +484,7 @@ export interface Bindings {
   // deploy and does not show in the file, so the review-ruleset routes report what the Worker
   // reads as `auto_require`.
   PR_REVIEW_AUTO_REQUIRE?: string; // "1" lets the automatic paths put the review ruleset on
+  CENTRAL_CHECK_DISPATCH?: string;
 
   // Publication review (ADR 0102). When PUBLICATION_REVIEW_ENABLED is exactly "1", a stored
   // identifier-screen result whose gate is clear or acknowledge starts a model review of the
@@ -568,7 +567,7 @@ export interface Bindings {
   // objects (index.json, a store's zarr.json) on re-conversion. All optional:
   // unset => the trigger/callback still work, the purge degrades to TTL-only.
   ZARR_CACHE_BASE_URL?: string; // e.g. "https://zarr.nemar.org" (cache host, no trailing slash needed)
-  CLOUDFLARE_API_TOKEN?: string; // Workers secret; scoped token with Zone.Cache Purge on the SCCN zone
+  CLOUDFLARE_CACHE_PURGE_TOKEN?: string; // Workers secret; scoped token with Zone.Cache Purge on the SCCN zone
   CLOUDFLARE_ZONE_ID?: string; // SCCN zone id for the cache host
 }
 

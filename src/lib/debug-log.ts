@@ -31,6 +31,7 @@ import ora, { type Ora } from "ora";
 import { errorDetail } from "./api/errors.js";
 import { getConfig, getConfigDir } from "./config.js";
 import { checkAllTools } from "./prerequisites.js";
+import { mayPrintPrivateDiagnostics } from "./verbose.js";
 import { version } from "./version.js";
 
 /** Keep only the N most recent debug logs (issue #1256). */
@@ -192,7 +193,7 @@ export function wasReportedExit(): boolean {
 
 /** Print to stderr only when debug mode is on (mirrors lib/verbose.ts). */
 export function dlog(message: string): void {
-  if (debugEnabled) {
+  if (debugEnabled && mayPrintPrivateDiagnostics()) {
     process.stderr.write(`[debug] ${message}\n`);
   }
 }

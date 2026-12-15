@@ -4,7 +4,14 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { type RepoDriftState, classifyDatasetDrift } from "../src/services/fleet-drift";
+import {
+  type RepoDriftState,
+  classifyDatasetDrift,
+  gatherRepoDriftState,
+} from "../src/services/fleet-drift";
+
+import { deriveContexts, ensureBranchRuleset } from "../src/services/github";
+import { startRulesetStandIn } from "./helpers/github-rulesets";
 
 const publicCompliant = (over: Partial<RepoDriftState> = {}): RepoDriftState => ({
   visibility: "public",
@@ -200,4 +207,58 @@ describe("classifyDatasetDrift", () => {
     );
     expect(b).not.toContain("COMPLIANT");
   });
+});
+
+test("central repositories without shims have no missing workflow drift", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/nm000201")) return Response.json({ default_branch: "main" });
+      if (path.endsWith("/contents/.github/workflows")) return Response.json([]);
+      if (path.endsWith("/rulesets") || path.endsWith("/collaborators")) return Response.json([]);
+      return new Response(null, { status: 404 });
+    },
+  });
+  const github = globalThis as { NEMAR_GITHUB_API_URL?: string };
+  github.NEMAR_GITHUB_API_URL = server.url.origin;
+  try {
+    const central = await gatherRepoDriftState("nm000201", "private", "test-token", true, true);
+    expect(classifyDatasetDrift(central)).toEqual(["COMPLIANT"]);
+    const shimmed = await gatherRepoDriftState("nm000201", "private", "test-token", false, true);
+    expect(classifyDatasetDrift(shimmed)).toContain("MISSING_REQUIRED_WORKFLOW");
+  } finally {
+    github.NEMAR_GITHUB_API_URL = undefined;
+    server.stop(true);
+  }
+});
+
+test("fleet drift distinguishes a protected red mirror from a missing ruleset", async () => {
+  const standIn = startRulesetStandIn();
+  const github = globalThis as { NEMAR_GITHUB_API_URL?: string };
+  github.NEMAR_GITHUB_API_URL = standIn.url;
+  const pat = "test-token";
+  try {
+    const repo = "on000201";
+    await ensureBranchRuleset(repo, pat, { checks: deriveContexts(repo) });
+    standIn.bidsConclusion.set(repo, "failure");
+    const protectedMirror = await gatherRepoDriftState(repo, "public", pat, true, false);
+    expect(classifyDatasetDrift(protectedMirror)).toEqual(["RED_REQUIRED_CHECK"]);
+    expect(protectedMirror.redRequiredCheckNote).toBe("mirror: later changes must pass BIDS");
+
+    const depositor = "nm000201";
+    await ensureBranchRuleset(depositor, pat, { checks: deriveContexts(depositor) });
+    standIn.bidsConclusion.set(depositor, "failure");
+    const protectedDepositor = await gatherRepoDriftState(depositor, "public", pat, true, true);
+    expect(classifyDatasetDrift(protectedDepositor)).toEqual(["RED_REQUIRED_CHECK"]);
+    expect(protectedDepositor.redRequiredCheckNote).toBeUndefined();
+
+    const unprotectedMirror = await gatherRepoDriftState("on000202", "public", pat, true, false);
+    expect(classifyDatasetDrift(unprotectedMirror)).toEqual(["PUBLIC_UNPROTECTED"]);
+    expect(unprotectedMirror.redRequiredCheckNote).toBeUndefined();
+  } finally {
+    github.NEMAR_GITHUB_API_URL = undefined;
+    standIn.stop();
+  }
 });

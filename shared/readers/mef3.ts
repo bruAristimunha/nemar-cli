@@ -349,7 +349,7 @@ export function mef3StartDate(metadata: Mef3Metadata): string | null {
 }
 
 /** The BIDS entity keys (BIDS 1.10, Appendix "Entities"): a `key-value` part with one is no name. */
-const BIDS_ENTITY_KEYS: ReadonlySet<string> = new Set([
+export const BIDS_ENTITY_KEYS: ReadonlySet<string> = new Set([
   "sub",
   "ses",
   "sample",
@@ -526,7 +526,7 @@ export const MEF3_READER: FormatReader = {
   id: "mef3",
   extensions: [TMET],
   limits: MEF3_READER_LIMITS,
-  version: "1",
+  version: "2",
   companions(path, siblings) {
     // The signal and its index beside the metadata, under its base name: the recording's, and
     // never opened. Neither is required: a segment without them holds nothing more to screen.

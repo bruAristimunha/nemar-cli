@@ -11,7 +11,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { importTagOptionError, openNeuroDispatchFields } from "../src/commands/admin";
+import {
+  importBoundOptionError,
+  importTagOptionError,
+  openNeuroDispatchFields,
+} from "../src/commands/admin";
 
 describe("where --tag is allowed", () => {
   test("one dataset, any mode but copy or finalize", () => {
@@ -51,6 +55,47 @@ describe("the dispatch carries the tag only when one is given", () => {
       "--field",
       "openneuro_tag=1.0.1",
     ]);
+  });
+});
+
+describe("the workflow scrub bound", () => {
+  test("dispatch carries the bound when supplied, with or without a tag", () => {
+    expect(openNeuroDispatchFields(["ds009152"], undefined, "20")).toEqual([
+      "--field",
+      "openneuro_ids=ds009152",
+      "--field",
+      "normalize_max_gb=20",
+    ]);
+    expect(openNeuroDispatchFields(["ds009152"], "1.0.1", "20")).toEqual([
+      "--field",
+      "openneuro_ids=ds009152",
+      "--field",
+      "openneuro_tag=1.0.1",
+      "--field",
+      "normalize_max_gb=20",
+    ]);
+  });
+
+  test("dispatch accepts only a decimal integer from 1 to 40 for a single dataset", () => {
+    const ids = ["ds009152"];
+    for (const bound of ["0", "41", "2.5", "abc", "020", "2e1", "20 "]) {
+      expect(importBoundOptionError(bound, ids, false, undefined)).toContain(
+        "integer from 1 to 40",
+      );
+    }
+    for (const bound of ["1", "20", "40", undefined]) {
+      expect(importBoundOptionError(bound, ids, false, undefined)).toBeNull();
+    }
+    expect(importBoundOptionError(undefined, [...ids, "ds004362"], false, undefined)).toBeNull();
+    expect(importBoundOptionError("20", [...ids, "ds004362"], false, undefined)).toContain(
+      "single dataset",
+    );
+  });
+
+  test("in-process imports can still use a fractional bound", () => {
+    const ids = ["ds009152"];
+    expect(importBoundOptionError("2.5", ids, true, undefined)).toBeNull();
+    expect(importBoundOptionError("2.5", ids, false, "prepare")).toBeNull();
   });
 });
 

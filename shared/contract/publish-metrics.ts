@@ -43,7 +43,7 @@ export type MissCause = (typeof MISS_CAUSES)[number];
  *   verified or moved, the review, the account, a refused dispatch, no GitHub credential); the
  *   queue's `held_detail` names which.
  * - `screen-missing`: no verdict about the current content (none, failed, stale, unverifiable).
- * - `license-unknown`: the mirror's upstream license was not read from its own record.
+ * - `license-unknown`: the license of its OpenNeuro snapshot could not be established.
  * - `pending`: nothing holds it yet: a clear or acknowledged screen the release has not run on.
  *
  * The first two (and `dates`, when the dataset credits its open upstream) are what the server

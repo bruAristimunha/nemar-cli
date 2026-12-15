@@ -26,7 +26,7 @@ export function registerManifestRoutes(datasetRoutes: DatasetsRouter): void {
    * GET /datasets/:id/manifest - List available version manifests
    */
   datasetRoutes.get("/:id/manifest", optionalAuthMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const db = c.env.DB;
 
     const dataset = await db
@@ -66,8 +66,8 @@ export function registerManifestRoutes(datasetRoutes: DatasetsRouter): void {
    * GET /datasets/:id/manifest/:version - Get a specific version manifest
    */
   datasetRoutes.get("/:id/manifest/:version", optionalAuthMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
-    const version = c.req.param("version");
+    const datasetId = c.req.param("id") as string;
+    const version = c.req.param("version") as string;
     const db = c.env.DB;
 
     const dataset = await db
@@ -114,7 +114,7 @@ export function registerManifestRoutes(datasetRoutes: DatasetsRouter): void {
    * Authorization: Owner, collaborator, or admin
    */
   datasetRoutes.get("/:id/versions", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const user = c.get("user");
     const db = c.env.DB;
 

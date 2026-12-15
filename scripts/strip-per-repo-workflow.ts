@@ -1,35 +1,47 @@
 #!/usr/bin/env bun
 /**
- * One-time cleanup: delete a per-repo workflow file from every dataset
- * repo under `nemarDatasets`. Phase 1 (#602) used this to remove
- * `llm-enrichment.yml`; Phase 2 (#606) uses it to remove `version-doi.yml`;
- * later phases of epic #601 will use it for the remaining per-repo
- * workflows as each centralizes onto `nemarDatasets/.github`.
+ * Legacy mode is an idempotent single-workflow sweep with concurrency 5.
+ * Without IDs it uses the public NEMAR catalog. Use --dry-run to preview.
+ *   bun run scripts/strip-per-repo-workflow.ts --workflow version-doi.yml --dry-run
  *
- * Cutover order matters. This script is step 4: after the central
- * workflow lands, the Worker dispatcher ships, and the App webhook is
- * pointed at /webhooks/github.
+ * Shim mode follows "Dataset repositories run no Actions jobs; the App
+ * webhook dispatches every check". Enable CENTRAL_CHECK_DISPATCH in production
+ * before applying. The first commit must receive the App's validation check.
+ * It processes visible repositories in name order, excluding dev-owned
+ * repositories and the shared fixture under that central dispatch policy.
+ * Archived repositories are skipped. Commits are paced at 30 per hour
+ * by default. It removes recognized shims in one main-branch
+ * commit and disables Actions. Other workflows stay in the tree and go inert.
+ * An open bot re-pull PR defers the git changes. Actions are disabled there too.
+ * Dry run is the default. Resume past the last completed ID with --start-after.
+ *   bun run scripts/strip-per-repo-workflow.ts --shims --limit 30
+ *   bun run scripts/strip-per-repo-workflow.ts --shims --apply --start-after nm000132
  *
- * Idempotent — repos that already have the file removed are skipped.
- * Logged per-repo. Concurrency 5 to keep within GitHub's secondary-rate
- * thresholds for content writes.
- *
- * Usage:
- *   bun run scripts/strip-per-repo-workflow.ts                                  # default: llm-enrichment.yml, all datasets
- *   bun run scripts/strip-per-repo-workflow.ts --workflow version-doi.yml      # phase 2: sweep version-doi
- *   bun run scripts/strip-per-repo-workflow.ts --dry-run                        # report only, no writes
- *   bun run scripts/strip-per-repo-workflow.ts --workflow X.yml nm000132        # one repo
- *
- * Auth: uses the `gh` CLI's stored token via `gh auth token`. The token
- * must have `repo` scope on `nemarDatasets`. This is operator-driven, not
- * a Worker concern — we don't want to grow a one-shot admin endpoint just
- * to delete a deprecated file.
+ * Auth: uses `gh auth token`. The operator needs repository write access
+ * (including workflows) and admin access to disable Actions in shim mode.
  */
+
+import { parse } from "yaml";
+import { z } from "zod";
+import { centralCheckDispatchOn } from "../backend/src/services/central-check-dispatch";
+import { isDevOwnedDatasetId, isValidDatasetId } from "../backend/src/services/datasetId";
+import { BIDS_CHECK_NAME } from "../shared/dataset-checks";
+import { NEMAR_APP_BOT_LOGIN, NEMAR_APP_ID } from "../shared/nemar-app";
 
 const DEFAULT_WORKFLOW = "llm-enrichment.yml";
 const ORG = "nemarDatasets";
 const CONCURRENCY = 5;
 const API_BASE = "https://api.nemar.org";
+const GITHUB_API_BASE = "https://api.github.com";
+const SHIM_EVENTS = {
+  "bids-validation.yml": "run-bids-validation",
+  "version-check.yml": "run-version-check",
+  "pr-merge.yml": "run-pr-merge",
+} as const;
+const WORKFLOW_DIR = ".github/workflows";
+const MAIN_REF = "heads/main";
+const CANARY_TIMEOUT_MS = 15 * 60_000;
+const CANARY_POLL_MS = 15_000;
 
 /** Map a centralized-workflow basename to its sub-issue number, so the
  *  commit message anchors back to the PR that justified the removal.
@@ -42,17 +54,44 @@ const WORKFLOW_ISSUE_MAP: Record<string, string> = {
 
 interface Args {
   dryRun: boolean;
+  apply: boolean;
+  shims: boolean;
+  perHour?: number;
+  limit?: number;
+  startAfter?: string;
   workflow: string;
   issue: string | null;
   datasets: string[];
 }
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { dryRun: false, workflow: DEFAULT_WORKFLOW, issue: null, datasets: [] };
+  const args: Args = {
+    dryRun: false,
+    apply: false,
+    shims: false,
+    workflow: DEFAULT_WORKFLOW,
+    issue: null,
+    datasets: [],
+  };
+  let customWorkflow = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--dry-run" || a === "-n") args.dryRun = true;
-    else if (a === "--help" || a === "-h") {
+    else if (a === "--apply") args.apply = true;
+    else if (a === "--shims") args.shims = true;
+    else if (a === "--start-after") {
+      const id = argv[++i] ?? "";
+      if (!isValidDatasetId(id)) throw new Error("--start-after requires a valid dataset ID");
+      args.startAfter = id;
+    } else if (a === "--per-hour" || a === "--limit") {
+      const value = argv[++i] ?? "";
+      const number = Number(value);
+      if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1) {
+        throw new Error(`${a} requires a positive integer`);
+      }
+      if (a === "--per-hour") args.perHour = number;
+      else args.limit = number;
+    } else if (a === "--help" || a === "-h") {
       printHelp();
       process.exit(0);
     } else if (a === "--workflow") {
@@ -64,6 +103,7 @@ function parseArgs(argv: string[]): Args {
       // Accept either a basename ("version-doi.yml") or a full
       // .github/workflows/<name> path; normalize to basename.
       args.workflow = v.replace(/^\.github\/workflows\//, "");
+      customWorkflow = true;
     } else if (a === "--issue") {
       const v = argv[++i];
       if (!v) {
@@ -79,6 +119,19 @@ function parseArgs(argv: string[]): Args {
       args.datasets.push(a);
     }
   }
+  if (args.shims) {
+    if (customWorkflow || args.issue) throw new Error("--shims replaces --workflow and --issue");
+    if (args.apply && args.dryRun) throw new Error("Choose either --apply or --dry-run");
+    if (args.datasets.some((id) => !isValidDatasetId(id))) throw new Error("Invalid dataset ID");
+    args.dryRun = !args.apply;
+  } else if (
+    args.apply ||
+    args.perHour !== undefined ||
+    args.limit !== undefined ||
+    args.startAfter
+  ) {
+    throw new Error("--apply, --per-hour, --limit and --start-after require --shims");
+  }
   if (!args.issue) {
     args.issue = WORKFLOW_ISSUE_MAP[args.workflow] ?? null;
   }
@@ -87,20 +140,28 @@ function parseArgs(argv: string[]): Args {
 
 function printHelp(): void {
   console.log(`Usage: strip-per-repo-workflow.ts [--workflow <basename>] [--dry-run] [--issue <N>] [dataset-id ...]
+       strip-per-repo-workflow.ts --shims [--dry-run | --apply] [--per-hour <N>] [--limit <N>] [--start-after <id>] [dataset-id ...]
 
-Deletes .github/workflows/<workflow> from each dataset repo under
-nemarDatasets/. Defaults to llm-enrichment.yml (Phase 1 of epic #601).
-
-Flags:
-  --workflow <name>   Workflow file basename to remove (default: llm-enrichment.yml).
-                      You can also pass the full .github/workflows/<name> path.
-  --dry-run, -n       Report what would be deleted, don't write anything.
+Legacy mode: idempotent single-workflow removal, concurrency 5.
+Uses the public NEMAR catalog when no IDs are given.
+  --workflow <name>   Basename or .github/workflows/<name> (default: llm-enrichment.yml).
   --issue <N>         Sub-issue number for the commit message anchor.
                       Defaults to the phase appropriate for the workflow.
 
-If no dataset IDs are given, lists every dataset via the NEMAR API and
-operates on all of them. Idempotent — repos where the file is already
-absent are skipped.`);
+Shim mode: sequential, dry run by default. Uses repositories visible to the
+GitHub token when no IDs are given. The central dispatch policy excludes
+dev-owned repositories and the shared fixture. Archived repositories are skipped.
+Recognized shims are removed in one commit. Open bot re-pull PRs defer removal.
+Actions are disabled even on deferred repositories, making retained workflows inert.
+Enable CENTRAL_CHECK_DISPATCH in production before applying. The first commit
+must receive the App's ${BIDS_CHECK_NAME} check within 15 minutes.
+  --apply             Perform the shim cutover.
+  --per-hour <N>      Pace commits (default 30 per hour).
+  --limit <N>         Cap processed repositories, excluding skips.
+  --start-after <id>  Resume with names greater than the last completed ID.
+
+Both modes:
+  --dry-run, -n       Preview without writes.`);
 }
 
 async function ghToken(): Promise<string> {
@@ -260,8 +321,452 @@ async function runPool<T>(
   return results;
 }
 
+const workflowShape = z.object({
+  jobs: z.custom<Record<string, unknown>>(
+    (value) => typeof value === "object" && value !== null && !Array.isArray(value),
+  ),
+});
+const stepShape = z.object({ uses: z.unknown().optional(), run: z.unknown().optional() });
+const jobShape = z.object({
+  steps: z.array(stepShape),
+});
+
+function isShimFile(file: string): file is keyof typeof SHIM_EVENTS {
+  return Object.hasOwn(SHIM_EVENTS, file);
+}
+
+function isDispatchShim(file: keyof typeof SHIM_EVENTS, content: string): boolean {
+  let yaml: unknown;
+  try {
+    yaml = parse(content);
+  } catch {
+    return false;
+  }
+  const workflow = workflowShape.safeParse(yaml);
+  if (!workflow.success) return false;
+  const { jobs } = workflow.data;
+  const dispatchId = file === "pr-merge.yml" ? "dispatch-release" : "dispatch";
+  if (
+    Object.keys(jobs).some(
+      (id) => id !== dispatchId && !(file === "pr-merge.yml" && id === "cleanup-staging"),
+    )
+  )
+    return false;
+
+  const dispatch = jobShape.safeParse(jobs[dispatchId]);
+  if (!dispatch.success || dispatch.data.steps.length !== 2) return false;
+  const [token, command] = dispatch.data.steps;
+  if (
+    typeof token.uses !== "string" ||
+    !/^actions\/create-github-app-token@[^\s]+$/.test(token.uses) ||
+    token.run !== undefined ||
+    command.uses !== undefined ||
+    typeof command.run !== "string"
+  )
+    return false;
+
+  // The deployed shims use gh api with an event_type form field (implicit POST).
+  const dispatches = command.run
+    .replace(/\\\r?\n[ \t]*/g, " ")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) =>
+      /^gh api[ \t]+(?:"repos\/nemarDatasets\/\.github\/dispatches"|'repos\/nemarDatasets\/\.github\/dispatches'|repos\/nemarDatasets\/\.github\/dispatches)(?:[ \t]|$)/.test(
+        line,
+      ),
+    );
+  if (dispatches.length !== 1) return false;
+  const event = dispatches[0].match(
+    /^gh api[ \t]+\S+[ \t]+-f[ \t]+event_type=([\w-]+)(?:[ \t]+-f[ \t]+"client_payload\[\w+\]=[^"]*")*$/,
+  )?.[1];
+  if (event !== SHIM_EVENTS[file]) return false;
+
+  if (!Object.hasOwn(jobs, "cleanup-staging")) return true;
+  const cleanup = jobShape.safeParse(jobs["cleanup-staging"]);
+  if (!cleanup.success || cleanup.data.steps.length !== 1) return false;
+  const [step] = cleanup.data.steps;
+  if (step.uses !== undefined || typeof step.run !== "string") return false;
+  const lines = step.run
+    .split(/\r?\n/)
+    .filter((line) => line.trim() && !line.trimStart().startsWith("#"));
+  return (
+    lines.length > 0 &&
+    lines.every((line) =>
+      /^aws s3 rm --recursive "s3:\/\/nemar\/staging\/[^"]*" 2>\/dev\/null \|\| true$/.test(line),
+    )
+  );
+}
+
+function assertGitHubOk(response: Response): void {
+  if (!response.ok) throw new Error(`GitHub ${response.url}: HTTP ${response.status}`);
+}
+
+async function githubJson<T>(response: Response): Promise<T> {
+  assertGitHubOk(response);
+  return (await response.json()) as T;
+}
+
+interface TreeEntry {
+  path: string;
+  mode: string;
+  type: string;
+  sha: string;
+}
+
+interface SweepOptions {
+  token: string;
+  githubBase?: string;
+  log?: (line: string) => void;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<unknown>;
+  canaryTimeoutMs?: number;
+}
+
+type RequestGitHub = (
+  path: string,
+  method?: string,
+  body?: object,
+  deadline?: number,
+) => Promise<Response>;
+type SweepStatus = "swept" | "preview" | "done" | "deferred" | "refused" | "errored" | "skipped";
+
+class RateLimitStop extends Error {}
+class CanaryTimeout extends Error {}
+
+function canaryTimeout(): CanaryTimeout {
+  return new CanaryTimeout(
+    "central dispatch did not answer; is CENTRAL_CHECK_DISPATCH on in production?",
+  );
+}
+
+async function sweepRepo(
+  repo: string,
+  request: RequestGitHub,
+  options: {
+    dryRun: boolean;
+    log: (line: string) => void;
+    retain: (path: string, reason: string) => void;
+    paceCommit: () => Promise<void>;
+    committed: (sha: string) => void;
+  },
+): Promise<SweepStatus> {
+  const { dryRun, log, retain, paceCommit, committed } = options;
+  const api = `/repos/${ORG}/${repo}`;
+  const permissions = `${api}/actions/permissions`;
+  const { enabled } = await githubJson<{ enabled: boolean }>(await request(permissions));
+  let repull: number | undefined;
+  for (let page = 1; ; page++) {
+    const suffix = page === 1 ? "" : `&page=${page}`;
+    const pulls = await githubJson<Array<{ user: { login: string } | null; number: number }>>(
+      await request(`${api}/pulls?state=open&base=main&per_page=100${suffix}`),
+    );
+    repull = pulls.find(({ user }) => user?.login === NEMAR_APP_BOT_LOGIN)?.number;
+    if (repull !== undefined || pulls.length < 100) break;
+  }
+  const readHead = async () => {
+    const response = await request(`${api}/git/ref/${MAIN_REF}`);
+    if (response.status === 409 && /Git Repository is empty/i.test(await response.clone().text())) {
+      return null;
+    }
+    return (await githubJson<{ object: { sha: string } }>(response)).object.sha;
+  };
+  const readTree = async (sha: string) => {
+    const { tree, truncated } = await githubJson<{ tree: TreeEntry[]; truncated: boolean }>(
+      await request(`${api}/git/trees/${sha}`),
+    );
+    if (truncated) throw new Error("incomplete Git tree");
+    return tree;
+  };
+  const head = await readHead();
+  const commit =
+    head &&
+    (await githubJson<{ tree: { sha: string } }>(await request(`${api}/git/commits/${head}`)));
+  const root = commit ? await readTree(commit.tree.sha) : [];
+  const github = root.find((entry) => entry.path === ".github" && entry.type === "tree");
+  const directory =
+    github &&
+    (await readTree(github.sha)).find(
+      (entry) => entry.path === "workflows" && entry.type === "tree",
+    );
+  const workflows = directory ? await readTree(directory.sha) : [];
+  const deletions: Array<{ path: string; mode: string; type: string; sha: null }> = [];
+  for (const entry of workflows) {
+    const file = entry.path;
+    const path = `${WORKFLOW_DIR}/${file}`;
+    if (!isShimFile(file)) {
+      if (entry.type !== "tree") retain(path, "inert once Actions is disabled");
+      continue;
+    }
+    // Read the blob from the inspected tree. In particular, never follow a symlink.
+    if (entry.type === "blob" && (entry.mode === "100644" || entry.mode === "100755")) {
+      const blob = await githubJson<{ content: string; encoding: string }>(
+        await request(`${api}/git/blobs/${entry.sha}`),
+      );
+      if (blob.encoding !== "base64") throw new Error(`unexpected blob encoding for ${path}`);
+      if (isDispatchShim(file, Buffer.from(blob.content, "base64").toString("utf8"))) {
+        if (repull !== undefined) retain(path, "re-pull deferred; inert once Actions is disabled");
+        deletions.push({ path, mode: entry.mode, type: entry.type, sha: null });
+        continue;
+      }
+    }
+    retain(path, "not a shim; inert once Actions is disabled");
+  }
+
+  if (repull !== undefined) log(`${repo}: deferred: open re-pull PR #${repull}`);
+  if (deletions.length === 0 && enabled === false) {
+    log(`${repo}: done`);
+    return repull === undefined ? "done" : "deferred";
+  }
+
+  if (dryRun) {
+    if (repull === undefined) {
+      for (const { path } of deletions) log(`${repo}: would remove ${path}`);
+    }
+    log(`${repo}: would disable Actions`);
+    return repull === undefined ? "preview" : "deferred";
+  }
+
+  const refuse = () => {
+    log(`${repo}: refused (head moved)`);
+    return "refused" as const;
+  };
+  if (repull === undefined && head && commit && deletions.length > 0) {
+    await paceCommit();
+    if ((await readHead()) !== head) return refuse();
+    const tree = await githubJson<{ sha: string }>(
+      await request(`${api}/git/trees`, "POST", { base_tree: commit.tree.sha, tree: deletions }),
+    );
+    const next = await githubJson<{ sha: string }>(
+      await request(`${api}/git/commits`, "POST", {
+        message: "chore: remove central dispatch shims",
+        parents: [head],
+        tree: tree.sha,
+      }),
+    );
+    // Recheck before publishing the commit. A concurrent advance after this
+    // check is rejected by GitHub's non-forced ref update.
+    if ((await readHead()) !== head) return refuse();
+    const update = await request(`${api}/git/refs/${MAIN_REF}`, "PATCH", {
+      sha: next.sha,
+      force: false,
+    });
+    if (!update.ok && (update.status === 409 || update.status === 422)) {
+      if (/(?:not a fast forward|non-fast-forward)/i.test(await update.clone().text()))
+        return refuse();
+      if ((await readHead()) !== head) return refuse();
+    }
+    assertGitHubOk(update);
+    committed(next.sha);
+  }
+  if (repull === undefined) log(`${repo}: removed ${deletions.length}`);
+  // Also finish a previous pass whose commit landed but whose settings call failed.
+  assertGitHubOk(await request(permissions, "PUT", { enabled: false }));
+  log(`${repo}: disabled Actions`);
+  return repull === undefined ? "swept" : "deferred";
+}
+
+export async function runShimSweep(argv: string[], options: SweepOptions): Promise<number> {
+  const args = parseArgs(argv);
+  if (!args.shims) throw new Error("--shims is required");
+  const {
+    token,
+    githubBase = GITHUB_API_BASE,
+    log = console.log,
+    now = Date.now,
+    sleep = Bun.sleep,
+    canaryTimeoutMs = CANARY_TIMEOUT_MS,
+  } = options;
+  let resumeAt = 0;
+  const request: RequestGitHub = async (path, method, body, deadline) => {
+    if (deadline !== undefined && Math.max(now(), resumeAt) >= deadline) {
+      await sleep(Math.max(0, deadline - now()));
+      throw canaryTimeout();
+    }
+    const delay = resumeAt - now();
+    if (delay > 0) await sleep(delay);
+    const timeout = Math.min(30_000, (deadline ?? Number.POSITIVE_INFINITY) - now());
+    if (timeout <= 0) throw canaryTimeout();
+    const response = await fetch(`${githubBase}${path}`, {
+      method: method ?? "GET",
+      redirect: "error",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "nemar-strip-script",
+      },
+      body: body && JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    });
+    const remaining = response.headers.get("x-ratelimit-remaining");
+    if (
+      response.status === 429 ||
+      (response.status === 403 &&
+        (remaining === "0" || /secondary rate limit/i.test(await response.clone().text())))
+    ) {
+      throw new RateLimitStop(`GitHub rate limit on ${path} (HTTP ${response.status})`);
+    }
+    if (remaining !== null && Number(remaining) < 100) {
+      const reset = Number(response.headers.get("x-ratelimit-reset")) * 1000;
+      if (Number.isFinite(reset)) resumeAt = Math.max(resumeAt, reset);
+    }
+    return response;
+  };
+  let lastCompleted = args.startAfter;
+  const logResume = () => {
+    log(
+      lastCompleted
+        ? `resume with --start-after ${lastCompleted}`
+        : "resume without --start-after (no repository completed)",
+    );
+  };
+  const counts: Record<SweepStatus, number> = {
+    swept: 0,
+    preview: 0,
+    done: 0,
+    deferred: 0,
+    refused: 0,
+    errored: 0,
+    skipped: 0,
+  };
+  const logCounts = () =>
+    log(
+      `Summary: ${Object.entries(counts)
+        .map(([status, count]) => `${status}=${count}`)
+        .join(" ")}`,
+    );
+  const repos = new Map(args.datasets.map((id) => [id, false]));
+  if (repos.size === 0) {
+    try {
+      for (let page = 1; ; page++) {
+        const rows = await githubJson<Array<{ name: string; archived?: boolean }>>(
+          await request(`/orgs/${ORG}/repos?type=all&sort=full_name&per_page=100&page=${page}`),
+        );
+        for (const { name, archived } of rows) {
+          if (isValidDatasetId(name)) repos.set(name, archived === true);
+        }
+        if (rows.length < 100) break;
+      }
+    } catch (error) {
+      if (!(error instanceof RateLimitStop)) throw error;
+      log(error.message);
+      logCounts();
+      logResume();
+      return 1;
+    }
+  }
+
+  let nextCommit = 0;
+  const paceCommit = async () => {
+    const delay = nextCommit - now();
+    if (delay > 0) await sleep(delay);
+  };
+  const deferred: string[] = [];
+  const refused: string[] = [];
+  const errored: string[] = [];
+  const inert: string[] = [];
+  let processed = 0;
+  let canaryPassed = false;
+  let stopped = false;
+  for (const repo of [...repos.keys()].sort()) {
+    if (args.startAfter && repo <= args.startAfter) continue;
+    if (args.limit !== undefined && processed >= args.limit) {
+      stopped = true;
+      break;
+    }
+    // Dataset repositories run no Actions jobs; the App webhook dispatches every check.
+    if (!centralCheckDispatchOn({ CENTRAL_CHECK_DISPATCH: "1" }, repo) || repos.get(repo)) {
+      const reason = repos.get(repo)
+        ? "archived"
+        : isDevOwnedDatasetId(repo)
+          ? "dev-owned"
+          : "shared fixture";
+      log(`${repo}: skipped (${reason})`);
+      counts.skipped++;
+      continue;
+    }
+    processed++;
+    let status: SweepStatus;
+    let firstCommit: string | undefined;
+    try {
+      status = await sweepRepo(repo, request, {
+        dryRun: args.dryRun,
+        log,
+        paceCommit,
+        retain(path, reason) {
+          log(`${repo}: left ${path} (${reason})`);
+          inert.push(`${repo}/${path}`);
+        },
+        committed(sha) {
+          nextCommit = now() + 3_600_000 / (args.perHour ?? 30);
+          if (!canaryPassed) firstCommit = sha;
+        },
+      });
+    } catch (error) {
+      log(`${repo}: error: ${error instanceof Error ? error.message : String(error)}`);
+      status = "errored";
+      stopped = error instanceof RateLimitStop;
+    }
+    // Even if the permissions write failed, verify dispatch before moving on.
+    if (firstCommit && !stopped) {
+      try {
+        const deadline = now() + canaryTimeoutMs;
+        const checks = `/repos/${ORG}/${repo}/commits/${firstCommit}/check-runs?check_name=${encodeURIComponent(BIDS_CHECK_NAME)}&per_page=100`;
+        while (now() < deadline) {
+          const { check_runs } = await githubJson<{
+            check_runs: Array<{ name: string; app: { id: number } | null }>;
+          }>(await request(checks, "GET", undefined, deadline));
+          if (
+            check_runs.some(({ name, app }) => name === BIDS_CHECK_NAME && app?.id === NEMAR_APP_ID)
+          ) {
+            canaryPassed = true;
+            log(`${repo}: central dispatch answered`);
+            break;
+          }
+          const delay = Math.min(CANARY_POLL_MS, deadline - now());
+          if (delay > 0) await sleep(delay);
+        }
+        if (!canaryPassed) throw canaryTimeout();
+      } catch (error) {
+        const message =
+          error instanceof Error && error.name === "TimeoutError"
+            ? canaryTimeout().message
+            : error instanceof Error
+              ? error.message
+              : String(error);
+        log(`${repo}: error: ${message}`);
+        status = "errored";
+        stopped = true;
+      }
+    }
+    counts[status]++;
+    if (status === "deferred") deferred.push(repo);
+    if (status === "refused") refused.push(repo);
+    if (status === "errored") errored.push(repo);
+    // Resume before any unresolved repository, even if a later one succeeded.
+    if (refused.length === 0 && errored.length === 0) lastCompleted = repo;
+    if (stopped) break;
+  }
+  logCounts();
+  for (const [label, ids] of Object.entries({
+    errored,
+    refused,
+    deferred,
+    "inert once Actions is disabled": inert,
+  })) {
+    if (ids.length > 0) log(`${label}: ${ids.join(", ")}`);
+  }
+  if (stopped) logResume();
+  return counts.errored > 0 || counts.refused > 0 ? 1 : 0;
+}
+
 async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const args = parseArgs(argv);
+  if (args.shims) {
+    process.exitCode = await runShimSweep(argv, { token: await ghToken() });
+    return;
+  }
   const targetPath = `.github/workflows/${args.workflow}`;
   const issueAnchor = args.issue ? `, #${args.issue}` : "";
   const commitMessage = `chore(ci): remove ${args.workflow} (centralized on nemarDatasets/.github${issueAnchor})`;
@@ -298,7 +803,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}
