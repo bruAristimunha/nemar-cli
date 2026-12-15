@@ -6118,7 +6118,7 @@ Examples:
   $ nemar dataset get                       # Get all files (skips stimuli/derivatives)
   $ nemar dataset get --stimuli             # Get all files including stimuli/
   $ nemar dataset get --stimuli --derivatives  # Get everything
-  $ nemar dataset get --all   # Every version's content (for screen --committed)
+  $ nemar dataset get --all                 # Every version's content (for screen --committed)
   $ nemar dataset get sub-01/eeg/           # Get specific directory
   $ nemar dataset get stimuli/              # Explicit path: fetches stimuli/
   $ nemar dataset get *.edf -j 8            # Get EDF files with 8 streams

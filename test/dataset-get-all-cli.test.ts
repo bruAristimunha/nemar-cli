@@ -11,17 +11,39 @@
  */
 
 import { afterAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { startIsolatedCli } from "./helpers/isolated-cli";
 
 setDefaultTimeout(60_000);
 
 const cli = startIsolatedCli();
-afterAll(() => cli.stop());
+const dir = mkdtempSync(join(tmpdir(), "nemar-get-all-"));
+afterAll(() => {
+  cli.stop();
+  rmSync(dir, { recursive: true, force: true });
+});
 beforeEach(() => cli.reset());
+
+async function runInThrowawayDir(args: string[]) {
+  const proc = Bun.spawn(["bun", "run", cli.entry, ...args], {
+    env: cli.env(),
+    cwd: dir,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { stdout, stderr, exitCode };
+}
 
 describe("dataset get --all refusals", () => {
   test("refuses --all with explicit file paths, before reaching the backend", async () => {
-    const r = await cli.run(["dataset", "get", "--all", "sub-01/"]);
+    const r = await runInThrowawayDir(["dataset", "get", "--all", "sub-01/"]);
     expect(r.exitCode).toBe(1);
     expect(r.stderr).toContain("--all cannot be combined with specific file paths");
     expect(r.stdout).toBe("");
@@ -29,7 +51,7 @@ describe("dataset get --all refusals", () => {
   });
 
   test("refuses --all with --no-verify, before reaching the backend", async () => {
-    const r = await cli.run(["dataset", "get", "--all", "--no-verify"]);
+    const r = await runInThrowawayDir(["dataset", "get", "--all", "--no-verify"]);
     expect(r.exitCode).toBe(1);
     expect(r.stderr).toContain("--all cannot be combined with --no-verify");
     expect(r.stdout).toBe("");
