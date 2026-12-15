@@ -1089,6 +1089,6 @@ export const LOCAL_COPY = {
     local(
       `${count} recording${count === 1 ? "" : "s"} from earlier commits ${count === 1 ? "has" : "have"} no content on this machine, so ${count === 1 ? "it was" : "they were"} not read and the screen is incomplete (content-absent); the server reads ${count === 1 ? "it" : "them"} from storage.`,
       "the paths of earlier commits only",
-      "Fetch the old content (git annex get --all) and run the screen again, or leave it to the server's screen.",
+      "Fetch the old content (nemar dataset get --all) and run the screen again, or leave it to the server's screen.",
     ),
 } as const;

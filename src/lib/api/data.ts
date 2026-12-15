@@ -42,6 +42,8 @@ export async function requestUploadCredentials(
     `/datasets/${datasetId}/upload-credentials`,
     {
       method: "POST",
+      // Upload credential renewal owns its retry ladder; do not nest transport retries.
+      retryTransient: false,
       body: JSON.stringify({
         duration_seconds: durationSeconds,
       }),

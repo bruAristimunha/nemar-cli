@@ -899,6 +899,7 @@
     "test/datacite.test.ts": 27,
     "test/dataset-access-decide-cli.test.ts": 4740,
     "test/dataset-collaborators-cli.test.ts": 11631,
+    "test/dataset-get-all.test.ts": 10500,
     "test/dataset-invitations-cli.test.ts": 9268,
     "test/dataset-landing-url.test.ts": 4,
     "test/dataset-lookup-failure.unit.test.ts": 85,
