@@ -273,6 +273,7 @@ export async function refreshDatasetMetadata(
 
     const cols = computeDatasetMetadataColumns({
       treePaths: tree.map((f) => f.path),
+      treeTruncated: tree.truncated,
       participantsTsv,
       s3Stats: s3StatsForColumns,
       modalities: modalitiesOverride,

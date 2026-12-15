@@ -83,6 +83,12 @@ export interface MetadataColumnInputs {
    */
   modalities?: string[];
   /**
+   * True when `treePaths` came from a truncated recursive GitHub tree (#1786).
+   * When set and `subjectCount` is absent/0, skip `countSubjectDirs(treePaths)`
+   * so a partial tree never overwrites `participants.tsv` or `null`.
+   */
+  treeTruncated?: boolean;
+  /**
    * Complete root-level `sub-*` count from `getBidsTreeStats` (#827). The
    * truncated `treePaths` can drop every raw subject dir (on006110 -> NULL), so
    * when provided (> 0) this wins over `countSubjectDirs(treePaths)`. Omit/0 to
@@ -215,7 +221,7 @@ export function computeDatasetMetadataColumns(input: MetadataColumnInputs): Data
   const subjectDirCount =
     input.subjectCount && input.subjectCount > 0
       ? input.subjectCount
-      : input.treePaths.length
+      : !input.treeTruncated && input.treePaths.length
         ? countSubjectDirs(input.treePaths)
         : 0;
 

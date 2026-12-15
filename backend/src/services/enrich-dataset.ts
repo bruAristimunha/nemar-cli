@@ -1317,6 +1317,7 @@ export async function enrichDataset(
     try {
       const cols = computeDatasetMetadataColumns({
         treePaths,
+        treeTruncated: tree.truncated,
         participantsTsv,
         s3Stats: null,
       });

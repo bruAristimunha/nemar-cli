@@ -409,3 +409,36 @@ describe("enrich-clobber regression guard (#970, epic #967 Phase 3)", () => {
     db.close();
   });
 });
+
+describe("truncated tree subject_count (#1786)", () => {
+  test("prefers participants.tsv count over partial treePaths when treeTruncated is true", () => {
+    const cols = computeDatasetMetadataColumns({
+      treePaths: ["sub-01/eeg/sub-01_eeg.set", "sub-02/eeg/sub-02_eeg.set"],
+      treeTruncated: true,
+      participantsTsv: "participant_id\tage\nsub-01\t25\nsub-02\t30\nsub-03\t22\n",
+      s3Stats: null,
+    });
+    expect(cols.subject_count).toBe(3);
+  });
+
+  test("returns null when treeTruncated is true and participants.tsv is absent", () => {
+    const cols = computeDatasetMetadataColumns({
+      treePaths: ["sub-01/eeg/sub-01_eeg.set", "sub-02/eeg/sub-02_eeg.set"],
+      treeTruncated: true,
+      participantsTsv: null,
+      s3Stats: null,
+    });
+    expect(cols.subject_count).toBeNull();
+  });
+
+  test("uses explicit subjectCount override even when treeTruncated is true", () => {
+    const cols = computeDatasetMetadataColumns({
+      treePaths: ["sub-01/eeg/sub-01_eeg.set"],
+      treeTruncated: true,
+      subjectCount: 607,
+      participantsTsv: "participant_id\nsub-01\n",
+      s3Stats: null,
+    });
+    expect(cols.subject_count).toBe(607);
+  });
+});

@@ -264,7 +264,7 @@ export async function getTreeAtRef(
   ref: string,
   pat: string,
   refreshTokenOn401?: () => Promise<string>,
-): Promise<TreeEntry[]> {
+): Promise<TreeEntry[] & { truncated?: boolean }> {
   // First resolve the ref to a commit SHA. retryOn404: callers that pass a
   // ref they just created (a tag we wrote, "main" right after a merge) will
   // see GitHub briefly 404 the new ref while caches catch up; we retry those.
@@ -314,7 +314,13 @@ export async function getTreeAtRef(
     console.warn(`[manifest] Tree for ${repo}@${ref} was truncated (very large repo)`);
   }
 
-  return tree.tree.filter((entry) => entry.type === "blob");
+  const blobs: TreeEntry[] & { truncated?: boolean } = tree.tree.filter(
+    (entry) => entry.type === "blob",
+  );
+  if (tree.truncated) {
+    blobs.truncated = true;
+  }
+  return blobs;
 }
 
 /**
