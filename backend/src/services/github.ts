@@ -111,17 +111,22 @@ export {
   deleteRepoFile,
   downloadReleaseArchive,
   EnrichmentCommitError,
+  findTreeBlob,
   getBlobContent,
   getFileContent,
   getMainBranchSha,
   getRootEntries,
   getTreeAtRef,
   isContentsApiShaConflict,
+  requireCompleteTree,
+  TREE_WALK_MAX_REQUESTS,
+  TreeUncheckedError,
 } from "./github/contents";
 export type {
   EnrichmentCommitResult,
   TreeEntry,
   TreeFile,
+  TreeRead,
 } from "./github/contents";
 export {
   addIssueComment,
