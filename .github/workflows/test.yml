@@ -119,6 +119,8 @@ jobs:
             cli:
               - 'src/**'
               - 'package.json'
+              # A root lockfile-only change otherwise matched no filter (#3179).
+              - 'bun.lock'
               - 'tsconfig.json'
               # The root test type-check ratchet (#1444), read by `lint` and by
               # test/test-typecheck-ratchet.unit.test.ts; without this entry a change to the
@@ -146,6 +148,8 @@ jobs:
               # with the root tsconfig; a change to them alone must run lint and unit-pure.
               - 'scripts/neurobagel/**'
             backend:
+              # Keep the backend lockfile explicit alongside the backend tree (#3179).
+              - 'backend/bun.lock'
               - 'backend/**'
             tests:
               - 'test/**'
