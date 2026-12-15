@@ -15,7 +15,7 @@ Where this text, that module and a vector disagree, one of them is wrong and the
 
 Refined by [ADR 0148](0148-a-recipe-may-start-from-a-stored-derivative-of-the-same-dataset-version.md) (2026-12-01), a pointer only, with no text below changed: the dispatcher becomes a second reader of this store, through the Worker's binding, when it copies the one file a recipe declares from a `stored` parent derivative into the records bucket; still no address into the derivatives bucket is ever signed; the stamp and the derivative row gain a nullable `parent_key`, and `derivative.json` gains `DerivedFrom`; no key changes.
 
-Partially superseded by [ADR 0175](0175-a-pipeline-product-is-uploaded-once-into-a-public-store-beside-its-datasets-zarr-copy.md) (proposed, 2026-12-10), for a product uploaded directly: it lives in the public S3 bucket `nemar` under `{dataset}/nemar-derivatives/{folder}/`, so decision 1's location and the amendment of 2026-11-17's "no address into the derivatives bucket is ever signed" hold for this R2 bucket only; the key and every other decision stand.
+Partially superseded by [ADR 0175](0175-a-pipeline-product-is-uploaded-once-into-a-public-store-beside-its-datasets-zarr-copy.md) (accepted, 2026-12-11), for a product uploaded directly: it lives in the public S3 bucket `nemar` under `{dataset}/nemar-derivatives/{folder}/`, so decision 1's location and the amendment of 2026-11-17's "no address into the derivatives bucket is ever signed" hold for this R2 bucket only; the key and every other decision stand.
 
 ## Context
 

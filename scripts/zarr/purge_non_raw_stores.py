@@ -591,7 +591,13 @@ def _execute_target_step(bucket: str, dataset_id: str, step: dict, *, execute: b
         assert_within_zarr_prefix(key_prefix, bucket=bucket, dataset_id=dataset_id)
         _rm_recursive(key_prefix)
     except Exception as exc:  # noqa: BLE001 - reported as this target's outcome
-        return {**base, "state": "delete_error", "object_count": count, "bytes": total_bytes, "error": str(exc)}
+        return {
+            **base,
+            "state": "delete_error",
+            "object_count": count,
+            "bytes": total_bytes,
+            "error": str(exc),
+        }
     return {**base, "state": "purged", "object_count": count, "bytes": total_bytes}
 
 
@@ -635,8 +641,12 @@ def write_audit_log(path: str, report: dict) -> None:
     """
     directory = os.path.dirname(os.path.abspath(path)) or "."
     with tempfile.NamedTemporaryFile(
-        "w", prefix=".purge-audit-", suffix=".json.tmp", dir=directory,
-        delete=False, encoding="utf-8",
+        "w",
+        prefix=".purge-audit-",
+        suffix=".json.tmp",
+        dir=directory,
+        delete=False,
+        encoding="utf-8",
     ) as fh:
         json.dump(report, fh, indent=2, sort_keys=True)
         tmp_path = fh.name
@@ -908,7 +918,11 @@ def _print_outcome_table(results: list[dict]) -> None:
     print("-" * len(header), flush=True)
     for r in results:
         flagged = len(r.get("anomalies", [])) + len(r.get("rejected", []))
-        drift = "ERR" if r.get("extra_on_s3_check_error") else str(len(r.get("extra_on_s3_not_in_index", [])))
+        drift = (
+            "ERR"
+            if r.get("extra_on_s3_check_error")
+            else str(len(r.get("extra_on_s3_not_in_index", [])))
+        )
         print(
             f"{r.get('dataset_id', ''):<14} {r.get('status', ''):<10} "
             f"{len(r.get('purged', [])):>7} {len(r.get('already_absent', [])):>7} "
@@ -924,7 +938,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     target = ap.add_mutually_exclusive_group(required=True)
     target.add_argument(
-        "--dataset", action="append", dest="datasets", metavar="ID",
+        "--dataset",
+        action="append",
+        dest="datasets",
+        metavar="ID",
         help="dataset id to purge; repeatable",
     )
     target.add_argument(
@@ -932,16 +949,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--bucket", default=DEFAULT_BUCKET)
     ap.add_argument(
-        "--execute", action="store_true",
+        "--execute",
+        action="store_true",
         help="actually delete stores and rewrite index.json; omit for a dry run",
     )
     ap.add_argument(
-        "--skip-extra-check", action="store_true",
+        "--skip-extra-check",
+        action="store_true",
         help="skip the S3-vs-index reconciliation listing (faster, less thorough)",
     )
     ap.add_argument("--audit-log", default=None, help="path for the JSON audit record")
     ap.add_argument(
-        "--from-index-snapshot", default=None, metavar="DIR",
+        "--from-index-snapshot",
+        default=None,
+        metavar="DIR",
         help="read each dataset's store list from DIR/<dataset_id>.json (a saved "
         "index.json) instead of the live one. For stores stranded in S3 after a "
         "converter rebuild dropped them from the published index: the live index "
@@ -1006,15 +1027,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         try:
             result = purge_dataset(
-                args.bucket, dataset_id,
+                args.bucket,
+                dataset_id,
                 execute=args.execute,
                 check_extra=not args.skip_extra_check,
                 snapshot_dir=snapshot_dir,
             )
         except Exception as exc:  # noqa: BLE001 - one dataset must never abort the batch
             result = {
-                "dataset_id": dataset_id, "bucket": args.bucket, "execute": args.execute,
-                "status": "error", "error": f"unhandled exception: {exc}",
+                "dataset_id": dataset_id,
+                "bucket": args.bucket,
+                "execute": args.execute,
+                "status": "error",
+                "error": f"unhandled exception: {exc}",
             }
         per_dataset.append(result)
         _print_dataset_summary(result)

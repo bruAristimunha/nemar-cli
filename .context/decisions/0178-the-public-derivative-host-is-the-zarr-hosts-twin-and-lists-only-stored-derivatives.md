@@ -1,7 +1,8 @@
 # ADR 0178: The public derivative host is the Zarr host's twin, and lists only stored derivatives
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-10
+**Accepted:** 2026-12-14
 **Owner:** Seyed Yahya Shirazi
 
 Plan derivative-store-direct, card D5.
@@ -71,6 +72,24 @@ In December 2026 parallel downloaders overloaded D1 on the data plane (#2975), s
 - **List the folders from S3:** an `s3:ListBucket` per listing, and it would list a direct job's unstored files, which the store never advertises.
 - **Key the cache by the dataset's epoch, as the quality route does:** every request would read the epoch from D1 first; the tag purge and the 60-second gate bound staleness without it.
 - **Serve the host only once production lights it:** staging could not be tested end to end, and the production route is one line the owner adds when ready.
+
+## Amendment of 2026-12-13: production serves the host
+
+On 2026-12-13 the owner approved serving the production host in release 0.10.75 so the store's documentation can ship.
+Production's `routes` adds `derivatives.nemar.org` as a Workers Custom Domain, declared the same way as the Zarr host.
+Cloudflare creates the custom domain's DNS record and certificate at deploy.
+Production's `[vars]` sets `DERIVATIVES_HOSTNAME` to `derivatives.nemar.org`.
+Decisions 2 to 7 apply in production as on staging.
+
+`backend/test/derivatives-host-config.test.ts` pins the route and the variable.
+The owner checks for an existing DNS record and confirms custom-domain attachment permissions before deploying.
+These pre-deploy checks are outside automated test coverage.
+
+## Amendment of 2026-12-14: a deletion purges the tag
+
+After its D1 batch, a dataset deletion purges `nemar-dq-{dataset}` under the same condition as its public gate purge (ADR 0173): the removed row was public or already absent.
+The tag purge is best effort and a failure logs `[quality] cache_purge_failed dataset=<id> cause=delete` without changing the deletion result.
+The cases are covered in `backend/test/public-gate-purge-paths.test.ts`.
 
 ## Receipts
 

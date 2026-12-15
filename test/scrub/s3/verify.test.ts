@@ -169,22 +169,32 @@ describe("verify", () => {
   );
 
   lane(
-    "corruption in the first window after the header and in the final window is also caught",
+    "corruption in the first window after the header is caught",
+    async ({ standin, dir }) => {
+      const first = sampleRanges(c.bytes.length)[0] as [number, number];
+      expect(first[0]).toBe(256);
+      standin.corruptByte(BUCKET, newKeyPath(c), newVersion(dir, c), first[0]);
+      const r = await run(standin, verifyArgs(dir));
+      expect(r.exitCode, `offset ${first[0]}: ${r.all}`).toBe(1);
+      expect(r.stdout).toContain("range-mismatch=1");
+      expect(r.stdout).toContain("verified.json NOT written");
+      expect(has(dir, "verified.json")).toBe(false);
+    },
+    SLOW,
+  );
+
+  lane(
+    "corruption in the final window is caught",
     async ({ standin, dir }) => {
       const windows = sampleRanges(c.bytes.length);
-      const first = windows[0] as [number, number];
       const final = windows[windows.length - 1] as [number, number];
-      expect(first[0]).toBe(256);
-      for (const offset of [first[0], final[1]]) {
-        standin.corruptByte(BUCKET, newKeyPath(c), newVersion(dir, c), offset);
-        const r = await run(standin, verifyArgs(dir));
-        expect(r.exitCode, `offset ${offset}: ${r.all}`).toBe(1);
-        expect(r.stdout).toContain("range-mismatch=1");
-        // XOR twice restores the byte.
-        standin.corruptByte(BUCKET, newKeyPath(c), newVersion(dir, c), offset);
-      }
-      const ok = await run(standin, verifyArgs(dir));
-      expect(ok.exitCode, ok.all).toBe(0);
+      // final[1] is the window's last byte, inclusive: the final window ends at size - 1.
+      standin.corruptByte(BUCKET, newKeyPath(c), newVersion(dir, c), final[1]);
+      const r = await run(standin, verifyArgs(dir));
+      expect(r.exitCode, `offset ${final[1]}: ${r.all}`).toBe(1);
+      expect(r.stdout).toContain("range-mismatch=1");
+      expect(r.stdout).toContain("verified.json NOT written");
+      expect(has(dir, "verified.json")).toBe(false);
     },
     SLOW,
   );
@@ -229,14 +239,21 @@ describe("verify", () => {
   );
 
   lane(
-    "a missing lock, a short lock and a vanished object are each named",
+    "a missing lock is named",
     async ({ standin, dir }) => {
       standin.clearLock(BUCKET, newKeyPath(b), newVersion(dir, b));
       const noLock = await run(standin, verifyArgs(dir));
       expect(noLock.exitCode, noLock.all).toBe(1);
       expect(noLock.stdout).toContain("lock-missing=1");
       expect(noLock.stdout).toContain("retention-missing=1");
+      expect(has(dir, "verified.json")).toBe(false);
+    },
+    SLOW,
+  );
 
+  lane(
+    "a short lock is named",
+    async ({ standin, dir }) => {
       standin.setLock(
         BUCKET,
         newKeyPath(b),
@@ -248,7 +265,14 @@ describe("verify", () => {
       expect(short.exitCode, short.all).toBe(1);
       expect(short.stdout).toContain("retention-short=1");
       expect(short.stdout).not.toContain("lock-missing");
+      expect(has(dir, "verified.json")).toBe(false);
+    },
+    SLOW,
+  );
 
+  lane(
+    "a vanished object is named",
+    async ({ standin, dir }) => {
       standin.dropVersion(BUCKET, newKeyPath(b), newVersion(dir, b));
       const gone = await run(standin, verifyArgs(dir));
       expect(gone.exitCode, gone.all).toBe(1);
@@ -281,15 +305,22 @@ describe("verify", () => {
   );
 
   lane(
-    "refuses an assembly that does not cover the plan, or whose keymap disagrees",
+    "refuses an assembly that does not cover the plan",
     async ({ standin, dir }) => {
-      const full = assembled(dir);
-      const without = structuredClone(full);
+      const without = structuredClone(assembled(dir));
       delete without.entries[a.oldKey];
       writeJson(dir, "assembled.json", without);
       const incomplete = await run(standin, verifyArgs(dir));
       expectStopped(incomplete, 3, "assembled-incomplete");
+      expect(has(dir, "verified.json")).toBe(false);
+    },
+    SLOW,
+  );
 
+  lane(
+    "refuses an assembly with a key the plan does not have",
+    async ({ standin, dir }) => {
+      const full = assembled(dir);
       const extra = structuredClone(full);
       extra.entries[`SHA256E-s9--${"d".repeat(64)}.edf`] = {
         ...(full.entries[a.oldKey] as object),
@@ -298,8 +329,14 @@ describe("verify", () => {
       writeJson(dir, "assembled.json", extra);
       const unplanned = await run(standin, verifyArgs(dir));
       expectStopped(unplanned, 3, "assembled-has-unplanned-key");
+      expect(has(dir, "verified.json")).toBe(false);
+    },
+    SLOW,
+  );
 
-      writeJson(dir, "assembled.json", full);
+  lane(
+    "refuses an assembly whose keymap disagrees",
+    async ({ standin, dir }) => {
       const keymap = readJson<Record<string, string>>(dir, "keymap.json");
       keymap[a.oldKey] = keymap[b.oldKey] as string;
       writeJson(dir, "keymap.json", keymap);

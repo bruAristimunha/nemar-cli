@@ -51,6 +51,7 @@ import type { Bindings } from "../types/bindings.js";
 import { resolveEzidAuth } from "./doi.js";
 import { resolveDatasetLandingBase } from "./environment.js";
 import { conceptEzidIdentifier, ensureDoiScheme, makePublic, makeUnavailable } from "./ezid.js";
+import { type GateDefer, gatePurgeError } from "./public-gate.js";
 import { applyDatasetVisibility } from "./visibility.js";
 import type { VisibilityTransitionResult } from "./visibility.js";
 
@@ -105,10 +106,18 @@ export type DatasetTransitionResult =
       /** Set when the audit-log write failed; the operation itself still
        *  succeeded (review fix GROUP 2d, mirrors fleet.ts's visibility route). */
       warning?: string;
+      /**
+       * Set when a withdrawal made the dataset private everywhere but the data plane's cached public
+       * answer could not be purged (ADR 0173). The withdrawal stands and its DOIs are still
+       * tombstoned; this is a failure, answered 207, never a clean success.
+       */
+      gate_purge_error?: string;
     };
 
 interface TransitionOptions {
   dryRun?: boolean;
+  /** The request's `waitUntil`, for the gate purge's delayed second attempt (ADR 0173). */
+  defer?: GateDefer;
   /** Acting admin user id for the audit-log row; null for system-initiated calls. */
   actorUserId?: number | null;
 }
@@ -402,7 +411,9 @@ export async function withdrawDataset(
     };
   }
 
-  const visibilityResult = await applyDatasetVisibility(env, datasetId, "private");
+  const visibilityResult = await applyDatasetVisibility(env, datasetId, "private", {
+    defer: opts.defer,
+  });
   if (!visibilityResult.ok) {
     return {
       dataset_id: datasetId,
@@ -416,6 +427,10 @@ export async function withdrawDataset(
       })),
     };
   }
+
+  // A failed purge does not stop the withdrawal: the dataset is private everywhere, and the DOIs
+  // still need their tombstones. It is reported with the result (ADR 0173).
+  const gate_purge_error = gatePurgeError(visibilityResult.gatePurge);
 
   // Stamp intent EARLY -- see file header + markWithdrawalIntent's doc comment.
   await markWithdrawalIntent(db, datasetId, reason);
@@ -482,6 +497,7 @@ export async function withdrawDataset(
     reason,
     resumed,
     dois: dois.map((d) => ({ doi: d.doi, status: d.status })),
+    gate_purge: visibilityResult.gatePurge?.status ?? null,
   });
 
   return {
@@ -491,6 +507,7 @@ export async function withdrawDataset(
     visibility: { status: "ok" },
     dois,
     ...(warning ? { warning } : {}),
+    ...(gate_purge_error ? { gate_purge_error } : {}),
   };
 }
 

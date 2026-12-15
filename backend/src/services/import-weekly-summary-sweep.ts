@@ -646,7 +646,7 @@ async function gatherHeartbeats(
       return {
         id: entry.id,
         source: entry.source,
-        status: evaluateJob(entry, row, now),
+        status: evaluateJob(entry, row, now, { clock: "pull" }),
         lastOkAt: row?.last_ok_at ?? null,
         lastOutcome: row?.last_outcome ?? null,
       };

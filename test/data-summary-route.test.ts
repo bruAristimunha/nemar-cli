@@ -20,7 +20,7 @@
  * NOT covered here (intentional):
  *  - 200-path `Cache-Control: public, max-age=300, s-maxage=86400, ...`
  *    header. Requires both real S3 (an actual summary.json object) and
- *    real D1 (a published dataset row that passes `loadPublishedDataset`).
+ *    real D1 (a published dataset row that passes `loadPublicGate`).
  *    Verified at epic-level by `nemar admin fleet e2e-test --verbose` and by
  *    the real-S3 conditional `test/s3-summary.test.ts` (which proves
  *    `loadSummary` returns the bytes; the route then attaches the header
@@ -56,7 +56,7 @@ describe("data summary route (#558)", () => {
 
   test("invalid dataset id returns 404 without touching D1 or S3", async () => {
     // `totally-invalid-id` fails `isValidDatasetId` synchronously inside
-    // `loadPublishedDataset` so neither env.DB nor any S3 helper is
+    // `loadPublicGate` so neither env.DB nor any S3 helper is
     // called -- making this a real call through the registered handler
     // (no mocks) that nevertheless does not require Workers bindings.
     const req = new Request("http://test.local/totally-invalid-id/v1.0.0/summary.json");

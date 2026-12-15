@@ -17,6 +17,7 @@ import {
   POLICY_FULL_TAG,
   hasHeadroomForNewDataset,
 } from "../../services/bucket-policy";
+import { centralCheckDispatchOn } from "../../services/central-check-dispatch";
 import { generateDatasetId, isSandboxDatasetId, isValidDatasetId } from "../../services/datasetId";
 import { isNonProductionEnv, testS3EndpointOverride } from "../../services/environment";
 import {
@@ -1344,7 +1345,7 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
    * already-public dataset, whose repo spec is owned by the publication flow.
    */
   datasetRoutes.post("/:id/finalize", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const user = c.get("user");
     const db = c.env.DB;
 
@@ -1412,20 +1413,22 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
       // templates; in the steady state this is a single Contents API list call).
       let workflowDeployed: string[] = [];
       let workflowAlreadyPresent: string[] = [];
-      try {
-        const workflowResult = await ensureWorkflowsDeployed(datasetId, "main", pat);
-        workflowDeployed = workflowResult.deployed;
-        workflowAlreadyPresent = workflowResult.alreadyPresent;
-        if (workflowResult.errors.length > 0) {
-          console.error("Failed to deploy some workflows:", workflowResult.errors);
-          warnings.push(
-            `Some GitHub workflows could not be deployed: ${workflowResult.errors.join("; ")}`,
-          );
+      if (!centralCheckDispatchOn(c.env, datasetId)) {
+        try {
+          const workflowResult = await ensureWorkflowsDeployed(datasetId, "main", pat);
+          workflowDeployed = workflowResult.deployed;
+          workflowAlreadyPresent = workflowResult.alreadyPresent;
+          if (workflowResult.errors.length > 0) {
+            console.error("Failed to deploy some workflows:", workflowResult.errors);
+            warnings.push(
+              `Some GitHub workflows could not be deployed: ${workflowResult.errors.join("; ")}`,
+            );
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          console.error("Failed to deploy workflows:", error);
+          warnings.push(`GitHub workflow deployment failed: ${msg}`);
         }
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        console.error("Failed to deploy workflows:", error);
-        warnings.push(`GitHub workflow deployment failed: ${msg}`);
       }
 
       // No branch protection here (epic #713): a newly finalized dataset is

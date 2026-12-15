@@ -161,21 +161,25 @@ async function cli(
   args: string[],
   dir = configDir,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const childEnv: Record<string, string | undefined> = {
-    ...process.env,
+  const childEnv = {
     NEMAR_CONFIG_DIR: dir,
     TEST_API_URL: `http://127.0.0.1:${apiServer.port}`,
     NEMAR_NO_UPDATE_CHECK: "1",
     NO_COLOR: "1",
-    FORCE_COLOR: undefined,
-    CLICOLOR_FORCE: undefined,
   };
-  const clean: Record<string, string> = {};
-  for (const [k, v] of Object.entries(childEnv)) if (v !== undefined) clean[k] = v;
   const proc = spawn({
-    cmd: [process.execPath, "run", CLI_ENTRY, "admin", "fleet", "require-review", ...args],
+    cmd: [
+      process.execPath,
+      "--no-env-file",
+      "run",
+      CLI_ENTRY,
+      "admin",
+      "fleet",
+      "require-review",
+      ...args,
+    ],
     cwd: REPO_ROOT,
-    env: clean,
+    env: childEnv,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",

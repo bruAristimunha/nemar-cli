@@ -129,7 +129,9 @@ class TestCurrentValueDescriptions(unittest.TestCase):
         self.assertIsNone(current_value_descriptions({"attributes": None}))
 
     def test_none_when_not_a_dict(self):
-        self.assertIsNone(current_value_descriptions({"attributes": {"value_descriptions": "oops"}}))
+        self.assertIsNone(
+            current_value_descriptions({"attributes": {"value_descriptions": "oops"}})
+        )
 
 
 class TestSetValueDescriptions(unittest.TestCase):

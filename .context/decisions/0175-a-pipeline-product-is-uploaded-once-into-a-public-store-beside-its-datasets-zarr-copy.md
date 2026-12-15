@@ -1,7 +1,8 @@
 # ADR 0175: A pipeline product is uploaded once, straight into a public store beside its dataset's Zarr copy
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-10
+**Accepted:** 2026-12-11
 **Owner:** Seyed Yahya Shirazi
 
 Plan derivative-store-direct, card D0.

@@ -13,12 +13,21 @@
 import type { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
+import { __resetServerErrorCapForTests } from "../src/middleware/server-errors";
 import { adminRoutes } from "../src/routes/admin";
+import { dataRoutes } from "../src/routes/data";
 import { datasetRoutes } from "../src/routes/datasets";
 import { buildPublicAccessPolicy, isDatasetPrivate } from "../src/services/bucket-policy";
 import type { BucketPolicy } from "../src/services/bucket-policy";
+import {
+  GATE_PURGE_ATTEMPTS,
+  PUBLIC_GATE_TTL_SECONDS,
+  __setGateRepurgeDelayForTests,
+  publicGateKey,
+} from "../src/services/public-gate";
 import { decideUnpublish } from "../src/services/unpublish";
 import type { Bindings, Variables } from "../src/types/bindings";
+import { DrainingCache } from "./helpers/cache";
 import { freshDb, realD1 } from "./helpers/d1";
 import {
   REVIEW_APP_BINDINGS,
@@ -27,7 +36,9 @@ import {
   seedStandInAppToken,
   startRulesetStandIn,
 } from "./helpers/github-rulesets";
+import { logged } from "./helpers/logs";
 import { seedUser } from "./helpers/publication-review";
+import { type S3ManifestStandin, startS3ManifestStandin } from "./helpers/s3-manifest-standin";
 
 const ADMIN_KEY = "unpub-admin-key-0123456789abcdef0123456789abcdef";
 const OWNER_KEY = "unpub-owner-key-0123456789abcdef0123456789abcdef";
@@ -128,6 +139,8 @@ let github: RulesetStandIn;
 let s3: S3PolicyStandIn;
 let outbound: ReturnType<typeof routeOutboundTraffic>;
 let ownerId: number;
+/** Bindings a describe adds to every request of its tests; reset before each test. */
+let extraEnv: Partial<Bindings> = {};
 
 beforeAll(() => {
   github = startRulesetStandIn();
@@ -155,6 +168,7 @@ beforeEach(async () => {
   github.reset();
   s3.reset();
   outbound.refused.length = 0;
+  extraEnv = {};
   app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
   app.route("/admin", adminRoutes);
   app.route("/datasets", datasetRoutes);
@@ -174,12 +188,14 @@ function env(): Bindings {
   return {
     DB: realD1(db),
     ENVIRONMENT: "production",
+    DATA_HOSTNAME: "data.nemar.org",
     GITHUB_ADMIN_PAT: PAT,
     ...REVIEW_APP_BINDINGS,
     S3_BUCKET: BUCKET,
     AWS_REGION: REGION,
     AWS_ACCESS_KEY_ID: "AKIATESTONLYNOTREAL",
     AWS_SECRET_ACCESS_KEY: "test-only-secret-not-real",
+    ...extraEnv,
   } as Bindings;
 }
 
@@ -742,6 +758,321 @@ describe("more refusals", () => {
     expect(bad.status).toBe(400);
     expect(typeof bad.body.error).toBe("string");
     expect(bad.body.error).toContain("dry_run");
+  });
+});
+
+describe("the data plane's cached public answer is purged by the unpublish (ADR 0173)", () => {
+  // The edge cache is the shared in-memory Cache API double, installed where the Worker finds it. The
+  // Cloudflare API is a stand-in reached over the wire (`NEMAR_CLOUDFLARE_API_URL`) that does what a
+  // purge by URL does: it records the request and, when it answers 200, removes each listed URL from
+  // that cache. The version manifest comes from the S3 manifest stand-in through `S3_ENDPOINT_URL`.
+  // The error record is the accepted Analytics Engine test binding (an array of written points).
+  // MUTATION: drop the `purgePublicGate` call from `applyDatasetVisibility`; the purge tests fail.
+  const FILE = "participants.tsv";
+  let cache: DrainingCache;
+  let original: unknown;
+  let manifests: S3ManifestStandin;
+  let cloudflare: ReturnType<typeof Bun.serve>;
+  const purgeBodies: unknown[] = [];
+  let purgeStatus = 200;
+  /** Gate purges answered 200 before every later one is refused (the second purge's failure). */
+  let gatePurgesAccepted = Number.POSITIVE_INFINITY;
+  let points: AnalyticsEngineDataPoint[] = [];
+  let ezid: ReturnType<typeof Bun.serve>;
+
+  beforeAll(() => {
+    // EZID, for the withdrawal: every tombstone succeeds and the identifier reads back unavailable.
+    ezid = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const id = decodeURIComponent(new URL(req.url).pathname.replace(/^\/id\//, ""));
+        return new Response(`success: ${id}\n_status: unavailable\n`, {
+          headers: { "Content-Type": "text/plain; charset=UTF-8" },
+        });
+      },
+    });
+    (globalThis as { NEMAR_EZID_API_URL?: string }).NEMAR_EZID_API_URL =
+      `http://127.0.0.1:${ezid.port}`;
+    manifests = startS3ManifestStandin();
+    manifests.put(
+      `/${ID}/version/v1.0.1.json`,
+      JSON.stringify({
+        dataset_id: ID,
+        version: "v1.0.1",
+        doi: null,
+        concept_doi: null,
+        created: "2026-10-05T12:00:00Z",
+        files: {
+          [FILE]: {
+            key: "git:0123456789abcdef0123456789abcdef01234567",
+            size: 42,
+            checksum: "git:0123456789abcdef0123456789abcdef01234567",
+          },
+        },
+      }),
+    );
+    cloudflare = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const body = (await req.json()) as { files?: string[] };
+        purgeBodies.push(body);
+        let status = purgeStatus;
+        if (body.files && gatePurgesAccepted-- <= 0) status = 500;
+        if (status === 200) for (const url of body.files ?? []) cache.store.delete(url);
+        return Response.json({ success: status === 200 }, { status });
+      },
+    });
+    (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL =
+      `http://127.0.0.1:${cloudflare.port}`;
+    original = (globalThis as { caches?: unknown }).caches;
+  });
+
+  afterAll(() => {
+    (globalThis as { NEMAR_CLOUDFLARE_API_URL?: string }).NEMAR_CLOUDFLARE_API_URL = undefined;
+    (globalThis as { NEMAR_EZID_API_URL?: string }).NEMAR_EZID_API_URL = undefined;
+    (globalThis as { caches?: unknown }).caches = original;
+    __setGateRepurgeDelayForTests();
+    cloudflare.stop(true);
+    ezid.stop(true);
+    manifests.stop();
+  });
+
+  beforeEach(() => {
+    cache = new DrainingCache();
+    (globalThis as { caches?: unknown }).caches = { default: cache };
+    purgeBodies.length = 0;
+    purgeStatus = 200;
+    gatePurgesAccepted = Number.POSITIVE_INFINITY;
+    points = [];
+    __resetServerErrorCapForTests();
+    __setGateRepurgeDelayForTests(0);
+    extraEnv = {
+      EZID_USERNAME: "test-ezid-user",
+      EZID_PASSWORD: "test-ezid-password",
+      S3_ENDPOINT_URL: manifests.url,
+      CLOUDFLARE_CACHE_PURGE_TOKEN: "test-token",
+      CLOUDFLARE_ZONE_ID: "zone123",
+      ANALYTICS_ERRORS: {
+        writeDataPoint: (point?: AnalyticsEngineDataPoint) => {
+          if (point) points.push(point);
+        },
+      } as AnalyticsEngineDataset,
+    };
+  });
+
+  afterEach(() => {
+    (globalThis as { caches?: unknown }).caches = original;
+  });
+
+  const plane = () => {
+    const data = new Hono<{ Bindings: Bindings; Variables: Variables }>();
+    data.route("/", dataRoutes);
+    return data;
+  };
+  /**
+   * A HEAD of one file on the data host: answered from the gate and the manifest alone. Its own
+   * environment says `test`, the only one in which the data plane honors `S3_ENDPOINT_URL`.
+   */
+  const headFile = async () =>
+    (
+      await plane().request(
+        `https://data.nemar.org/${ID}/v1.0.1/${FILE}`,
+        { method: "HEAD" },
+        { ...env(), ENVIRONMENT: "test" },
+      )
+    ).status;
+  const gateKey = () => publicGateKey(env(), ID);
+
+  test("a warm public gate is purged by URL, exactly that key, and the next request reads D1 and is refused", async () => {
+    seedPublished();
+    expect(await headFile()).toBe(200);
+    const entry = cache.store.get(gateKey());
+    expect(entry?.headers.get("Cache-Control")).toBe(`public, max-age=${PUBLIC_GATE_TTL_SECONDS}`);
+
+    const r = await unpublish(ID, { reason: "authors asked", dry_run: false });
+    expect(r.status).toBe(200);
+    expect(r.body.gate_purge_error).toBeUndefined();
+    expect(purgeBodies).toEqual([{ files: [gateKey()] }, { tags: [`nemar-dq-${ID}`] }]);
+    expect(cache.store.has(gateKey())).toBe(false);
+
+    expect(await headFile()).toBe(404);
+    // A private answer is never stored.
+    expect(cache.store.has(gateKey())).toBe(false);
+    expect(points).toEqual([]);
+  });
+
+  test("a failed purge is retried, then answered 207 with the failure, logged and recorded; the unpublish stands", async () => {
+    seedPublished();
+    expect(await headFile()).toBe(200);
+    purgeStatus = 500;
+
+    let r: { status: number; body: Json } = { status: 0, body: {} };
+    const lines = await logged(async () => {
+      r = await unpublish(ID, { reason: "authors asked", dry_run: false });
+    });
+    expect(r.status).toBe(207);
+    expect(r.body.visibility).toEqual({ status: "ok" });
+    expect(r.body.gate_purge_error).toContain(gateKey());
+    expect(row()?.visibility).toBe("private");
+    // Every attempt of the gate purge, then one quality-tag purge.
+    const gatePurges = purgeBodies.filter((b) => "files" in (b as object));
+    expect(gatePurges).toHaveLength(GATE_PURGE_ATTEMPTS);
+    expect(lines.some((l) => l.startsWith(`[gate] purge_failed dataset=${ID} cause=private`))).toBe(
+      true,
+    );
+    expect(points).toHaveLength(1);
+    expect(points[0].indexes).toEqual([ID]);
+    expect(points[0].blobs).toEqual([
+      "api",
+      "",
+      "gate-purge:private",
+      "",
+      "",
+      ID,
+      "gate-purge-failed",
+    ]);
+    expect(points[0].doubles).toEqual([500, 0]);
+
+    // The local delete took this data center's copy, and still the 207 stands: the other data
+    // centers' copies are what the TTL backstops (ADR 0173).
+    expect(cache.store.has(gateKey())).toBe(false);
+    expect(await headFile()).toBe(404);
+  });
+
+  /**
+   * The unpublish route with an execution context, so its delayed second purge can be awaited.
+   * `between` runs after the response and before the deferred work is awaited.
+   */
+  async function unpublishWithContext(
+    between?: () => Promise<void>,
+  ): Promise<{ status: number; body: Json }> {
+    const deferred: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(work: Promise<unknown>) {
+        deferred.push(work);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+    const res = await app.request(
+      `/admin/datasets/${ID}/unpublish`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ADMIN_KEY}`,
+          "Content-Type": "application/json",
+          "X-CLI-Version": "99.0.0",
+        },
+        body: JSON.stringify({ reason: "authors asked", dry_run: false }),
+      },
+      env(),
+      ctx,
+    );
+    const body = (await res.json()) as Json;
+    if (between) await between();
+    await Promise.all(deferred);
+    return { status: res.status, body };
+  }
+
+  test("a successful purge is repeated later through waitUntil, and an entry re-stored in between is gone (MUTATION: drop the second purge)", async () => {
+    seedPublished();
+    expect(await headFile()).toBe(200);
+    // A request that read `public` before the flip and stores its entry after the first purge: the
+    // race the second purge exists for. The entry is put back as the gate would write it.
+    const reStore = async () => {
+      await cache.put(
+        new Request(gateKey()),
+        new Response(JSON.stringify({ dataset_id: ID, visibility: "public" }), {
+          headers: { "Cache-Control": "public, max-age=604800" },
+        }),
+      );
+    };
+    // The second purge waits for this promise, released only once the entry is back: the order is
+    // fixed, not left to a timer.
+    let release: () => void = () => {};
+    __setGateRepurgeDelayForTests(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    const r = await unpublishWithContext(async () => {
+      await reStore();
+      expect(await headFile()).toBe(200);
+      release();
+    });
+    expect(r.status).toBe(200);
+    const gatePurges = purgeBodies.filter((b) => "files" in (b as object));
+    expect(gatePurges).toEqual([{ files: [gateKey()] }, { files: [gateKey()] }]);
+    expect(await headFile()).toBe(404);
+    expect(points).toEqual([]);
+  });
+
+  test("a failed second purge is logged and recorded; the unpublish already answered 200", async () => {
+    seedPublished();
+    expect(await headFile()).toBe(200);
+    gatePurgesAccepted = 1;
+    let r: { status: number; body: Json } = { status: 0, body: {} };
+    const lines = await logged(async () => {
+      r = await unpublishWithContext();
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.gate_purge_error).toBeUndefined();
+    expect(
+      lines.some((l) => l.startsWith(`[gate] second_purge_failed dataset=${ID} cause=private`)),
+    ).toBe(true);
+    expect(points.map((p) => [p.blobs?.[2], p.blobs?.[6]])).toEqual([
+      ["gate-purge:private:second", "gate-purge-failed"],
+    ]);
+  });
+
+  test("a withdrawal whose purge succeeded answers 200, purges the key by URL, and the next request is refused", async () => {
+    seedPublished();
+    expect(await headFile()).toBe(200);
+    const r = await call(`/admin/datasets/${ID}/withdraw`, ADMIN_KEY, "POST", {
+      reason: "broken",
+      dry_run: false,
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.visibility).toEqual({ status: "ok" });
+    expect(r.body.gate_purge_error).toBeUndefined();
+    expect(r.body.dois.every((d: Json) => d.status === "ok")).toBe(true);
+    expect(row()?.visibility).toBe("private");
+    expect(purgeBodies.filter((b) => "files" in (b as object))).toEqual([{ files: [gateKey()] }]);
+    expect(await headFile()).toBe(404);
+    expect(points).toEqual([]);
+  });
+
+  test("a withdrawal whose purge failed answers 207 with gate_purge_error, and still tombstones the DOIs", async () => {
+    seedPublished();
+    expect(await headFile()).toBe(200);
+    purgeStatus = 500;
+    let r: { status: number; body: Json } = { status: 0, body: {} };
+    await logged(async () => {
+      r = await call(`/admin/datasets/${ID}/withdraw`, ADMIN_KEY, "POST", {
+        reason: "broken",
+        dry_run: false,
+      });
+    });
+    expect(r.status).toBe(207);
+    expect(r.body.visibility).toEqual({ status: "ok" });
+    expect(r.body.gate_purge_error).toContain(`nemar admin dataset doctor purge-gate ${ID}`);
+    expect(r.body.dois.every((d: Json) => d.status === "ok")).toBe(true);
+    expect(row()?.visibility).toBe("private");
+    expect(points.map((p) => p.blobs?.[6])).toEqual(["gate-purge-failed"]);
+  });
+
+  test("an unconfigured purge where a Cache API exists is a failure, not a skip", async () => {
+    seedPublished();
+    expect(await headFile()).toBe(200);
+    extraEnv = { ...extraEnv, CLOUDFLARE_CACHE_PURGE_TOKEN: undefined };
+    let r: { status: number; body: Json } = { status: 0, body: {} };
+    await logged(async () => {
+      r = await unpublish(ID, { reason: "authors asked", dry_run: false });
+    });
+    expect(r.status).toBe(207);
+    expect(r.body.gate_purge_error).toContain("not configured");
+    expect(points.map((p) => p.blobs?.[6])).toEqual(["gate-purge-failed"]);
   });
 });
 

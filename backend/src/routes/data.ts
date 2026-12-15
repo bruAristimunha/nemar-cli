@@ -105,7 +105,8 @@ import {
   rememberPathAnswer,
   resolvePathRead,
 } from "../services/manifest-source";
-import { buildPageBundle } from "../services/page-bundle";
+import { DatasetNotPublicError, buildPageBundle } from "../services/page-bundle";
+import { loadPublicGate, resolveVersionCached } from "../services/public-gate";
 import {
   type ManifestUnavailable,
   generatePresignedGetUrl,
@@ -121,13 +122,13 @@ import { qualityHandler } from "./quality";
 export const dataRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
 /**
- * Resolve a dataset id to its public-readable D1 row. Collapses every
- * reject reason into the same `null` return so the route cannot leak
- * whether a private dataset exists. The invocation log records each kept
- * 404 (logs are sampled); the reason is deliberately not logged per request
- * (#2634).
+ * The dataset root's own gate: the public-readable D1 row with the archive columns its landing
+ * payload shows. Never cached (ADR 0173 caches only the gate answer, in `loadPublicGate`), so an
+ * archive write needs no purge. Collapses every reject reason into the same `null` return so the
+ * route cannot leak whether a private dataset exists. The invocation log records each kept 404
+ * (logs are sampled); the reason is deliberately not logged per request (#2634).
  */
-async function loadPublishedDataset(env: Bindings, datasetId: string) {
+async function loadPublishedDatasetWithArchive(env: Bindings, datasetId: string) {
   if (!isValidDatasetId(datasetId)) return null;
   const row = await env.DB.prepare(
     // archive_checked_at (#1514) is when the archive was last confirmed
@@ -718,7 +719,7 @@ async function manifestJsonHandler(
   versionParam: string,
   defer: Defer | undefined,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId, defer);
   if (!dataset) return notFound("Dataset not found");
 
   const resolved = await resolveVersion(env.DB, datasetId, versionParam);
@@ -822,15 +823,55 @@ async function loadVersionRows(env: Bindings, datasetId: string): Promise<Datase
 }
 
 /**
- * Ceiling on a git-tracked file the Worker will carry. Chosen far above any
- * real BIDS sidecar so it is a guard against an annex-policy slip, not a
- * working limit.
+ * Ceiling on a git-tracked file the Worker will carry. Files above it answer
+ * 410. The ceiling is far above any real BIDS sidecar and guards against
+ * slips in the policy described in "The annex policy has one source, and
+ * data may wear a metadata extension".
  */
 const MAX_BROKERED_FILE_BYTES = 32 * 1024 * 1024;
 
 /** Is this manifest entry carried by git rather than git-annex (ADR 0015)? */
 export function isGitTrackedFile(file: ManifestFile): boolean {
   return file.key.startsWith("git:");
+}
+
+/** The data API page a `too_large_in_git` refusal points the client at. */
+const DATA_API_DOCS_URL = "https://docs.nemar.org/platform/data-api/";
+
+/** Is this a git-held entry above the broker ceiling (answered 410)? */
+function isTooLargeInGit(file: ManifestFile): boolean {
+  return isGitTrackedFile(file) && file.size > MAX_BROKERED_FILE_BYTES;
+}
+
+/**
+ * The permanent refusal for a git-held file above the broker ceiling: 410,
+ * never cached (the visibility gate ran first, and an edge-cached 410 would
+ * outlive a private flip). GET and HEAD share status and headers; HEAD has no
+ * body.
+ */
+function tooLargeInGit(
+  where: { datasetId: string; version: string; bidsPath: string; size: number },
+  head: boolean,
+): Response {
+  const { datasetId, version, bidsPath, size } = where;
+  console.warn(
+    `[data] too_large_in_git dataset=${datasetId} version=${version} path=${bidsPath} size=${size}`,
+  );
+  const body = head
+    ? null
+    : JSON.stringify({
+        error:
+          "This version keeps the file in git above the size the data host serves; a later version may annex it (ADR 0031).",
+        reason: "too_large_in_git",
+        dataset_id: datasetId,
+        version,
+        path: bidsPath,
+        docs: DATA_API_DOCS_URL,
+      });
+  return new Response(body, {
+    status: 410,
+    headers: { "Cache-Control": "no-store", "Content-Type": "application/json" },
+  });
 }
 
 /**
@@ -893,26 +934,6 @@ async function streamGitTrackedFile(args: {
       );
     }
     console.warn(`[data] no GitHub credential configured dataset=${datasetId}: ${message}`);
-  }
-
-  // git is supposed to carry metadata (ADR 0015), and ADR 0031 records that
-  // the annex policy is a judgment call rather than a law of nature. One slip
-  // that commits a recording to git would otherwise make this Worker proxy a
-  // multi-gigabyte file -- the shape the zarr plane refuses on purpose. The
-  // ceiling is far above any real sidecar (the largest measured across the
-  // catalog is 283 KB) so it never fires in normal operation, and when it
-  // does it names the policy rather than timing out.
-  if (file.size > MAX_BROKERED_FILE_BYTES) {
-    console.error(
-      `[data] git-tracked file exceeds the broker ceiling dataset=${datasetId} path=${bidsPath} size=${file.size}`,
-    );
-    return new Response(
-      JSON.stringify({
-        error: "File is too large to serve from git; it should be annexed (ADR 0031)",
-        dataset_id: datasetId,
-      }),
-      { status: 502, headers: { "Cache-Control": "no-store", "Content-Type": "application/json" } },
-    );
   }
 
   const outcome = await fetchGitTrackedFile({
@@ -1051,9 +1072,11 @@ async function streamGitTrackedFile(args: {
   headers.set("Content-Type", contentTypeForBidsPath(bidsPath));
   // NOT immutable, and not a year. The content at this URL is immutable --
   // it is version-pinned and content-addressed -- but the AUTHORIZATION is
-  // not: `applyVisibilityTransition` can take a dataset private, and it
-  // purges nothing (per-URL purge caps at 30 URLs and prefix purge is
-  // Enterprise-only, services/cloudflare.ts). A year-long `immutable` would
+  // not: `applyDatasetVisibility` can take a dataset private, and it purges
+  // only the dataset's gate key (ADR 0173), never its file URLs (a purge by
+  // URL names every URL, up to 100 per request on the Free plan and sent 30
+  // at a time by services/cloudflare.ts, and prefix purge is
+  // Enterprise-only). A year-long `immutable` would
   // leave every shared cache serving a withdrawn dataset's participants and
   // sidecars to other readers, with no recovery and no revalidation. The
   // redirect this replaces bounded that at 300s; so does this.
@@ -1092,11 +1115,10 @@ async function streamGitTrackedFile(args: {
 /**
  * The cache-then-broker front door for a git-tracked file GET (#1516).
  *
- * Runs strictly AFTER the caller's visibility gate and manifest resolution --
- * the same ordering `streamGitTrackedFile` always ran under, now with a cache
- * lookup inserted at the same point a token mint used to be the first thing
- * that happened. A hit never mints a token and never reaches GitHub: the
- * cached bytes already passed the size and blob-SHA check the first time they
+ * Runs after the caller's visibility gate and manifest resolution. An entry
+ * above the broker ceiling is refused before looking up its cached bytes.
+ * A hit never mints a token and never reaches GitHub: the cached bytes
+ * already passed the size and blob-SHA check the first time they
  * were fetched, and they are compared, on every use, against the manifest
  * entry (`file`, below) the caller already resolved for THIS request -- which
  * may itself have answered from the trust window or the per-isolate answer
@@ -1104,10 +1126,9 @@ async function streamGitTrackedFile(args: {
  * way. That comparison is what makes a manifest rewrite (ADR 0072) a miss
  * rather than a stale answer.
  *
- * `timing` is mutated in place: `cache` always gets a value when there is an
- * edge cache to ask (0 when there is none, so the header still reports a
- * completed stage rather than silently omitting it), and `upstream` is set
- * only when this fell through to `streamGitTrackedFile`.
+ * For entries within the ceiling, `timing` is mutated in place: `cache`
+ * gets a value when there is an edge cache to ask (0 when there is none),
+ * and `upstream` is set only when this fell through to `streamGitTrackedFile`.
  */
 async function serveGitTrackedFile(args: {
   env: Bindings;
@@ -1121,6 +1142,10 @@ async function serveGitTrackedFile(args: {
   timing: FileTiming;
 }): Promise<Response> {
   const { env, request, datasetId, version, bidsPath, file, createdIso, defer, timing } = args;
+  if (isTooLargeInGit(file)) {
+    return tooLargeInGit({ datasetId, version, bidsPath, size: file.size }, false);
+  }
+
   const cache = edgeCache();
   const key = cache
     ? gitFileCacheKey(new URL(request.url).origin, datasetId, version, bidsPath)
@@ -1455,11 +1480,14 @@ async function fileOrIndexHandler(
   const isHead = request.method === "HEAD";
   const timing: FileTiming = {};
 
+  // The gate and the version both come from the edge cache when it holds them (ADR 0173): a public
+  // answer for up to 7 days, purged when the dataset stops being public, and `latest` for 60 s. A
+  // warm file request reads no D1 at all.
   const gateStart = performance.now();
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId, defer);
   if (!dataset) return notFound("Dataset not found");
 
-  const resolved = await resolveVersion(env.DB, datasetId, versionParam);
+  const resolved = await resolveVersionCached(env, datasetId, versionParam, defer);
   timing.gate = performance.now() - gateStart;
   if (!resolved.ok) return notFound("Version not found");
 
@@ -1496,6 +1524,19 @@ async function fileOrIndexHandler(
   // agreement contract is exactly what #1403 was careful about the first
   // time.
   if (isHead) {
+    if (result.kind === "file" && isTooLargeInGit(result.file)) {
+      // Same answer GET gives (minus the body), so HEAD never promises bytes
+      // GET refuses.
+      return tooLargeInGit(
+        {
+          datasetId: dataset.dataset_id,
+          version: resolved.version,
+          bidsPath: result.path,
+          size: result.file.size,
+        },
+        true,
+      );
+    }
     if (result.kind === "file") {
       const headers = new Headers(fileResponseHeaders(result.file, createdIso, true));
       // HEAD remains metadata-only; annex availability is checked only by GET.
@@ -1828,7 +1869,7 @@ async function fullManifestHandler(
   versionParam: string,
   defer: Defer | undefined,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId, defer);
   if (!dataset) return notFound("Dataset not found");
   const resolved = await resolveVersion(env.DB, datasetId, versionParam);
   if (!resolved.ok) return notFound("Version not found");
@@ -1912,7 +1953,7 @@ async function summaryJsonHandler(
   datasetId: string,
   versionParam: string,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId);
   if (!dataset) return notFound("Dataset not found", undefined, true);
 
   const resolved = await resolveVersion(env.DB, datasetId, versionParam);
@@ -1981,7 +2022,7 @@ async function recordsJsonHandler(
   datasetId: string,
   versionParam: string,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId);
   if (!dataset) return notFound("Dataset not found", undefined, true);
 
   const resolved = await resolveVersion(env.DB, datasetId, versionParam);
@@ -2063,7 +2104,7 @@ async function metadataJsonHandler(
   datasetId: string,
   defer: Defer | undefined,
 ): Promise<Response> {
-  const gate = await loadPublishedDataset(env, datasetId);
+  const gate = await loadPublicGate(env, datasetId, defer);
   if (!gate) return notFound("Dataset not found");
 
   const row = await env.DB.prepare(
@@ -2077,17 +2118,16 @@ async function metadataJsonHandler(
             sampling_frequency, power_line_frequency, eeg_reference,
             placement_scheme, electrode_system, data_papers
      FROM datasets
-     WHERE dataset_id = ?`,
+     WHERE dataset_id = ? AND visibility = 'public'`,
   )
     .bind(datasetId)
     .first<DatasetRowForMetadata & { enrichment_json: string | null }>();
   if (!row) {
-    // The visibility gate just succeeded, so a null here means the row was
-    // deleted (or replaced) between the two reads -- an infra anomaly worth
-    // surfacing so it can be correlated with deletion events / D1 replica
-    // lag, not a normal traffic pattern.
+    // The gate answered public, possibly from its cached answer (ADR 0173), and
+    // the row is now private or gone: a flip or a deletion whose purge has not
+    // landed yet (or was lost). The row's own text is never served for it.
     console.warn(
-      `[data] metadata.json: row disappeared after visibility gate dataset=${datasetId}`,
+      `[data] metadata.json: row not public after a public gate answer dataset=${datasetId}`,
     );
     return notFound("Dataset not found");
   }
@@ -2230,13 +2270,16 @@ async function pageBundleHandler(
   datasetId: string,
   versionParam: string | null,
 ): Promise<Response> {
-  const gate = await loadPublishedDataset(env, datasetId);
+  const gate = await loadPublicGate(env, datasetId);
   if (!gate) return notFound("Dataset not found");
 
   let bundle: Awaited<ReturnType<typeof buildPageBundle>>;
   try {
     bundle = await buildPageBundle(env, datasetId, versionParam);
   } catch (err) {
+    // The gate answered public, possibly from its cached answer (ADR 0173), and the row is now
+    // private or gone: refused like any dataset that is not public.
+    if (err instanceof DatasetNotPublicError) return notFound("Dataset not found");
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[data] page-bundle assembly crashed dataset=${datasetId}:`, msg);
     if (isS3ReadRefusal(err))
@@ -2294,7 +2337,7 @@ async function qaHandler(
   datasetId: string,
   rawPath: string,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublicGate(env, datasetId);
   if (!dataset) return notFound("Dataset not found");
 
   const s3 = s3OptionsFromEnv(env);
@@ -2406,7 +2449,7 @@ dataRoutes.get("/:datasetId/qa", async (c) => {
   // a private or nonexistent dataset (information disclosure parity with the
   // version-route 308 handler).
   const { datasetId } = c.req.param();
-  const dataset = await loadPublishedDataset(c.env, datasetId);
+  const dataset = await loadPublicGate(c.env, datasetId, deferOf(c));
   if (!dataset) return notFound("Dataset not found");
   const url = new URL(c.req.url);
   url.pathname = `${url.pathname.replace(/\/+$/, "")}/`;
@@ -2475,7 +2518,7 @@ dataRoutes.get("/:datasetId/quality/*", (c) => {
 // Location header.
 dataRoutes.get("/:datasetId/:version", async (c) => {
   const { datasetId, version } = c.req.param();
-  const dataset = await loadPublishedDataset(c.env, datasetId);
+  const dataset = await loadPublicGate(c.env, datasetId, deferOf(c));
   if (!dataset) return notFound("Dataset not found");
 
   // Archive zip download: /<id>/<version>.zip -> 302 to the presigned S3
@@ -2549,7 +2592,7 @@ dataRoutes.get("/:datasetId/:version", async (c) => {
       totalFiles: sizeRow?.total_files,
     });
     if (sizePolicy.skip) {
-      return notFound(sizePolicy.reason ?? "archive skipped (size policy)", {
+      return notFound(sizePolicy.reason, {
         version: resolved.version,
         path: `${resolved.version}.zip`,
         reason: "archive_skipped",
@@ -2726,7 +2769,7 @@ dataRoutes.get("/:datasetId/:version/*", (c) => {
  * machine entry point for "what versions does this dataset have?".
  *
  * Unknown / private datasets 404 with no existence leak (the same
- * pattern loadPublishedDataset enforces everywhere else). A dataset
+ * pattern `loadPublicGate` enforces everywhere else). A dataset
  * that exists but has no published versions returns the landing page
  * with an empty version list and an "unpublished" notice (status 200) --
  * the row is real, just not ready to serve files yet.
@@ -2736,7 +2779,7 @@ async function datasetRootResponse(
   request: Request,
   datasetId: string,
 ): Promise<Response> {
-  const dataset = await loadPublishedDataset(env, datasetId);
+  const dataset = await loadPublishedDatasetWithArchive(env, datasetId);
   if (!dataset) return notFound("Dataset not found");
 
   const versionRows = await loadVersionRows(env, datasetId);
@@ -2789,7 +2832,7 @@ dataRoutes.get("/:datasetId/", (c) =>
  * GET / -> catalog index of every publicly-hosted dataset.
  *
  * SQL filter (`visibility='public' AND dataset_id NOT LIKE 'xx%' AND
- * dataset_id <> 'nm099999'`) mirrors the predicate `loadPublishedDataset`
+ * dataset_id <> 'nm099999'`) mirrors the predicate `loadPublicGate`
  * enforces on every per-id route, with `xx*` and the E2E-test id stripped.
  * `buildCatalogIndexPayload` re-asserts the id filter (including a strict
  * `isValidDatasetId` shape check) in pure TS as defense in depth, so a

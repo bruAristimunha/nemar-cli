@@ -37,6 +37,7 @@ engine or the biosigIO release the row failed under is no longer the current one
 
 Subcommands (all take --db):
     reconcile --api-base URL [--stale-seconds N] [--no-engine-requeue]
+                            [--drift-checks N] [--git-base URL]
               [--engine-requeue-limit N] [--engine-requeue-ack]
               [--biosigio-version V]
         Pull GET /datasets, enqueue (status=pending) every public nm/on dataset
@@ -104,7 +105,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from collections.abc import Collection
+from datetime import UTC, datetime
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -145,6 +147,11 @@ _ADDED_COLUMNS = (
     # `_failure_is_stale` reads that NULL as "failed under code nobody recorded",
     # so such a row is retried once (ADR "A failed conversion is retried once when the engine or reader that failed it changes").
     ("failed_biosigio", "TEXT"),
+    ("drift_checked_at", "INTEGER"),
+    ("drift_source", "TEXT"),
+    ("drift_head", "TEXT"),
+    ("drift_class", "TEXT"),
+    ("drift_requeued_source", "TEXT"),
 )
 
 DATASET_ID_RE = re.compile(r"^(nm|on)[0-9]{6}$")
@@ -172,9 +179,9 @@ def dataset_id_admitted(dataset_id: str, accept_exemplars: bool = False) -> bool
     reconcile alone was fixed.
     """
     return bool(
-        DATASET_ID_RE.match(dataset_id)
-        or (accept_exemplars and EXEMPLAR_ID_RE.match(dataset_id))
+        DATASET_ID_RE.match(dataset_id) or (accept_exemplars and EXEMPLAR_ID_RE.match(dataset_id))
     )
+
 
 # The generation of DISCOVERY/DISPATCH rules a `done` row was converted under.
 #
@@ -226,6 +233,12 @@ ZARR_ENGINE_VERSION = "3"
 # routine), large enough that it never fires on the handful of rows a hand-fixed
 # stamp or a rolled-back driver could leave behind.
 DEFAULT_ENGINE_REQUEUE_LIMIT = 25
+DEFAULT_DRIFT_CHECKS_PER_RUN = 40
+# The most source-drift requeues one reconcile makes. The first passes after a
+# deploy meet every dataset that drifted while no pass ran, and could otherwise
+# requeue all of them at once; a drifted row past the cap is left unstamped, at
+# the front of the order, for the next pass.
+DRIFT_REQUEUES_PER_PASS = 10
 
 # --- pending-retry policy (nemarOrg/nemar-cli#1197) --------------------------
 # A conversion that leaves recordings unconverted for an INFRA reason (a crashed
@@ -268,7 +281,7 @@ def pending_backoff_seconds(retry_round: int) -> int:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _now() -> int:
@@ -1102,6 +1115,9 @@ def mark_fail(
     return status
 
 
+_REQUEUE_RESET = "status='pending', attempts=0, next_retry_at=0, last_error='', updated_at=?"
+
+
 def requeue(
     conn: sqlite3.Connection,
     statuses: tuple[str, ...],
@@ -1146,13 +1162,155 @@ def requeue(
     ]
     if execute and rows:
         conn.execute(
-            f"UPDATE jobs SET status='pending', attempts=0, next_retry_at=0,"
-            f" last_error='', updated_at=? WHERE status IN ({placeholders})"
+            f"UPDATE jobs SET {_REQUEUE_RESET} WHERE status IN ({placeholders})"
             + (" AND dataset_id=?" if dataset_id else ""),
             [_now(), *params],
         )
         conn.commit()
     return rows
+
+
+def claim_drift_batch(
+    conn: sqlite3.Connection, eligible: Collection[str], limit: int
+) -> tuple[int, list[sqlite3.Row]]:
+    """Claim the oldest-checked eligible `done` rows before any Git work.
+
+    One short `BEGIN IMMEDIATE` transaction selects the batch and stamps each
+    row's `drift_checked_at` with the claim time, so a reconcile running
+    concurrently in another slot orders these rows last and checks others.
+    A crash after the claim leaves those rows at the back of the order until
+    the rest of the eligible set has been checked.
+    Returns the claim time and the claimed rows with their prior stamps.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            "SELECT dataset_id, drift_checked_at, drift_source, drift_head, drift_class,"
+            " updated_at FROM jobs WHERE status='done' ORDER BY drift_checked_at, dataset_id"
+        ).fetchall()
+        batch = [row for row in rows if row["dataset_id"] in eligible][:limit]
+        claimed_at = _now()
+        conn.executemany(
+            "UPDATE jobs SET drift_checked_at=? WHERE dataset_id=?",
+            [(claimed_at, row["dataset_id"]) for row in batch],
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return claimed_at, batch
+
+
+def drift_requeue_pass(
+    conn: sqlite3.Connection,
+    catalog_rows: list[dict],
+    *,
+    limit: int,
+    git_base: str,
+    accept_exemplars: bool = False,
+) -> dict:
+    """Check the oldest eligible ready copies after ordinary reconciliation."""
+    counts = dict.fromkeys(
+        (
+            "drift_checked",
+            "drift_requeued",
+            "drift_unreachable",
+            "drift_repeat",
+            "drift_unchecked",
+            "drift_errors",
+            "drift_deferred",
+        ),
+        0,
+    )
+    if limit <= 0:
+        return counts
+
+    # The read-only scanner imports this module to fetch the catalog.
+    from find_source_drift import GitError, classify_dataset, ls_remote_main
+    from generate_zarr import is_commit_sha
+
+    sources = {
+        row["dataset_id"]: row["zarr_source_commit"]
+        for row in catalog_rows
+        if isinstance(row.get("dataset_id"), str)
+        and row["dataset_id"] != "nm099999"
+        and dataset_id_admitted(row["dataset_id"], accept_exemplars)
+        and row.get("zarr_status") == "ready"
+        and is_commit_sha(row.get("zarr_source_commit"))
+    }
+    # Reconcile has already moved rows it requeued out of `done`.
+    claimed_at, batch = claim_drift_batch(conn, sources, limit)
+    for row in batch:
+        dataset_id = row["dataset_id"]
+        source = sources[dataset_id]
+        head, drift_class = None, None
+        try:
+            if row["drift_source"] == source and row["drift_class"] not in (None, "unchecked"):
+                try:
+                    head = ls_remote_main(f"{git_base.rstrip('/')}/{dataset_id}")
+                except GitError:
+                    pass
+                if head is not None and head == row["drift_head"]:
+                    drift_class = row["drift_class"]
+            if drift_class is None:
+                verdict = classify_dataset(dataset_id, source, "ready", git_base)
+                head, drift_class = verdict["head_commit"], verdict["class"]
+        except Exception as exc:  # noqa: BLE001 -- any classifier failure is no verdict
+            # One repository that breaks the classifier must not end the pass or
+            # hold the head of the order: it is stamped `unchecked` like any other
+            # check without a verdict. The class only; a message can carry paths.
+            # `drift_errors` counts these apart from `drift_unchecked`, so a
+            # classifier bug reads differently from a network outage.
+            print(f"drift-check {dataset_id} failed: {type(exc).__name__}", file=sys.stderr)
+            counts["drift_errors"] += 1
+            head, drift_class = None, "unchecked"
+
+        wants_requeue = drift_class in ("recording_changed", "source_unreachable")
+        # Keep the check, source stamp and reset atomic without locking during Git I/O.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            current = conn.execute(
+                "SELECT drift_requeued_source FROM jobs"
+                " WHERE dataset_id=? AND status='done' AND updated_at=?",
+                (dataset_id, row["updated_at"]),
+            ).fetchone()
+            if current is None:
+                # The row moved on during the check; its claim stamp stays.
+                conn.rollback()
+                continue
+            requeue_now = wants_requeue and current["drift_requeued_source"] != source
+            if requeue_now and counts["drift_requeued"] >= DRIFT_REQUEUES_PER_PASS:
+                conn.execute(
+                    "UPDATE jobs SET drift_checked_at=? WHERE dataset_id=? AND drift_checked_at=?",
+                    (row["drift_checked_at"], dataset_id, claimed_at),
+                )
+                conn.commit()
+                counts["drift_deferred"] += 1
+                continue
+            conn.execute(
+                "UPDATE jobs SET drift_checked_at=?, drift_source=?, drift_head=?, drift_class=?"
+                " WHERE dataset_id=?",
+                (_now(), source, head, drift_class, dataset_id),
+            )
+            if requeue_now:
+                conn.execute(
+                    f"UPDATE jobs SET {_REQUEUE_RESET}, drift_requeued_source=? WHERE dataset_id=?",
+                    (_now(), source, dataset_id),
+                )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+        counts["drift_checked"] += 1
+        counts["drift_unreachable"] += drift_class == "source_unreachable"
+        counts["drift_unchecked"] += drift_class == "unchecked"
+        if wants_requeue and not requeue_now:
+            counts["drift_repeat"] += 1
+        if requeue_now:
+            counts["drift_requeued"] += 1
+            print(f"drift-requeue {dataset_id} class={drift_class} source={source} head={head}")
+    return counts
 
 
 # --- I/O: fetch the dataset list ----------------------------------------------
@@ -1169,7 +1327,7 @@ RETRY_BACKOFF_SECONDS = 2.0
 
 def _get_json(url: str, timeout: int = 60):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - trusted NEMAR host
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -1731,8 +1889,7 @@ def sweep_dir_format_backfill(
         else:
             skipped.append((dataset_id, finding["queue_status"]))
             print(
-                f"  not requeued {dataset_id}: queue status is"
-                f" {finding['queue_status']}, not done"
+                f"  not requeued {dataset_id}: queue status is {finding['queue_status']}, not done"
             )
     affected = [f for f in findings if f["affected"]]
     # `not_probed` belongs in the summary line for the same reason `errors` does:
@@ -1790,6 +1947,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("reconcile")
     p.add_argument("--api-base", default="https://api.nemar.org")
+    p.add_argument("--git-base", default="https://github.com/nemarDatasets")
+    p.add_argument(
+        "--drift-checks",
+        type=int,
+        default=DEFAULT_DRIFT_CHECKS_PER_RUN,
+        help=f"check up to N ready datasets for source drift (default {DEFAULT_DRIFT_CHECKS_PER_RUN};"
+        " 0 disables the check)",
+    )
     p.add_argument("--stale-seconds", type=int, default=6 * 3600)
     p.add_argument(
         "--no-engine-requeue",
@@ -1993,6 +2158,13 @@ def main() -> int:
             requeue_requests=fetch_requeue_requests(catalog_rows),
             biosigio_version=args.biosigio_version,
         )
+        drift = drift_requeue_pass(
+            conn,
+            catalog_rows,
+            limit=args.drift_checks,
+            git_base=args.git_base,
+            accept_exemplars=args.accept_exemplars,
+        )
         rejected_note = f"rejected={res['rejected']}"
         if res["rejected_sample"]:
             rejected_note += f" ({', '.join(res['rejected_sample'])})"
@@ -2017,7 +2189,8 @@ def main() -> int:
             f"pending_exhausted={res['pending_exhausted']} "
             # #2292, on every run for the same reason engine_stale is.
             f"biosigio={args.biosigio_version or '(unknown)'} "
-            f"failed_stale={res['failed_stale']} failed_requeued={res['failed_requeued']}"
+            f"failed_stale={res['failed_stale']} failed_requeued={res['failed_requeued']} "
+            + " ".join(f"{key}={value}" for key, value in drift.items())
             + (
                 " (engine requeue SUPPRESSED by --no-engine-requeue)"
                 if args.no_engine_requeue and res["engine_stale"]

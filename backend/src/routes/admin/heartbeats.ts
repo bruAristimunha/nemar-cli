@@ -28,7 +28,7 @@ export function registerHeartbeatAdminRoutes(router: AdminRouter): void {
     const byId = new Map(rows.map((row) => [row.job_id, row]));
     const jobs = HEARTBEAT_REGISTRY.map((entry) => {
       const row = byId.get(entry.id) ?? null;
-      return { ...entry, row, status: evaluateJob(entry, row, now) };
+      return { ...entry, row, status: evaluateJob(entry, row, now, { clock: "pull" }) };
     });
     const credential_counts: Record<CredentialState, number> = {
       ok: 0,

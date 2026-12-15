@@ -2,9 +2,9 @@ name: Tests
 
 on:
   push:
-    # Epic integration branches (epic-dev workflow) get the same push CI as dev
-    # so each squash-merged phase is tested where it lands.
-    branches: [main, dev, 'feature/issue-*-epic-*']
+    # Issue epics (feature/issue-N-epic-...) and release epics (feature/epic-X.Y.Z)
+    # get the same push CI as dev so each squash-merged phase is tested where it lands.
+    branches: [main, dev, 'feature/issue-*-epic-*', 'feature/epic-*']
     # NARROWED FROM '*.md' (#1339). A glob does not cross `/`, so `*.md` meant
     # every ROOT markdown file -- AGENTS.md, CLAUDE.md, README.md -- skipped this
     # workflow entirely, before `changes` was ever evaluated. That silently
@@ -18,9 +18,9 @@ on:
     paths-ignore:
       - 'CHANGELOG.md'
   pull_request:
-    # Phase PRs target the epic branch, not dev; without this pattern they ran
-    # with no test workflow at all (found on epic #1181, 2026-09-02).
-    branches: [main, dev, 'feature/issue-*-epic-*']
+    # Phase PRs target epic branches. The 0.10.75 phase PRs ran without Tests
+    # until feature/epic-* was added (#3099). test/workflow-yaml.test.ts pins both lists.
+    branches: [main, dev, 'feature/issue-*-epic-*', 'feature/epic-*']
     # No paths-ignore here, unlike push: `lint` and `unit-pure` are required
     # checks on dev and main, so a pull request that skipped this workflow could
     # never report them and could not merge. A CHANGELOG-only release entry
@@ -119,6 +119,8 @@ jobs:
             cli:
               - 'src/**'
               - 'package.json'
+              # A root lockfile-only change otherwise matched no filter (#3179).
+              - 'bun.lock'
               - 'tsconfig.json'
               # The root test type-check ratchet (#1444), read by `lint` and by
               # test/test-typecheck-ratchet.unit.test.ts; without this entry a change to the
@@ -146,6 +148,8 @@ jobs:
               # with the root tsconfig; a change to them alone must run lint and unit-pure.
               - 'scripts/neurobagel/**'
             backend:
+              # Keep the backend lockfile explicit alongside the backend tree (#3179).
+              - 'backend/bun.lock'
               - 'backend/**'
             tests:
               - 'test/**'
@@ -320,6 +324,13 @@ jobs:
       # docstring records, and py312 is the version its shebang pins.
       - name: Lint the MCP operational scripts
         run: uvx ruff check --target-version py312 --line-length 100 --extend-select E501,I,UP,B scripts/mcp/
+
+      # scripts/zarr/ruff.toml pins the version (required-version), so a run with another ruff fails
+      # loudly instead of reformatting differently (#2980).
+      - name: Lint and format check the zarr scripts
+        run: |
+          uvx ruff@0.17.7 check scripts/zarr
+          uvx ruff@0.17.7 format --check scripts/zarr
 
       # jsonschema + pyarrow ONLY -- deliberately not the whole requirements.txt.
       # This job is the fast, pure-Python tier: it has no biosigIO/MNE/zarr and
@@ -1065,15 +1076,15 @@ jobs:
       # NEMAR_REQUIRE_PROCESS_RECIPES below), which is
       # deliberate: a broken checkout must not quietly disable the comparison.
       #
-      # PINNED, temporarily, to a commit on nemar-process's `feature/recipes-b6` (card B6 of the
-      # derivative-store-direct plan: both recipes at 1.0.0-b6, the floor's ZARR_STEPS), because this
-      # repository's registry moves to 1.0.0-b6 BEFORE that branch merges into nemar-process `dev`: with
-      # `ref: dev` the recipe drift test fails until it does. It goes back to `ref: dev`, and this block goes, as
-      # soon as nemarOrg/nemar-process#188 merges, and at the latest in the pull request that adds both b6 versions
-      # to SEPARATED_RECIPES: test/ci-tier-routing.unit.test.ts fails while that list names nemar-floor 1.0.0-b6
-      # and this ref is not `dev`.
-      # While pinned, the observation, queue and recipe comparisons do not see later nemar-process `dev`
-      # changes; a change there to a file listed below needs this pin moved.
+      # PINNED, temporarily, to 7140f4e on nemar-process `dev`, the last commit before
+      # nemarOrg/nemar-process#178, which moved the eegprep the image installs (uv.lock) to 4e98308
+      # without moving a recipe version. This repository's registry still names eegprep 0.5.0+172b4d48
+      # (RECIPE_ENGINE in shared/compute-recipes.ts), so with `ref: dev` the recipe drift test fails on
+      # `nemar-floor.engine`. Restore `ref: dev` and remove this block when RECIPE_ENGINE moves
+      # (nemarOrg/nemar-cli#3146), and before adding both b6 versions to SEPARATED_RECIPES.
+      # The CI tier routing test requires `dev` once that list names nemar-floor 1.0.0-b6.
+      # While pinned, the observation, queue and recipe comparisons miss later nemar-process `dev`
+      # changes. A change there to a file listed below needs an updated pin.
       - name: Check out nemar-process's observation schema and fixtures
         uses: actions/checkout@v4
         with:
@@ -1092,7 +1103,7 @@ jobs:
             recipes/nemar_process/cli.py
             uv.lock
           sparse-checkout-cone-mode: false
-          ref: d22ff689efafaf6365875a2d87ec63fc5ff87ca8
+          ref: 7140f4e84ac6173f26122dc9d5f48989950e73c4
 
       # The deployed copies of onboard-openneuro.yml, run-pr-review.yml,
       # run-publication-review.yml and run-upstream-repull.yml, for the same reason
@@ -1643,6 +1654,7 @@ jobs:
             test/git-annex-unverified-remote.test.ts
             test/download-unverified-remote.test.ts
             test/push-upload-unverified-remote.test.ts
+            test/upload-resume-adopt-uuid.test.ts
             test/dataset-update-copy-cli.test.ts
             test/upload-size-check.test.ts
             test/upload-size-check-stamp.unit.test.ts

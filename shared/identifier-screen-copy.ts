@@ -456,10 +456,10 @@ export const KIND_COPY: Record<FindingKind, Copy> = {
 export const NOTE_COPY: Record<ReaderNote, Copy> = {
   "companion-name-mismatch": {
     statement:
-      "A recording's header names its data or marker file by a name other than the header's own BIDS base name. The header was read in full; this does not change the verdict.",
-    read: "the DataFile and MarkerFile entries of BrainVision headers and marker files, and the FileName of NIRStar headers",
+      "A recording names a companion with a different base name from its own. A name mismatch alone does not change the verdict. A missing signal companion is reported separately as a read gap.",
+    read: "the DataFile and MarkerFile entries of BrainVision headers and marker files, the FileName of NIRStar headers, and signal file references (such as .fdt) in EEGLAB .set files",
     remedy:
-      "Correct the DataFile or MarkerFile entry (or NIRx FileName) to the BIDS file name of its companion, and upload again.",
+      "Correct the reference to match the companion's BIDS file name: BrainVision DataFile or MarkerFile, NIRx FileName, or the EEGLAB .set file's signal reference. Upload again.",
     anchor: "note-companion-name-mismatch",
   },
 };

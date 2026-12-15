@@ -166,6 +166,7 @@ Harder, and worth stating plainly:
   (tested there as "a dataset gone private is refused before the cache or S3 is touched") and
   #1516 tests identically for this cache: flip a dataset private after a cache entry exists for
   it, and the next request 404s without the cache or GitHub being consulted at all.
+  _Partially superseded on 2026-12-10 by [ADR 0173](0173-the-data-planes-public-gate-answer-is-cached-and-purged-when-a-dataset-stops-being-public.md): the gate's public answer is itself cached and purged when the dataset stops being public, so that 404 comes once the purge lands, not on the next request; the gate still runs before this cache, so the argument for no purge of THIS cache stands. The passage is kept as the record._
 
   What actually changed to make this safe, since the ADR's original concern was real: nothing
   about the gate did. What changed is recognizing that a TTL-bounded, purge-free cache and a

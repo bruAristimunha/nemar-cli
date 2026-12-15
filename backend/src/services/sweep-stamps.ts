@@ -122,6 +122,15 @@ export const ANONYMITY_ATTEMPTED_AT_PATH = "$.anonymity_attempted_at";
  */
 export const ZARR_REQUEUE_AT_PATH = "$.zarr_requeue_at";
 
+/** When the last converting callback arrived or the sweep first saw an unstamped pending row. */
+export const ZARR_CONVERTING_AT_PATH = "$.zarr_converting_at";
+
+/** When the sweep failed a silent conversion, also used as the stamp for any requeue it issued. */
+export const ZARR_SILENT_AT_PATH = "$.zarr_silent_at";
+
+/** Consecutive silent conversions with no terminal callback between them. */
+export const ZARR_SILENT_COUNT_PATH = "$.zarr_silent_count";
+
 // ============================================================================
 // Four sweeps' resumability markers
 // ============================================================================
@@ -238,3 +247,21 @@ export const IDENTIFIER_SWEEP_FAILURES_PATH = "$.identifier_sweep_failures";
  * newer finding, replaces it.
  */
 export const IDENTIFIER_SWEEP_FINDING_PATH = "$.identifier_sweep_finding";
+
+/**
+ * The blocked-request sweep's central BIDS retry stamp, as
+ * `{ request_id, at, head_sha, count, capped_at? }`. The sweep records each attempt
+ * before dispatch, so a Worker that stops after claiming it spends an attempt
+ * even if no run was sent. Every attempt counts toward the cap at this main
+ * commit, even across publication requests.
+ * The timestamp backs off the same request for an hour. The cap is audited and
+ * reported once, at `capped_at`. A new main head starts a new count.
+ */
+export const BIDS_REDISPATCH_PATH = "$.bids_redispatch";
+
+/**
+ * The blocked-request sweep's first sighting of the latest unfinished central
+ * BIDS check without a usable start time, as `{ check_id, at }`. Age is measured
+ * from this timestamp until a different check is seen.
+ */
+export const BIDS_CHECK_SEEN_PATH = "$.bids_check_seen";
