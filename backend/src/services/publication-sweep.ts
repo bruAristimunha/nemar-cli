@@ -121,6 +121,7 @@ function checkStartedAt(latest: NonNullable<CentralBidsRun>, seen: BidsCheckSeen
   return seen?.check_id === latest.check_run_id ? Date.parse(seen.at) : Number.NaN;
 }
 
+/** The same timing and conclusions also judge the central version check. */
 export function centralBidsRedispatchReason(
   latest: CentralBidsRun,
   seen: BidsCheckSeen | null,

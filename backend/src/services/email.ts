@@ -4030,6 +4030,61 @@ export async function sendBidsRedispatchCappedEmail(
   return delivered;
 }
 
+export async function sendPrCheckRedispatchCappedEmail(
+  adminEmails: string[],
+  rows: ReadonlyArray<{
+    datasetId: string;
+    prNumber: number;
+    check: string;
+    headSha: string;
+    reason: string;
+    checkUrl: string | null;
+  }>,
+  resendApiKey: string,
+  fromEmail: string,
+  replyTo?: string,
+  isDev?: boolean,
+  deliveryEnv?: EmailDeliveryEnv,
+): Promise<number> {
+  const subject = `[NEMAR] Pull-request checks stopped retrying for ${rows.length} check(s)`;
+  const items = rows
+    .map(({ datasetId, prNumber, check, headSha, reason, checkUrl }) => {
+      const pullUrl = escapeHtml(`https://github.com/nemarDatasets/${datasetId}/pull/${prNumber}`);
+      const url = checkUrl ? escapeHtml(checkUrl) : null;
+      const checkLink = url && checkUrl?.startsWith("https:") ? `<a href="${url}">${url}</a>` : url;
+      return `<li><a href="${pullUrl}">${escapeHtml(datasetId)} #${escapeHtml(String(prNumber))}</a>,
+      ${escapeHtml(check)}, head <code>${escapeHtml(headSha)}</code>, last reason: ${escapeHtml(reason)},
+      ${checkLink ?? "no check posted"}</li>`;
+    })
+    .join("\n    ");
+  const html = `
+  <h1>Pull-request checks stopped retrying</h1>
+  <p>The daily sweep redispatched this check three times at the pull request's head commit and it still has no verdict; it will not try again at this commit. Check the central run and fix the cause. A new push to the pull request starts a new count; closing and reopening it dispatches both checks once more through the webhook, but the sweep does not retry that commit again.</p>
+  <ul>${items}</ul>
+  `;
+  let delivered = 0;
+  for (const adminEmail of adminEmails) {
+    try {
+      await sendEmail(
+        adminEmail,
+        subject,
+        html,
+        resendApiKey,
+        fromEmail,
+        replyTo,
+        isDev,
+        deliveryEnv,
+      );
+      delivered++;
+    } catch (error) {
+      console.error(
+        `Failed to send pull-request check cap alert to ${redactRecipient(adminEmail)}: ${sendFailureText(error, adminEmail)}`,
+      );
+    }
+  }
+  return delivered;
+}
+
 /**
  * Alert admins about the shared S3 bucket policy (#2497, ADR 0145): it is
  * above 80% of AWS's 20,480-byte cap, it is full and a dataset creation was

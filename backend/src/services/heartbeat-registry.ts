@@ -254,6 +254,7 @@ const ENTRIES: HeartbeatEntry[] = [
   worker("auto-deny-digest", "daily"),
   worker("repull-dispatch", "daily"),
   worker("repull-scheduler", "daily"),
+  worker("pr-check-sweep", "daily"),
   worker("compute-pipeline-dispatch", "daily"),
   worker("compute-tenant-week", "daily"),
   worker("compute-retention", "daily"),

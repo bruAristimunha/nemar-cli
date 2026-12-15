@@ -53,6 +53,17 @@ With the switch on, reconciliation disables Actions in all four repositories.
 The published ruleset requirements and the four repositories' classic protection are unchanged by this decision.
 Reconciliation stops installing shims and disables Actions on repositories under the central policy.
 
+## Amendment 2026-12-14 (#3139): stuck checks on pull-request heads
+
+The same redispatch rules cover the two checks on every open pull request into `main`.
+A production-only daily job (`pr-check-sweep`) runs only while `CENTRAL_CHECK_DISPATCH` is `"1"`: it lists the open pull requests with the review queue's search and reads both checks at each head whose checks are not both green, at most 40 heads a run.
+For `Run BIDS Validation` and `version-check` alike, it redispatches that check's event for the head, with the pull request's head branch and number, when the newest NEMAR App check is absent, cancelled, timed out or stale, or has not completed six hours after it started (or after its first sighting when GitHub gives no start).
+It redispatches at most once an hour and three times per check and head commit, and at most ten times a run; a failed dispatch counts as an attempt.
+The attempts are rows of `pr_check_redispatches`, one per dataset, head and check, claimed before each dispatch and deleted 30 days after the job last looked at them.
+After the third attempt it stops for that check and commit, writes one `pr_check_redispatch_capped` audit row and mails the admins once.
+A new push to the pull request starts a new count; closing and reopening it dispatches both checks once more through the webhook, but the sweep does not retry that commit again.
+Publication's readers and the published ruleset are unchanged.
+
 ## Rollout and rollback
 
 1. Merge the Worker and central workflow changes, then ship the release with the switch off.

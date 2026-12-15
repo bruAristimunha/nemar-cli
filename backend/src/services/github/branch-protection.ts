@@ -524,6 +524,16 @@ function isNewerCheckRun(run: GitHubCheckRun, latest: GitHubCheckRun): boolean {
   return (run.id ?? 0) > (latest.id ?? 0);
 }
 
+function checkRunResult(
+  latest: GitHubCheckRun | undefined,
+): Exclude<CheckRunAtRef, { kind: "fetch_error" }> {
+  if (!latest) return { kind: "absent" };
+  const url = latest.html_url ?? null;
+  return latest.status === "completed"
+    ? { kind: "completed", conclusion: latest.conclusion, url }
+    : { kind: "in_progress", url, id: latest.id ?? null, startedAt: latest.started_at ?? null };
+}
+
 /**
  * The App's latest check on this ref. A depositor's same-named check cannot supply the verdict.
  * Used by the publish request, the approval's `ci_check` step, both dataset and admin CI status
@@ -549,21 +559,25 @@ export async function readCheckRunAtRef(
       if (run.app?.id !== NEMAR_APP_ID || run.name !== name) continue;
       if (!latest || isNewerCheckRun(run, latest)) latest = run;
     }
-    if (!latest) return { kind: "absent" };
-    const url = latest.html_url ?? null;
-    return latest.status === "completed"
-      ? { kind: "completed", conclusion: latest.conclusion, url }
-      : { kind: "in_progress", url, id: latest.id ?? null, startedAt: latest.started_at ?? null };
+    return checkRunResult(latest);
   } catch (err) {
     return { kind: "fetch_error", detail: errText(err) };
   }
 }
 
-/** Map the central BIDS check into the fields shared with the old workflow-run readers. */
-export async function readCentralBidsRun(repo: string, pat: string, ref = "main") {
-  const result = await readCheckRunAtRef(repo, ref, BIDS_CHECK_NAME, pat);
-  if (result.kind === "fetch_error")
-    throw new Error(`Central BIDS check lookup failed: ${result.detail}`);
+export type CentralCheckRun =
+  | {
+      status: "in_progress" | "completed";
+      conclusion: string | null;
+      html_url: string | null;
+      check_run_id: number | null;
+      started_at: string | null;
+    }
+  | undefined;
+
+function toCentralCheckRun(
+  result: Exclude<CheckRunAtRef, { kind: "fetch_error" }>,
+): CentralCheckRun {
   if (result.kind === "absent") return undefined;
   return {
     status: result.kind,
@@ -572,6 +586,63 @@ export async function readCentralBidsRun(repo: string, pat: string, ref = "main"
     check_run_id: result.kind === "in_progress" ? result.id : null,
     started_at: result.kind === "in_progress" ? result.startedAt : null,
   };
+}
+
+/** Map the central BIDS check into the fields shared with the old workflow-run readers. */
+export async function readCentralBidsRun(
+  repo: string,
+  pat: string,
+  ref = "main",
+): Promise<CentralCheckRun> {
+  const result = await readCheckRunAtRef(repo, ref, BIDS_CHECK_NAME, pat);
+  if (result.kind === "fetch_error")
+    throw new Error(`Central BIDS check lookup failed: ${result.detail}`);
+  return toCentralCheckRun(result);
+}
+
+/** Read both central checks at the PR head, including the App's BIDS check on legacy repos. */
+export async function readCentralChecksAtSha(
+  repo: string,
+  sha: string,
+  pat: string,
+): Promise<
+  | { kind: "ok"; bids: CentralCheckRun; version: CentralCheckRun }
+  | { kind: "fetch_error"; detail: string }
+> {
+  try {
+    const response = await githubFetchWithRetry(
+      `${GITHUB_API()}/repos/${ORG_NAME}/${repo}/commits/${encodeURIComponent(sha)}/check-runs?app_id=${NEMAR_APP_ID}&per_page=100`,
+      { headers: ghHeaders(pat) },
+      { retryOn404: true, kind: "interactive", maxAttempts: 2 },
+    );
+    if (!response.ok) return { kind: "fetch_error", detail: `HTTP ${response.status}` };
+    const { check_runs: runs, total_count: total } = (await response.json()) as {
+      check_runs: GitHubCheckRun[];
+      total_count: number;
+    };
+    if (!Array.isArray(runs) || !Number.isSafeInteger(total) || total < 0) {
+      return { kind: "fetch_error", detail: "Unrecognized check-runs response" };
+    }
+    if (total > runs.length)
+      return { kind: "fetch_error", detail: "Incomplete check-runs response" };
+    const latest = new Map<string, GitHubCheckRun>();
+    for (const run of runs) {
+      if (!run || typeof run.name !== "string" || typeof run.status !== "string") {
+        return { kind: "fetch_error", detail: "Unrecognized check run" };
+      }
+      if (run.app?.id !== NEMAR_APP_ID) continue;
+      if (run.name !== BIDS_CHECK_NAME && run.name !== VERSION_CHECK_NAME) continue;
+      const previous = latest.get(run.name);
+      if (!previous || isNewerCheckRun(run, previous)) latest.set(run.name, run);
+    }
+    return {
+      kind: "ok",
+      bids: toCentralCheckRun(checkRunResult(latest.get(BIDS_CHECK_NAME))),
+      version: toCentralCheckRun(checkRunResult(latest.get(VERSION_CHECK_NAME))),
+    };
+  } catch (err) {
+    return { kind: "fetch_error", detail: errText(err) };
+  }
 }
 
 // ===========================================================================

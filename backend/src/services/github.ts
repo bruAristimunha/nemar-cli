@@ -35,6 +35,7 @@ export {
   NEMAR_APP_ID,
   readCheckRunAtRef,
   readCentralBidsRun,
+  readCentralChecksAtSha,
   reconcileReviewRuleset,
   removeBranchRuleset,
   removeReviewRuleset,
@@ -42,6 +43,7 @@ export {
 } from "./github/branch-protection";
 export type {
   BranchRulesetPayload,
+  CentralCheckRun,
   RepoSpecResult,
   RequiredCheck,
   ReviewIntent,

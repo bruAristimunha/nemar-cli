@@ -157,6 +157,7 @@ const SWEEP_WIRING: Record<
   // from DEV_CRON_ALLOWLIST; it also refuses outside exact production on its own, and acts only
   // while AUTO_REPULL_ENABLED is exactly "1".
   runRepullSchedulerCron: "prod-only",
+  sweepStuckPullRequestChecks: "prod-only",
   // ADR 0111, the Phase 7f and 7g slices: the automatic re-pull's advance tick. It reads and acts
   // on the automatic re-pulls' pull requests in the shared nemarDatasets org every 30 minutes, and
   // merges a machine-clean one there, so it rides that tick's production guard and is absent from

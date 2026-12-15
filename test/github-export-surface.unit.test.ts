@@ -90,6 +90,7 @@ const EXPECTED_EXPORTS = [
   "listRepoWorkflows",
   "modalitiesFromSubjectSubtree",
   "readCentralBidsRun",
+  "readCentralChecksAtSha",
   "readCheckRunAtRef",
   "reconcileCollaborators",
   "reconcileReviewRuleset",
