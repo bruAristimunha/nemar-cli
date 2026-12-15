@@ -64,6 +64,7 @@ import {
   getComputeRunQuality,
   runComputePipeline,
 } from "../lib/api/compute.js";
+import { writeJson } from "../lib/json-output.js";
 import { plain } from "../lib/terminal-text.js";
 
 const say = (line: string): void => console.log(line);
@@ -376,7 +377,7 @@ pipelineCommand
       if (o.dryRun === true) request.dry_run = true;
       try {
         const res = await runComputePipeline(request);
-        if (json) console.log(JSON.stringify(res, null, 2));
+        if (json) await writeJson(res, 2);
         else printRun(res);
       } catch (err) {
         const refusal = computeRefusalCode(err);
@@ -463,7 +464,7 @@ pipelineCommand
           before,
         });
         if (json) {
-          console.log(JSON.stringify(res, null, 2));
+          await writeJson(res, 2);
           return;
         }
         if (res.stamps.length === 0) say("no stamps");
@@ -701,7 +702,7 @@ pipelineCommand
           sync: o.sync !== false,
         });
         if (json) {
-          console.log(JSON.stringify(res, null, 2));
+          await writeJson(res, 2);
           return;
         }
         printGrid(res);
@@ -771,7 +772,7 @@ pipelineCommand
     try {
       const res = await getComputePipelineRun(id);
       if (json) {
-        console.log(JSON.stringify(res, null, 2));
+        await writeJson(res, 2);
         return;
       }
       printRunDetail(res);
@@ -869,7 +870,7 @@ pipelineCommand
     try {
       const res = await getComputeRunQuality(id, o.after);
       if (json) {
-        console.log(JSON.stringify(res, null, 2));
+        await writeJson(res, 2);
         return;
       }
       printRunQuality(res);

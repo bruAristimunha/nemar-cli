@@ -85,6 +85,7 @@ import {
 } from "../../shared/identifier-screen-report.js";
 import { markReportedExit } from "./debug-log.js";
 import { identifierScreenLines } from "./identifier-screen-display.js";
+import { writeJson } from "./json-output.js";
 import { createLocalReader, walkDatasetTree } from "./upload/identifier-preflight.js";
 import { version } from "./version.js";
 
@@ -741,7 +742,7 @@ export async function runDatasetScreen(
   const { head, body } = renderLocalScreen(result);
   if (options.json) {
     // The report alone on stdout, for a script; what this run could not see goes to stderr.
-    console.log(JSON.stringify(result.report, null, 2));
+    await writeJson(result.report, 2);
     for (const line of [...head, ...body]) console.error(line);
   } else {
     for (const line of [...head, ...body]) console.log(line);

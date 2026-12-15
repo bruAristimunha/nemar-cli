@@ -166,10 +166,6 @@ beforeAll(() => {
             : [checkRun(NEMAR_APP_ID, "success", "01"), checkRun(NEMAR_APP_ID, centralRuns, "11")]);
         return Response.json({ check_runs: [checkRun(999, "success", "12"), ...appRuns] });
       }
-      if (p.endsWith("/git/ref/heads/main")) {
-        headReads++;
-        return Response.json({ object: { sha: head } });
-      }
       if (p.endsWith(`/nemarDatasets/${DATASET}`)) {
         return Response.json({ default_branch: "main" });
       }
@@ -260,7 +256,6 @@ afterEach(() => {
   dispatches = 0;
   runReads = [];
   centralRuns = "none";
-  head = MAIN_SHA;
   appCheckRuns = undefined;
   centralRunsStatus = 200;
   checkRunReads = 0;

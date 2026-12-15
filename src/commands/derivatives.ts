@@ -55,6 +55,7 @@ import { failMessage } from "../lib/admin-command.js";
 import { getApiUrl } from "../lib/api/client.js";
 import { dataHostTimeoutMs, describeError, isPermittedTransport } from "../lib/data-hosts.js";
 import { derivativeStoreForApi, parseDerivativeStore } from "../lib/derivative-store.js";
+import { writeJson } from "../lib/json-output.js";
 import { plain } from "../lib/terminal-text.js";
 
 /** How many files `get` downloads at once. */
@@ -407,7 +408,7 @@ async function listAction(datasetArg: string | undefined, options: CommonOptions
     const store = resolveStore(options.store);
     const answer = await readDataset(store, dataset);
     if (options.json) {
-      console.log(JSON.stringify({ ...answer, store }, null, 2));
+      await writeJson({ ...answer, store }, 2);
       return;
     }
     const n = answer.folders.length;
@@ -425,7 +426,7 @@ async function listAction(datasetArg: string | undefined, options: CommonOptions
 async function listRoot(store: string, json: boolean | undefined): Promise<void> {
   const answer = await readRoot(store);
   if (json) {
-    console.log(JSON.stringify({ ...answer, store }, null, 2));
+    await writeJson({ ...answer, store }, 2);
     return;
   }
   const n = answer.datasets.length;
@@ -446,7 +447,7 @@ async function filesAction(
     const store = resolveStore(options.store);
     const answer = await readFolder(store, dataset, folder);
     if (options.json) {
-      console.log(JSON.stringify({ ...answer, store }, null, 2));
+      await writeJson({ ...answer, store }, 2);
       return;
     }
     const total = answer.files.reduce((sum, f) => sum + f.size, 0);
@@ -732,9 +733,7 @@ async function getAction(
     });
     const failed = outcomes.filter((o) => o.status === "failed");
     if (options.json) {
-      console.log(
-        JSON.stringify({ store, dataset_id: dataset, folder, to: root, files: outcomes }, null, 2),
-      );
+      await writeJson({ store, dataset_id: dataset, folder, to: root, files: outcomes }, 2);
     } else {
       const fetched = outcomes.filter((o) => o.status === "downloaded").length;
       const skipped = outcomes.filter((o) => o.status === "skipped").length;
