@@ -166,6 +166,11 @@ export class DrainingCache implements CacheLike {
     return new Response(stored.body.slice(), { status: stored.status, headers: stored.headers });
   }
 
+  /** As the real API: removes this cache's entry for the URL, and answers whether there was one. */
+  async delete(request: RequestInfo | URL): Promise<boolean> {
+    return this.store.delete(keyFor(request));
+  }
+
   async put(request: RequestInfo | URL, response: Response): Promise<void> {
     this.puts++;
     if (response.status === 206) throw new Error("Cache API cannot store a 206 response");

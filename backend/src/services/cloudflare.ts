@@ -13,16 +13,17 @@
  * + ETag revalidation bounds staleness on its own; a missed purge only delays a
  * metadata refresh by up to the TTL). Callers log and carry on.
  *
- * Auth: a scoped Cloudflare API token (`CLOUDFLARE_API_TOKEN`, Workers secret)
+ * Auth: a scoped Cloudflare API token (`CLOUDFLARE_CACHE_PURGE_TOKEN`, Workers secret)
  * with the `Zone.Cache Purge` permission on the SCCN zone (`CLOUDFLARE_ZONE_ID`).
  */
 
 import { qualityCacheTag } from "../../../shared/contract/quality-route.js";
 import type { Bindings } from "../types/bindings.js";
 
-/** Cloudflare's single-file purge cap is 30 URLs per request on
- *  Free/Pro/Business plans; chunk larger lists to stay within it. */
-const PURGE_URLS_PER_REQUEST = 30;
+/** How many URLs or tags one purge request carries: a batch size chosen here, not the plan's limit.
+ *  Cloudflare's Free plan accepts up to 100 URLs per purge-by-URL request (ADR 0173, from Cloudflare's
+ *  purge documentation, read 2026-12-10), so 30 stays inside it; a longer list is sent in batches. */
+export const PURGE_URLS_PER_REQUEST = 30;
 
 /** How long one purge request may take before it is abandoned and reported as failed. */
 export const PURGE_TIMEOUT_MS = 5000;
@@ -56,7 +57,7 @@ export function normalizePurgeUrls(urls: string[]): string[] {
  * Purge a set of absolute URLs from the Cloudflare edge cache.
  *
  * No-ops (returns `ok: true`) when the integration is unconfigured
- * (`CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ZONE_ID` unset) or the URL list is
+ * (`CLOUDFLARE_CACHE_PURGE_TOKEN` / `CLOUDFLARE_ZONE_ID` unset) or the URL list is
  * empty, so a deploy without the secrets degrades to "TTL-only" caching rather
  * than erroring. Never throws.
  */
@@ -81,11 +82,11 @@ async function postPurge(
 ): Promise<PurgeResult> {
   if (unique.length === 0) return { ok: true, submitted: 0 };
 
-  if (!env.CLOUDFLARE_API_TOKEN || !env.CLOUDFLARE_ZONE_ID) {
+  if (!env.CLOUDFLARE_CACHE_PURGE_TOKEN || !env.CLOUDFLARE_ZONE_ID) {
     return {
       ok: true,
       submitted: 0,
-      detail: "cloudflare purge skipped: CLOUDFLARE_API_TOKEN/CLOUDFLARE_ZONE_ID unset",
+      detail: "cloudflare purge skipped: CLOUDFLARE_CACHE_PURGE_TOKEN/CLOUDFLARE_ZONE_ID unset",
     };
   }
 
@@ -98,7 +99,7 @@ async function postPurge(
       const res = await fetch(endpoint, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}`,
+          Authorization: `Bearer ${env.CLOUDFLARE_CACHE_PURGE_TOKEN}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ [kind]: batch }),
@@ -109,6 +110,22 @@ async function postPurge(
         allOk = false;
         lastError = `HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`;
         console.error(`[cloudflare] purge_cache batch failed: ${lastError}`);
+      } else {
+        // A purge counts only when Cloudflare says so: a 2xx whose body is not JSON with
+        // `success: true` is a failure, never an accepted purge (the gate's purge rests on it, and
+        // the quality views' purge by tag follows the same rule).
+        const text = await res.text();
+        let success: unknown;
+        try {
+          success = (JSON.parse(text) as { success?: unknown } | null)?.success;
+        } catch {
+          success = undefined;
+        }
+        if (success !== true) {
+          allOk = false;
+          lastError = `HTTP ${res.status} without success: ${text.slice(0, 300)}`;
+          console.error(`[cloudflare] purge_cache batch failed: ${lastError}`);
+        }
       }
     } catch (err) {
       allOk = false;
@@ -130,7 +147,8 @@ export async function purgeCacheTags(env: Bindings, tags: string[]): Promise<Pur
 
 /**
  * Purge a dataset's quality views (`Cache-Tag: nemar-dq-<id>`, ADR 0137 decision 7) after an unpublish, a
- * withdrawal or a concealment, so Cloudflare's cache drops them at once rather than at their TTL. Called
+ * withdrawal, a concealment or a deletion. The derivative host's cached entries carry the same tag,
+ * so Cloudflare drops both sets of entries without waiting for their TTLs. Called
  * AFTER the D1 write that changed the dataset, never before it and never instead of it: best effort, it
  * never throws and a failure is logged with a fixed word and the dataset id. The route's own D1 gate and
  * epoch already refuse the dataset at the next request; this reaches entries the route would not read.
@@ -138,7 +156,7 @@ export async function purgeCacheTags(env: Bindings, tags: string[]): Promise<Pur
 export async function purgeQualityCache(
   env: Bindings,
   datasetId: string,
-  cause: "unpublish" | "withdraw" | "conceal" | "private",
+  cause: "unpublish" | "withdraw" | "conceal" | "private" | "delete",
 ): Promise<void> {
   try {
     const result = await purgeCacheTags(env, [qualityCacheTag(datasetId)]);

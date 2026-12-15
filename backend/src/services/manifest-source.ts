@@ -42,7 +42,7 @@
  * independent speedup layered on top: memoizing the ANSWER, so a warm isolate
  * does not even re-scan the (now-trusted) copy for a query it has already run.
  *
- * THE GATE STAYS IN FRONT, for both. Every caller runs `loadPublishedDataset` (the
+ * THE GATE STAYS IN FRONT, for both. Every caller runs `loadPublicGate` (the
  * visibility check) before it reads a manifest, so an entry, including one
  * for a manifest that needed the signed fallback, is only ever read on
  * behalf of a request that already passed the gate for that dataset. The key

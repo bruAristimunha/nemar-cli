@@ -18,6 +18,7 @@
     "test/blosc-decode.test.ts",
     "test/broadcast-outcomes-skipped-d1.test.ts",
     "test/bucket-policy.test.ts",
+    "test/central-check-dispatch-flag.test.ts",
     "test/collapse-sweep-stamps-migration.test.ts",
     "test/compute-access-migration.test.ts",
     "test/compute-access-reports-migration.test.ts",

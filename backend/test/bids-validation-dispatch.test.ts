@@ -26,6 +26,15 @@ describe("buildBidsValidationDispatch", () => {
     expect(d.client_payload.head_sha).toBe("abc123");
   });
 
+  test("preserves an explicit pull request number", () => {
+    expect(
+      buildBidsValidationDispatch("nm000157", "abc123", "topic", "7").client_payload,
+    ).toMatchObject({
+      ref: "topic",
+      pr_number: "7",
+    });
+  });
+
   test("pins validator_version to the CLI's validator-version.json", () => {
     const d = buildBidsValidationDispatch("nm000132", "sha");
     expect(d.client_payload.validator_version).toBe(validatorPin.version);

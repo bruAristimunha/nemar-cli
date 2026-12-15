@@ -76,8 +76,8 @@ const ZENODO_BY_KEY = "datacite /dois/10.5281/zenodo.24539621";
 const count = (part: string) => standIn.requests.filter((k) => k.includes(part)).length;
 
 describe("resolver version", () => {
-  test("is 7, since outcomes change", () => {
-    expect(RESOLVER_VERSION).toBe("license-lineage/7");
+  test("is 8", () => {
+    expect(RESOLVER_VERSION).toBe("license-lineage/8");
   });
 });
 
@@ -1328,8 +1328,10 @@ describe("data containers are data; publications stay publications", () => {
     expect(sourceLabelOf(r.sources[0])).toBe("10.17605/osf.io/wpkrz");
   });
 
-  test("only an OSF DOI registered as a Project is a project; only PLOS components have a parent", () => {
+  test("only an OSF DOI registered as a Project or ProjectComponent is a project; only PLOS components have a parent", () => {
     expect(isOsfProject("10.17605/osf.io/f8sq3", "Project")).toBe(true);
+    expect(isOsfProject("10.17605/osf.io/aqrns", "ProjectComponent")).toBe(true);
+    expect(isOsfProject("10.5281/zenodo.1", "ProjectComponent")).toBe(false);
     expect(isOsfProject("10.5281/zenodo.1", "Project")).toBe(false);
     expect(isOsfProject("10.17605/osf.io/f8sq3", "Preprint")).toBe(false);
     expect(componentParentDoi("10.1371/journal.pone.0303144.s001", {})).toBe(

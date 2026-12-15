@@ -33,6 +33,7 @@ import {
   parsePublicationReviewReport,
   reasonsOf,
 } from "../shared/publication-review";
+import { RESUBMISSION_NOTE_NO_DENIAL } from "../shared/resubmission-note";
 import {
   approveEvidenceLines,
   evidenceLine,
@@ -637,6 +638,8 @@ describe("reviewDetailLines", () => {
           first_published: false,
         },
         doi: { concept_doi_present: false, concept_ezid_status: null },
+        license_permission: null,
+        previous_denial: null,
       },
       row: { kind: "reported", report, stored: "fail" },
     });
@@ -750,6 +753,30 @@ describe("reviewDetailLines", () => {
     for (const line of lines) expect(plainText(line)).not.toMatch(DANGEROUS);
     // The hostile text's visible part survives: it was cleaned, not dropped.
     expect(lines.map(plainText).join("\n")).toContain("xyzw");
+  });
+
+  test("prints whether the note answers an earlier denial", () => {
+    const d = {
+      ...detailWith("Example"),
+      resubmission_note: "The README now describes the recordings.",
+    };
+    const none = reviewDetailLines({
+      ...d,
+      previous_denial: { state: "none", request_id: null },
+    })
+      .map(plainText)
+      .join("\n");
+    expect(none).toContain(RESUBMISSION_NOTE_NO_DENIAL);
+
+    const linked = reviewDetailLines({
+      ...d,
+      previous_request_id: 5,
+      previous_denial: { state: "linked", request_id: 5 },
+    })
+      .map(plainText)
+      .join("\n");
+    expect(linked).toContain("It answers the denial of request 5.");
+    expect(linked).not.toContain(RESUBMISSION_NOTE_NO_DENIAL);
   });
 
   test("prints the model's words under their labels and nowhere else", () => {

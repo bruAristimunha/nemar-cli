@@ -5,6 +5,7 @@
 **Accepted:** 2026-12-11
 **Owner:** Seyed Yahya Shirazi
 **Supersedes:** ADR 0156 in part (the release sweep's CI re-check, and `ci_check` applied to a mirror's approval); refines #431's finalize wait for mirrors
+**Superseded in part by:** [ADR 0184](0184-a-published-openneuro-mirror-gets-the-full-branch-ruleset.md) (the BIDS exemption covers the import)
 
 Epic #2713.
 Supersedes the part of ADR 0156 in which the release sweep "re-checks a mirror request blocked while BIDS validation was pending (green releases it to the screen, red holds it as `bids_validation_failed`)", and its consequence "`--trust-upstream`'s skipped CI check no longer reaches an approval: the executor's run applies `ci_check` as any approval does".

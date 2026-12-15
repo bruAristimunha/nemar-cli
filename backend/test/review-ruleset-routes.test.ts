@@ -33,6 +33,7 @@ import {
   seedStandInAppToken,
   startRulesetStandIn,
 } from "./helpers/github-rulesets";
+import { logged } from "./helpers/logs";
 
 const ADMIN_KEY = "review-ruleset-admin-key-0123456789abcdef0123456789abcdef";
 const OWNER_KEY = "review-ruleset-owner-key-0123456789abcdef0123456789abcdef";
@@ -104,6 +105,7 @@ function env(): Bindings {
 
 interface DatasetOpts {
   status?: string;
+  source?: string;
   visibility?: string;
   anonymous?: number;
   first_published_at?: string | null;
@@ -114,8 +116,8 @@ interface DatasetOpts {
 function seedDataset(id: string, o: DatasetOpts = {}): void {
   db.run(
     `INSERT INTO datasets (dataset_id, name, owner_user_id, is_sandbox, github_repo,
-                           status, visibility, anonymous, first_published_at)
-     VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+                           status, visibility, anonymous, first_published_at, source)
+     VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       `A sufficiently descriptive title for ${id}`,
@@ -125,6 +127,7 @@ function seedDataset(id: string, o: DatasetOpts = {}): void {
       o.visibility ?? "public",
       o.anonymous ?? 0,
       o.first_published_at === undefined ? "2026-01-01 00:00:00" : o.first_published_at,
+      o.source ?? null,
     ],
   );
 }
@@ -1272,6 +1275,59 @@ describe("the enforce routes and the review", () => {
     expect(held("nm000201")).toContain(BRANCH_RULESET_NAME);
   });
 
+  test("only a forced live apply records a fleet_enforce_forced audit row", async () => {
+    const liveId = "nm000103";
+    const regularId = "nm000201";
+    seedDataset(liveId);
+    seedDataset(regularId);
+    const forced = `/admin/datasets/${liveId}/enforce?force=true`;
+    const rows = () =>
+      db
+        .query<
+          { user_id: number; resource_type: string; resource_id: string; details: string },
+          []
+        >(
+          "SELECT user_id, resource_type, resource_id, details FROM audit_log WHERE action = 'fleet_enforce_forced'",
+        )
+        .all();
+
+    expect((await enforce(liveId, { dry_run: false })).status).toBe(403);
+    expect((await post(forced, { dry_run: true })).status).toBe(200);
+    expect((await enforce(regularId, { dry_run: false })).status).toBe(200);
+    expect(rows()).toEqual([]);
+
+    const r = await post(forced, { dry_run: false });
+    expect(r.status).toBe(200);
+    expect(r.body.result.steps.branch_ruleset.status).toBe("ok");
+    const auditRows = rows();
+    expect(auditRows).toHaveLength(1);
+    expect(auditRows[0]).toMatchObject({
+      user_id: adminId,
+      resource_type: "dataset",
+      resource_id: liveId,
+    });
+    expect(JSON.parse(auditRows[0].details)).toEqual({
+      by: "revadmin",
+      steps: r.body.result.steps,
+    });
+  });
+
+  test("a failed audit insert leaves a forced enforce successful", async () => {
+    const liveId = "nm000103";
+    seedDataset(liveId);
+    db.run(`CREATE TRIGGER reject_forced_enforce_audit BEFORE INSERT ON audit_log
+            WHEN NEW.action = 'fleet_enforce_forced'
+            BEGIN SELECT RAISE(ABORT, 'audit write refused'); END`);
+
+    const lines = await logged(async () => {
+      const r = await post(`/admin/datasets/${liveId}/enforce?force=true`, { dry_run: false });
+      expect(r.status).toBe(200);
+    });
+
+    expect(held(liveId)).toContain(BRANCH_RULESET_NAME);
+    expect(lines.some((line) => line.includes("Audit log write failed for enforce:"))).toBe(true);
+  });
+
   test("while the review is off enforce says nothing about the review, and leaves its ruleset as it is", async () => {
     seedDataset("nm000201");
     await ensureReviewRuleset("nm000201", PAT);
@@ -1777,4 +1833,67 @@ describe("GET /admin/fleet/drift and the review", () => {
     expect(refused.body.buckets.REVIEW_RULESET_STRAY).toBeUndefined();
     expect(refused.body.buckets.REVIEW_RULESET_MISSING).toBeUndefined();
   });
+});
+
+describe("GET /admin/fleet/mirror-rulesets", () => {
+  test("pages public mirrors, distinguishing missing from an unread ruleset list", async () => {
+    seedDataset("on000201", { source: "openneuro" });
+    seedDataset("on000202", { source: "openneuro" });
+    seedDataset("on000203", { source: "openneuro", visibility: "private" });
+    seedDataset("on000204", { source: "openneuro", anonymous: 1, first_published_at: null });
+    seedDataset("on000205");
+    seedDataset("on000206", { source: "openneuro", github_repo: null });
+    seedDataset("on000207", { source: "openneuro" });
+    seedDataset("on000208", { source: "openneuro" });
+    seedDataset("nm000201");
+    await ensureBranchRuleset("on000201", APP_TOKEN, { checks: deriveContexts("on000201") });
+
+    const page = async (query: string) => {
+      const response = await app.request(
+        `/admin/fleet/mirror-rulesets?${query}`,
+        { headers: { Authorization: `Bearer ${ADMIN_KEY}` } },
+        env(),
+      );
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    expect(await page("limit=2")).toEqual({
+      scanned: 2,
+      next_after: "on000202",
+      present: 1,
+      missing: ["on000202"],
+      unknown: [],
+    });
+
+    standIn.failNext("GET", /on000207\/rulesets$/, 500, 3);
+    standIn.failNext("GET", /on000208\/rulesets$/, 404, 3);
+    expect(await page("after=on000202&limit=2")).toEqual({
+      scanned: 2,
+      next_after: null,
+      present: 0,
+      missing: [],
+      unknown: ["on000207", "on000208"],
+    });
+  }, 12_000);
+});
+
+test("fleet drift reports a protected mirror's red check with the mirror note", async () => {
+  seedDataset("on000201", { source: "openneuro" });
+  seedDataset("on000202", { source: "openneuro" });
+  await ensureBranchRuleset("on000201", APP_TOKEN, { checks: deriveContexts("on000201") });
+  standIn.bidsConclusion.set("on000201", "failure");
+
+  const response = await app.request(
+    "/admin/fleet/drift?prefix=on",
+    { headers: { Authorization: `Bearer ${ADMIN_KEY}` } },
+    env(),
+  );
+  expect(response.status).toBe(200);
+  const body = (await response.json()) as Json;
+  expect(body.buckets).toMatchObject({
+    RED_REQUIRED_CHECK: ["on000201"],
+    PUBLIC_UNPROTECTED: ["on000202"],
+  });
+  expect(body.repos[0].note).toBe("mirror: later changes must pass BIDS");
+  expect(body.repos[1].note).toBeUndefined();
 });
