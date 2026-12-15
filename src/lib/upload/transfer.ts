@@ -595,30 +595,12 @@ export async function listAnnexedPaths(
   return new Set(stdout.split("\0").filter(Boolean));
 }
 
-/**
- * Every annexed working-tree path with its key, whether or not the content is here, for the
- * size check. NUL-separated on both sides for the reason `listAnnexedPaths` is: a file name
- * may contain a newline, and a line-split list would lose that file's key, which the size
- * check must then treat as a file it could not check. The separator is written `\000`:
- * git-annex's format reads an octal escape as that byte and prints `\0` as a literal zero
- * (measured on 10.20261113). Throws when git-annex cannot be read or its answer does not
- * pair up, which is also what a git-annex that read the escape differently would produce.
- */
-export async function listAnnexedPathKeys(absolutePath: string): Promise<Map<string, string>> {
-  const { stdout, stderr, exitCode } = await runCommand(
-    ["git", "annex", "find", "--include", "*", "--format=${key}\\000${file}\\000"],
-    { cwd: absolutePath },
-  );
-  if (exitCode !== 0) {
-    throw new Error(commandFailure("git annex find", stderr, exitCode));
-  }
-  return parsePathKeys(stdout);
-}
+export { parsePathKeys } from "../git-annex/transfer.js";
 
 /**
  * The keys of the current tree that the location log records at `remote` (a name or a uuid),
  * read from the git-annex branch without contacting the remote. Keys are asked for directly,
- * NUL-separated as in {@link listAnnexedPathKeys}: no path is involved, so a file name with a
+ * NUL-separated as in {@link listAnnexedKeys}: no path is involved, so a file name with a
  * newline cannot drop its key. Throws when git-annex cannot be read, so no caller decides
  * from an empty set.
  */
@@ -636,31 +618,6 @@ export async function listImportedKeysAtRemote(
     );
   }
   return new Set(stdout.split("\0").filter(Boolean));
-}
-
-/**
- * `key NUL path NUL` pairs, as {@link listAnnexedPathKeys} asks git-annex for them, to `path ->
- * key`. Throws on anything that does not pair up exactly (no final NUL, an odd number of fields,
- * an empty key or path): a listing that lost a file must not read as a shorter dataset. Pure;
- * exported for its unit test.
- */
-export function parsePathKeys(stdout: string): Map<string, string> {
-  const keys = new Map<string, string>();
-  if (stdout === "") return keys;
-  const fields = stdout.split("\0");
-  // A trailing NUL leaves one empty field at the end.
-  if (fields.pop() !== "" || fields.length % 2 !== 0) {
-    throw new Error("git annex find gave keys and paths that do not pair up");
-  }
-  for (let i = 0; i < fields.length; i += 2) {
-    const key = fields[i] as string;
-    const path = fields[i + 1] as string;
-    if (key === "" || path === "") {
-      throw new Error("git annex find gave an empty key or path");
-    }
-    keys.set(path, key);
-  }
-  return keys;
 }
 
 /**
@@ -1735,7 +1692,7 @@ export async function copyAnnexedToRemote(args: {
   > => {
     let keys: Map<string, string>;
     try {
-      keys = await listAnnexedPathKeys(absolutePath);
+      keys = await listAnnexedKeys(absolutePath);
     } catch (keyError) {
       return {
         outcome: unverifiable(

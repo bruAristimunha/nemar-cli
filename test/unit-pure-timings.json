@@ -1334,7 +1334,8 @@
     "test/bids-validator-args-parity.unit.test.ts": 37,
     "test/upload-resume-adopt-uuid.test.ts": 14852,
     "backend/test/network-guard.test.ts": 448,
-    "backend/test/compute-stamp-merge-drop-migration.test.ts": 3146
+    "backend/test/compute-stamp-merge-drop-migration.test.ts": 3146,
+    "test/list-annexed-keys.test.ts": 3775
   },
   "version": 1
 }
