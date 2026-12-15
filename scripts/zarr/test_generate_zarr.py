@@ -6420,6 +6420,46 @@ def _scratch_worker(primary, peak_bytes=None):
     }
 
 
+LATCH_TIMEOUT_SECONDS = 30
+
+
+def _latched_worker(primary, peak_bytes=None):
+    """Hold scratch, when requested, until the expected workers have started."""
+    ctx = generate_zarr._CTX
+    paths = generate_zarr.recording_scratch_paths(ctx["tmp"], primary) if "tmp" in ctx else ()
+    leftover = any(os.path.exists(path) for path in paths)
+    if paths:
+        for path in (paths[0], paths[2]):
+            os.makedirs(path, exist_ok=True)
+            with open(os.path.join(path, "blob"), "wb") as fh:
+                fh.write(b"x" * (1024 * 1024))
+
+    events = Path(ctx["events"])
+    fd = os.open(events, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        # Each event is one append, so the file records the order across workers.
+        os.write(fd, f"start {primary}\n".encode())
+        deadline = time.monotonic() + LATCH_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            starts = sum(line.startswith(b"start ") for line in events.read_bytes().splitlines())
+            if starts >= ctx["release_after"]:
+                break
+            time.sleep(0.01)
+        # On timeout, let the drain finish so the test can report the wrong order.
+        os.write(fd, f"end {primary}\n".encode())
+    finally:
+        os.close(fd)
+        for path in paths:
+            shutil.rmtree(path, ignore_errors=True)
+
+    return {
+        "ok": True,
+        "primary": primary,
+        "entry": {"zarr": primary + ".zarr"},
+        "leftover": leftover,
+    }
+
+
 def _orphaning_worker(primary, peak_bytes=None):
     """Like `_scratch_worker`'s `boom`, but the dying worker first starts a child
     that names a path under its scratch and outlives it, as an `aws s3 cp` does
@@ -7604,8 +7644,25 @@ class TestDrainAdmitsAgainstScratch(unittest.TestCase):
 
     def test_a_roomy_budget_runs_them_together(self):
         peaks = {p: 100 for p in self.PRIMARIES}
-        spans = sorted(r["span"] for r in self._drain(peaks, budget=1000))
-        self.assertLess(spans[1][0], spans[0][1], "the second started before the first ended")
+        results = []
+        with tempfile.TemporaryDirectory() as tmp:
+            events = Path(tmp) / "events"
+            _drain_with_admission(
+                list(peaks),
+                {p: 1024 for p in peaks},
+                3,
+                10**12,
+                {"events": events, "release_after": 3},
+                lambda r, i: results.append(r),
+                worker=_latched_worker,
+                scratch_peaks=peaks,
+                scratch_budget=lambda _in_flight: 1000,
+            )
+            self.assertCountEqual(
+                events.read_text(encoding="utf-8").splitlines()[:3],
+                [f"start {p}" for p in self.PRIMARIES],
+            )
+        self.assertEqual(len(results), 3)
 
     def test_a_recording_that_can_never_fit_is_deferred_not_reported(self):
         a, b, c = self.PRIMARIES
@@ -7779,6 +7836,7 @@ class TestDrainAdmitsAgainstScratch(unittest.TestCase):
         seen: list[tuple[list[str], int]] = []
         results = []
         with tempfile.TemporaryDirectory() as tmp:
+            events = Path(tmp) / "events"
             gate = generate_zarr.ScratchGate(tmp, headroom=headroom, usage=usage)
 
             def spy(in_flight):
@@ -7791,18 +7849,18 @@ class TestDrainAdmitsAgainstScratch(unittest.TestCase):
                 {p: 1024 for p in primaries},
                 3,
                 10**12,
-                {"tmp": tmp},
+                {"tmp": tmp, "events": events, "release_after": 3},
                 lambda r, i: results.append(r),
-                worker=_scratch_worker,
+                worker=_latched_worker,
                 scratch_peaks={p: 100 for p in primaries},
                 scratch_budget=spy,
             )
+            lines = events.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(results), 3)
-        # Three recordings of 100 against a stated 250: the third waited ...
-        starts = sorted(r["span"][0] for r in results)
-        first_end = min(r["span"][1] for r in results)
-        # ... and was admitted before either of the first two had finished, because
-        # their files were by then held scratch, not free space.
+        starts = [i for i, line in enumerate(lines) if line.startswith("start ")]
+        first_end = next(i for i, line in enumerate(lines) if line.startswith("end "))
+        # The scratch held by the first two let the third start before either ended.
+        self.assertEqual(len(starts), 3)
         self.assertLess(starts[2], first_end)
         two_in_flight = [(live, b) for live, b in seen if len(live) == 2]
         self.assertTrue(two_in_flight, "the gate was never asked with two recordings running")
