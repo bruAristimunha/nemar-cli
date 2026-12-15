@@ -899,6 +899,7 @@
     "test/datacite.test.ts": 27,
     "test/dataset-access-decide-cli.test.ts": 4740,
     "test/dataset-collaborators-cli.test.ts": 11631,
+    "test/dataset-get-all.test.ts": 10500,
     "test/dataset-invitations-cli.test.ts": 9268,
     "test/dataset-landing-url.test.ts": 4,
     "test/dataset-lookup-failure.unit.test.ts": 85,
@@ -993,6 +994,7 @@
     "test/import-upstream-moved-guard.test.ts": 15498,
     "test/import-upstream-tag.test.ts": 61,
     "test/install-git-annex-action.test.ts": 578,
+    "test/json-output-sites.unit.test.ts": 80,
     "test/key-registration.test.ts": 5842,
     "test/license-file-fact.unit.test.ts": 494,
     "test/license-lineage-reliability.test.ts": 428,
@@ -1134,6 +1136,7 @@
     "test/readers-zip.test.ts": 867,
     "test/readme-badge-plan.test.ts": 4,
     "test/reaudit-loop.test.ts": 85,
+    "test/recording-count-multifile.test.ts": 250,
     "test/recording-stats.test.ts": 8,
     "test/recover-datasets.test.ts": 7,
     "test/reindex-lines.unit.test.ts": 108,
@@ -1333,7 +1336,8 @@
     "test/bids-validator-args-parity.unit.test.ts": 37,
     "test/upload-resume-adopt-uuid.test.ts": 14852,
     "backend/test/network-guard.test.ts": 448,
-    "backend/test/compute-stamp-merge-drop-migration.test.ts": 3146
+    "backend/test/compute-stamp-merge-drop-migration.test.ts": 3146,
+    "test/list-annexed-keys.test.ts": 3775
   },
   "version": 1
 }
