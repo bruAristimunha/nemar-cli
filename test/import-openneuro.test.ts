@@ -4,10 +4,11 @@
  * The orchestration function `importOpenNeuro()` itself can only be tested
  * end-to-end through `nemarDatasets/.github/workflows/onboard-openneuro.yml`
  * (no-mocks policy + live GitHub / S3 / backend dependencies). What CAN be
- * tested here is `decideSkipCiCheck`, the small pure function that gates
- * publication approval against the (deployed?, poll outcome, trust-upstream)
- * matrix. Wrong branch here publishes unvalidated data, so the matrix is
- * worth covering exhaustively.
+ * tested here is `decideFinalizeCiGate`, the small pure function that decides
+ * whether finalize aborts before the publication request, over the (dataset,
+ * deployed?, poll outcome, trust-upstream) matrix, and
+ * `finalizeWaitsForBidsValidation`, which keeps an OpenNeuro mirror out of the
+ * wait (ADR 0179). The matrix is worth covering exhaustively.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -17,11 +18,12 @@ import { join } from "node:path";
 import {
   OPENNEURO_UPSTREAM_MARKER,
   coerceFunding,
+  decideFinalizeCiGate,
   decidePublicationRequestAction,
   decideReimportBase,
-  decideSkipCiCheck,
   detectModalitiesFromDataset,
   ensureReadmeMd,
+  finalizeWaitsForBidsValidation,
   findAnnexedRootMetadata,
   isAlreadyExistsImportError,
   isNeverAnnexedMetadata,
@@ -29,67 +31,66 @@ import {
   seedMetadata,
 } from "../src/lib/import-openneuro";
 
-describe("decideSkipCiCheck", () => {
+describe("decideFinalizeCiGate: an id that is not an OpenNeuro mirror keeps the #431 matrix", () => {
+  const ID = "nm000431";
+
   test("CI not deployed always aborts, regardless of --trust-upstream", () => {
     for (const trustUpstream of [true, false]) {
-      const d = decideSkipCiCheck({ ciDeployed: false, poll: null, trustUpstream });
-      expect(d.skipCiCheck).toBe(false);
-      expect(d.abortReason).toBeDefined();
+      const d = decideFinalizeCiGate({ nemarId: ID, ciDeployed: false, poll: null, trustUpstream });
       expect(d.abortReason).toContain("CI workflows did not deploy");
     }
   });
 
-  test("poll found: defer to ci_check (skipCiCheck=false, no abort)", () => {
+  test("poll found: no abort", () => {
     for (const trustUpstream of [true, false]) {
-      const d = decideSkipCiCheck({
+      const d = decideFinalizeCiGate({
+        nemarId: ID,
         ciDeployed: true,
         poll: { kind: "found" },
         trustUpstream,
       });
-      expect(d.skipCiCheck).toBe(false);
       expect(d.abortReason).toBeUndefined();
     }
   });
 
-  test("poll timeout + --trust-upstream: skip ci check (the #431 fast-path)", () => {
-    const d = decideSkipCiCheck({
+  test("poll timeout + --trust-upstream: no abort (the #431 fast-path)", () => {
+    const d = decideFinalizeCiGate({
+      nemarId: ID,
       ciDeployed: true,
       poll: { kind: "timeout" },
       trustUpstream: true,
     });
-    expect(d.skipCiCheck).toBe(true);
     expect(d.abortReason).toBeUndefined();
   });
 
-  test("poll timeout WITHOUT --trust-upstream: abort, do not silently skip", () => {
-    const d = decideSkipCiCheck({
+  test("poll timeout WITHOUT --trust-upstream: abort, do not silently go on", () => {
+    const d = decideFinalizeCiGate({
+      nemarId: ID,
       ciDeployed: true,
       poll: { kind: "timeout" },
       trustUpstream: false,
     });
-    expect(d.skipCiCheck).toBe(false);
-    expect(d.abortReason).toBeDefined();
     expect(d.abortReason).toContain("Re-run with --trust-upstream");
   });
 
   test("every poll errored: ALWAYS abort, even under --trust-upstream", () => {
     // This is the trust-hole #431 was meant to close: we never actually
-    // observed validation state, so --trust-upstream must not approve.
+    // observed validation state, so --trust-upstream must not go on.
     for (const trustUpstream of [true, false]) {
-      const d = decideSkipCiCheck({
+      const d = decideFinalizeCiGate({
+        nemarId: ID,
         ciDeployed: true,
         poll: { kind: "error", lastError: new Error("HTTP 401: Unauthorized") },
         trustUpstream,
       });
-      expect(d.skipCiCheck).toBe(false);
-      expect(d.abortReason).toBeDefined();
       expect(d.abortReason).toContain("Every BIDS validation poll attempt failed");
       expect(d.abortReason).toContain("HTTP 401");
     }
   });
 
   test("error branch stringifies non-Error throws", () => {
-    const d = decideSkipCiCheck({
+    const d = decideFinalizeCiGate({
+      nemarId: ID,
       ciDeployed: true,
       poll: { kind: "error", lastError: "raw string thrown" },
       trustUpstream: true,
@@ -97,17 +98,57 @@ describe("decideSkipCiCheck", () => {
     expect(d.abortReason).toContain("raw string thrown");
   });
 
-  test("null poll (CI not deployed branch never polled): handled by ciDeployed=false guard", () => {
-    // The orchestrator passes poll=null only when ciDeployed=false; that path
-    // is covered above. If callers somehow pass poll=null with ciDeployed=true
-    // we treat that as "no observation needed" and approve normally.
-    const d = decideSkipCiCheck({
+  test("null poll with CI deployed: no observation needed, no abort", () => {
+    const d = decideFinalizeCiGate({
+      nemarId: ID,
       ciDeployed: true,
       poll: null,
       trustUpstream: false,
     });
-    expect(d.skipCiCheck).toBe(false);
     expect(d.abortReason).toBeUndefined();
+  });
+
+  test("finalize waits on the run of an id that is not a mirror", () => {
+    for (const id of ["nm000431", "xx099901", "ds000117"]) {
+      expect(finalizeWaitsForBidsValidation(id), id).toBe(true);
+    }
+  });
+});
+
+describe("decideFinalizeCiGate: an OpenNeuro mirror skips BIDS validation (ADR 0179)", () => {
+  const MIRROR = "on004582";
+  const POLLS = [
+    null,
+    { kind: "found" },
+    { kind: "timeout" },
+    { kind: "error", lastError: new Error("HTTP 401: Unauthorized") },
+  ] as const;
+
+  test("finalize never waits on a mirror's run", () => {
+    for (const id of [MIRROR, "on000001", "on099999"]) {
+      expect(finalizeWaitsForBidsValidation(id), id).toBe(false);
+    }
+  });
+
+  test("no poll outcome aborts a mirror, with or without --trust-upstream", () => {
+    for (const poll of POLLS) {
+      for (const trustUpstream of [true, false]) {
+        const d = decideFinalizeCiGate({ nemarId: MIRROR, ciDeployed: true, poll, trustUpstream });
+        expect(d.abortReason, `${poll?.kind ?? "null"} ${trustUpstream}`).toBeUndefined();
+      }
+    }
+  });
+
+  test("CI that did not deploy still aborts a mirror: a deploy fault is not a validation result", () => {
+    for (const trustUpstream of [true, false]) {
+      const d = decideFinalizeCiGate({
+        nemarId: MIRROR,
+        ciDeployed: false,
+        poll: null,
+        trustUpstream,
+      });
+      expect(d.abortReason).toContain("CI workflows did not deploy");
+    }
   });
 });
 

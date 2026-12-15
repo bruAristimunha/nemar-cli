@@ -138,6 +138,62 @@ function parseListFilters(
   return { statuses: [...new Set(statuses)], search };
 }
 
+/** The list names its columns so new columns stay off the wire until added here.
+ * A stored `previous_request_id` can name another dataset's request. The review detail names
+ * the resolved denial (ADR "A confirmed review fail denies a publication request automatically,
+ * and says so").
+ * `prescreen_nonce` and `identifier_screen_nonce` are absent because each is a credential that
+ * verifies a workflow's callback (epic #1610 phase 4).
+ */
+const PUBLISH_LIST_COLUMNS = [
+  "id",
+  "dataset_id",
+  "status",
+  "requested_at",
+  "requested_by",
+  "approved_at",
+  "approved_by",
+  "denied_at",
+  "denied_by",
+  "denied_reason",
+  "block_reason",
+  "steps_completed",
+  "current_step",
+  "last_error",
+  "updated_at",
+  "prescreen_status",
+  "prescreen_issue_url",
+  "prescreen_at",
+  "prescreen_reasons",
+  "min_requirements_reasons",
+  "anonymous",
+  "approval_requested_by",
+  "approval_dispatched_at",
+  "identifier_screen_status",
+  "identifier_screen_dispatched_at",
+  "identifier_screen_at",
+  "identifier_screen_report",
+  "identifier_screen_emailed_at",
+  "identifier_screen_mail_claimed_at",
+  "identifier_screen_ack_by",
+  "identifier_screen_ack_reason",
+  "identifier_screen_ack_at",
+  "withdrawn_at",
+  "unpublished_at",
+  "identifier_screen_batch_id",
+  "identifier_screen_batch_settled_at",
+  "resubmission_note",
+  "auto_denied",
+  "closed_outcome",
+  "auto_release_tried_at",
+  "held_cause",
+  "held_detail",
+  "held_at",
+  "held_since",
+  "identifier_screen_ack_automated",
+] as const;
+const PUBLISH_LIST_SELECT = PUBLISH_LIST_COLUMNS.map((column) => `pr.${column}`).join(", ");
+
 export function registerPublishRoutes(admin: AdminRouter): void {
   // ============================================================================
   // Publication Workflow (Admin)
@@ -150,7 +206,7 @@ export function registerPublishRoutes(admin: AdminRouter): void {
    * dispatch route claims with (services/approval-dispatch.ts), so a client
    * never offers an action the route would refuse and never hard-codes the
    * lease. The new columns `approval_requested_by` and `approval_dispatched_at`
-   * ride along in `pr.*`.
+   * are among the named columns.
    *
    * `publication_review` (ADR 0102) is the review of each request, re-derived now from its stored
    * report and the live facts: the outcome, the headline and the reason codes in the shared
@@ -164,7 +220,7 @@ export function registerPublishRoutes(admin: AdminRouter): void {
     const { statuses, search } = parsed;
 
     let query = `
-    SELECT pr.*, u.username as requested_by_username, u.email as requested_by_email,
+    SELECT ${PUBLISH_LIST_SELECT}, u.username as requested_by_username, u.email as requested_by_email,
            d.name AS dataset_name,
            ${approvalInFlightSql("pr.")} AS approval_in_flight,
            d.dataset_id AS review_ds_id, d.source AS review_ds_source,
@@ -222,11 +278,9 @@ export function registerPublishRoutes(admin: AdminRouter): void {
         approval_requested_by: number | null;
         approval_dispatched_at: string | null;
         approval_in_flight: number;
-        prescreen_nonce?: string | null;
         block_reason: string | null;
         anonymous: number | null;
         identifier_screen_status: string | null;
-        identifier_screen_nonce?: string | null;
         identifier_screen_report?: string | null;
         identifier_screen_ack_by: number | null;
         identifier_screen_ack_at: string | null;
@@ -273,17 +327,8 @@ export function registerPublishRoutes(admin: AdminRouter): void {
       nowMs,
     );
     const rows = requests.results.map((r, index) => {
-      // `pr.*` puts every column on the wire without naming it. The two
-      // callback nonces are credentials (each one verifies a workflow's
-      // callback), and the stored screen report is shown ONLY through
-      // describeScreen's words below, so all three are withheld here, from
-      // everyone (epic #1610 phase 4). The dataset columns the review reads
-      // were joined in for it and are not part of the contract either; the
-      // dataset's `name` is, as `dataset_name` (the list's `search` matches it
-      // and the terminal prints it, #1775).
+      // From the named select, withhold the stored screen report and dataset columns joined for review.
       const {
-        prescreen_nonce: _prescreenNonce,
-        identifier_screen_nonce: _screenNonce,
         identifier_screen_report: screenReport,
         review_ds_id: _dsId,
         review_ds_source: _dsSource,

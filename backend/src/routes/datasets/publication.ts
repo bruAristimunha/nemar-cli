@@ -49,6 +49,7 @@ import {
   APPROVAL_CLAIM_CLEAR_SQL,
   approvalInFlightSql,
 } from "../../services/approval-dispatch";
+import { centralCheckDispatchOn } from "../../services/central-check-dispatch";
 import { isValidDatasetId } from "../../services/datasetId";
 import { testS3EndpointOverride } from "../../services/environment";
 import { isExemplarPublishAllowed } from "../../services/exemplar";
@@ -57,6 +58,7 @@ import {
   deployWorkflows,
   ensureRepoToSpec,
   getWorkflowRuns,
+  readCentralBidsRun,
   setRepoVisibility,
   signPrescreenCallbackToken,
   triggerPrescreenRun,
@@ -73,8 +75,10 @@ import {
 } from "../../services/identifier-screen";
 import { licenseEvidenceGate } from "../../services/license-evidence";
 import { licenseNoticeLines, permissionFactOf } from "../../services/license-permission";
+import { bidsValidationGatesPublication } from "../../services/mirror-bids-validation";
 import { readReviewIntent } from "../../services/pr-review-eligibility";
 import { ownedHere } from "../../services/pr-review-queue";
+import { isAnsweredDenial } from "../../services/previous-denial";
 import { errorWords } from "../../services/publication-review-log";
 import { ROW_COLUMNS, rowViewOf, toRow } from "../../services/publication-review-rows";
 import {
@@ -196,7 +200,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
    * POST /datasets/:id/publish/request - Request publication of a dataset
    */
   datasetRoutes.post("/:id/publish/request", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const currentUser = c.get("user");
     const db = c.env.DB;
 
@@ -455,35 +459,58 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     // The two share a block reason, and only the second has a GitHub that
     // answered, which the submission-minimums check below needs.
     let ciCheckFailed = false;
-    if (repoName && !blocked) {
+    if (repoName && !blocked && !bidsValidationGatesPublication(dataset)) {
+      // An OpenNeuro mirror skips BIDS validation (ADR 0179): nothing about its run is read, and a
+      // check that could not run does not block it. The token is still resolved, best effort, for
+      // the gates below that read the repository (the anonymity blind check, the pre-screen); one
+      // that cannot be had leaves them exactly as a dataset without a repository would.
       try {
         pat = await getDatasetsToken(c.env);
-        // Deploy CI workflows if missing
-        const hasWorkflow = await checkWorkflowExists(
-          repoName,
-          ".github/workflows/bids-validation.yml",
-          pat,
+      } catch (err) {
+        console.warn(
+          `[publish-request] no GitHub token for mirror ${datasetId}; BIDS validation is not read for a mirror:`,
+          err instanceof Error ? err.message : err,
         );
-        if (!hasWorkflow) {
-          const deployResult = await deployWorkflows(repoName, pat);
-          if (!deployResult.success) {
-            throw new Error(
-              `Failed to deploy CI workflows to ${repoName}: ${deployResult.errors.join("; ")}`,
-            );
+      }
+    } else if (repoName && !blocked) {
+      try {
+        pat = await getDatasetsToken(c.env);
+        const central = centralCheckDispatchOn(c.env, repoName);
+        if (!central) {
+          // Deploy CI workflows if missing
+          const hasWorkflow = await checkWorkflowExists(
+            repoName,
+            ".github/workflows/bids-validation.yml",
+            pat,
+          );
+          if (!hasWorkflow) {
+            const deployResult = await deployWorkflows(repoName, pat);
+            if (!deployResult.success) {
+              throw new Error(
+                `Failed to deploy CI workflows to ${repoName}: ${deployResult.errors.join("; ")}`,
+              );
+            }
           }
         }
 
-        // Check latest BIDS validation run
-        const runs = await getWorkflowRuns(repoName, "bids-validation.yml", pat);
-        if (runs.length === 0) {
+        const latest = central
+          ? await readCentralBidsRun(repoName, pat)
+          : (await getWorkflowRuns(repoName, "bids-validation.yml", pat))[0];
+        if (!latest) {
           blocked = true;
           blockReason = "bids_validation_pending";
-        } else if (runs[0].conclusion === "failure") {
+        } else if (latest.conclusion === "failure") {
           blocked = true;
           blockReason = "bids_validation_failed";
-        } else if (runs[0].conclusion === null) {
+        } else if (latest.conclusion === null) {
           blocked = true;
           blockReason = "bids_validation_in_progress";
+        } else if (central && latest.conclusion !== "success") {
+          // The central check releases a request only on a completed success at main's head, the
+          // table the blocked sweep applies (`evaluateBlockedBidsValidation`): cancelled, timed
+          // out, neutral, skipped or stale wait for a later run.
+          blocked = true;
+          blockReason = "bids_validation_pending";
         }
       } catch (err) {
         // CI infrastructure failure (GitHub API outage, PAT expired, auth
@@ -604,13 +631,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         }>();
       // A request closed for license evidence (migration 0165) is not a denial either: nothing to
       // answer, so it is never linked.
-      const previousRequestId =
-        last &&
-        last.status === "denied" &&
-        last.withdrawn_at === null &&
-        last.closed_outcome === null
-          ? last.id
-          : null;
+      const previousRequestId = last && isAnsweredDenial(last) ? last.id : null;
       const inserted = await db
         .prepare(
           "INSERT INTO publication_requests (dataset_id, requested_by, status, block_reason, min_requirements_reasons, anonymous, resubmission_note, previous_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
@@ -831,7 +852,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
    * GET /datasets/:id/publish/status - Get publication status
    */
   datasetRoutes.get("/:id/publish/status", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const currentUser = c.get("user");
     const db = c.env.DB;
 
@@ -1225,7 +1246,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
    * POST /datasets/:id/publish/resend - Resend publication request notification
    */
   datasetRoutes.post("/:id/publish/resend", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const currentUser = c.get("user");
     const db = c.env.DB;
 
@@ -1361,13 +1382,18 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
 
     const dataset = await db
       .prepare(
-        `SELECT d.dataset_id, d.github_repo, u.username as owner_username
+        `SELECT d.dataset_id, d.github_repo, d.source, u.username as owner_username
          FROM datasets d
          JOIN users u ON d.owner_user_id = u.id
          WHERE d.dataset_id = ?`,
       )
       .bind(datasetId)
-      .first<{ dataset_id: string; github_repo: string | null; owner_username: string }>();
+      .first<{
+        dataset_id: string;
+        github_repo: string | null;
+        source: string | null;
+        owner_username: string;
+      }>();
 
     if (!dataset) {
       return c.json({ error: "Dataset not found" }, 404);
@@ -1394,20 +1420,31 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     let latestRunUrl: string | null = null;
 
     try {
-      bidsWorkflowExists = await checkWorkflowExists(
-        repoName,
-        ".github/workflows/bids-validation.yml",
-        pat,
-      );
-
-      if (bidsWorkflowExists) {
-        const runs = await getWorkflowRuns(repoName, "bids-validation.yml", pat);
-        if (runs.length > 0) {
-          const latest = runs[0];
-          latestRunStatus = latest.conclusion || latest.status;
-          latestRunUrl = latest.html_url;
+      if (centralCheckDispatchOn(c.env, repoName)) {
+        bidsWorkflowExists = true;
+        if (!bidsValidationGatesPublication(dataset)) {
+          latestRunStatus = "skipped";
         } else {
-          latestRunStatus = "no_runs";
+          const latest = await readCentralBidsRun(repoName, pat);
+          latestRunStatus = latest ? latest.conclusion || latest.status : "no_runs";
+          latestRunUrl = latest?.html_url ?? null;
+        }
+      } else {
+        bidsWorkflowExists = await checkWorkflowExists(
+          repoName,
+          ".github/workflows/bids-validation.yml",
+          pat,
+        );
+
+        if (bidsWorkflowExists) {
+          const runs = await getWorkflowRuns(repoName, "bids-validation.yml", pat);
+          if (runs.length > 0) {
+            const latest = runs[0];
+            latestRunStatus = latest.conclusion || latest.status;
+            latestRunUrl = latest.html_url;
+          } else {
+            latestRunStatus = "no_runs";
+          }
         }
       }
     } catch (githubError) {
@@ -1447,7 +1484,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
    * publication request flow for a dataset that has not been screened.
    */
   datasetRoutes.post("/:id/publish", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const user = c.get("user");
     const db = c.env.DB;
 
@@ -1459,7 +1496,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     // Fetch dataset with ownership check
     const dataset = await db
       .prepare(`
-        SELECT id, dataset_id, name, owner_user_id, github_repo, visibility, is_sandbox, anonymous
+        SELECT id, dataset_id, name, owner_user_id, github_repo, visibility, is_sandbox, anonymous, source
         FROM datasets
         WHERE dataset_id = ? AND status = 'active'
       `)
@@ -1472,6 +1509,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         github_repo: string | null;
         visibility: string;
         is_sandbox: number;
+        source: string | null;
         anonymous: number | null;
       }>();
 
@@ -1683,6 +1721,8 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
         // today -- but it is correct by a guard two hundred lines away rather
         // than by construction, and that is the shape of the bug the
         // orchestrator had.
+        bidsGatesRuleset: bidsValidationGatesPublication(dataset),
+        installShims: !centralCheckDispatchOn(c.env, repoName),
         visibility: repoShouldBePrivate ? "private" : "public",
         // The row after the update above: a published dataset is given the required review
         // (ADR 0107). The owner's switch (PR_REVIEW_AUTO_REQUIRE) and the review itself

@@ -1,7 +1,7 @@
 {
   "name": "nemar-api",
   "packageManager": "bun@1.4.3",
-  "version": "0.10.75-dev20",
+  "version": "0.10.76-dev1",
   "private": true,
   "scripts": {
     "dev": "wrangler dev -c wrangler-sccn.toml --env dev",
@@ -15,15 +15,15 @@
   },
   "dependencies": {
     "@hono/zod-validator": "^0.4.0",
-    "@modelcontextprotocol/server": "2.0.0",
+    "@modelcontextprotocol/server": "2.3.1",
     "aws4fetch": "^1.0.20",
     "fast-png": "8.0.0",
     "fzstd": "0.1.1",
-    "hono": "^4.11.4",
+    "hono": "^4.13.27",
     "hyparquet": "1.30.0",
     "postal-mime": "^4.1.4",
     "zod": "^3.23.0",
-    "zod4": "npm:zod@^4.2.0"
+    "zod4": "npm:zod@^4.6.6"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20241112.0",

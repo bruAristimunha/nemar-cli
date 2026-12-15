@@ -1,5 +1,6 @@
 /**
- * The public derivative host (`routes/derivatives-host.ts`, plan derivative-store-direct card D5, ADR 0178),
+ * The public derivative host (`routes/derivatives-host.ts`), as described in the ADR
+ * "The public derivative host is the Zarr host's twin, and lists only stored derivatives",
  * through the real Worker (`src/index.ts`'s default export, its host fork and its path mount), over a real
  * bun:sqlite D1 carrying every production migration, counted by a wrapper around that binding, and the
  * in-memory Cache API implementation shared with the Zarr tests (`helpers/cache.ts`).

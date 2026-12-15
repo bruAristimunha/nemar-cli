@@ -69,7 +69,7 @@ describe("page-bundle route registration", () => {
   });
 
   test("invalid dataset id returns 404 (visibility gate short-circuits)", async () => {
-    // The visibility gate is `loadPublishedDataset` which calls
+    // The visibility gate is `loadPublicGate` which calls
     // `isValidDatasetId` first and returns null for shape failures, before
     // touching D1. So a request with no real DB binding still returns 404.
     const env = {} as unknown as Bindings;

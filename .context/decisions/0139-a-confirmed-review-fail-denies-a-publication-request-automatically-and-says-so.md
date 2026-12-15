@@ -454,3 +454,57 @@ The owner rules that it no longer does by default: NEMAR denies it when the 24-h
 
 Production's `PUBLICATION_AUTO_DENY_DAILY_CAP` is 400 (it was 100 from 2026-11-28), within `AUTO_DENY_MAX_DAILY_CAP` (1,000), so the Opus re-review of the queue is decided in one night; a request over it still waits as `capped` and is resumed when the window has room.
 The owner changes it in a reviewed change that edits `backend/test/auto-deny-switch-flag.test.ts`, as before.
+
+## Amendment 2026-12-12 (owner, 0.10.75): a rights statement beside a license, and an OSF component
+
+Resolver `license-lineage/8` (the DOI cache key stays `doi4:`), carried by the first of the two contributor changes to merge, with a "version 8" entry in the `RESOLVER_VERSION` docblock; both ship in the same release, so `/8` means both.
+The bump keeps a source record cached under `/7` in the last 24 hours (`CACHE_TTL_SECONDS`) from being served; the lineage itself is computed on every read.
+A stored review verdict changes only when the request is reviewed again.
+
+- **`InC/1.0` beside a license that rests on copyright is a statement, not a license.**
+  Zenodo exports its free-text `Copyright` field to DataCite as a second `rightsList` entry whose `rightsUri` is `http://rightsstatements.org/vocab/InC/1.0/` ("In Copyright"), beside the record's SPDX license (`10.5281/zenodo.22911602`: `cc-by-4.0` and "Copyright (C) 2026 The Authors.").
+  Every recognized license other than a waiver or dedication (`cc0`, `pddl`) is granted by the copyright holder (CC BY and its variants, ODC-By, ODbL, a permissive attribution license), so the notice names the holder and grants nothing; beside such a license it is dropped, and the license is judged exactly as it would be alone (an `-ND` or `-NC` license stays as restrictive as it is; the notice never makes it more permissive).
+  Beside a waiver or dedication (`cc0`, `pddl`) it is kept: a record that both waives copyright and asserts it contradicts itself, and the lineage stays `other`, for an administrator, since nothing is guessed (amendment of 2026-11-28).
+  Alone, `InC/1.0` reads as `other`, never as open.
+- **An OSF component resolves like an OSF project**, narrowing the 2026-11-27 rule that every other `Text` record stays a publication.
+  An OSF DOI (`10.17605/osf.io/<node>`) whose DataCite resourceType is `ProjectComponent` is a child node that holds data, as a `Project` is; it is read from OSF's API by the same rule (the node's license and each direct child's, the tree not walked), never classed `source_is_publication`.
+
+## Amendment 2026-12-14 (lead, on the owner's request; #3021): the note question needs a denial NEMAR can find
+
+Decision 5 asked the note question whenever a request carried a note, while the review was told of a previous denial only when the stored link (`previous_request_id`) named one.
+A note on a request that answers no denial was therefore judged against nothing and held the request as `resubmission_note_unaddressed`, whose cure sends the administrator to a denial no surface named; a rerun gave the same answer (#3021).
+The denial a request answers is now resolved by one read-only function, `resolvePreviousDenial` (`backend/src/services/previous-denial.ts`), among the dataset's own requests only:
+- **Linked.** The recorded link names a request of the same dataset that is a denial (denied, not withdrawn, not closed for license evidence), or the request records no link and the dataset's most recent request before it is such a denial (this decision's own rule, applied to the same history, for a request filed before the link was recorded).
+  The review is told of it and asks the note question as before, and the administrator's review detail names it in `previous_request_id`.
+- **None.** No link and no such denial: the note question does not apply.
+  The note is not sent to the reviewer (its input reads `absent`), an earlier review's answer about such a note is not a reason, and the stored verdict is derived again without it, as it is for a license permission.
+- **Unresolved.** The recorded link names no request of this dataset (`link_missing`) or one that is not a denial (`link_not_a_denial`).
+  That is a gap in NEMAR's record, not the depositor's to fix: the note is still sent so the record shows the request carried one, its answer is not used, and the reason `previous_denial_unresolved` (class `unknown`, cleared by an administrator's override) says so.
+  It is never sent to a reviewer as a previous denial's code and is never a ground for an automatic denial.
+The detail's `previous_denial` gives the state and the request it resolved to, only ever a request of the same dataset, so an id recorded against another dataset is never shown.
+The resolution is read when the review's inputs are served, and again whenever a review whose report shows the note was sent is derived, so the list, the detail, the mail and the approval gate read one answer.
+The prompt, every other gate and the automatic denial, which reads only the report's own reasons, are unchanged; nothing is released or denied on this ambiguity.
+
+## Amendment 2026-12-14 (owner, #2880, #2949): a figshare collection of up to 100 members, and DataCite rights when figshare gives none
+
+Resolver `license-lineage/9` (the DOI cache key stays `doi4:`), carried by contributor PR #3082, with a "version 9" entry in the `RESOLVER_VERSION` docblock.
+As with `/8`, the bump keeps a source record cached under `/8` from being served; a stored review verdict changes only when the request is reviewed again.
+The owner's rule stands: anything the resolver cannot determine is `unresolved` (an administrator's decision, no depositor mail), and a failed read never moves an outcome toward permission.
+
+- **A figshare collection of up to 100 members is read whole.**
+  The resolver lists the members through figshare's API in two pages, `/v2/collections/<id>/articles?page_size=100&page=1` and `page=2`.
+  The first page holds at most 100 members and the second must be empty; a second page that holds any member (more than 100 members, or a server that did not honor `page_size`) leaves the collection `unresolved`.
+  A failed page read, a page that is not a list, or a member without an integer id leaves it `unresolved`, as does a collection with no member.
+  Each member's license is read as before (`/v2/articles/<id>`), at most 8 reads in flight, and every member is judged on its own as the amendment of 2026-11-27 requires; when several members fail, the first in list order names the cause.
+  So that a full collection fits, `LINEAGE_FETCH_BUDGET` rises from 60 to 300 requests per lineage: a 100-member collection's first attempts are at most 203 (its DataCite record, two list pages, 100 members, and one DataCite read for each member figshare gives no license, which shares this budget), and the other sources and the retries keep the 60 they had, 263 in all, rounded up. A lineage that reaches the budget is `unresolved`, never a partial verdict. This is still far below the Worker's subrequest allowance (`SUBREQUESTS_PER_INVOCATION`, 10,000).
+  Time is bounded separately: at 8 reads in flight the 203 first reads take 26 rounds, each bounded by `FETCH_TIMEOUT_MS` (8 s), so a slow registry can pass the review job's 60 s limit on each of its three requests for its inputs; when all three fail, that run ends as the run error `inputs_unavailable` (`scripts/ci/publication-review.ts`: a review never runs on part of its inputs), never a verdict on part of a lineage. The estimate for answers under one second is under 30 s; it is an estimate, not a measurement.
+  This supersedes the bound of ten members of the amendment of 2026-11-27 ("data containers are not publications").
+- **A figshare dataset with no license on figshare reads its DataCite rights.**
+  When figshare's API gives a data-like article (a `dataset`, or a paper-typed record whose files are data, amendment of 2026-11-28) no license, the resolver reads the DataCite record of the DOI figshare gives for that article version, once, with the lineage's retries.
+  It uses that record's `rightsList` only when every entry `dataciteLicenses` keeps is a recognized license (none reads `other` or `none`): `InC/1.0` alone, `InC/1.0` beside a waiver (kept by the amendment of 2026-12-12, so it reads `other`), an unrecognized text, or an empty list leaves the source `unresolved`, as it was.
+  A record DataCite does not hold (404), and a figshare record whose DOI is not registered (the resolver's `figshare:` fallback id), are `unresolved`, as before; a DataCite read that fails (a 5xx, a timeout, a body that is not a record) is a failed read, never cached, so the next lineage tries again.
+  The source's `evidence_url` is then the DataCite record that gave the license, so the decision card and `show` link to where the license was read; its declared licenses are DataCite's entries.
+  Figshare's own license, when it gives one, always decides, and DataCite is never read for it.
+  This narrows the amendment of 2026-11-27 ("figshare article URLs") that a figshare dataset with no license is `unresolved`.
+- **Reported cases.** #2880: the collection `10.6084/m9.figshare.c.8887521` (12 members, each CC BY on figshare) read `unresolved` under the bound of ten. #2949: articles on figshare and institutional figshare (`10.25452/figshare.plus.*`, `10.5522/04/*`) whose v2 record has no license while DataCite's `rightsList` gives `CC-BY-4.0` or `CC0-1.0`; 46 upload stops were recorded under `figshare_api_license_missing` on 2026-12-06.
+- **Pinned in tests** (`test/license-lineage-repositories.test.ts`, with the registry stand-in): 100 members resolve and 101 are `unresolved`; a short first page with a non-empty second page is `unresolved`; a failed member read is `unresolved`; the DataCite fallback reads a recognized license with the DataCite `evidence_url`, and leaves `InC/1.0` alone, `InC/1.0` beside CC0, an unrecognized text, a 404 and a 503 `unresolved` (the 503 not cached); a figshare license present means no DataCite request; a 100-member collection whose members all lack a figshare license makes 203 first requests and stays within the budget.

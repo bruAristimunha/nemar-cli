@@ -33,11 +33,12 @@ export function resolveHostRoute(
 }
 
 /**
- * Whether a hostname is the public derivative host (plan derivative-store-direct, card D5; ADR 0178):
+ * Whether a hostname is the public derivative host:
  * `DERIVATIVES_HOSTNAME`, else the production literal `derivatives.nemar.org`. Kept apart from
  * `resolveHostRoute`, whose kinds are also the server-failure dataset's host kinds (a contract with its
- * readers): to that table the derivative host is the api host it would otherwise be. Its sub-app answers 404
- * to everything until `DERIVATIVES_HOSTNAME` is set, so the production literal stays dark until card D5P.
+ * readers): to that table the derivative host is the api host it would otherwise be. Production and staging
+ * each set `DERIVATIVES_HOSTNAME` (ADR "The public derivative host is the Zarr host's twin, and lists only
+ * stored derivatives"). Its sub-app answers 404 to everything if the binding is unset.
  */
 export function isDerivativesHost(
   hostname: string,

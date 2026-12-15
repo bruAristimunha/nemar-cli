@@ -23,6 +23,8 @@ interface Seen {
 let server: ReturnType<typeof Bun.serve>;
 const seen: Seen[] = [];
 let answer = 200;
+/** Set: every purge is answered 200 with exactly this body. */
+let rawBody: string | null = null;
 
 beforeAll(() => {
   server = Bun.serve({
@@ -34,6 +36,9 @@ beforeAll(() => {
         auth: req.headers.get("authorization"),
         body: await req.json(),
       });
+      if (rawBody !== null) {
+        return new Response(rawBody, { headers: { "Content-Type": "application/json" } });
+      }
       return Response.json({ success: answer === 200 }, { status: answer });
     },
   });
@@ -49,9 +54,10 @@ afterAll(() => {
 beforeEach(() => {
   seen.length = 0;
   answer = 200;
+  rawBody = null;
 });
 
-const configured = { CLOUDFLARE_API_TOKEN: "test-token", CLOUDFLARE_ZONE_ID: "zone123" };
+const configured = { CLOUDFLARE_CACHE_PURGE_TOKEN: "test-token", CLOUDFLARE_ZONE_ID: "zone123" };
 
 describe("purgeCacheTags", () => {
   test("posts the tags to the zone's purge endpoint with the token", async () => {
@@ -67,6 +73,23 @@ describe("purgeCacheTags", () => {
         body: { tags: ["nemar-dq-nm000901"] },
       },
     ]);
+  });
+
+  test.each([
+    ["200 with success: false", JSON.stringify({ success: false })],
+    ["200 with a body that is not JSON", "<html>gateway</html>"],
+  ])("%s is a failed tag purge (MUTATION: count any 2xx)", async (_name, body) => {
+    rawBody = body;
+    let r: Awaited<ReturnType<typeof purgeCacheTags>> | undefined;
+    await logged(async () => {
+      r = await purgeCacheTags(configured as Bindings, ["nemar-dq-nm000901"]);
+    });
+    expect(r?.ok).toBe(false);
+    expect(r?.detail).toStartWith("HTTP 200 without success");
+    const lines = await logged(() =>
+      purgeQualityCache(configured as Bindings, "nm000901", "unpublish"),
+    );
+    expect(lines).toContain("[quality] cache_purge_failed dataset=nm000901 cause=unpublish");
   });
 
   test("is skipped without the token or the zone, and sends nothing", async () => {

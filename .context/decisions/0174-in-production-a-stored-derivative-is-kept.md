@@ -1,7 +1,8 @@
 # ADR 0174: In production a stored derivative is kept
 
-**Status:** proposed
+**Status:** accepted
 **Date:** 2026-12-10
+**Accepted:** 2026-12-10
 **Owner:** Seyed Yahya Shirazi
 
 Plan derivative-store-direct, card K1.

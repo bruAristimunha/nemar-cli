@@ -3966,6 +3966,125 @@ export async function sendExemplarInvariantAlertEmail(
   return delivered;
 }
 
+/** One alert per recipient for the BIDS redispatch caps first reached in this sweep. */
+export async function sendBidsRedispatchCappedEmail(
+  adminEmails: string[],
+  rows: ReadonlyArray<{
+    datasetId: string;
+    requestId: number;
+    headSha: string;
+    reason: string;
+    checkUrl: string | null;
+  }>,
+  resendApiKey: string,
+  fromEmail: string,
+  replyTo?: string,
+  isDev?: boolean,
+  deliveryEnv?: EmailDeliveryEnv,
+): Promise<number> {
+  const subject = `[NEMAR] BIDS validation stopped retrying for ${rows.length} dataset(s)`;
+  const items = rows
+    .map(({ datasetId, requestId, headSha, reason, checkUrl }) => {
+      const url = checkUrl ? escapeHtml(checkUrl) : null;
+      const check = url && checkUrl?.startsWith("https:") ? `<a href="${url}">${url}</a>` : url;
+      return `<li><strong>${escapeHtml(datasetId)}</strong> (request ${escapeHtml(String(requestId))}),
+      head <code>${escapeHtml(headSha)}</code>, last reason: ${escapeHtml(reason)},
+      ${check ?? "no check posted"}</li>`;
+    })
+    .join("\n    ");
+  const html = `
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+  <h1>BIDS validation stopped retrying</h1>
+  <p>The daily sweep redispatched central BIDS validation three times at this commit and it still
+  has no verdict; it will not try again at this commit. Check the central run, fix the cause, then
+  run <code>nemar admin fleet revalidate &lt;id&gt;</code>. A new push to main starts a new count.</p>
+  <ul>
+    ${items}
+  </ul>
+</body>
+</html>
+  `;
+  let delivered = 0;
+  for (const adminEmail of adminEmails) {
+    try {
+      await sendEmail(
+        adminEmail,
+        subject,
+        html,
+        resendApiKey,
+        fromEmail,
+        replyTo,
+        isDev,
+        deliveryEnv,
+      );
+      delivered++;
+    } catch (error) {
+      console.error(
+        `Failed to send BIDS redispatch cap alert to ${redactRecipient(adminEmail)}: ${sendFailureText(error, adminEmail)}`,
+      );
+    }
+  }
+  return delivered;
+}
+
+export async function sendPrCheckRedispatchCappedEmail(
+  adminEmails: string[],
+  rows: ReadonlyArray<{
+    datasetId: string;
+    prNumber: number;
+    check: string;
+    headSha: string;
+    reason: string;
+    checkUrl: string | null;
+  }>,
+  resendApiKey: string,
+  fromEmail: string,
+  replyTo?: string,
+  isDev?: boolean,
+  deliveryEnv?: EmailDeliveryEnv,
+): Promise<number> {
+  const subject = `[NEMAR] Pull-request checks stopped retrying for ${rows.length} check(s)`;
+  const items = rows
+    .map(({ datasetId, prNumber, check, headSha, reason, checkUrl }) => {
+      const pullUrl = escapeHtml(`https://github.com/nemarDatasets/${datasetId}/pull/${prNumber}`);
+      const url = checkUrl ? escapeHtml(checkUrl) : null;
+      const checkLink = url && checkUrl?.startsWith("https:") ? `<a href="${url}">${url}</a>` : url;
+      return `<li><a href="${pullUrl}">${escapeHtml(datasetId)} #${escapeHtml(String(prNumber))}</a>,
+      ${escapeHtml(check)}, head <code>${escapeHtml(headSha)}</code>, last reason: ${escapeHtml(reason)},
+      ${checkLink ?? "no check posted"}</li>`;
+    })
+    .join("\n    ");
+  const html = `
+  <h1>Pull-request checks stopped retrying</h1>
+  <p>The daily sweep redispatched this check three times at the pull request's head commit and it still has no verdict; it will not try again at this commit. Check the central run and fix the cause. A new push to the pull request starts a new count; closing and reopening it dispatches both checks once more through the webhook, but the sweep does not retry that commit again.</p>
+  <ul>${items}</ul>
+  `;
+  let delivered = 0;
+  for (const adminEmail of adminEmails) {
+    try {
+      await sendEmail(
+        adminEmail,
+        subject,
+        html,
+        resendApiKey,
+        fromEmail,
+        replyTo,
+        isDev,
+        deliveryEnv,
+      );
+      delivered++;
+    } catch (error) {
+      console.error(
+        `Failed to send pull-request check cap alert to ${redactRecipient(adminEmail)}: ${sendFailureText(error, adminEmail)}`,
+      );
+    }
+  }
+  return delivered;
+}
+
 /**
  * Alert admins about the shared S3 bucket policy (#2497, ADR 0145): it is
  * above 80% of AWS's 20,480-byte cap, it is full and a dataset creation was
