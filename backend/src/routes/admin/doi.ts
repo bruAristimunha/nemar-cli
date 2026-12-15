@@ -40,8 +40,10 @@ import {
 } from "../../services/ezid";
 import {
   commitEnrichmentWithBidsignore,
+  findTreeBlob,
   getBlobContent,
   getTreeAtRef,
+  requireCompleteTree,
 } from "../../services/github";
 import { getDatasetsToken } from "../../services/github-auth";
 import { errorMessage, extractRepoName, readRepoMetadata } from "../../services/repo-metadata";
@@ -796,14 +798,19 @@ export function registerDoiRoutes(admin: AdminRouter): void {
         }
         const pat = await getDatasetsToken(c.env);
         const tree = await getTreeAtRef(repoName, "main", pat);
-        const descFile = tree.find((f) => f.path === "dataset_description.json");
-        if (!descFile) {
+        const descFile = findTreeBlob(tree, "dataset_description.json");
+        const uncheckedError =
+          "Cannot refresh metadata: the repository tree was not read completely";
+        if (descFile.kind === "unknown") {
+          return c.json({ error: uncheckedError, reason: descFile.reason }, 503);
+        }
+        if (descFile.kind === "absent") {
           return c.json(
             { error: "Cannot refresh metadata: dataset_description.json not found in repo" },
             400,
           );
         }
-        const content = await getBlobContent(repoName, descFile.sha, pat);
+        const content = await getBlobContent(repoName, descFile.entry.sha, pat);
         const parsed = JSON.parse(content);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           return c.json(
@@ -818,12 +825,13 @@ export function registerDoiRoutes(admin: AdminRouter): void {
         let enrichment = buildOrcidEnrichment(bidsDesc, refreshUploader);
 
         // Read enrichment metadata (.nemar/metadata.json first, fall back to nemar_metadata.json)
-        const nemarMetaFile =
-          tree.find((f) => f.path === ".nemar/metadata.json") ||
-          tree.find((f) => f.path === "nemar_metadata.json");
-        if (nemarMetaFile) {
+        const nemarMetaFile = findTreeBlob(tree, ".nemar/metadata.json", "nemar_metadata.json");
+        if (nemarMetaFile.kind === "unknown") {
+          return c.json({ error: uncheckedError, reason: nemarMetaFile.reason }, 503);
+        }
+        if (nemarMetaFile.kind === "found") {
           try {
-            const nemarContent = await getBlobContent(repoName, nemarMetaFile.sha, pat);
+            const nemarContent = await getBlobContent(repoName, nemarMetaFile.entry.sha, pat);
             const nemarParsed = parseNemarMetadata(JSON.parse(nemarContent));
             if (nemarParsed) {
               enrichment = nemarMetadataToEnrichment(nemarParsed, enrichment);
@@ -902,18 +910,23 @@ export function registerDoiRoutes(admin: AdminRouter): void {
               continue;
             }
             const tree = await getTreeAtRef(repoName, "main", pat);
-            const descFile = tree.find((f) => f.path === "dataset_description.json");
-            if (!descFile) continue;
-            const content = await getBlobContent(repoName, descFile.sha, pat);
+            const descFile = findTreeBlob(tree, "dataset_description.json");
+            const nemarMetaFile = findTreeBlob(tree, ".nemar/metadata.json", "nemar_metadata.json");
+            const unread = [descFile, nemarMetaFile].find((file) => file.kind === "unknown");
+            if (unread) {
+              warnings.push(
+                `Version ${ver.version}: skipped DOI update (the repository tree was not read completely: ${unread.reason})`,
+              );
+              continue;
+            }
+            if (descFile.kind !== "found") continue;
+            const content = await getBlobContent(repoName, descFile.entry.sha, pat);
             const bidsDesc = JSON.parse(content) as Record<string, unknown>;
 
             let vEnrichment = buildOrcidEnrichment(bidsDesc, refreshUploader);
-            const nemarMetaFile =
-              tree.find((f) => f.path === ".nemar/metadata.json") ||
-              tree.find((f) => f.path === "nemar_metadata.json");
-            if (nemarMetaFile) {
+            if (nemarMetaFile.kind === "found") {
               try {
-                const nemarContent = await getBlobContent(repoName, nemarMetaFile.sha, pat);
+                const nemarContent = await getBlobContent(repoName, nemarMetaFile.entry.sha, pat);
                 const nemarParsed = parseNemarMetadata(JSON.parse(nemarContent));
                 if (nemarParsed) vEnrichment = nemarMetadataToEnrichment(nemarParsed, vEnrichment);
               } catch (metaErr) {
@@ -1238,9 +1251,7 @@ export function registerDoiRoutes(admin: AdminRouter): void {
 
     try {
       const tree = await getTreeAtRef(repoName, "main", await getDatasetsToken(c.env));
-      const files = tree
-        .filter((f) => f.type === "blob")
-        .map((f) => ({ path: f.path, size: f.size || 0 }));
+      const files = requireCompleteTree(tree).map((f) => ({ path: f.path, size: f.size || 0 }));
 
       // Use S3 for real sizes (git tree shows symlink sizes for annexed files)
       let totalSize = files.reduce((sum, f) => sum + f.size, 0);

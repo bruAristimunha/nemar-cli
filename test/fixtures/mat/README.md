@@ -44,6 +44,18 @@ SHA-256 (regenerating is not byte-stable across library versions; update these w
 - `eeglab-data-edited.set`: `33da27724d9883666defbaf76f9d5733c3c0c58772bd0729fe9ef641bc61f7e3`
 - `eeglab-data-v73-edited.set`: `165f872f8a3a35d59e90210beac4faa11913e6b2fe4a9d6f16fcec4828fae5db`
 
+## Synthetic EEGLAB labels
+
+| File | Bytes | What it is |
+|---|---|---|
+| `eeglab-labels.set` | 5,888 | A v7.3 header with fixed-width UTF-16 `setname`, `comments`, `history` and `datfile` fields. Generate it with `scripts/dev/mat-fixtures.py test/fixtures/mat --labels-only` under the pinned `uv` environment in that script. |
+
+The real fixtures' `setname` fields are too short for the test's full labels.
+The test rewrites the header fields in place with made-up names `quillfeathermarlow`, `zentrovaskel`, `brimhollowen`, `tarvelquist`, `kevrastollen` and `voxelbrindle`.
+The first is the made-up name from the edited copies, run together and lowercased.
+
+SHA-256 for `eeglab-labels.set`: `57cf2706a1fe49a91f673d4a775a3ea2f67163ed7d3e8974a268cc14d9ddc5ab`.
+
 ## Oracle notes
 
 - scipy reads with `mat_dtype=True`, so a class is MATLAB's (`double`), not its storage type (`uint8`).

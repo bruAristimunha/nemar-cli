@@ -49,7 +49,7 @@ export const DATA_AVAILABILITY_MARKER = "[nemar-data-unavailable]";
 export interface ManifestVerification {
   /** Items with no object, or an object that is not their declared size. */
   missing: ImportManifestItem[];
-  /** Of those, items prepare uploaded from its clone (`origin: "local"`). */
+  /** Of those, items the manifest claims as NEMAR's (`origin: "local"`). */
   missingLocal: number;
   /** Of those, items the copy phase copies from upstream. */
   missingUpstream: number;
@@ -65,21 +65,32 @@ export interface ManifestVerification {
 export function verifyManifestObjects(
   items: readonly ImportManifestItem[],
   existing: Map<string, number>,
+  heldByNemar?: ReadonlySet<string>,
 ): ManifestVerification {
   const missing = items.filter((it) => !isKeyPresentAtDeclaredSize(it.key, existing));
   // Split the remedy by where the bytes were supposed to come from. The copy
   // phase skips locally-uploaded keys by design, so telling an operator to
   // re-run it for one of those sends them round a loop that cannot converge:
   // only a prepare run, which holds the clone, can upload them (#1159).
-  const missingLocal = missing.filter((it) => isLocallyUploaded(it)).length;
+  const local = missing.filter(isLocallyUploaded);
+  const missingLocal = local.length;
   const missingUpstream = missing.length - missingLocal;
   if (missing.length === 0) return { missing, missingLocal, missingUpstream, message: null };
+  const missingLocalNeverHeld = heldByNemar
+    ? local.filter((it) => !heldByNemar.has(it.key)).length
+    : 0;
+  const missingLocalHeld = missingLocal - missingLocalNeverHeld;
   const remedy = [
     missingUpstream > 0
       ? `${missingUpstream} copied from upstream: re-run the copy phase (a shard likely failed or was cancelled)`
       : null,
-    missingLocal > 0
-      ? `${missingLocal} uploaded by prepare from the clone: re-run PREPARE, not copy -- the copy phase skips these keys by design and their content exists only in a clone`
+    missingLocalHeld > 0
+      ? heldByNemar
+        ? `${missingLocalHeld} recorded at nemar-s3: NEMAR uploaded or copied it and the bucket no longer holds it: re-run PREPARE, not copy`
+        : `${missingLocalHeld} uploaded by prepare from the clone: re-run PREPARE, not copy -- the copy phase skips these keys by design and their content exists only in a clone`
+      : null,
+    missingLocalNeverHeld > 0
+      ? `${missingLocalNeverHeld} carried into the manifest by an earlier prepare, but neither NEMAR nor any upstream URL ever held it: no source ever served it; re-run prepare with this release, which no longer claims it, then content recovery decides it`
       : null,
   ]
     .filter(Boolean)

@@ -9,6 +9,7 @@
 import { auditLogStatement } from "../../db/audit-log";
 import { authMiddleware } from "../../middleware/auth";
 import { deleteDatasetCascade } from "../../services/deletion";
+import { deferFromContext } from "../../services/public-gate";
 import { hasRole } from "../../types/bindings";
 import type { DatasetsRouter } from "./shared";
 
@@ -57,7 +58,7 @@ export function registerDraftDeleteRoutes(datasetRoutes: DatasetsRouter): void {
    * Returns 403 not_deletable (+ reason) when a guard trips, 204 on success.
    */
   datasetRoutes.delete("/:id", authMiddleware, async (c) => {
-    const datasetId = c.req.param("id");
+    const datasetId = c.req.param("id") as string;
     const currentUser = c.get("user");
     const db = c.env.DB;
 
@@ -106,7 +107,9 @@ export function registerDraftDeleteRoutes(datasetRoutes: DatasetsRouter): void {
       return c.json({ error: "not_deletable", reason: deletability.reason }, 403);
     }
 
-    const result = await deleteDatasetCascade(db, c.env, datasetId, {});
+    const result = await deleteDatasetCascade(db, c.env, datasetId, {
+      defer: deferFromContext(c),
+    });
 
     // Audit log (best-effort).
     try {

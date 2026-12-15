@@ -368,7 +368,7 @@ describe("the status answer says who denied, for the question the CLI asks", () 
 describe("administrators see the note where they see the request", () => {
   const NOTE = "I fixed the README.\nThe <b>license</b> is CC0 & stated.";
 
-  test("the list row and the review detail carry the note and the denial it answers", async () => {
+  test("the list row carries the note, and the review detail names the denial it answers", async () => {
     const denied = seedEnded("denied");
     await requestWith(NOTE);
 
@@ -377,12 +377,48 @@ describe("administrators see the note where they see the request", () => {
       (r) => r.status === "requested",
     );
     expect(mine?.resubmission_note).toBe(NOTE);
-    expect(mine?.previous_request_id).toBe(denied);
+    expect(mine && "previous_request_id" in mine).toBe(false);
 
     const detail = await call("GET", `/admin/publish/${DATASET}/review`, { key: ADMIN_KEY });
     expect(detail.status).toBe(200);
     expect(detail.body.resubmission_note).toBe(NOTE);
     expect(detail.body.previous_request_id).toBe(denied);
+  });
+
+  test("a stored link to another dataset's denial is absent from the list and unresolved in detail", async () => {
+    seedEnded("denied");
+    await requestWith(NOTE);
+    const otherDataset = "nm000471";
+    db.run(
+      `INSERT INTO datasets (dataset_id, name, owner_user_id, status, visibility, is_sandbox, github_repo)
+       VALUES (?, 'Another dataset', ?, 'active', 'private', 0, ?)`,
+      [otherDataset, ownerId, `nemarDatasets/${otherDataset}`],
+    );
+    const otherDenial = db
+      .query<{ id: number }, [string, number, number]>(
+        `INSERT INTO publication_requests (dataset_id, requested_by, status, denied_at, denied_by, denied_reason)
+         VALUES (?, ?, 'denied', datetime('now'), ?, 'README missing') RETURNING id`,
+      )
+      .get(otherDataset, ownerId, adminId);
+    if (!otherDenial) throw new Error("Failed to seed the other dataset's denial");
+    const requestId = lastRow().id;
+    db.run("UPDATE publication_requests SET previous_request_id = ? WHERE id = ?", [
+      otherDenial.id,
+      requestId,
+    ]);
+
+    const list = await call("GET", "/admin/publish/requests", { key: ADMIN_KEY });
+    expect(list.status).toBe(200);
+    const mine = (list.body.requests as Array<Record<string, unknown>>).find(
+      (r) => r.id === requestId,
+    );
+    expect(mine?.resubmission_note).toBe(NOTE);
+    expect(mine && "previous_request_id" in mine).toBe(false);
+
+    const detail = await call("GET", `/admin/publish/${DATASET}/review`, { key: ADMIN_KEY });
+    expect(detail.status).toBe(200);
+    expect(detail.body.previous_request_id).toBeNull();
+    expect(detail.body.previous_denial).toMatchObject({ state: "link_missing" });
   });
 
   test("control: a request with no note reads null in both, not missing", async () => {

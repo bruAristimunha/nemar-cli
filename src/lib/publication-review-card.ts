@@ -125,6 +125,7 @@ const GATE_WORDS: Record<ReasonCode, string | null> = {
   license_lineage_unconfirmed: "license lineage needs evidence or is unresolved",
   name_upstream_unconfirmed: "name versus upstream unconfirmed",
   resubmission_note_unaddressed: "resubmission note unaddressed",
+  previous_denial_unresolved: "denial behind the note not found",
   bids_unconcluded_at_review: "BIDS validation not concluded",
   version_missing: "no Version set",
   doi_state_unexpected: "unexpected DOI state",

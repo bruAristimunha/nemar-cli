@@ -68,11 +68,18 @@ export function registerComputeObserverRoute(router: Router): void {
     if (result === null) return c.json(OBSERVER_REFUSAL, 403);
     const { skipped, truncated } = mapped.mapped;
     console.log(
-      `[compute-observer] ingested mode=${parsed.data.mode} snapshots=${result.snapshots} rows=${result.sacctRows} skipped=${skipped.partitions + skipped.jobs} matched=${result.matched} settled=${result.settled} mismatched=${result.mismatched} unmatched=${result.unmatched}`,
+      `[compute-observer] ingested mode=${parsed.data.mode} snapshots=${result.snapshots} rows=${result.sacctRows} skipped=${skipped.partitions + skipped.jobs} matched=${result.matched} settled=${result.settled} mismatched=${result.mismatched} unmatched=${result.unmatched} deferred=${result.deferred} stopped=${result.stopped ?? "none"}`,
     );
     // The wire is snake_case (`ComputeObserverIngestResponseSchema`); the service's result keeps its
     // camelCase names, so the two keys are renamed HERE and not spread, which would put them on the wire.
-    const { sacctRows, settlementFailed, ...counts } = result;
+    // `deferred` and `stopped` are for the log line above only and stay off the wire.
+    const {
+      sacctRows,
+      settlementFailed,
+      deferred: _deferred,
+      stopped: _stopped,
+      ...counts
+    } = result;
     return c.json({
       ok: true,
       ...counts,

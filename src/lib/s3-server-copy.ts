@@ -749,6 +749,7 @@ export async function cleanupStaging(
   nemarId: string,
   bucket: string,
   region: string,
+  warn = console.warn,
 ): Promise<void> {
   // Best-effort: a leftover staging prefix is harmless (re-import overwrites the
   // manifest); don't fail the import, but do surface a non-zero exit so the
@@ -758,6 +759,6 @@ export async function cleanupStaging(
     {},
   );
   if (result.exitCode !== 0) {
-    console.warn(`  Staging cleanup failed (non-fatal): ${result.stderr.trim()}`);
+    warn(`  Staging cleanup failed (non-fatal): ${result.stderr.trim()}`);
   }
 }

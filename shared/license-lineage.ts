@@ -48,9 +48,11 @@ import { normalizeDoiKey } from "./never-data-paper.js";
  * GitHub repositories, an OSF "Other" license read from the project's license file, ODC-By and
  * etalab-2.0 spellings, paper-typed records whose files are data read as datasets, and a
  * SourceDatasets DOI equal to a non-NEMAR DatasetDOI kept, the same ADR, amendment of 2026-11-28);
+ * version 8: an OSF ProjectComponent read like an OSF project, and an InC/1.0 rights statement
+ * beside a copyright-based license dropped, ADR 0139 decision 7, amendment of 2026-12-12;
  * the cache key carries it, so a record of an older version is never served.
  */
-export const RESOLVER_VERSION = "license-lineage/7";
+export const RESOLVER_VERSION = "license-lineage/8";
 
 /** The User-Agent of every registry request. It carries no contact details on purpose. */
 export const LICENSE_CHECK_USER_AGENT = "nemar-license-check/1";
@@ -2005,11 +2007,22 @@ export interface RecordLicenses {
   declared: DeclaredLicense[];
 }
 
-/** DataCite's `rightsList`, access-rights statements removed. */
+const INC_RIGHTS_STATEMENT_RE = /^https?:\/\/rightsstatements\.org\/vocab\/InC\/1\.0\/?$/i;
+
+/**
+ * DataCite's `rightsList`, with access-rights statements removed. An `InC/1.0` notice is
+ * dropped only beside a license granted by the copyright holder; waivers (`cc0`, `pddl`)
+ * keep the notice because waiving and asserting copyright requires administrator review.
+ */
 export function dataciteLicenses(rightsList: unknown): RecordLicenses {
   const values: NormalizedLicenseValue[] = [];
   const raws: string[] = [];
   const entries: Array<DeclaredLicense | null> = [];
+  const inCEntries: Array<{
+    value: NormalizedLicenseValue;
+    raw: string;
+    entry: DeclaredLicense | null;
+  }> = [];
   if (!Array.isArray(rightsList)) return { values, raws, declared: [] };
   for (const r of rightsList) {
     if (!isRecord(r)) continue;
@@ -2022,9 +2035,25 @@ export function dataciteLicenses(rightsList: unknown): RecordLicenses {
       if (value.license !== "other") break;
       value = normalizeLicense(t);
     }
+    const raw = String(r.rightsUri ?? r.rightsIdentifier ?? r.rights);
+    const entry = declared(r.rights ?? r.rightsIdentifier, r.rightsUri);
+    if (texts.some((t) => INC_RIGHTS_STATEMENT_RE.test(t.trim()))) {
+      inCEntries.push({ value, raw, entry });
+      continue;
+    }
     values.push(value);
-    raws.push(String(r.rightsUri ?? r.rightsIdentifier ?? r.rights));
-    entries.push(declared(r.rights ?? r.rightsIdentifier, r.rightsUri));
+    raws.push(raw);
+    entries.push(entry);
+  }
+  const hasHolderGrantedLicense = values.some(
+    (v) => !["other", "none", "cc0", "pddl"].includes(v.license),
+  );
+  if (!hasHolderGrantedLicense) {
+    for (const item of inCEntries) {
+      values.push(item.value);
+      raws.push(item.raw);
+      entries.push(item.entry);
+    }
   }
   return { values, raws, declared: declaredList(entries) };
 }
@@ -2097,13 +2126,13 @@ export function isPaperRecord(resourceTypeGeneral: string | null, type: string |
 }
 
 /**
- * An OSF project (ADR 0139 decision 7, amendment of 2026-11-27): an OSF DOI whose DataCite
- * resourceType is `Project`, which OSF registers as `Text` (`10.17605/osf.io/f8sq3`) or `Dataset`.
+ * An OSF project or component (ADR 0139 decision 7, amendment of 2026-12-12): an OSF DOI
+ * whose DataCite resourceType is `Project` or `ProjectComponent`, registered as `Text` or `Dataset`.
  * It holds data, and its license is read from OSF's API for the node and each child component
  * ({@link resolveOsf}), never from DataCite's rights alone.
  */
 export function isOsfProject(doi: string, resourceType: unknown): boolean {
-  return resourceType === "Project" && OSF_DOI.test(doi);
+  return (resourceType === "Project" || resourceType === "ProjectComponent") && OSF_DOI.test(doi);
 }
 
 /** A figshare collection DOI (`10.6084/m9.figshare.c.6979581.v1`) and its collection id. */

@@ -120,3 +120,8 @@ a daily check reports any job that is late or failing within a day.
 This settles the **Consequences** residual that the private `nemar-db-backup` workflow "is read only once the owner settles how".
 The owner confirmed on 2026-12-07 that the daily check reads the `nemar-db-backup` workflow through the nemarOrg GitHub App installation's Actions read permission.
 The workflow's registry entry sets `private: true` to hide its run links and workflow paths from the public tracking issue.
+
+Amendment 2026-12-12: The admin heartbeat list and the weekly report judge a GitHub row at its stored pull time while the pull is within the daily check's cadence plus grace.
+They use read time after that window expires.
+The daily check always uses its current time to decide whether to open or close the tracking issue, including when a pull returns no completed runs.
+Worker and host rows use current time in every view.

@@ -98,6 +98,7 @@ import type {
   RfcWeekFacts,
   TicketWeekFacts,
 } from "../../../shared/contract/weekly-attention.js";
+import type { ScrubUncheckedRecording } from "../../../shared/import-scrub-unchecked.js";
 import type { LineageResult } from "../../../shared/license-lineage.js";
 import type { RepullWeekFacts } from "../../../shared/repull-observability.js";
 import type {
@@ -733,6 +734,8 @@ export type DatasetTransitionResponse =
       visibility: VisibilityStepResult;
       dois: DoiStepResult[];
       warning?: string;
+      /** Private everywhere, but the data plane's cached public answer was not purged (ADR 0173). */
+      gate_purge_error?: string;
     };
 
 /**
@@ -786,6 +789,8 @@ export type UnpublishResponse =
       warning?: string;
       /** The visibility change was applied but the publication record was not reset; re-run. */
       record_error?: string;
+      /** Private everywhere, but the data plane's cached public answer was not purged (ADR 0173). */
+      gate_purge_error?: string;
     };
 
 /**
@@ -804,6 +809,33 @@ export async function unpublishDataset(
       method: "POST",
       body: JSON.stringify({ reason: opts.reason, dry_run: opts.dryRun }),
     },
+    true,
+  );
+}
+
+/** Mirrors backend/src/services/public-gate.ts's GatePurgeOutcome. */
+export type GatePurgeOutcome =
+  | { status: "purged"; attempts: number }
+  | { status: "skipped"; reason: "no-edge-cache" | "not-public" }
+  | { status: "failed"; attempts: number; error: string; key: string; datasetId: string };
+
+/** Mirrors backend/src/routes/admin/purge-gate.ts's PurgeGateResult. */
+export interface PurgeGateResponse {
+  dataset_id: string;
+  /** Null when the Worker has no `DATA_HOSTNAME`, so caches nothing. */
+  key: string | null;
+  gate_purge: GatePurgeOutcome;
+}
+
+/**
+ * Purge one dataset's cached public gate answer on the data plane (ADR 0173): the retry after an
+ * unpublish, withdrawal or deletion reported `gate_purge_error`. A failed purge is a 502, thrown as
+ * an ApiError.
+ */
+export async function purgeDatasetGate(datasetId: string): Promise<PurgeGateResponse> {
+  return request<PurgeGateResponse>(
+    `/admin/datasets/${datasetId}/purge-gate`,
+    { method: "POST", body: JSON.stringify({}) },
     true,
   );
 }
@@ -974,6 +1006,8 @@ export interface ImportJobRow {
   stage: string;
   status: string;
   last_error: string | null;
+  scrub_unchecked?: ScrubUncheckedRecording[] | null;
+  scrub_unchecked_total?: number | null;
   workflow_run_url: string | null;
   created_at: string;
   updated_at: string;
@@ -1508,7 +1542,7 @@ export interface FleetDriftResponse {
   limit: number;
   counts: Record<string, number>;
   buckets: Record<string, string[]>;
-  repos: Array<{ dataset_id: string; buckets: string[] }>;
+  repos: Array<{ dataset_id: string; buckets: string[]; note?: string }>;
 }
 
 export async function getFleetDrift(opts?: {
@@ -1524,6 +1558,23 @@ export async function getFleetDrift(opts?: {
   return request<FleetDriftResponse>(`/admin/fleet/drift${suffix}`, {}, true);
 }
 
+export interface FleetMirrorRulesetsResponse {
+  scanned: number;
+  next_after: string | null;
+  present: number;
+  missing: string[];
+  unknown: string[];
+}
+
+export async function getFleetMirrorRulesets(opts: {
+  after?: string;
+  limit: number;
+}): Promise<FleetMirrorRulesetsResponse> {
+  const qs = new URLSearchParams({ limit: String(opts.limit) });
+  if (opts.after) qs.set("after", opts.after);
+  return request<FleetMirrorRulesetsResponse>(`/admin/fleet/mirror-rulesets?${qs}`, {}, true);
+}
+
 export interface EnforceResponse {
   dataset_id: string;
   dry_run: boolean;
@@ -1534,9 +1585,14 @@ export interface EnforceResponse {
   };
 }
 
-export async function enforceDataset(datasetId: string, dryRun: boolean): Promise<EnforceResponse> {
+export async function enforceDataset(
+  datasetId: string,
+  dryRun: boolean,
+  force = false,
+): Promise<EnforceResponse> {
+  const qs = force ? "?force=true" : "";
   return request<EnforceResponse>(
-    `/admin/datasets/${datasetId}/enforce`,
+    `/admin/datasets/${datasetId}/enforce${qs}`,
     { method: "POST", body: JSON.stringify({ dry_run: dryRun }) },
     true,
   );

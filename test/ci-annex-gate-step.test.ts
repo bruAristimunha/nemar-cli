@@ -104,8 +104,9 @@ function filesWith(last?: string, count = LISTED): Record<string, string> {
 }
 
 describe("annex-gate's test step on real bun output", () => {
-  test("the list has the twenty files the job runs", () => {
-    expect(LISTED).toBe(20);
+  // Twenty-one since #3062 added test/upload-resume-adopt-uuid.test.ts (annex UUID adoption).
+  test("the list has the twenty-one files the job runs", () => {
+    expect(LISTED).toBe(21);
   });
 
   test("every file ran and every test passed: it passes and says so", () => {

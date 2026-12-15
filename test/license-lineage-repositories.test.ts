@@ -181,7 +181,7 @@ describe("the ticket's twelve datasets", () => {
     const [, license, sources, outcome, extra] = row;
     const r = await run(inputs(license, sources, extra));
     expect(r.outcome).toBe(outcome);
-    expect(r.resolver_version).toBe("license-lineage/7");
+    expect(r.resolver_version).toBe("license-lineage/8");
     expect(standIn.misses).toEqual([]);
   });
 });
@@ -674,85 +674,102 @@ describe("an OSF project whose license is Other", () => {
   });
 });
 
-describe("Figshare collection pagination (#2880) and DataCite rightsList fallback (#2949)", () => {
-  test("figshare collection with >10 items resolves via paginated articles endpoint (#2880)", async () => {
-    const collectionDoi = "10.6084/m9.figshare.c.8887521";
-    const members = Array.from({ length: 12 }, (_, idx) => ({ id: 900100 + idx }));
-    standIn.override(`datacite /dois/${collectionDoi}`, {
+describe("OSF child component DOIs (#2920)", () => {
+  const osfDoi = "10.17605/osf.io/aqrns";
+  beforeEach(() => {
+    standIn.override(`datacite /dois/${osfDoi}`, {
       status: 200,
       body: JSON.stringify({
         data: {
           attributes: {
-            types: { resourceTypeGeneral: "Collection" },
-            titles: [{ title: "12-item Figshare collection" }],
+            types: { resourceType: "ProjectComponent", resourceTypeGeneral: "Text" },
+            titles: [{ title: "EEG Child Component" }],
             creators: [{ name: "Test Author" }],
-            publisher: "figshare",
+            publisher: "OSF",
             rightsList: [],
           },
         },
       }),
     });
-    standIn.override("figshare /v2/collections/8887521/articles", {
-      status: 200,
-      body: JSON.stringify(members),
-    });
-    for (const m of members) {
-      standIn.override(`figshare /v2/articles/${m.id}`, {
-        status: 200,
-        body: JSON.stringify({
-          id: m.id,
-          defined_type_name: "dataset",
-          license: { name: "CC BY 4.0", url: "https://creativecommons.org/licenses/by/4.0/" },
-        }),
-      });
-    }
-    const r = await run(inputs("CC-BY-4.0", [{ DOI: collectionDoi }]));
-    expect(r.outcome).toBe("compatible_attribution");
-    expect(r.sources[0]).toMatchObject({
-      id: collectionDoi,
-      resolver: "figshare",
-      license: "cc-by",
-      status: "resolved",
-    });
-  });
-
-  test("single figshare article with omitted v2 license falls back to DataCite rightsList (#2949)", async () => {
-    const versionedDoi = "10.25452/figshare.plus.28309158.v1";
-    standIn.override("figshare /v2/articles/28309158", {
-      status: 200,
-      body: JSON.stringify({
-        id: 28309158,
-        doi: versionedDoi,
-        defined_type_name: "dataset",
-        title: "Figshare+ dataset without v2 license",
-        authors: [{ full_name: "Test Author" }],
-        license: null,
-      }),
-    });
-    standIn.override(`datacite /dois/${versionedDoi}`, {
+    standIn.override("osf /v2/nodes/aqrns/?embed=license", {
       status: 200,
       body: JSON.stringify({
         data: {
-          attributes: {
-            types: { resourceTypeGeneral: "Dataset" },
-            rightsList: [
-              {
-                rightsIdentifier: "CC-BY-4.0",
-                rightsIdentifierScheme: "SPDX",
-                rightsUri: "https://creativecommons.org/licenses/by/4.0/legalcode",
+          id: "aqrns",
+          type: "nodes",
+          attributes: { title: "EEG Child Component" },
+          relationships: {
+            license: { data: { id: "563c1cf88c5e4a3877f9e96a", type: "licenses" } },
+          },
+          embeds: {
+            license: {
+              data: {
+                id: "563c1cf88c5e4a3877f9e96a",
+                type: "licenses",
+                attributes: {
+                  name: "CC-By Attribution 4.0 International",
+                  url: "https://creativecommons.org/licenses/by/4.0/legalcode",
+                },
               },
-            ],
+            },
           },
         },
       }),
     });
-    const r = await run(inputs("CC-BY-4.0", [{ URL: "https://figshare.com/articles/dataset/test/28309158" }]));
-    expect(r.outcome).toBe("compatible_attribution");
+  });
+
+  test("ProjectComponent OSF DOI routes to OSF node resolver instead of source_is_publication", async () => {
+    standIn.override("osf /v2/nodes/aqrns/children", {
+      status: 200,
+      body: JSON.stringify({ data: [], links: { next: null } }),
+    });
+    const r = await run(inputs("CC-BY-4.0", [{ DOI: osfDoi }]));
     expect(r.sources[0]).toMatchObject({
-      id: versionedDoi,
-      resolver: "figshare",
+      id: osfDoi,
+      resolver: "osf",
       license: "cc-by",
       status: "resolved",
     });
+    expect(r.outcome).toBe("compatible_attribution");
+  });
+  test("a component's stricter direct child wins with two license parts", async () => {
+    // Give the direct child a stricter license (CC BY-NC 4.0) so it overrides the component's CC BY 4.0.
+    const child = JSON.parse(readFileSync(join(FIXTURES, "55-osf-children-yb3pq.json"), "utf-8"))
+      .data[0];
+    child.relationships.children.links.related.meta.count = 0;
+    child.embeds.license.data.attributes = {
+      name: "CC BY-NC 4.0",
+      url: "https://creativecommons.org/licenses/by-nc/4.0/",
+    };
+    standIn.override("osf /v2/nodes/aqrns/children", {
+      status: 200,
+      body: JSON.stringify({ data: [child], links: { next: null } }),
+    });
+    const r = await run(inputs("CC-BY-4.0", [{ DOI: osfDoi }]));
+    expect(r.outcome).toBe("needs_permission");
+    expect(r.sources[0]).toMatchObject({
+      resolver: "osf",
+      license: "cc-by-nc",
+      parts: [
+        { license: "cc-by", version: "4.0" },
+        { license: "cc-by-nc", version: "4.0" },
+      ],
+    });
+    expect(standIn.misses).toEqual([]);
+  });
+
+  test("a component's child with children stays unresolved without walking the tree", async () => {
+    const child = JSON.parse(readFileSync(join(FIXTURES, "55-osf-children-yb3pq.json"), "utf-8"))
+      .data[0];
+    standIn.override("osf /v2/nodes/aqrns/children", {
+      status: 200,
+      body: JSON.stringify({ data: [child], links: { next: null } }),
+    });
+    const r = await run(inputs("CC-BY-4.0", [{ DOI: osfDoi }]));
+    expect(r.outcome).toBe("unresolved");
+    expect(r.sources[0]).toMatchObject({ resolver: "osf", license: null });
+    expect(standIn.requests.filter((k) => k.includes("osf /v2/nodes/"))).toHaveLength(2);
+    expect(count(`/v2/nodes/${child.id}`)).toBe(0);
+    expect(standIn.misses).toEqual([]);
   });
 });

@@ -133,6 +133,23 @@ test("prints job status, tick readings and credential counts", async () => {
   expect(output).not.toContain("private-fixture");
 });
 
+test("prints the pull time only for GitHub jobs", async () => {
+  const pullTime = "2026-12-10 12:00:00";
+  const row = { last_ok_at: "2026-12-10 11:50:00", last_outcome: "ok", updated_at: pullTime };
+  const output = await readLedger([], {
+    ...LEDGER,
+    jobs: [
+      { id: "health-monitor", source: "github", status: "on_time", row },
+      { id: "nightly-tests", source: "github", status: "unreadable", row: null },
+      { id: "tick-30m", source: "worker", status: "late", row },
+    ],
+  });
+  expect(output.split("\n").filter((line) => line.includes("pulled:"))).toEqual([
+    `  health-monitor  on_time  last ok: ${row.last_ok_at}  last outcome: ok  pulled: ${pullTime}`,
+    "  nightly-tests  unreadable  last ok: never  last outcome: none  pulled: never",
+  ]);
+});
+
 test("--late shows jobs that are late, failing or never reported", async () => {
   const output = await readLedger(["--late"]);
   expect(output).toContain("tick-daily");
