@@ -3085,6 +3085,47 @@ class SourceDriftTest(_DriftRepoTestCase):
         )
         self.assert_clones_deleted()
 
+    def test_a_repository_that_breaks_the_check_is_unchecked_and_the_scan_goes_on(self):
+        broken = "nm000002"
+        rows = []
+        for dataset_id in ("nm000001", broken, "nm000003"):
+            _, source = self.drifted_repo(dataset_id)
+            rows.append(self.row(dataset_id, source))
+        # This ref matches the ls-remote pattern and makes its output non-UTF-8.
+        repo = self.repos / broken
+        head = self.git(repo, "rev-parse", "HEAD")
+        with open(repo / ".git" / "packed-refs", "ab") as refs:
+            refs.write(head.encode() + b" refs/tags/\xff/refs/heads/main\n")
+
+        code, out, report = self.run_tool(self.catalog(rows))
+
+        self.assertEqual(code, find_source_drift.EXIT_REQUEUE)
+        self.assertEqual(
+            self.classes(report),
+            {"nm000001": "recording_changed", broken: "unchecked", "nm000003": "recording_changed"},
+        )
+        failed = next(r for r in report["datasets"] if r["dataset_id"] == broken)
+        reason = "the check failed: UnicodeDecodeError"
+        self.assertEqual(
+            failed,
+            {
+                "dataset_id": broken,
+                "zarr_status": "ready",
+                "source_commit": rows[1]["zarr_source_commit"],
+                "head_commit": None,
+                "class": "unchecked",
+                "reason": reason,
+            },
+        )
+        self.assertIn(f"unchecked {broken}: {reason}", out)
+        self.assertIn(f"{broken}: unchecked", self.stderr)
+        # The report header records the configured Git base as provenance.
+        result_text = {key: value for key, value in report.items() if key != "git_base"}
+        self.assertNotIn(str(self.repos), json.dumps(result_text))
+        self.assertNotIn(str(self.repos), out)
+        self.assertNotIn(str(self.repos), self.stderr)
+        self.assert_clones_deleted()
+
     def test_a_metadata_only_change_is_not_a_recording_change(self):
         # The guard that keeps the scan from asking for a reconversion of every
         # dataset whose README was edited. A sidecar JSON sits beside the
