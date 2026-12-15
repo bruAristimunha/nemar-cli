@@ -5818,7 +5818,7 @@ fleetCommand
       }
 
       if (options.json) {
-        console.log(JSON.stringify(options.apply ? { ...page, applied } : page, null, 2));
+        await writeJson(options.apply ? { ...page, applied } : page, 2);
       } else {
         console.log(
           `Scanned ${page.scanned}: ${page.present} present, ${page.missing.length} missing, ${page.unknown.length} unknown`,
@@ -8982,7 +8982,7 @@ a public one only pays one catalog read on its next request. Exits 1 when the pu
       return;
     }
     if (options.json) {
-      console.log(JSON.stringify(result, null, 2));
+      await writeJson(result, 2);
       return;
     }
     const outcome = result.gate_purge;
