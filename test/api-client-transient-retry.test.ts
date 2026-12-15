@@ -1,8 +1,9 @@
 /**
  * A read the CLI sends through `request()` waits out a transient backend condition (#1995): a 503
  * with `Retry-After` is retried after that many seconds (capped at 30, at most twice). Any other 5xx
- * is sent once, since routes answer them on purpose; a write is sent exactly once; the maintenance
- * 503 is not retried; `retryTransient: false` opts a read out; and a caller's abort ends the wait.
+ * is sent once, since routes answer them on purpose; a 503 write is sent exactly once; a short 429
+ * is retried for any method; the maintenance 503 is not retried; `retryTransient: false` opts out
+ * of both the 429 and the 503 retry; and a caller's abort ends the wait.
  *
  * Driven against a loopback `Bun.serve` stand-in that counts requests, through the real `request()`.
  * The wait goes through `setTransientRetrySleepForTests`, so nothing sleeps on the wall clock.
