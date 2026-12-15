@@ -321,6 +321,13 @@ jobs:
       - name: Lint the MCP operational scripts
         run: uvx ruff check --target-version py312 --line-length 100 --extend-select E501,I,UP,B scripts/mcp/
 
+      # scripts/zarr/ruff.toml pins the version (required-version), so a run with another ruff fails
+      # loudly instead of reformatting differently (#2980).
+      - name: Lint and format check the zarr scripts
+        run: |
+          uvx ruff@0.17.7 check scripts/zarr
+          uvx ruff@0.17.7 format --check scripts/zarr
+
       # jsonschema + pyarrow ONLY -- deliberately not the whole requirements.txt.
       # This job is the fast, pure-Python tier: it has no biosigIO/MNE/zarr and
       # the tests that need them self-skip (`patch-duration-test` below is the
