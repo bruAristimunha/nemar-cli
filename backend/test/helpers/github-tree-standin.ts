@@ -144,9 +144,6 @@ export function useTreeStandin(github: ReturnType<typeof githubTreeStandin>) {
     if (request.method === "HEAD" && url.hostname === "raw.githubusercontent.com") {
       return originalFetch(new Request(`${origin}/__raw${url.pathname}`, request));
     }
-    if (request.method === "POST" && url.href === "https://api.resend.com/emails") {
-      return originalFetch(new Request(`${origin}/__resend/emails`, request));
-    }
     refused.push(url.href);
     throw new Error(`Unexpected outbound request to ${url.href}`);
   }) as typeof fetch;

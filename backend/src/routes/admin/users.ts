@@ -47,6 +47,7 @@ import { DOCS_GRANTS_PURGE_SQL, DOCS_REVOKE_ALL_SQL } from "../../services/docs-
 import {
   ADMIN_ALERT_CATEGORIES,
   type EmailPreferences,
+  isMailConfigured,
   resolveEmailConfig,
   sendRevocationEmail,
   sendUploadAccessGrantedEmail,
@@ -281,31 +282,25 @@ async function finalizeApproval(
   // completes in dev/test.
   let emailSent = false;
   try {
-    if (c.env.RESEND_API_KEY) {
+    if (isMailConfigured(c.env)) {
       const { fromEmail, replyTo, isDev } = resolveEmailConfig(c.env);
       if (user.username) {
         await sendUploadAccessGrantedEmail(
           user.email,
           user.username,
-          c.env.RESEND_API_KEY,
           fromEmail,
           replyTo,
           isDev,
           c.env,
         );
       } else {
-        await sendWebUploadAccessGrantedEmail(
-          user.email,
-          c.env.RESEND_API_KEY,
-          fromEmail,
-          replyTo,
-          isDev,
-          c.env,
-        );
+        await sendWebUploadAccessGrantedEmail(user.email, fromEmail, replyTo, isDev, c.env);
       }
       emailSent = true;
     } else {
-      console.error(`RESEND_API_KEY unset; upload-access email not sent for user id=${user.id}`);
+      console.error(
+        `the EMAIL send_email binding is not configured; upload-access email not sent for user id=${user.id}`,
+      );
     }
   } catch (error) {
     console.error("Failed to send upload-access email:", error);
@@ -894,15 +889,7 @@ async function finishRevocation(
   if (recorded) {
     try {
       const { fromEmail, replyTo, isDev } = resolveEmailConfig(c.env);
-      await sendRevocationEmail(
-        user.email,
-        user.username,
-        c.env.RESEND_API_KEY,
-        fromEmail,
-        replyTo,
-        isDev,
-        c.env,
-      );
+      await sendRevocationEmail(user.email, user.username, fromEmail, replyTo, isDev, c.env);
       emailSent = true;
     } catch (error) {
       console.error("Failed to send revocation email:", error);
@@ -2459,7 +2446,6 @@ export function registerUsersRoutes(admin: AdminRouter): void {
       const { fromEmail, replyTo, isDev } = resolveEmailConfig(c.env);
       const result = await sendBroadcast(
         db,
-        c.env.RESEND_API_KEY,
         fromEmail,
         {
           sentById: user.id,
