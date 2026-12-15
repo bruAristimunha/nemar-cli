@@ -147,6 +147,10 @@ const BLOCK_MESSAGES: Record<PublicationBlockReason, string> = {
     "The identifier screen found information that identifies a participant (a name, birth date or record number, for example in EDF/BDF headers or sidecar files). Remove it, push the change, and request publication again; that re-runs the screen. The kinds and counts it found are listed under the identifier screen below.",
 };
 
+/** Message shown when a minimum-requirements block recorded the commit it judged. */
+export const MIN_REQUIREMENTS_RECHECK_MESSAGE =
+  "The dataset does not meet the minimum submission requirements. Fix the stated items and push the fix to main: NEMAR checks the request again when main changes, or at once if you re-request publication.";
+
 /**
  * Message for a stored block_reason, or a generic one for an unknown value.
  *
@@ -157,9 +161,6 @@ const BLOCK_MESSAGES: Record<PublicationBlockReason, string> = {
  * a sentence. `??` cannot rescue that: the value is not nullish. The website's
  * own copy of this table caught it in their tests (nemarOrg/website#306).
  */
-export const MIN_REQUIREMENTS_RECHECK_MESSAGE =
-  "The dataset does not meet the minimum submission requirements. Fix the stated items and push the fix to main: NEMAR checks the request again when main changes, or at once if you re-request publication.";
-
 function blockMessage(
   reason: string | null | undefined,
   minRequirementsHead?: string | null,
