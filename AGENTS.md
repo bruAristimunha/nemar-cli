@@ -63,7 +63,7 @@ The band table, the fixture gate and the fixtures: [`.rules/datasets-and-fixture
 
 ### Dev D1 shares production users and the GitHub org
 
-Dev D1 `users` still holds roughly 609 real email addresses behind a live `RESEND_API_KEY`, and the `nemarDatasets` org is shared between prod and dev:
+Dev D1 `users` still holds roughly 609 real email addresses behind a live `send_email` binding (`EMAIL`, which restricts the senders to `test.nemar.org` but not the recipients), and the `nemarDatasets` org is shared between prod and dev:
 a dev job that selects users by a generic predicate can email real people, and a cascade delete can destroy a real repo.
 
 - Do not re-seed production `nm`/`ds` rows into dev D1 (ADR 0009).

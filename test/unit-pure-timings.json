@@ -1135,6 +1135,7 @@
     "test/readers-zip.test.ts": 867,
     "test/readme-badge-plan.test.ts": 4,
     "test/reaudit-loop.test.ts": 85,
+    "test/recording-count-multifile.test.ts": 250,
     "test/recording-stats.test.ts": 8,
     "test/recover-datasets.test.ts": 7,
     "test/reindex-lines.unit.test.ts": 108,

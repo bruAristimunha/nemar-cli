@@ -42,8 +42,8 @@ import {
 } from "../src/services/bucket-policy";
 import { hashApiKey } from "../src/services/token";
 import type { Bindings, Variables } from "../src/types/bindings";
+import { CAPTURE_EMAIL, type SentMail, sendsTo, withMailCapture } from "./helpers/cloudflare-email";
 import { freshDb, realD1 } from "./helpers/d1";
-import { type CapturedEmail, sendsTo, withFakeResend } from "./helpers/resend";
 import { type S3ManifestStandin, startS3ManifestStandin } from "./helpers/s3-manifest-standin";
 
 const BUCKET = "nemar";
@@ -124,7 +124,7 @@ async function seedUser(): Promise<void> {
   );
 }
 
-/** Admin mail is opted in only inside `withFakeResend`, so nothing can reach Resend. */
+/** Admin mail is opted in only inside `withMailCapture`, so nothing can reach a mail provider. */
 let notify = false;
 
 function env(): Bindings {
@@ -132,7 +132,7 @@ function env(): Bindings {
     ? {
         DEV_ADMIN_NOTIFICATIONS: "1",
         DEV_EMAIL_ALLOWLIST: ADMIN_EMAIL,
-        RESEND_API_KEY: "re_test",
+        EMAIL: CAPTURE_EMAIL,
         FROM_EMAIL: "NEMAR <noreply@nemar.org>",
       }
     : {};
@@ -334,17 +334,17 @@ describe("POST /datasets: a failed carve-out rolls the create back (#2497)", () 
   });
 });
 
-/** Run `fn` with admin mail opted in and captured by the local Resend stand-in. */
-async function withAdminMail(fn: (calls: CapturedEmail[]) => Promise<void>): Promise<void> {
+/** Run `fn` with admin mail opted in and captured by the recording EMAIL binding. */
+async function withAdminMail(fn: (calls: SentMail[]) => Promise<void>): Promise<void> {
   notify = true;
   try {
-    await withFakeResend(fn);
+    await withMailCapture(fn);
   } finally {
     notify = false;
   }
 }
 
-function adminSubjects(calls: CapturedEmail[]): string[] {
+function adminSubjects(calls: SentMail[]): string[] {
   return sendsTo(calls, ADMIN_EMAIL).map((m) => m.subject);
 }
 
