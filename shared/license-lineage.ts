@@ -2286,15 +2286,7 @@ type MemberLicense =
   | { kind: "unknown" }
   | { kind: "failed"; status: SourceStatus; url: string };
 
-/**
- * One figshare collection member's license, read as a figshare article has always been (its
- * `license`, the collection's own rights never standing in for it); when figshare gives no license,
- * the member is completed from its DataCite `rightsList`, used only when every entry
- * `dataciteLicenses` keeps is a recognized license (none `other` or `none`), with the lineage's
- * retries (amendment of 2026-12-14, #2949). A read that fails (5xx, timeout, 404, a body that is
- * not a record) is a failed read, so the collection is asked again; a member with no usable
- * license is `unknown`, so the collection is `unresolved`.
- */
+/** Result of reading a record's DataCite `rightsList` when figshare omits its own license. */
 type DataciteRightsFallback =
   | { kind: "failed"; status: SourceStatus; url: string }
   | { kind: "unknown" }
@@ -2335,6 +2327,15 @@ async function readDataciteRights(doi: string, o: FetchContext): Promise<Datacit
   return { kind: "unknown" };
 }
 
+/**
+ * One figshare collection member's license, read as a figshare article has always been (its
+ * `license`, the collection's own rights never standing in for it); when figshare gives no license,
+ * the member is completed from its DataCite `rightsList`, used only when every entry
+ * `dataciteLicenses` keeps is a recognized license (none `other` or `none`), with the lineage's
+ * retries (amendment of 2026-12-14, #2949). A read that fails (5xx, timeout, 404, a body that is
+ * not a record) is a failed read, so the collection is asked again; a member with no usable
+ * license is `unknown`, so the collection is `unresolved`.
+ */
 async function resolveCollectionMember(id: number, o: FetchContext): Promise<MemberLicense> {
   const url = `${o.bases.figshare}/v2/articles/${id}`;
   const got = await o.get(url);

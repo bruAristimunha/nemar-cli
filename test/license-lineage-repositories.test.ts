@@ -1077,16 +1077,18 @@ describe("Figshare collections of up to 100 members and the DataCite rightsList 
       figshareArticleBody(memberId, { doi: memberDoi, license: null }),
     );
     standIn.override(`datacite /dois/${memberDoi}?`, { status: 503, body: "unavailable" });
-    const cache = new Map<string, SourceRecord>();
-    const r = await resolveLicenseLineage(inputs("CC-BY-4.0", [{ DOI: colDoi }]), {
-      bases: standIn.bases,
-      timeoutMs: 2_000,
-      retryDelayMs: 0,
-      cache,
-    });
-    expect(r.outcome).toBe("unresolved");
-    expect(r.sources[0].status).toBe("fetch_failed");
-    expect(cache.has(colDoi)).toBe(false);
+    const cache = mapCache();
+    const r1 = await run(inputs("CC-BY-4.0", [{ DOI: colDoi }]), { cache, retry: NO_RETRY });
+    expect(r1.outcome).toBe("unresolved");
+    expect(r1.sources[0]).toMatchObject({ resolver: null, status: "fetch_failed" });
+    expect(r1.sources[0].evidence_url).toContain("990102");
+    expect(count(`/dois/${memberDoi}`)).toBe(1);
+    expect(await cache.get(`doi:${colDoi.toLowerCase()}`)).toBeUndefined();
+    const r2 = await run(inputs("CC-BY-4.0", [{ DOI: colDoi }]), { cache, retry: NO_RETRY });
+    expect(r2.outcome).toBe("unresolved");
+    expect(r2.sources[0]).toMatchObject({ resolver: null, status: "fetch_failed" });
+    expect(count(`/dois/${memberDoi}`)).toBe(2);
+    expect(standIn.misses).toEqual([]);
   });
 
   test("collection member without figshare license: DataCite 404 leaves collection unresolved", async () => {
