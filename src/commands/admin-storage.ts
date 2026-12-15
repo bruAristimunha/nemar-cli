@@ -19,6 +19,7 @@ import {
 import { failMessage, failWith, requireSignedIn } from "../lib/admin-command.js";
 import { request } from "../lib/api/client.js";
 import { computeRefusalCode } from "../lib/api/compute.js";
+import { writeJson } from "../lib/json-output.js";
 import { plain } from "../lib/terminal-text.js";
 
 const REWRITE_HELP = `
@@ -91,7 +92,7 @@ storagePolicyCommand
         storagePolicyRewriteResponseSchema,
       );
       if (json) {
-        console.log(JSON.stringify(res, null, 2));
+        await writeJson(res, 2);
         return;
       }
       printRewrite(res);

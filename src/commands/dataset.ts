@@ -263,6 +263,7 @@ import {
   writeSnapshotStamp,
 } from "../lib/http-download.js";
 import { identifierScreenLines } from "../lib/identifier-screen-display.js";
+import { writeJson, writeJsonText } from "../lib/json-output.js";
 import {
   detectLicense,
   ensureLicenseFile,
@@ -631,10 +632,10 @@ datasetCommand
 
       if (options.json) {
         if (!reportFile) {
-          console.log(withValidatorVersion(stdout));
+          await writeJsonText(`${withValidatorVersion(stdout)}\n`);
         } else if (stdout.trim()) {
           // The report is in the file, so stdout is empty by design; pass on anything else as it is.
-          console.log(stdout);
+          await writeJsonText(`${stdout}\n`);
         }
       } else {
         if (stdout.trim()) {
@@ -2158,7 +2159,7 @@ Examples:
 
     // JSON output
     if (options.json) {
-      console.log(JSON.stringify(datasetInfo, null, 2));
+      await writeJson(datasetInfo, 2);
       return;
     }
 
@@ -2791,21 +2792,18 @@ Examples:
     const totalCount = response.total_count ?? response.count;
 
     if (options.json) {
-      console.log(
-        JSON.stringify(
-          {
-            datasets,
-            total_count: totalCount,
-            limit,
-            offset,
-            fallback: response.fallback,
-            warning: response.warning,
-            excluded_unknown: response.excluded_unknown,
-            excluded_unknown_by_facet: response.excluded_unknown_by_facet,
-          },
-          null,
-          2,
-        ),
+      await writeJson(
+        {
+          datasets,
+          total_count: totalCount,
+          limit,
+          offset,
+          fallback: response.fallback,
+          warning: response.warning,
+          excluded_unknown: response.excluded_unknown,
+          excluded_unknown_by_facet: response.excluded_unknown_by_facet,
+        },
+        2,
       );
       // Epic #1144 phase 5b (#1149), D3: fire-and-forget, after output is
       // rendered, never awaited -- this list call just proved the API is
@@ -2973,7 +2971,7 @@ Examples:
       spinner.stop();
 
       if (options.json) {
-        console.log(JSON.stringify(response, null, 2));
+        await writeJson(response, 2);
         triggerOpportunisticRefresh();
         return;
       }
@@ -4686,7 +4684,7 @@ Examples:
       spinner.stop();
 
       if (options.json) {
-        console.log(JSON.stringify(result, null, 2));
+        await writeJson(result, 2);
         return;
       }
 
@@ -4976,7 +4974,7 @@ Examples:
       spinner.stop();
 
       if (options.json) {
-        console.log(JSON.stringify(result, null, 2));
+        await writeJson(result, 2);
         return;
       }
 
@@ -7014,7 +7012,7 @@ Examples:
         spinner.stop();
 
         if (options.json) {
-          console.log(JSON.stringify(manifest, null, 2));
+          await writeJson(manifest, 2);
         } else {
           console.log(chalk.bold(`Manifest: ${datasetId} ${manifest.version}`));
           if (manifest.doi) {
@@ -7270,7 +7268,7 @@ Examples:
     }
     const result = await resolveLicenseLineage(inputs, { bases: licenseCheckBases() });
     const matcher = licenseMatcherOf(root);
-    if (options.json) console.log(JSON.stringify({ ...result, license_matcher: matcher }, null, 2));
+    if (options.json) await writeJson({ ...result, license_matcher: matcher }, 2);
     else
       for (const line of [...lineageLines(result), ...licenseMatcherLines(matcher)])
         console.log(line);

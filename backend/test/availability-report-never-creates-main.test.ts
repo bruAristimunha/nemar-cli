@@ -95,6 +95,7 @@ const rawReports = new Map<string, string>();
 const OVERSIZED = "\u0000oversized";
 const repoVisible = new Map<string, boolean>();
 let previousGithubUrl: string | undefined;
+let onManifestRead: (() => void) | undefined;
 
 /** One complete object, so a successful report has something real to compare. */
 const ANNEX_KEY = "SHA256E-s5--abc.edf";
@@ -202,7 +203,10 @@ beforeAll(() => {
           { status: 200 },
         );
       }
-      if (/^\/[^/]+\/version\/v1\.0\.0\.json$/.test(url.pathname)) {
+      if (/^\/[^/]+\/version\/v[12]\.0\.0\.json$/.test(url.pathname)) {
+        const hook = onManifestRead;
+        onManifestRead = undefined;
+        hook?.();
         return Response.json({ files: { "sub-01/eeg/a.edf": { key: ANNEX_KEY, size: 5 } } });
       }
       return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
@@ -868,7 +872,7 @@ describe("the dataset_availability summary", () => {
       .all();
   const markStamped = (id: string) =>
     db.run(
-      `UPDATE datasets SET sweep_stamps = json_object('availability_report_at', '2026-10-01 00:00:00') WHERE dataset_id = '${id}'`,
+      `UPDATE datasets SET sweep_stamps = json_object('availability_report_at', '2026-10-01 00:00:00', 'availability_report_version_source', json_array(latest_version_doi, NULL)) WHERE dataset_id = '${id}'`,
     );
   const committed = (id: string, over: Record<string, unknown> = {}) =>
     JSON.stringify({
@@ -991,4 +995,83 @@ describe("the dataset_availability summary", () => {
     expect(second.summaries.examined).toBe(2);
     expect(db.query("SELECT COUNT(*) AS n FROM dataset_availability").get()).toEqual({ n: 52 });
   });
+});
+
+describe("availability reports are stamped for the version they judged", () => {
+  test("a changed version is swept once, even though stamping bumps updated_at", async () => {
+    seedDataset("nm000360");
+    refState.set("nm000360", "present");
+    expect((await sweep()).written).toBe(1);
+    db.run(
+      "UPDATE datasets SET latest_version_doi = '10.82901/nemar.nm000360.v2.0.0', updated_at = '2000-01-01' WHERE dataset_id = 'nm000360'",
+    );
+    events = [];
+    const changed = await sweep();
+    expect(changed.processed).toBe(1);
+    expect(changed.written).toBe(1);
+    expect(changed.remaining).toBe(0);
+    expect(puts()).toHaveLength(1);
+    expect(JSON.parse(atob(puts()[0]?.body?.content ?? "")).version).toBe("2.0.0");
+    expect(
+      db
+        .query<{ version: string }, []>(
+          "SELECT json_extract(sweep_stamps, '$.availability_report_version') AS version FROM datasets WHERE dataset_id = 'nm000360'",
+        )
+        .get()?.version,
+    ).toBe("2.0.0");
+    db.run("UPDATE datasets SET updated_at = '2099-01-01' WHERE dataset_id = 'nm000360'");
+    events = [];
+    expect((await sweep()).processed).toBe(0);
+    expect(puts()).toHaveLength(0);
+  });
+
+  test("anonymous versions without a DOI are refreshed once too", async () => {
+    seedDataset("nm000360", { version: "none" });
+    refState.set("nm000360", "present");
+    db.run(
+      "INSERT INTO dataset_versions (dataset_id, version, doi, created_at) VALUES ('nm000360', '1.0.0', 'anonymous-v1', '2026-01-01')",
+    );
+    expect((await sweep()).written).toBe(1);
+    db.run(
+      "INSERT INTO dataset_versions (dataset_id, version, doi, created_at) VALUES ('nm000360', '2.0.0', 'anonymous-v2', '2026-02-01')",
+    );
+    expect((await sweep()).written).toBe(1);
+    expect((await sweep()).processed).toBe(0);
+  });
+});
+
+test("a version arriving during the report remains a candidate after the old report is stamped", async () => {
+  seedDataset("nm000360");
+  refState.set("nm000360", "present");
+  onManifestRead = () =>
+    db.run(
+      "UPDATE datasets SET latest_version_doi = '10.82901/nemar.nm000360.v2.0.0' WHERE dataset_id = 'nm000360'",
+    );
+  const first = await sweep();
+  expect(first.written).toBe(1);
+  expect(first.remaining).toBe(1);
+  expect(JSON.parse(atob(puts()[0]?.body?.content ?? "")).version).toBe("1.0.0");
+  expect((await sweep()).written).toBe(1);
+  expect((await sweep()).processed).toBe(0);
+});
+
+test("a timestamp change cannot reselect the same judged version", async () => {
+  seedDataset("nm000360");
+  refState.set("nm000360", "present");
+  expect((await sweep()).written).toBe(1);
+  // Keep the version stamp but age its timestamp. The real update trigger sets
+  // updated_at to now, proving that updated_at is strictly after the report.
+  db.run(
+    "UPDATE datasets SET sweep_stamps = json_set(sweep_stamps, '$.availability_report_at', '2000-01-01 00:00:00') WHERE dataset_id = 'nm000360'",
+  );
+  expect(
+    db
+      .query<{ newer: number }, []>(
+        "SELECT datetime(updated_at) > datetime(json_extract(sweep_stamps, '$.availability_report_at')) AS newer FROM datasets WHERE dataset_id = 'nm000360'",
+      )
+      .get()?.newer,
+  ).toBe(1);
+  events = [];
+  expect((await sweep()).processed).toBe(0);
+  expect(puts()).toHaveLength(0);
 });

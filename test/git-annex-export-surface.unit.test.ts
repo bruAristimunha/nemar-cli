@@ -192,6 +192,7 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "getRemoteUuid",
     "listAnnexedKeys",
     "parseCopyJson",
+    "parsePathKeys",
     "setKeyPresent",
   ],
   "repo-state": [
@@ -281,6 +282,8 @@ const INTERNAL_WIRING = [
   "copyPathsToAnnexRemote",
   "getAnnexKeysForPaths",
   "listAnnexedKeys",
+  // The NUL-separated key and path pairs, shared by every key listing (#3116).
+  "parsePathKeys",
   // The content-byte bound of copyPathsToAnnexRemote's chunks under a refreshing credential
   // source (#3069), pure and exported for its unit test.
   "COPY_CHUNK_MAX_CONTENT_BYTES",
