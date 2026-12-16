@@ -3,7 +3,7 @@
   "description": "nemar-ica's product with every view, copied byte for byte from nemarOrg/nemar-process at source_commit (its README says how it is made): each copy's path here, its path in that repository, its size and its SHA-256. The fixture of the backend's quality phases B1 and B2 (ADR 0137, nemar-cli #2341).",
   "note": "Do not hand-edit; copy again from nemar-process with git show <source_commit>:<source> and update this file.",
   "source": "https://github.com/nemarOrg/nemar-process",
-  "source_commit": "d22ff689efafaf6365875a2d87ec63fc5ff87ca8",
+  "source_commit": "daea39a5d4e2f3d255084077cc288bad0243572d",
   "attribution": "Derived from OpenNeuro ds007823 v1.0.1 (NEMAR on007823), CC0 1.0; see nemar-process tests/fixtures/eeg/README.md.",
   "files": [
     {
@@ -22,13 +22,13 @@
       "path": "product/desc-nemarica_dataquality.json",
       "source": "tests/fixtures/ica-views/product/desc-nemarica_dataquality.json",
       "size": 7699,
-      "sha256": "91a37aabb1d7421bfe2a7db8d7f5d587432773fae7f435ac458d460a7c975ccb"
+      "sha256": "75ee8fd2844bc58afb28c7af45e2a42b4c74e2539fb5896253c090753123f7d1"
     },
     {
       "path": "product/desc-nemarica_recordings.tsv",
       "source": "tests/fixtures/ica-views/product/desc-nemarica_recordings.tsv",
       "size": 719,
-      "sha256": "0e4aa0cea623751a197a08b32ba08b527beb2c958f9d4fe7aa5cfe71dd62c6a9"
+      "sha256": "91b7b61348893942861991ea64c13932f3671ba5f4e330a1fa5c527c0e251491"
     },
     {
       "path": "product/desc-nemarica_runner.json",
@@ -39,8 +39,8 @@
     {
       "path": "product/desc-nemarica_signalJourney.json",
       "source": "tests/fixtures/ica-views/product/desc-nemarica_signalJourney.json",
-      "size": 29007,
-      "sha256": "f69fe4f553a119aae5535a8f8a4c50af0903878c0c2685b452c283bad01fb2ae"
+      "size": 29008,
+      "sha256": "e98e4d386455c3d34c26bd2a51cbf2bd57e7b14916fcc79b59002d53ea2efdf3"
     },
     {
       "path": "product/sub-CUCOV076/eeg/sub-CUCOV076_task-COVID_desc-nemarica_asr.json",
@@ -81,8 +81,8 @@
     {
       "path": "product/sub-CUCOV076/eeg/sub-CUCOV076_task-COVID_desc-nemarica_ica.json",
       "source": "tests/fixtures/ica-views/product/sub-CUCOV076/eeg/sub-CUCOV076_task-COVID_desc-nemarica_ica.json",
-      "size": 10051,
-      "sha256": "81adc6f57dd53bf344356b81c62843bdcb282f4f0094bbe07a40bfc300f9a4b8"
+      "size": 10240,
+      "sha256": "5dd128ab427ecaa5740b4c74b1b72948588586bffbf157cb146e7cbbb99dd74a"
     },
     {
       "path": "product/sub-CUCOV076/eeg/sub-CUCOV076_task-COVID_desc-nemarica_icclasses.json",
@@ -117,8 +117,8 @@
     {
       "path": "product/sub-CUCOV076/eeg/sub-CUCOV076_task-COVID_desc-nemarica_signalJourney.json",
       "source": "tests/fixtures/ica-views/product/sub-CUCOV076/eeg/sub-CUCOV076_task-COVID_desc-nemarica_signalJourney.json",
-      "size": 86587,
-      "sha256": "58e1d72d3765acce2cf68dba6fb7b8546debd986ace72180d61056ddfa87eec3"
+      "size": 86860,
+      "sha256": "ba530a754bb0bc582b232ce7600eba6044274b147603a657f11d246883889679"
     },
     {
       "path": "product/sub-CUCOV076/eeg/sub-CUCOV076_task-COVID_desc-nemarica_spectrum.tsv",
