@@ -348,8 +348,10 @@ const checkpoint = (name: DeclarableCheckpoint, steps: readonly string[]): Recip
  * eegprep's block in nemar-process `uv.lock`, which is what the image installs from the pin in its
  * `pyproject.toml` (the suffix is added by `recipes/nemar_process/common/versions.py`). It moves with that
  * pin, and the `+<commit>` suffix goes when the images move to an eegprep release installed from an index.
+ * An eegprep pin move changes the engine in the derivative key. The recipe versions follow nemar-process's
+ * separate recipe versioning rule (docs/recipes.md, "What a change stands for", nemarOrg/nemar-cli#3146).
  */
-const RECIPE_ENGINE = "eegprep@0.5.0+172b4d483ba64782a42a27fcc928162a39708db7";
+const RECIPE_ENGINE = "eegprep@0.6.0+67ee52f33b7566f96b15b3549a1a0949cf9f1e51";
 
 /** nemar-floor's checkpoint map from 1.0.0-b3 to 1.0.0-b5, kept for those retired versions. */
 const FLOOR_CHECKPOINTS_TO_B5: readonly RecipeCheckpoint[] = Object.freeze([
