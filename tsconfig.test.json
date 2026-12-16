@@ -81,6 +81,7 @@
     "test/datalad-commands.test.ts",
     "test/dataset-landing-url.test.ts",
     "test/dataset-push-cli.test.ts",
+    "test/dataset-screen-s3-headers.test.ts",
     "test/dataset-screen-spawn.test.ts",
     "test/dataset-screen.test.ts",
     "test/dataset-workflow-parity.test.ts",

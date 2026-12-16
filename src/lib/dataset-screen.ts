@@ -37,12 +37,16 @@
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { S3Client } from "bun";
 import type { Command } from "commander";
 import {
+  type EntryReadOptions,
   LOCAL_SCAN_LIMITS,
   type ManifestEntry,
+  RunAborted,
   type ScanExtras,
   createContext,
+  readHead,
   scanDatasetFromManifest,
 } from "../../scripts/identifier-fleet-lib.js";
 import {
@@ -84,6 +88,11 @@ import {
   foldOddFormats,
 } from "../../shared/identifier-screen-report.js";
 import { markReportedExit } from "./debug-log.js";
+import {
+  NEMAR_S3_REMOTE_NAME,
+  bucketBaseUrl,
+  loopbackTestEndpoint,
+} from "./git-annex/s3-remote.js";
 import { identifierScreenLines } from "./identifier-screen-display.js";
 import { writeJson } from "./json-output.js";
 import { createLocalReader, walkDatasetTree } from "./upload/identifier-preflight.js";
@@ -316,6 +325,226 @@ export class AnnexObjects {
 }
 
 // ---------------------------------------------------------------------------------------
+// S3 special-remote header fallback (for `screen --committed` without local materialization)
+// ---------------------------------------------------------------------------------------
+
+/** An unencrypted, key-addressed git-annex S3 special remote parsed from `git-annex:remote.log`. */
+export interface AnnexS3Remote {
+  name: string;
+  bucket: string;
+  /** Normalized prefix: empty or ending with a single `/`, never starting with `/`. */
+  fileprefix: string;
+  region: string;
+  publicUrl?: string;
+  host?: string;
+  port?: string;
+  protocol?: string;
+  requestStyle?: string;
+}
+
+/** Function that range-reads `n` header bytes of an unmaterialized annex key from S3. */
+export type RemoteAnnexReader = (
+  key: string,
+  n: number,
+  options: EntryReadOptions,
+) => Promise<Uint8Array>;
+
+const PRESIGN_SECONDS = 900;
+
+function normalizeFilePrefix(raw: string | undefined): string {
+  const trimmed = (raw ?? "").replace(/^\/+/, "").replace(/\/+$/, "");
+  return trimmed ? `${trimmed}/` : "";
+}
+
+function normalizeS3Region(datacenter: string | undefined): string {
+  const value = (datacenter ?? "").trim();
+  if (!value) return "us-east-2";
+  if (value.toUpperCase() === "US") return "us-east-1";
+  return value;
+}
+
+/**
+ * Parse the git-annex branch's `remote.log` and return the best unencrypted, key-addressed S3
+ * special remote (preferring `nemar-s3`), or null when none is configured. Pure.
+ */
+export function parseAnnexS3Remote(remoteLog: string): AnnexS3Remote | null {
+  const latest = new Map<string, { at: number; order: number; fields: Map<string, string> }>();
+  let order = 0;
+  for (const line of remoteLog.split("\n")) {
+    const tokens = line.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length < 2) continue;
+    const uuid = tokens[0] as string;
+    const fields = new Map<string, string>();
+    for (const token of tokens.slice(1)) {
+      const eq = token.indexOf("=");
+      if (eq > 0) fields.set(token.slice(0, eq), token.slice(eq + 1));
+    }
+    const at = Number.parseFloat((fields.get("timestamp") ?? "").replace(/s$/, ""));
+    const stamp = Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY;
+    order += 1;
+    const prior = latest.get(uuid);
+    if (!prior || stamp > prior.at || (stamp === prior.at && order > prior.order)) {
+      latest.set(uuid, { at: stamp, order, fields });
+    }
+  }
+
+  const candidates: Array<{ uuid: string; remote: AnnexS3Remote }> = [];
+  for (const [uuid, { fields }] of latest) {
+    if (fields.get("type") !== "S3") continue;
+    if (fields.get("encryption") !== "none") continue;
+    if (fields.get("exporttree") === "yes" || fields.get("importtree") === "yes") continue;
+    if (fields.has("chunk")) continue;
+    const bucket = fields.get("bucket")?.trim();
+    const name = fields.get("name")?.trim();
+    if (!bucket || !name) continue;
+    candidates.push({
+      uuid,
+      remote: {
+        name,
+        bucket,
+        fileprefix: normalizeFilePrefix(fields.get("fileprefix")),
+        region: normalizeS3Region(fields.get("datacenter")),
+        ...(fields.get("publicurl") ? { publicUrl: fields.get("publicurl") } : {}),
+        ...(fields.get("host") ? { host: fields.get("host") } : {}),
+        ...(fields.get("port") ? { port: fields.get("port") } : {}),
+        ...(fields.get("protocol") ? { protocol: fields.get("protocol") } : {}),
+        ...(fields.get("requeststyle") ? { requestStyle: fields.get("requeststyle") } : {}),
+      },
+    });
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    const aPreferred = a.remote.name === NEMAR_S3_REMOTE_NAME ? 0 : 1;
+    const bPreferred = b.remote.name === NEMAR_S3_REMOTE_NAME ? 0 : 1;
+    if (aPreferred !== bPreferred) return aPreferred - bPreferred;
+    const byName = a.remote.name.localeCompare(b.remote.name);
+    return byName !== 0 ? byName : a.uuid.localeCompare(b.uuid);
+  });
+  return (candidates[0] as { uuid: string; remote: AnnexS3Remote }).remote;
+}
+
+function encodeObjectPath(prefix: string, key: string): string {
+  const prefixSegments = prefix
+    ? prefix
+        .replace(/\/+$/, "")
+        .split("/")
+        .map((segment) => encodeURIComponent(segment))
+    : [];
+  return [...prefixSegments, encodeURIComponent(key)].join("/");
+}
+
+/** Build the HTTP(S) URL for annex object `key` on `remote`. Pure (except test endpoint seam). */
+export function annexS3ObjectUrl(remote: AnnexS3Remote, key: string): string {
+  const encodedKey = encodeURIComponent(key);
+  const encodedObjectPath = encodeObjectPath(remote.fileprefix, key);
+  if (remote.publicUrl) {
+    const base = remote.publicUrl.replace(/\/+$/, "");
+    const prefixNoSlash = remote.fileprefix.replace(/\/+$/, "");
+    if (prefixNoSlash && base.endsWith(`/${prefixNoSlash}`)) {
+      return `${base}/${encodedKey}`;
+    }
+    return `${base}/${encodedObjectPath}`;
+  }
+  if (remote.host) {
+    const protocol = remote.protocol || "https";
+    const port = remote.port ? `:${remote.port}` : "";
+    if (remote.requestStyle === "path") {
+      return `${protocol}://${remote.host}${port}/${encodeURIComponent(remote.bucket)}/${encodedObjectPath}`;
+    }
+    return `${protocol}://${remote.bucket}.${remote.host}${port}/${encodedObjectPath}`;
+  }
+  const base = bucketBaseUrl({
+    bucket: remote.bucket,
+    region: remote.region,
+    testEndpoint: loopbackTestEndpoint(),
+  });
+  return `${base}/${encodedObjectPath}`;
+}
+
+/**
+ * Discover an unencrypted, key-addressed S3 special remote from the repository's `git-annex`
+ * branch `remote.log` using read-only git commands (never invoking `git-annex`).
+ */
+export async function discoverAnnexS3Remote(root: string): Promise<AnnexS3Remote | null> {
+  const refsResult = await gitRun(root, [
+    "for-each-ref",
+    "--format=%(refname)",
+    "refs/heads/git-annex",
+    "refs/remotes/*/git-annex",
+  ]);
+  if (!refsResult.ok || !refsResult.text) return null;
+  const refs = refsResult.text
+    .split("\n")
+    .map((r) => r.trim())
+    .filter(Boolean);
+  refs.sort((a, b) => {
+    const rank = (ref: string) =>
+      ref === "refs/heads/git-annex" ? 0 : ref === "refs/remotes/origin/git-annex" ? 1 : 2;
+    const diff = rank(a) - rank(b);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+  for (const ref of refs) {
+    const logResult = await gitRun(root, ["cat-file", "blob", `${ref}:remote.log`]);
+    if (!logResult.ok || !logResult.text) continue;
+    const remote = parseAnnexS3Remote(logResult.text);
+    if (remote) return remote;
+  }
+  return null;
+}
+
+/**
+ * Create an HTTP Range reader for unmaterialized annex objects on `remote`.
+ * Uses `publicurl` / unsigned GET when available, and presigns with `AWS_ACCESS_KEY_ID` /
+ * `AWS_SECRET_ACCESS_KEY` from the environment when present (for private buckets or on HTTP 403).
+ */
+export function createAnnexS3Reader(
+  remote: AnnexS3Remote,
+  deadlineAt: number,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): RemoteAnnexReader {
+  const accessKeyId = env.AWS_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
+  const sessionToken = env.AWS_SESSION_TOKEN?.trim();
+  let presigner: ((key: string) => string) | null = null;
+  if (accessKeyId && secretAccessKey) {
+    const endpoint =
+      remote.host && remote.requestStyle === "path"
+        ? `${remote.protocol || "https"}://${remote.host}${remote.port ? `:${remote.port}` : ""}`
+        : loopbackTestEndpoint();
+    const client = new S3Client({
+      accessKeyId,
+      secretAccessKey,
+      ...(sessionToken ? { sessionToken } : {}),
+      region: remote.region,
+      bucket: remote.bucket,
+      ...(endpoint ? { endpoint } : { virtualHostedStyle: true }),
+    });
+    presigner = (key: string) =>
+      client.presign(`${remote.fileprefix}${key}`, {
+        method: "GET",
+        expiresIn: PRESIGN_SECONDS,
+      });
+  }
+
+  return async (key, n, options) => {
+    if (Date.now() >= deadlineAt) throw new ReadFailure("deadline");
+    if (!remote.publicUrl && presigner) {
+      return readHead(presigner(key), n, options);
+    }
+    const url = annexS3ObjectUrl(remote, key);
+    try {
+      return await readHead(url, n, options);
+    } catch (error) {
+      if (presigner && error instanceof ReadFailure && error.status === 403) {
+        return readHead(presigner(key), n, options);
+      }
+      throw error;
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------------------
 // Entries
 // ---------------------------------------------------------------------------------------
 
@@ -509,6 +738,8 @@ export interface LocalScreen {
   history: boolean;
   /** Recordings of earlier commits whose content is not on this machine. */
   supersededNotRead: number;
+  /** Unmaterialized annex objects whose headers were read from S3 via HTTP range requests. */
+  remoteReads: number;
   /** Which kind of id `report.scanner` is. */
   scannerKind: LocalScannerKind;
 }
@@ -520,7 +751,12 @@ export interface LocalScreen {
  */
 export async function screenLocalDataset(
   root: string,
-  options: { committed: boolean; readers?: readonly FormatReader[] },
+  options: {
+    committed: boolean;
+    readers?: readonly FormatReader[];
+    /** Test seam: override S3 range-read fallback for unmaterialized annex objects in committed mode. */
+    readRemoteAnnex?: RemoteAnnexReader | null;
+  },
 ): Promise<LocalScreen> {
   try {
     if (!statSync(root).isDirectory()) throw new LocalScreenError("not-a-directory");
@@ -539,6 +775,16 @@ export async function screenLocalDataset(
   const objects = new AnnexObjects(repository?.commonDir ?? null);
   const readable = new Map<string, string>();
   const unreadable = new Set<string>();
+  const remoteKeysRead = new Set<string>();
+  let remoteAnnexReader: RemoteAnnexReader | null = null;
+  if (options.committed) {
+    if (options.readRemoteAnnex !== undefined) {
+      remoteAnnexReader = options.readRemoteAnnex;
+    } else {
+      const s3Remote = await discoverAnnexS3Remote(root);
+      if (s3Remote) remoteAnnexReader = createAnnexS3Reader(s3Remote, deadlineAt);
+    }
+  }
   let blobs: GitBlobReader | null = null;
   try {
     // HEAD's tree: the committed mode's entries, and in both modes what "superseded" is measured
@@ -597,8 +843,11 @@ export async function screenLocalDataset(
       for (const entry of superseded.entries) {
         if (entry.url.startsWith("annex:")) {
           // Unreadable is read and fails (a failed read); only a store that was read and holds no
-          // such object is "not here".
-          if (locate(objects, entry.url, readable, unreadable).kind !== "absent") {
+          // such object is "not here" (unless S3 range-read fallback is available for --committed).
+          if (
+            locate(objects, entry.url, readable, unreadable).kind !== "absent" ||
+            remoteAnnexReader !== null
+          ) {
             present.push(entry);
           }
         } else if (superseded.sizes.get(entry.url.slice(4)) !== null) {
@@ -648,6 +897,12 @@ export async function screenLocalDataset(
         if (readable.has(entry.url)) return fromDisk(entry, n, readOptions);
         if (unreadable.has(entry.url)) throw new ReadFailure("unreadable-entry");
         if (entry.url.startsWith("annex:")) {
+          if (remoteAnnexReader) {
+            const key = entry.url.slice(6);
+            const bytes = await remoteAnnexReader(key, n, readOptions);
+            remoteKeysRead.add(key);
+            return bytes;
+          }
           // A recording is `content-absent`; any other file is one that could not be opened.
           throw new ReadFailure(
             readerForEntry(entry, readers) ? CONTENT_ABSENT : "unreadable-entry",
@@ -656,14 +911,15 @@ export async function screenLocalDataset(
         throw new ReadFailure("unreadable-entry");
       },
     });
-    const record = await scanDatasetFromManifest(
-      ctx,
-      LOCAL_DATASET_ID,
-      null,
-      entries,
-      "clone",
-      extras,
-    );
+    let record: Awaited<ReturnType<typeof scanDatasetFromManifest>>;
+    try {
+      record = await scanDatasetFromManifest(ctx, LOCAL_DATASET_ID, null, entries, "clone", extras);
+    } catch (error) {
+      if (error instanceof RunAborted) {
+        throw new LocalScreenError("s3-unreachable");
+      }
+      throw error;
+    }
     const report = finalizeScanReport(
       { ...foldOddFailures(foldOddFormats(record)), ...photos },
       scanner.id,
@@ -681,6 +937,7 @@ export async function screenLocalDataset(
       commit: head,
       history: head !== null,
       supersededNotRead,
+      remoteReads: remoteKeysRead.size,
       scannerKind: scanner.kind,
     };
   } finally {
@@ -705,7 +962,10 @@ export function localNotRead(result: LocalScreen): { banner: string; copies: Cop
   }
   if (result.supersededNotRead > 0)
     copies.push(LOCAL_COPY.supersededAbsent(result.supersededNotRead));
-  return { banner: LOCAL_COPY.banner(result.source, result.commit, version), copies };
+  return {
+    banner: LOCAL_COPY.banner(result.source, result.commit, version, result.remoteReads),
+    copies,
+  };
 }
 
 /** The terminal text of a local screen: the report as the server words it, then what was not read. */

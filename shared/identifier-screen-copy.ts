@@ -1041,8 +1041,15 @@ export const LOCAL_COPY = {
     `The field ${field} carries this name for ${subjectCount} subjects.`,
   constantNameExample: (path: string) => `Example file ${JSON.stringify(path)}`,
   /** The first line: which tree was read, the commit it names, and who read it. */
-  banner: (source: "working-tree" | "committed", commit: string | null, cliVersion: string) =>
-    `Local identifier screen of ${source === "committed" ? "the committed tree (HEAD)" : "the working tree, as the files are now"}; commit ${commit ? commit.slice(0, 12) : "none (no git history here)"}. Nothing was sent and nothing was changed (nemar-cli ${cliVersion}).`,
+  banner: (
+    source: "working-tree" | "committed",
+    commit: string | null,
+    cliVersion: string,
+    remoteReads = 0,
+  ) =>
+    remoteReads > 0
+      ? `Local identifier screen of ${source === "committed" ? "the committed tree (HEAD)" : "the working tree, as the files are now"}; commit ${commit ? commit.slice(0, 12) : "none (no git history here)"}. Read ${remoteReads} unmaterialized annex object${remoteReads === 1 ? "" : "s"} from S3 via HTTP range requests; nothing was changed (nemar-cli ${cliVersion}).`
+      : `Local identifier screen of ${source === "committed" ? "the committed tree (HEAD)" : "the working tree, as the files are now"}; commit ${commit ? commit.slice(0, 12) : "none (no git history here)"}. Nothing was sent and nothing was changed (nemar-cli ${cliVersion}).`,
   /**
    * Why no screen could be made, as a fixed word with its sentence. Never a path or a value.
    * `git-failed` names the class of the failure (a fixed word), because a screen made with a git
@@ -1054,6 +1061,8 @@ export const LOCAL_COPY = {
     "no-commit": "--committed needs a commit, and this repository has none yet.",
     "git-failed": (cause: string) =>
       `git could not be read here (${cause}), so no screen was made: a screen without git's history would say less than the server's. If this is a repository, check that git runs in it ('git status') and that you own the directory.`,
+    "s3-unreachable":
+      "The configured S3 remote could not be reached for unmaterialized annex objects, so no complete screen could be made. Check your network connection, or fetch the files locally ('nemar dataset get') and run the screen again.",
     "report-refused":
       "The scan did not fit the report contract, so no verdict was made. Please report this: https://github.com/nemarOrg/nemar-cli/issues",
   },
