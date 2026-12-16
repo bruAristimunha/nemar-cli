@@ -34,6 +34,8 @@ import { MEF3_READER } from "./readers/mef3";
 import { NIFTI_READER } from "./readers/nifti";
 import { NIRX_READER } from "./readers/nirx";
 import { SNIRF_READER } from "./readers/snirf";
+import { TSV_GZ_READER } from "./readers/tsv-gz";
+import { XDF_READER } from "./readers/xdf";
 import { createZipReader } from "./readers/zip";
 
 // ---------------------------------------------------------------------------------------
@@ -57,6 +59,8 @@ export const READER_IDS = [
   "fif",
   "nifti",
   "mef3",
+  "tsv-gz",
+  "xdf",
 ] as const;
 export type ReaderId = (typeof READER_IDS)[number];
 
@@ -441,6 +445,8 @@ export const READERS: readonly FormatReader[] = [
   FIF_READER,
   NIFTI_READER,
   MEF3_READER,
+  TSV_GZ_READER,
+  XDF_READER,
 ];
 
 /** The limits a reader reads one path under: its extension's own, else the reader's. */
@@ -563,7 +569,8 @@ export interface FormatCoverage {
 }
 
 /** A BIDS data file: `..._<suffix>.<extension>`, with a one- or two-part extension. */
-const BIDS_DATA_FILE = /_(eeg|ieeg|meg|emg|nirs|physio|motion)\.([a-z0-9+]+(?:\.[a-z0-9]+)?)$/;
+const BIDS_DATA_FILE =
+  /_(eeg|ieeg|meg|emg|nirs|physio|eyetrack|motion)\.([a-z0-9+]+(?:\.[a-z0-9]+)?)$/;
 
 /**
  * Under `sourcedata/` anything that is not one of these is raw material of unknown format and is

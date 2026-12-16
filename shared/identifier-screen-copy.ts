@@ -69,6 +69,10 @@ const NIFTI_REMEDY =
   "Blank the field (nibabel can rewrite a header and drop an extension: header['descrip'] = b'', or img.header.extensions.clear()) and upload again.";
 const MEF3 =
   "the universal header and the time-series metadata (sections 1 to 3) of every MEF3 .tmet file, never the signal (.tdat), the records (.rdat) or video metadata (.vmet), and never an encrypted section";
+const TSV_GZ =
+  "the gzip member header (file name and comment) and a bounded decompressed prefix (up to 256 KiB and 200 rows) of compressed BIDS .tsv.gz tables (such as *_physio.tsv.gz and *_eyetrack.tsv.gz)";
+const XDF =
+  "the XML FileHeader, StreamHeader and StreamFooter chunks of LabStreamingLayer .xdf files, skipping binary sample payloads";
 
 const CONSTANT_NAME_REMEDY =
   "Check whether the name belongs to the lab or investigator, and record a reason for acknowledging it or scrub the field.";
@@ -446,6 +450,48 @@ export const KIND_COPY: Record<FindingKind, Copy> = {
     MEF3,
     "Remove or coarsen the date if it could identify someone (in MEF3, apply a recording time offset and do not keep the offset in the file).",
     "mef3-start-date",
+  ),
+  "tsv-gz-identifier-column": kind(
+    "A compressed .tsv.gz table has an identifier column, a name-like participant label, or a metadata header naming an identifier.",
+    TSV_GZ,
+    "Remove the identifying column or metadata header, replace any participant names with codes, recompress the table, and upload again.",
+    "tsv-gz-identifier-column",
+  ),
+  "tsv-gz-freetext": kind(
+    "A compressed .tsv.gz table or its gzip header holds contact details (an email address or phone number) or a person's name in a metadata preamble.",
+    TSV_GZ,
+    "Remove the contact details or name from the table and its gzip header (recompress with gzip -n) and upload again.",
+    "tsv-gz-freetext",
+  ),
+  "tsv-gz-date": kind(
+    "A compressed .tsv.gz table holds a calendar date or timestamp finer than the year.",
+    TSV_GZ,
+    "Remove or coarsen the date if it could identify someone.",
+    "tsv-gz-date",
+  ),
+  "xdf-subject-name": kind(
+    "An XML header or footer chunk of an .xdf file holds a person's name in a subject or person field.",
+    XDF,
+    "Replace the subject or person field in the .xdf stream header with the BIDS subject label or another code and upload again.",
+    "xdf-subject-name",
+  ),
+  "xdf-identifier-field": kind(
+    "An XML header or footer chunk of an .xdf file has an element named for an identifier (a name, a birth date, a record number or a contact) that holds a value.",
+    XDF,
+    "Remove or blank the identifying element (or for a birth date keep the year only) in the .xdf header and upload again.",
+    "xdf-identifier-field",
+  ),
+  "xdf-freetext": kind(
+    "An XML header or footer chunk of an .xdf file holds contact details (an email address or phone number) or free text in a subject field that may name someone.",
+    XDF,
+    "Check the .xdf XML stream headers and footers; remove any contact details or identifying text and upload again.",
+    "xdf-freetext",
+  ),
+  "xdf-header-date": kind(
+    "An XML header or footer chunk of an .xdf file holds an acquisition or recording date finer than the year.",
+    XDF,
+    "Remove or coarsen the date if it could identify someone.",
+    "xdf-header-date",
   ),
 };
 
@@ -931,6 +977,8 @@ export const READER_LABEL: Record<ReaderId, string> = {
   fif: "FIF",
   nifti: "NIfTI headers (not the image: faces unchecked)",
   mef3: "MEF3",
+  "tsv-gz": "BIDS .tsv.gz",
+  xdf: "XDF",
 };
 
 // ---------------------------------------------------------------------------------------

@@ -108,6 +108,13 @@ const KIND_TABLE: Record<FindingKind, true> = {
   "mef3-subject-id": true,
   "mef3-freetext": true,
   "mef3-start-date": true,
+  "tsv-gz-identifier-column": true,
+  "tsv-gz-freetext": true,
+  "tsv-gz-date": true,
+  "xdf-subject-name": true,
+  "xdf-identifier-field": true,
+  "xdf-freetext": true,
+  "xdf-header-date": true,
 };
 export const FINDING_KINDS: readonly FindingKind[] = Object.keys(KIND_TABLE) as FindingKind[];
 const KIND_SET: ReadonlySet<string> = new Set(FINDING_KINDS);

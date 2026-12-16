@@ -546,25 +546,25 @@ describe("the central directory", () => {
   test("an archive whose entries all lack a reader costs at most its directory plus 64 KiB", async () => {
     const payload = new Uint8Array(1024).fill(7);
     const specs = Array.from({ length: 2000 }, (_, i) => ({
-      name: `raw/run${i}.xdf`,
+      name: `raw/run${i}.cnt`,
       data: payload,
     }));
     const { bytes, directorySize } = buildZip(specs);
     expect(bytes.length).toBeGreaterThan(directorySize + 3 * PAGE_BYTES);
     const { result, tally } = await scan(bytes);
     expect(result.coverage).toBe("complete");
-    expect(result.unscreened).toEqual({ "zip:.xdf": 2000 });
+    expect(result.unscreened).toEqual({ "zip:.cnt": 2000 });
     // The end record (22 bytes) rides on the last page with the directory's tail.
     expect(tally.bytes).toBeLessThanOrEqual(directorySize + 64 * 1024 + 22);
     // A small directory at the end of a large archive: the tail costs its last page only.
     const few = buildZip(
       Array.from({ length: 3 }, (_, i) => ({
-        name: `raw/run${i}.xdf`,
+        name: `raw/run${i}.cnt`,
         data: new Uint8Array(300 * 1024 + 7 * i),
       })),
     );
     const small = await scan(few.bytes);
-    expect(small.result.unscreened).toEqual({ "zip:.xdf": 3 });
+    expect(small.result.unscreened).toEqual({ "zip:.cnt": 3 });
     expect(small.tally.bytes).toBeLessThanOrEqual(few.directorySize + 64 * 1024 + 22);
   });
 

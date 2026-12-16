@@ -752,11 +752,21 @@ describe("second review: delimiters, record numbers, slots, coverage, canonical 
       [["sub-01/eeg/a.mff/info.xml", "sub-01/eeg/a.mff/signal1.bin"], { ".mff/": 1 }],
       [["sub-01/ieeg/a.mefd/x/y.timd"], { ".mefd/": 1 }],
       [["sub-01/eeg/a.zarr/.zarray", "sub-01/eeg/b.zarr/.zarray"], { ".zarr/": 2 }],
-      [["sourcedata/a.xdf", "sourcedata/b.xdf"], { ".xdf": 2 }],
+      [["sourcedata/a.cnt", "sourcedata/b.cnt"], { ".cnt": 2 }],
     ];
     for (const [paths, expected] of cases) {
       expect(formatCoverage(paths).unscreened, paths[0]).toEqual(expected);
     }
+    expect(
+      formatCoverage([
+        "sub-01/eeg/sub-01_task-rest_physio.tsv.gz",
+        "sub-01/beh/sub-01_task-rest_eyetrack.tsv.gz",
+        "sourcedata/session.xdf",
+      ]),
+    ).toEqual({
+      byReader: { "tsv-gz": 2, xdf: 1 },
+      unscreened: {},
+    });
     expect(formatCoverage(["sub-01/eeg/a.edf", "sub-01/eeg/a.json", "sub-01/eeg/a.tsv"])).toEqual({
       byReader: { edf: 1 },
       unscreened: {},

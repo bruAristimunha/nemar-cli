@@ -96,7 +96,14 @@ export type FindingKind =
   | "mef3-subject-name"
   | "mef3-subject-id"
   | "mef3-freetext"
-  | "mef3-start-date";
+  | "mef3-start-date"
+  | "tsv-gz-identifier-column"
+  | "tsv-gz-freetext"
+  | "tsv-gz-date"
+  | "xdf-subject-name"
+  | "xdf-identifier-field"
+  | "xdf-freetext"
+  | "xdf-header-date";
 
 /**
  * Finding kinds that name a person or a clinical record: what must not stay public. A finding
@@ -128,6 +135,9 @@ export const DIRECT_KINDS: ReadonlySet<FindingKind> = new Set<FindingKind>([
   "nifti-dicom-patient-contact",
   "nifti-dicom-birthdate",
   "mef3-subject-name",
+  "tsv-gz-identifier-column",
+  "xdf-subject-name",
+  "xdf-identifier-field",
 ]);
 
 /**
@@ -145,6 +155,8 @@ export const DATE_KINDS: ReadonlySet<FindingKind> = new Set<FindingKind>([
   "fif-meas-date",
   "nifti-dicom-date",
   "mef3-start-date",
+  "tsv-gz-date",
+  "xdf-header-date",
 ]);
 
 /** The shape of some text: produced only by {@link shapeOf}, so a raw value cannot be assigned to it. */

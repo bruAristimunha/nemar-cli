@@ -72,6 +72,8 @@ import { MAT_GENERIC_READER } from "../shared/readers/mat-generic";
 import { MEF3_READER } from "../shared/readers/mef3";
 import { NIFTI_READER } from "../shared/readers/nifti";
 import { NIRX_READER } from "../shared/readers/nirx";
+import { TSV_GZ_READER } from "../shared/readers/tsv-gz";
+import { XDF_READER } from "../shared/readers/xdf";
 import { overlapPaths, overlapRegistry } from "./helpers/overlap-readers";
 
 const HEAD = "a".repeat(40);
@@ -184,6 +186,8 @@ describe("recordings are read through the registry", () => {
       fif: FIF_READER.version,
       nifti: NIFTI_READER.version,
       mef3: MEF3_READER.version,
+      "tsv-gz": TSV_GZ_READER.version,
+      xdf: XDF_READER.version,
     });
     // The twin: without the reader the same file is a format nobody reads.
     const without = await scan(files, WITHOUT_HDF5);
@@ -428,6 +432,8 @@ describe("the registry and the page cache", () => {
       "fif",
       "nifti",
       "mef3",
+      "tsv-gz",
+      "xdf",
     ]);
   });
 });

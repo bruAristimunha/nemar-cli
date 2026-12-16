@@ -146,5 +146,21 @@
       "mef3/sub-c02_ses-Longterm_task-Stimulation_acq-Stim612001_run-72_ieeg.mefd/state_ImplantStimulation.timd/state_ImplantStimulation-000000.segd/state_ImplantStimulation-000000.tmet"
     ],
     "digest": "73d7b83af1030bc63e736d031c37fd3061eac8203b934c6b26806d717a51c1ad"
+  },
+  "tsv-gz": {
+    "version": "1",
+    "files": [
+      "tsv-gz/sub-01_task-rest_eyetrack-pii.tsv.gz",
+      "tsv-gz/sub-01_task-rest_physio.tsv.gz"
+    ],
+    "digest": "7a75455297e2195f5695919b4e1fdd770cc11c55a036bf225e4ae3d325e9a682"
+  },
+  "xdf": {
+    "version": "1",
+    "files": [
+      "xdf/sub-01_task-mobi_clean.xdf",
+      "xdf/sub-01_task-mobi_pii.xdf"
+    ],
+    "digest": "346da0508fe42ac2244bd8d4b3f461cffac346c62d16cb8b022f593c17fce7a2"
   }
 }
