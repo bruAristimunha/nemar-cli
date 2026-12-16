@@ -63,6 +63,7 @@ import {
   checkApprovalDispatchToken,
   resolveApprover,
 } from "./approval-dispatch";
+import { MAX_BUCKET_POLICY_BYTES, POLICY_FULL_TAG } from "./bucket-policy";
 import { centralCheckDispatchOn } from "./central-check-dispatch";
 import {
   isCentralManifestWorkflowEnabled,
@@ -126,9 +127,11 @@ import { BIDS_METADATA_UNAVAILABLE, errorMessage, readRepoMetadata } from "./rep
 import { mirrorReconcileRemovals, resolveRepoCollaborators } from "./repo-spec";
 import { withRetry } from "./retry";
 import {
+  BucketPolicyFullError,
   applyObjectLockBatch,
   getDatasetS3Stats,
   markDatasetPublic,
+  preflightDatasetPublicPolicy,
   uploadManifest,
   waitForPublicPropagation,
 } from "./s3";
@@ -757,14 +760,22 @@ async function stepS3PublicRead(c: ApproveStepContext): Promise<RespondOutcome |
       const msg = errorMessage(err);
       console.error(`[publish] S3 public read policy failed for ${datasetId}:`, err);
       await updateProgress("s3_public_read", msg);
+      const isPolicyFull = err instanceof BucketPolicyFullError;
       return c.json(
         {
           error: `S3 public read policy failed: ${msg}`,
+          ...(isPolicyFull
+            ? {
+                code: "bucket_policy_full",
+                projected_bytes: err.bytes,
+                max_bytes: MAX_BUCKET_POLICY_BYTES,
+              }
+            : {}),
           step: "s3_public_read",
           steps_completed: completed,
           step_results: stepResults,
         },
-        500,
+        isPolicyFull ? 409 : 500,
       );
     }
   }
@@ -3277,6 +3288,47 @@ export async function runPublicationApproval(args: ApproveRunArgs): Promise<Resp
         );
         return c.json(recorded.body, 409);
       }
+    }
+  }
+
+  // Read-only S3 bucket-policy size preflight (#3187, ADR 0145), BEFORE the
+  // request is marked `approving`: removing a dataset from a wildcard-covered
+  // decade/hundred/thousand expands the wildcard into explicit entries and can
+  // push the candidate policy past AWS's 20,480-byte limit. Pricing the exact
+  // candidate document here (same builder as `markDatasetPublic`, respecting
+  // derivative carve-out fallback to `closedDerivativesArn`) stops with a clear
+  // non-retryable 409 before entering `approving`, without mutating status or
+  // relaxing access controls. Advisory on read failure (matches the create
+  // route's headroom check): if the live policy cannot be read, `s3_public_read`
+  // still fails closed before any PUT.
+  if (
+    stepsToRun.includes("s3_public_read") &&
+    env.S3_BUCKET &&
+    env.AWS_REGION &&
+    env.AWS_ACCESS_KEY_ID &&
+    env.AWS_SECRET_ACCESS_KEY
+  ) {
+    let preflight: Awaited<ReturnType<typeof preflightDatasetPublicPolicy>> | undefined;
+    try {
+      preflight = await preflightDatasetPublicPolicy(getS3Config(env), datasetId, db);
+    } catch (preflightErr) {
+      console.error(
+        `${POLICY_FULL_TAG} publication policy preflight inconclusive for ${datasetId}, bucket policy unreadable: ${errorMessage(preflightErr)}`,
+      );
+    }
+    if (preflight && !preflight.ok) {
+      const policyFullMessage = `Bucket policy full: making ${datasetId} public would write ${preflight.bytes} of ${preflight.capBytes} bytes (its wildcard carve-out expands into the ids it still covers); free space in the bucket policy before starting publication (#3187, ADR 0145)`;
+      await alertIfPolicyFull(env, new BucketPolicyFullError(policyFullMessage, preflight.bytes));
+      return c.json(
+        {
+          error: policyFullMessage,
+          code: "bucket_policy_full",
+          projected_bytes: preflight.bytes,
+          current_bytes: preflight.currentBytes,
+          max_bytes: preflight.capBytes,
+        },
+        409,
+      );
     }
   }
 

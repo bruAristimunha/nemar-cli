@@ -19,6 +19,7 @@ import {
   POLICY_DERIVATIVES_CLOSED_TAG,
   POLICY_NEAR_CAP_TAG,
   type PolicyWriteContext,
+  type PublicPolicyPreflight,
   addPrivateDataset,
   areDerivativesClosed,
   derivativeStateKey,
@@ -27,6 +28,7 @@ import {
   isPolicyNearCap,
   listDerivativeCarveOuts,
   policyByteSize,
+  preflightPublicPolicySize,
   removePrivateDataset,
   withDerivativeCarveOuts,
   withExactDerivativeCarveOuts,
@@ -1839,7 +1841,7 @@ export async function getBucketPolicy(options: PresignedUrlOptions): Promise<Buc
  * pass it to `alertIfPolicyFull` (storage-policy-alert.ts). Declared in
  * bucket-policy.ts, so the alert module needs no import of this one.
  */
-export { BucketPolicyFullError, type PolicyWriteContext };
+export { BucketPolicyFullError, type PolicyWriteContext, type PublicPolicyPreflight };
 
 /** Overwrite the bucket policy; returns the written document's size in bytes. */
 async function putBucketPolicy(
@@ -2084,6 +2086,27 @@ export async function markDatasetPublic(
   ctx: PolicyWriteContext,
 ): Promise<void> {
   await transitionDatasetVisibility(options, datasetId, false, ctx);
+}
+
+/**
+ * Read-only preflight checking whether making `datasetId` public fits within
+ * AWS's 20,480-byte bucket-policy limit (#3187). Reads the live bucket policy
+ * and D1 derivative carve-out candidates, then prices the exact candidate
+ * document `markDatasetPublic` would write — without writing anything to S3.
+ */
+export async function preflightDatasetPublicPolicy(
+  options: PresignedUrlOptions,
+  datasetId: string,
+  db: D1Database,
+): Promise<PublicPolicyPreflight> {
+  if (!isValidDatasetId(datasetId)) {
+    throw new Error(`Invalid dataset ID for bucket policy: "${datasetId}"`);
+  }
+  const [current, derivativeIds] = await Promise.all([
+    getBucketPolicy(options),
+    listDerivativeCarveOutCandidates(db),
+  ]);
+  return preflightPublicPolicySize(current, options.bucket, datasetId, derivativeIds);
 }
 
 /**

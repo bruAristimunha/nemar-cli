@@ -34,10 +34,12 @@
  *    entry `arn:aws:s3:::<bucket>/nm00054?/*` replaces them (an S3 ARN `?`
  *    matches exactly one character);
  *  - when all ten decades of a hundred are private, one entry
- *    `.../nm0005??/*` replaces them.
+ *    `.../nm0005??/*` replaces them;
+ *  - when all ten hundreds of a thousand are private, one entry
+ *    `.../nm001???/*` replaces them (#3209).
  *
  * A wildcard is only ever written over ids that are themselves all private,
- * and never with `*` inside the id. Reading expands both forms back into the
+ * and never with `*` inside the id. Reading expands all three forms back into the
  * id set, so every reader (`listPrivateDatasets`, `isDatasetPrivate`,
  * `derivePublicPrefixes`) sees a covered id as private. Every write goes
  * through `buildPublicAccessStatement`, so the first write after deploy
@@ -179,6 +181,8 @@ const COMPACTABLE_ID = /^[a-z]{2}\d{6}$/;
 const DECADE_WILDCARD = /^([a-z]{2}\d{5})\?$/;
 /** `nm0005??`: the hundred ids `nm000500`..`nm000599`. */
 const HUNDRED_WILDCARD = /^([a-z]{2}\d{4})\?\?$/;
+/** `nm001???`: the thousand ids `nm001000`..`nm001999`. */
+const THOUSAND_WILDCARD = /^([a-z]{2}\d{3})\?\?\?$/;
 
 const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
@@ -233,6 +237,12 @@ function readCarveOut(policy: BucketPolicy | null, bucket: string): CarveOut {
       for (const d1 of DIGITS) for (const d2 of DIGITS) ids.add(`${hundred[1]}${d1}${d2}`);
       continue;
     }
+    const thousand = THOUSAND_WILDCARD.exec(id);
+    if (thousand) {
+      for (const d1 of DIGITS)
+        for (const d2 of DIGITS) for (const d3 of DIGITS) ids.add(`${thousand[1]}${d1}${d2}${d3}`);
+      continue;
+    }
     if (id.includes("?") || id.includes("*")) {
       opaque.push(arn);
       continue;
@@ -245,7 +255,8 @@ function readCarveOut(policy: BucketPolicy | null, bucket: string): CarveOut {
 /**
  * Compact a set of private ids into carve-out prefixes: a full decade becomes
  * `<id minus last digit>?`, ten full decades of a hundred become
- * `<id minus last two digits>??`, every other id stays explicit. Output is
+ * `<id minus last two digits>??`, ten full hundreds of a thousand become
+ * `<id minus last three digits>???`, every other id stays explicit. Output is
  * sorted. A wildcard is emitted only when every id it matches is in `ids`.
  */
 export function compactPrivateIds(ids: Iterable<string>): string[] {
@@ -265,6 +276,12 @@ export function compactPrivateIds(ids: Iterable<string>): string[] {
     byHundred.set(key, (byHundred.get(key) ?? 0) + 1);
   }
   const fullHundreds = new Set([...byHundred].filter(([, n]) => n === 10).map(([k]) => k));
+  const byThousand = new Map<string, number>();
+  for (const hundred of fullHundreds) {
+    const key = hundred.slice(0, -1);
+    byThousand.set(key, (byThousand.get(key) ?? 0) + 1);
+  }
+  const fullThousands = new Set([...byThousand].filter(([, n]) => n === 10).map(([k]) => k));
 
   const out = new Set<string>();
   for (const id of unique) {
@@ -274,7 +291,9 @@ export function compactPrivateIds(ids: Iterable<string>): string[] {
     }
     const decade = id.slice(0, -1);
     const hundred = id.slice(0, -2);
-    if (fullHundreds.has(hundred)) out.add(`${hundred}??`);
+    const thousand = id.slice(0, -3);
+    if (fullThousands.has(thousand)) out.add(`${thousand}???`);
+    else if (fullHundreds.has(hundred)) out.add(`${hundred}??`);
     else if (fullDecades.has(decade)) out.add(`${decade}?`);
     else out.add(id);
   }
@@ -351,7 +370,7 @@ export function buildPublicAccessPolicy(
 
 /**
  * Read the set of private dataset ids out of an existing policy's public-read
- * statement, sorted, with wildcard entries (`nm00054?`, `nm0005??`) expanded
+ * statement, sorted, with wildcard entries (`nm00054?`, `nm0005??`, `nm001???`) expanded
  * into the ids they cover. Returns an empty array if the statement is absent.
  *
  * Reads only the `NotResource` list of the `PUBLIC_ACCESS_SID` statement and
@@ -642,6 +661,55 @@ export function hasHeadroomForNewDataset(
   const next = addPrivateDataset(policy, bucket, "~".repeat(NEW_ID_LENGTH));
   const bytes = policyByteSize(next);
   return { ok: bytes <= MAX_BUCKET_POLICY_BYTES, bytes };
+}
+
+/**
+ * Result of a read-only bucket-policy size preflight for making a dataset
+ * public (#3187).
+ */
+export interface PublicPolicyPreflight {
+  /** True when the candidate policy fits within `MAX_BUCKET_POLICY_BYTES` (or no write is needed). */
+  ok: boolean;
+  /** Projected UTF-8 byte size of the policy that `markDatasetPublic` would write (or current size if no write is needed). */
+  bytes: number;
+  /** Current UTF-8 byte size of the live policy (0 when null). */
+  currentBytes: number;
+  /** Hard AWS bucket-policy cap (`MAX_BUCKET_POLICY_BYTES`). */
+  capBytes: number;
+  /** True when the dataset and derivative state already match the candidate policy, so no PUT is needed. */
+  noWriteNeeded: boolean;
+  /** True when the candidate policy fell back to `closedDerivativesArn` to stay under the cap (ADR 0145). */
+  derivativesClosed: boolean;
+}
+
+/**
+ * Read-only size preflight for making `datasetId` public (#3187).
+ *
+ * Uses the exact same `removePrivateDataset` + `policyByteSize` builder as
+ * `transitionDatasetVisibility` (including derivative carve-out fallback to
+ * `closedDerivativesArn` per ADR 0145), so the projected byte count matches
+ * the actual write byte-for-byte.
+ */
+export function preflightPublicPolicySize(
+  policy: BucketPolicy | null,
+  bucket: string,
+  datasetId: string,
+  derivativeIds?: Iterable<string>,
+): PublicPolicyPreflight {
+  const currentBytes = policy ? policyByteSize(policy) : 0;
+  const next = removePrivateDataset(policy, bucket, datasetId, derivativeIds);
+  const noWriteNeeded =
+    !isDatasetPrivate(policy, bucket, datasetId) &&
+    derivativeStateKey(policy, bucket) === derivativeStateKey(next, bucket);
+  const bytes = noWriteNeeded ? currentBytes : policyByteSize(next);
+  return {
+    ok: noWriteNeeded || bytes <= MAX_BUCKET_POLICY_BYTES,
+    bytes,
+    currentBytes,
+    capBytes: MAX_BUCKET_POLICY_BYTES,
+    noWriteNeeded,
+    derivativesClosed: areDerivativesClosed(next, bucket),
+  };
 }
 
 /**

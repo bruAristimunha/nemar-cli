@@ -85,6 +85,23 @@ A dataset whose license is NoDerivatives (`license_tier` `noderiv`) or unknown (
 
 This does not replace the lasting design owed above: a later lasting policy design replaces the deny-list before the catalog's signals.
 
+## Amendment of 2026-12-16: publication size preflight (#3187) and thousand-level compaction (#3209)
+
+1. **Thousand-level wildcard compaction (`???`).**
+   When all ten full hundreds of a thousand (1,000 contiguous allocator-shaped ids, e.g. `nm001000`..`nm001999`) are private, `compactPrivateIds` replaces them with one entry `arn:aws:s3:::<bucket>/nm001???/*`, and `readCarveOut` expands it back into all 1,000 ids.
+   The same safety invariant holds: a wildcard is only emitted when every id it matches is private, and `*` is never used inside the id.
+   Removing one id from a covered thousand expands it into 27 entries (9 hundred wildcards, 9 decade wildcards, and 9 explicit ids), making preflighting before publication even more important.
+2. **Read-only publication size preflight before entering `approving`.**
+   Before `approvePublication` (`backend/src/services/publication-orchestrator.ts`) transitions a request into `approving`, if `s3_public_read` is in `stepsToRun`, it runs `preflightDatasetPublicPolicy` (`preflightPublicPolicySize` in `bucket-policy.ts`, using the exact same `removePrivateDataset` + `policyByteSize` builder and `closedDerivativesArn` fallback as `markDatasetPublic`).
+   If the projected policy exceeds `MAX_BUCKET_POLICY_BYTES` (20,480), the approval stops immediately with HTTP `409` (`code: "bucket_policy_full"`), reporting `projected_bytes` vs `max_bytes`, logging `[bucket-policy:full]`, and alerting admins — without transitioning the request to `approving`, writing to S3, or relaxing any access control.
+   Because `409` is non-retryable (`isRetryablePublishError`), neither the CLI nor the orchestrator retries automatically; if `stepS3PublicRead` itself encounters `BucketPolicyFullError` (e.g., due to a concurrent write), it likewise answers `409`.
+3. **Reconciling an in-flight `approving` request stopped at `s3_public_read`.**
+   If an approval was already in `approving` and stopped at `s3_public_read` before this preflight (or due to a concurrent write):
+   - **Do not retry automatically and do not relax access controls** (never drop unrelated private carve-outs, `staging/*`, or restricted derivative carve-outs to make room).
+   - Inspect the live policy and D1 state read-only (`nemar admin storage policy rewrite --dry-run` and `nemar admin dataset publish status <id>`): verify `s3_public_read` is not in `steps_completed` and the dataset prefix is still private in S3.
+   - Free policy capacity through a verified capacity fix (e.g., deleting abandoned private drafts via the deletion path, compacting/rewriting stale entries, or landing an O(1) policy architecture under #3209) and verify headroom with a dry run so the projected candidate policy fits within 20,480 bytes.
+   - Only after capacity is verified, resume the approval explicitly (`nemar admin dataset publish approve <id> --resume`). The preflight re-checks projected size before re-entering the step loop and proceeds only when the write fits.
+
 ## Alternatives considered
 
 - **Compact to thousands (`???`) or with `*`:** a `*` inside the id would match ids of other lengths and is never safe; a thousand wildcard would be safe under the same all-private rule, but no hundred is even fully private today, so it would only add a reading path.

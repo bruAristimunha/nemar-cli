@@ -582,6 +582,7 @@
     "backend/test/publish-metrics-public.test.ts": 421,
     "backend/test/publish-metrics-pure-reports.test.ts": 112,
     "backend/test/publish-metrics.test.ts": 719,
+    "backend/test/publish-policy-preflight.test.ts": 500,
     "backend/test/publish-request-ci-pending.test.ts": 1020,
     "backend/test/publish-withdraw-approve-race.test.ts": 431,
     "backend/test/publish-withdraw.test.ts": 610,
