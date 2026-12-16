@@ -178,7 +178,7 @@ function seedRow(ds: string, status: RepullStatus, over: Row = {}): number {
     dataset_id: ds,
     upstream_ds: `ds${ds.slice(2)}`,
     origin: "automatic",
-    planner: 4,
+    planner: 5,
     actor_user_id: adminId,
     head_sha: HEAD,
     base_sha: BASE,

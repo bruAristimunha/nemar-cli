@@ -921,6 +921,7 @@ async function recordAndPrepare(
         unexplained: counts.unexplained ?? 0,
         conflicts: counts.conflicts ?? 0,
         corrections: counts.corrections ?? 0,
+        fif_attestation_carried: counts.fif_attestation_carried ?? 0,
         // The paths the iEEG geometry pipeline owns, which N.0.1 regenerates; left out when none.
         ...(counts.pipeline_owned ? { pipeline_owned: counts.pipeline_owned } : {}),
         // The automatic create bounds the copy by its stated size (`assertAutomaticCounts` has

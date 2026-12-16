@@ -683,6 +683,7 @@ export async function planRepull(opts: PlanOptions): Promise<PlanOutcome> {
       delta_paths: deltas.length,
       upstream_changed: result.decisions.filter((d) => d.upstreamChanged).length,
       unexplained,
+      fif_attestation_carried: result.fifAttestationCarried ? 1 : 0,
       corrections: corrections.length,
       corrections_by_subtype: bySubtype(corrections),
       conflicts: conflicts.length,
