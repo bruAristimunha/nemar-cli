@@ -108,6 +108,7 @@ import {
   httpUpstreamReader,
   prepareImportedTreeForCopy,
 } from "./import-scrub.js";
+import { keySetDigest } from "./key-set-digest.js";
 import { fetchOpenNeuroLatestTag } from "./openneuro.js";
 import {
   type ImportManifest,
@@ -2406,6 +2407,12 @@ async function reportScrubUnchecked(
   unchecked: ReadonlyArray<ScrubUncheckedRecording>,
   local: boolean,
 ): Promise<void> {
+  const keys = new Set<string>();
+  let unkeyed = 0;
+  for (const { key } of unchecked) {
+    if (key === null) unkeyed++;
+    else keys.add(key);
+  }
   const body = {
     dataset_id: nemarId,
     source: "openneuro",
@@ -2414,6 +2421,9 @@ async function reportScrubUnchecked(
     status: "preparing",
     scrub_unchecked: unchecked.slice(0, SCRUB_UNCHECKED_LIMIT),
     scrub_unchecked_total: unchecked.length,
+    ...(unkeyed === 0 && keys.size > 0
+      ? { scrub_unchecked_keys: keys.size, scrub_unchecked_digest: keySetDigest(keys) }
+      : {}),
   };
   const invalid = validateScrubUnchecked(body);
   if (invalid) throw new ImportScrubRefused("scrub-unverified", invalid);
@@ -2441,6 +2451,11 @@ async function reportScrubUnchecked(
         console.log(
           `${unchecked.length} recording(s) were imported unchecked; administrators: nemar admin import status ${nemarId}`,
         );
+        if (unkeyed > 0) {
+          console.log(
+            `${unkeyed} unchecked recording(s) have no annex key; the server will not acknowledge this mirror by itself.`,
+          );
+        }
         if (local) {
           for (const { path, key, word } of unchecked)
             console.error(`${path}  ${key ?? "-"}  ${word}`);

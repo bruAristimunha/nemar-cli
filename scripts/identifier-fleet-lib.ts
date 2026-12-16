@@ -17,6 +17,7 @@
 
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { keySetDigestWeb } from "../shared/content-recovery-report";
 import {
   DEFAULT_DATASET_TIME_MS,
   type FormatReader,
@@ -1143,6 +1144,8 @@ export interface ScanExtras {
    * a timeout) is a failure like any other.
    */
   supersededRecordings?: readonly ManifestEntry[];
+  /** The publication screen includes a digest and counts of short FIF reads. */
+  fifShortKeys?: true;
   /** The reader registry to read with; the default is `READERS`. A test registers a stub here. */
   readers?: readonly FormatReader[];
   /** Local display only. The returned record carries finding counts. */
@@ -1200,6 +1203,12 @@ export async function scanDatasetFromManifest(
     paths,
     readers,
     open: (entry) => entrySource(ctx, entry),
+    ...(extras.fifShortKeys
+      ? {
+          keyOf: (entry: ManifestEntry) =>
+            entry.url.startsWith("annex:") ? entry.url.slice(6) : null,
+        }
+      : {}),
     concurrency: ctx.fileConcurrency,
     ...(ctx.readerClassLimits ? { readerClassLimits: ctx.readerClassLimits } : {}),
     now: ctx.now,
@@ -1375,6 +1384,16 @@ export async function scanDatasetFromManifest(
   const sideFailed = Object.entries(failures)
     .filter(([key]) => !(key.slice(0, key.indexOf("/")) in recordings.tallies))
     .reduce((sum, [, n]) => sum + n, 0);
+  const short = recordings.fifShort;
+  const fifShortKeys =
+    short && recordings.tallies.fif.files > 0
+      ? {
+          count: short.keys.size,
+          digest: await keySetDigestWeb(short.keys),
+          unkeyed: short.unkeyed,
+          entries: short.entries,
+        }
+      : undefined;
   return {
     id,
     version,
@@ -1403,6 +1422,7 @@ export async function scanDatasetFromManifest(
     unscreened_formats: coverage.unscreened,
     side_reads_failed: sideFailed,
     ...coverageFields(recordings, readers),
+    ...(fifShortKeys ? { fif_short_keys: fifShortKeys } : {}),
     finding_fields: [...new Set(identifier.map((f) => `${f.kind}:${f.field}`))].sort(),
   };
 }

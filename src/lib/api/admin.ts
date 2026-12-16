@@ -98,7 +98,6 @@ import type {
   RfcWeekFacts,
   TicketWeekFacts,
 } from "../../../shared/contract/weekly-attention.js";
-import type { ScrubUncheckedRecording } from "../../../shared/import-scrub-unchecked.js";
 import type { LineageResult } from "../../../shared/license-lineage.js";
 import type { RepullWeekFacts } from "../../../shared/repull-observability.js";
 import type {
@@ -1006,8 +1005,10 @@ export interface ImportJobRow {
   stage: string;
   status: string;
   last_error: string | null;
-  scrub_unchecked?: ScrubUncheckedRecording[] | null;
+  scrub_unchecked?: unknown;
   scrub_unchecked_total?: number | null;
+  scrub_unchecked_keys?: number | null;
+  scrub_unchecked_digest?: string | null;
   workflow_run_url: string | null;
   created_at: string;
   updated_at: string;

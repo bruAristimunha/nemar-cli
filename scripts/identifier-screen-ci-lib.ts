@@ -1254,6 +1254,7 @@ export async function screenDataset(
     sizes = new Map([...sizes, ...superseded.sizes]);
     const headPaths = new Set(resolved.entries.map((e) => e.path));
     const extras: ScanExtras = {
+      fifShortKeys: true,
       extraPaths: walk ? [...walk.paths].filter((p) => !headPaths.has(p)) : [],
       extraIncompleteReasons: [
         ...(walk && superseded.unreadable === 0 ? [] : ["history-unread"]),

@@ -5,6 +5,7 @@
 **Accepted:** 2026-12-14
 **Owner:** Seyed Yahya Shirazi
 **Supersedes in part:** [ADR 0089, An import scrubs before it copies and waits for the identifier screen](0089-an-import-scrubs-before-it-copies-and-waits-for-the-identifier-screen.md) and [ADR 0159, A FIF recording's identifying subject values are replaced in place, size for size, by the import and by every correction](0159-a-fif-recordings-identifying-subject-values-are-replaced-in-place-size-for-size.md), for eligible unchecked FIFs on first imports and their unreleased retries.
+**Superseded in part by:** [ADR 0188, The server acknowledges a mirror's unchecked FIF recordings only by their attested annex keys](0188-the-server-acknowledges-a-mirrors-unchecked-fif-recordings-only-by-their-attested-annex-keys.md) (the server reads the attestation for this case, as of 0.10.76).
 
 ## Context
 

@@ -56,6 +56,7 @@ import {
   runScreen,
   walkHistory,
 } from "../scripts/identifier-screen-ci-lib";
+import { keySetDigestWeb } from "../shared/content-recovery-report";
 import {
   EDF_READER,
   type ReaderResult,
@@ -562,6 +563,7 @@ async function runScript(repo: Repo | null, over: RunOver = {}): Promise<RunResu
   const env: Record<string, string | undefined> = {
     PATH: process.env.PATH,
     HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
     DATASET_ID: ID,
     REF: "main",
     REQUEST_ID: "42",
@@ -641,6 +643,46 @@ function cleanDataset(): Repo {
 // ---------------------------------------------------------------------------------------
 
 describe("the screen: what a run reports", () => {
+  test.each(["annex", "git"] as const)(
+    "reports only the digest and count for a corrupt FIF held by %s",
+    async (storage) => {
+      fresh();
+      const repo = new Repo().file("dataset_description.json", '{"Name":"FIF coverage"}');
+      const readablePath = "sub-01/meg/sub-01_task-rest_meg.fif";
+      const readable = new Uint8Array(
+        readFileSync(join(import.meta.dir, "fixtures/fif/sub-01_task-audiovisual_run-01_meg.fif")),
+      );
+      const readableKey = repo.annexed(readablePath, readable, s3);
+      const corruptPath = "sub-02/meg/sub-02_task-rest_meg.fif";
+      const corrupt = new Uint8Array([1, 2, 3, 4, 5]);
+      let corruptKey: string | undefined;
+      if (storage === "annex") corruptKey = repo.annexed(corruptPath, corrupt, s3);
+      else repo.file(corruptPath, corrupt);
+      repo.commit("Two FIF recordings");
+
+      const result = await runScript(repo);
+      const scan = scanOf(result);
+      expect(scan.read_by_format?.fif).toEqual({ files: 2, read: 1, partial: 1, failed: 0 });
+      expect(scan.incomplete_reasons).toContain("corrupt");
+      expect(scan.fif_short_keys).toEqual({
+        count: corruptKey ? 1 : 0,
+        digest: await keySetDigestWeb(corruptKey ? [corruptKey] : []),
+        unkeyed: corruptKey ? 0 : 1,
+        entries: 1,
+      });
+      const output = [
+        result.stdout,
+        result.stderr,
+        JSON.stringify(result.report),
+        JSON.stringify(result.posted),
+      ].join("\n");
+      for (const value of [readablePath, readableKey, corruptPath, corruptKey]) {
+        if (value) expect(output).not.toContain(value);
+      }
+    },
+    T,
+  );
+
   test(
     "a clean dataset in every storage form is clean, and the callback carries the contract",
     async () => {

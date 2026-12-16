@@ -164,7 +164,7 @@ export const FINALIZE_NO_FAILURE_LINE = "finalize failed with no CLI failure lin
  * to the jobs that carry it. No trailing comma; a module constant, never input.
  */
 export const ATTEMPT_START_SET_SQL =
-  "attempt_started_at = datetime('now'), data_verified_at = NULL, data_verified_commit = NULL, data_verified_keys = NULL, data_keys_missing = NULL, data_missing_digest = NULL, data_tree_digest = NULL, scrub_unchecked = NULL, scrub_unchecked_total = NULL";
+  "attempt_started_at = datetime('now'), data_verified_at = NULL, data_verified_commit = NULL, data_verified_keys = NULL, data_keys_missing = NULL, data_missing_digest = NULL, data_tree_digest = NULL, scrub_unchecked = NULL, scrub_unchecked_total = NULL, scrub_unchecked_keys = NULL, scrub_unchecked_digest = NULL";
 
 /**
  * SQL boolean: the job's attempt started after its recorded failure, so what the row holds

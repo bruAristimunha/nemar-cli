@@ -377,7 +377,7 @@ export function registerImportRoutes(admin: AdminRouter): void {
       return c.json({ error: "`dataset` must be a dataset id" }, 400);
     }
     let query = `SELECT dataset_id, source, source_id, stage, status, last_error,
-                      scrub_unchecked, scrub_unchecked_total,
+                      scrub_unchecked, scrub_unchecked_total, scrub_unchecked_keys, scrub_unchecked_digest,
                       workflow_run_url, created_at, updated_at, completed_at,
                       recovery_attempts, first_incomplete_at, next_retry_at,
                       blocklisted, blocklist_reason, maintainer_notified_at,
@@ -411,10 +411,15 @@ export function registerImportRoutes(admin: AdminRouter): void {
       .prepare(query)
       .bind(...params)
       .all<{ status: string; scrub_unchecked: string | null }>();
-    const results = (rows.results ?? []).map((row) => ({
-      ...row,
-      scrub_unchecked: row.scrub_unchecked === null ? null : JSON.parse(row.scrub_unchecked),
-    }));
+    const results = (rows.results ?? []).map((row) => {
+      if (row.scrub_unchecked === null) return row;
+      try {
+        const scrubUnchecked: unknown = JSON.parse(row.scrub_unchecked);
+        return { ...row, scrub_unchecked: scrubUnchecked };
+      } catch {
+        return row;
+      }
+    });
     // by_status is always a FLEET-WIDE count (independent of the ?status=/
     // ?blocklisted= filters) so the CLI summary line isn't misleading when a
     // filter is applied.

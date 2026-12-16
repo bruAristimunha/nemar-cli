@@ -19,6 +19,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Server } from "bun";
 import { Hono } from "hono";
+import { keySetDigestWeb } from "../../shared/content-recovery-report";
 import type { HeldImportsResponse } from "../../shared/contract/publish-metrics";
 import {
   type FormatReader,
@@ -27,7 +28,11 @@ import {
   cachedSource,
   limitsFor,
 } from "../../shared/identifier-readers";
-import { type ScreenReport, parseScreenReport } from "../../shared/identifier-screen-report";
+import {
+  type DatasetRecord,
+  type ScreenReport,
+  parseScreenReport,
+} from "../../shared/identifier-screen-report";
 import { BRAINVISION_READER } from "../../shared/readers/brainvision";
 import { FIF_READER } from "../../shared/readers/fif";
 import { MEF3_READER } from "../../shared/readers/mef3";
@@ -51,6 +56,7 @@ import {
 } from "../src/services/identifier-screen";
 import {
   causeOfRefusal,
+  evaluateMirrorAck,
   mirrorMayAutoPublish,
   recordMirrorAcknowledgment,
 } from "../src/services/import-auto-ack";
@@ -254,6 +260,7 @@ function report(
     /** BIDS photographs over tree and history; `null` for a screen that did not count them. */
     photos?: number | null;
     edf?: number;
+    fifShortKeys?: DatasetRecord["fif_short_keys"];
     /** A partial read: its reasons, and the reader tallies that show it. */
     partial?: {
       reasons: string[];
@@ -288,6 +295,7 @@ function report(
       companion_missing: 0,
       readers: {},
       ...(o.photos === null ? {} : { bids_photo_files: o.photos ?? 0 }),
+      ...(o.fifShortKeys ? { fif_short_keys: o.fifShortKeys } : {}),
     },
   });
 }
@@ -404,6 +412,189 @@ async function held(): Promise<HeldImportsResponse> {
 }
 
 describe("the server acknowledges a mirror's unread formats and releases it", () => {
+  const recordings = [
+    {
+      path: "sub-01/meg/sub-01_task-rest_meg.fif",
+      key: "WORM--first.fif",
+      word: "fif-person-field-unread",
+    },
+    {
+      path: "sub-02/meg/sub-02_task-rest_meg.fif",
+      key: "WORM--second.fif",
+      word: "fif-person-field-unread",
+    },
+  ];
+  const matchingScreen = async (datasetId = MIRROR, reason = "person-field-unread") => {
+    const digest = await keySetDigestWeb(recordings.map(({ key }) => key));
+    return {
+      digest,
+      screen: report(datasetId, "unchecked", {
+        formats: {},
+        partial: {
+          reasons: [reason],
+          byFormat: { fif: { files: 3, read: 1, partial: 2, failed: 0 } },
+        },
+        fifShortKeys: { count: 2, entries: 2, digest, unkeyed: 0 },
+      }),
+    };
+  };
+
+  test.each(["stored pair", "whole legacy list"])(
+    "acknowledges the attested FIF set from a %s",
+    async (basis) => {
+      const { digest, screen } = await matchingScreen();
+      const id = seed({ screen });
+      if (basis === "stored pair") {
+        db.run(
+          "UPDATE import_jobs SET scrub_unchecked_keys = 2, scrub_unchecked_digest = ? WHERE dataset_id = ?",
+          [digest, MIRROR],
+        );
+      } else {
+        db.run(
+          "UPDATE import_jobs SET scrub_unchecked = ?, scrub_unchecked_total = 2 WHERE dataset_id = ?",
+          [JSON.stringify(recordings), MIRROR],
+        );
+      }
+      expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("released");
+      const reason = row(id).identifier_screen_ack_reason;
+      expect(reason).toContain("unchecked FIF:2 (attested keys)");
+      expect(reason).not.toContain("partial read:person-field-unread");
+      const audit = db
+        .query<{ details: string }, []>(
+          "SELECT details FROM audit_log WHERE action = 'identifier_screen_acknowledged'",
+        )
+        .get();
+      expect(JSON.parse(audit?.details ?? "{}")).toMatchObject({
+        fif_unchecked: { keys: 2, digest },
+      });
+      expect(audit?.details).not.toContain(recordings[0].key);
+    },
+  );
+
+  test.each([
+    "different digest",
+    "unfinished job",
+    "different import source",
+    "unkeyed legacy entry",
+    "truncated legacy list",
+  ])("keeps the person-field hold with %s", async (basis) => {
+    const { screen, digest } = await matchingScreen();
+    const id = seed({ screen });
+    if (
+      basis === "different digest" ||
+      basis === "unfinished job" ||
+      basis === "different import source"
+    ) {
+      db.run(
+        "UPDATE import_jobs SET status = ?, source = ?, scrub_unchecked_keys = 2, scrub_unchecked_digest = ? WHERE dataset_id = ?",
+        [
+          basis === "unfinished job" ? "preparing" : "complete",
+          basis === "different import source" ? "other" : "openneuro",
+          basis === "different digest"
+            ? await keySetDigestWeb(["WORM--third.fif", "WORM--fourth.fif"])
+            : digest,
+          MIRROR,
+        ],
+      );
+    } else {
+      const list =
+        basis === "unkeyed legacy entry"
+          ? [recordings[0], { ...recordings[1], key: null }]
+          : recordings;
+      db.run(
+        "UPDATE import_jobs SET scrub_unchecked = ?, scrub_unchecked_total = ? WHERE dataset_id = ?",
+        [JSON.stringify(list), basis === "truncated legacy list" ? 3 : 2, MIRROR],
+      );
+    }
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
+    expect(row(id)).toMatchObject({
+      identifier_screen_ack_at: null,
+      held_detail: "person_field_unread",
+    });
+    expect(ackRows()).toEqual({ n: 0 });
+  });
+
+  test.each([
+    ["invalid unchecked recording JSON", "{", 2, null, "person-field-unread"],
+    ["invalid unchecked recording list", "{}", null, null, "person-field-unread"],
+    [
+      "invalid unchecked recording key",
+      JSON.stringify([recordings[0], { ...recordings[1], key: "invalid" }]),
+      null,
+      null,
+      "person-field-unread",
+    ],
+    ["invalid key count", JSON.stringify(recordings), 0, null, "person-field-unread"],
+    ["invalid key digest", JSON.stringify(recordings), 2, "invalid", "corrupt"],
+  ] as const)("holds and reports %s", async (why, list, count, storedDigest, reason) => {
+    const { screen, digest } = await matchingScreen(MIRROR, reason);
+    const id = seed({ screen });
+    db.run(
+      `UPDATE import_jobs SET scrub_unchecked = ?, scrub_unchecked_total = 2,
+                              scrub_unchecked_keys = ?, scrub_unchecked_digest = ? WHERE dataset_id = ?`,
+      [list, count, count === null ? null : (storedDigest ?? digest), MIRROR],
+    );
+
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
+    expect(row(id)).toMatchObject({
+      held_cause: "no-rule",
+      held_detail: `import attestation malformed: ${why}`,
+      identifier_screen_ack_at: null,
+    });
+    expect(ackRows()).toEqual({ n: 0 });
+  });
+
+  test("holds a key count above the attested recording total", async () => {
+    const { screen, digest } = await matchingScreen();
+    const id = seed({ screen });
+    db.run(
+      `UPDATE import_jobs SET scrub_unchecked_total = 1, scrub_unchecked_keys = 2,
+                              scrub_unchecked_digest = ? WHERE dataset_id = ?`,
+      [digest, MIRROR],
+    );
+    expect(await releaseHeldImport(env(), MIRROR, "screen-callback")).toBe("acknowledgment-needed");
+    expect(row(id)).toMatchObject({
+      held_cause: "no-rule",
+      held_detail: "import attestation malformed: invalid key count",
+      identifier_screen_ack_at: null,
+    });
+    expect(ackRows()).toEqual({ n: 0 });
+  });
+
+  test("a depositor request with the same FIF evidence is never covered", async () => {
+    const dataset = "nm003645";
+    const { screen, digest } = await matchingScreen(dataset);
+    const id = seed({ dataset, screen });
+    db.run(
+      "UPDATE import_jobs SET scrub_unchecked_keys = 2, scrub_unchecked_digest = ? WHERE dataset_id = ?",
+      [digest, dataset],
+    );
+    expect(await evaluateMirrorAck(env(), dataset, candidate(id))).toEqual({
+      kind: "held",
+      cause: "no-rule",
+      detail: "not a mirror",
+    });
+    expect(await releaseHeldImport(env(), dataset, "screen-callback")).toBe("not-mirror");
+    expect(row(id).identifier_screen_ack_at).toBeNull();
+  });
+
+  test("an unread import attestation retries without deciding the screen", async () => {
+    const { screen } = await matchingScreen();
+    const id = seed({ screen });
+    const throwing = interceptingD1(d1, (sql) => {
+      if (sql.includes("SELECT status, scrub_unchecked_keys")) throw new Error("D1 down");
+    });
+    expect(await releaseHeldImport(env(true, { DB: throwing }), MIRROR, "screen-callback")).toBe(
+      "acknowledgment-needed",
+    );
+    expect(row(id)).toMatchObject({
+      held_cause: "screen-missing",
+      held_detail: "retry: import attestation unread",
+      identifier_screen_ack_at: null,
+    });
+    expect(ackRows()).toEqual({ n: 0 });
+  });
+
   test("an unread-format mirror, CC0 upstream from its derived OpenNeuro DOI: acknowledged under the importer, released once", async () => {
     seedSnapshot("2.1.0");
     // No SourceDatasets: the upstream comes from source_id and the recorded tag of the version
