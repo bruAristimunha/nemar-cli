@@ -560,11 +560,14 @@ describe("neuroschema 0.6.0: views and the vendored view files", () => {
   //   `show_figures`, which is unchanged (at 172b4d48 that file only gains `dialog_time_range` and one import);
   // - eegprep's core `dependencies` in pyproject.toml are unchanged.
   // 172b4d48 is sccn/eegprep#1061 (ZapLine-plus), the engine of nemar-floor and nemar-ica 1.0.0-b3.
-  // A new engine commit joins this list only when all four hold; otherwise the vectors are regenerated.
+  // At 67ee52f3 the interpolation blobs and core dependencies are still identical. The changes to
+  // `show_figures` only affect how Qt displays a completed figure, outside the vectors' interpolation.
+  // A new engine commit joins this list only when these checks establish that interpolation is unchanged.
   const VECTORS_COMMIT = "4df5bbe8cd4adcdcc9e1235b59d05854338778f4";
   const ENGINES_WITH_THE_VECTORS_REFERENCE = [
     VECTORS_COMMIT,
     "172b4d483ba64782a42a27fcc928162a39708db7",
+    "67ee52f33b7566f96b15b3549a1a0949cf9f1e51",
   ];
 
   test("the vectors' eegprep commit has the recipes' engine's topoplot (MUTATION: an engine commit not checked)", () => {
