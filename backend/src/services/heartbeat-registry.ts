@@ -219,8 +219,9 @@ const ENTRIES: HeartbeatEntry[] = [
   // `scheduled()`, the MeSH mirror's trigger.
   worker("mesh-sync", "mesh"),
 
-  // `scheduled()`, the held-import release trigger.
+  // `scheduled()`, the held-import release trigger, in call order.
   worker("import-release-sweep", "import-release", "production", HALF_HOUR),
+  worker("publication-pending-sweep", "import-release", "production", HALF_HOUR),
 
   // `scheduled()`, the 30-minute trigger, in call order.
   worker("auto-import", "30m"),

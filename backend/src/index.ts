@@ -1117,6 +1117,26 @@ const workerHandlers = recordHandlerFailures({
                 "[import-release-sweep] sweep failed:",
                 err instanceof Error ? (err.stack ?? err.message) : err,
               ),
+            )
+            // Run after sweepHeldImports finishes so mirror BIDS blocks release there first, then
+            // retry CI-pending publication requests with the existing cap, budget and mirror rule.
+            .then(() =>
+              beat("publication-pending-sweep", () =>
+                sweepBlockedBidsValidationRequests(env, undefined, undefined, undefined, {
+                  ciPendingOnly: true,
+                }),
+              )
+                .then((r) => {
+                  const line = `[publication-pending-sweep] scanned=${r.scanned} unblocked=${r.unblocked} errors=${r.errors} deferred=${r.deferred}`;
+                  if (r.errors > 0) console.error(line);
+                  else if (r.scanned > 0) console.log(line);
+                })
+                .catch((err) =>
+                  console.error(
+                    "[publication-pending-sweep] failed:",
+                    err instanceof Error ? (err.stack ?? err.message) : err,
+                  ),
+                ),
             ),
         );
       }
