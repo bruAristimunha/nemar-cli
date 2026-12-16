@@ -59,6 +59,7 @@ import { registerUserKeyRoutes } from "./user-keys";
 import { registerUserNameRoutes } from "./user-names";
 import { registerUserUsernameRoutes } from "./user-usernames";
 import { registerUsersRoutes } from "./users";
+import { registerVersionTagRoutes } from "./version-tag";
 import { registerWithdrawRoutes } from "./withdraw";
 import { registerZarrCatalogRoutes } from "./zarr-catalog";
 import { registerZarrFidelitySweepRoutes } from "./zarr-fidelity-sweep";
@@ -115,6 +116,7 @@ registerNoticeRoutes(adminRoutes);
 registerNewsRoutes(adminRoutes);
 registerWithdrawRoutes(adminRoutes);
 registerUnpublishRoutes(adminRoutes);
+registerVersionTagRoutes(adminRoutes);
 // The operator's re-purge of one dataset's cached public gate answer (ADR 0173).
 registerPurgeGateRoutes(adminRoutes);
 registerZarrCatalogRoutes(adminRoutes);

@@ -812,6 +812,29 @@ export async function unpublishDataset(
   );
 }
 
+export interface DeleteVersionTagResponse {
+  dataset_id: string;
+  dry_run: boolean;
+  tags: { tag: string; commit: string | null; release_id: number | null }[];
+  archive: { key: string; present: boolean } | null;
+  stages?: Record<"release" | "tag" | "archive", "deleted" | "absent" | "failed" | "not_run">;
+  warning?: string;
+}
+
+export async function deleteVersionTag(
+  datasetId: string,
+  opts: { tag?: string; reason?: string; dryRun: boolean },
+): Promise<DeleteVersionTagResponse> {
+  return request<DeleteVersionTagResponse>(
+    `/admin/datasets/${encodeURIComponent(datasetId)}/version-tag/delete`,
+    {
+      method: "POST",
+      body: JSON.stringify({ tag: opts.tag, dry_run: opts.dryRun, reason: opts.reason }),
+    },
+    true,
+  );
+}
+
 /** Mirrors backend/src/services/public-gate.ts's GatePurgeOutcome. */
 export type GatePurgeOutcome =
   | { status: "purged"; attempts: number }

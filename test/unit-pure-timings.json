@@ -1339,7 +1339,9 @@
     "backend/test/compute-stamp-merge-drop-migration.test.ts": 3146,
     "test/list-annexed-keys.test.ts": 3775,
     "test/attestation-upstream.unit.test.ts": 55,
-    "backend/test/publish-request-attestation-upstream.test.ts": 2544
+    "backend/test/publish-request-attestation-upstream.test.ts": 2544,
+    "backend/test/release-on-merge-route.test.ts": 1331,
+    "backend/test/version-tag-delete-route.test.ts": 1369
   },
   "version": 1
 }

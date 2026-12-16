@@ -2254,7 +2254,7 @@ export function legacyArchiveKey(datasetId: string, version: string): string {
  * `endpointUrl` is the same TEST-ONLY origin override `fetchManifestObject`
  * honors; unset in every deployment.
  */
-async function headArchiveKey(options: PresignedUrlOptions, key: string): Promise<boolean> {
+export async function headArchiveKey(options: PresignedUrlOptions, key: string): Promise<boolean> {
   const { bucket, region, endpointUrl } = options;
   const aws = createS3Client(options);
   const encodedKey = key.split("/").map(encodeURIComponent).join("/");

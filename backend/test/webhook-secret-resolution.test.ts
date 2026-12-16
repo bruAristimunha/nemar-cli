@@ -38,6 +38,7 @@ const GITHUB = "github-secret-0123456789abcdef";
 const ROUTES = [
   { method: "POST", path: "/webhooks/publish-version-doi" },
   { method: "GET", path: "/webhooks/version-doi-status" },
+  { method: "GET", path: "/webhooks/release-on-merge" },
   { method: "POST", path: "/webhooks/llm-enrich" },
   { method: "POST", path: "/webhooks/zarr-ready" },
   { method: "POST", path: "/webhooks/archive-ready" },

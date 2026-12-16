@@ -155,6 +155,7 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "dataIntegritySweep",
     "dataIntegritySweepReset",
     "deleteDataset",
+    "deleteVersionTag",
     "dispatchCooldown",
     "dispatchManifest",
     "doctorFix",
@@ -363,6 +364,7 @@ const INTERNAL_WIRING = ["request", "setTransientRetrySleepForTests"];
  * protection every other symbol has.
  */
 const POST_SPLIT_ADDITIONS = [
+  "deleteVersionTag", // POST /admin/datasets/:id/version-tag/delete (`admin rework delete-version-tag`)
   "purgeDatasetGate", // #2975, ADR 0173: POST /admin/datasets/:id/purge-gate (`admin dataset doctor purge-gate`)
   "reconcileCollaborators", // #2196: POST /admin/collaborators/reconcile (`admin users collaborations`)
   "listIamCleanup", // #1267: GET /admin/users/iam-cleanup (`admin users iam-cleanup`)

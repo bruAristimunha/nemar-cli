@@ -164,6 +164,7 @@ import {
   dataIntegritySweep,
   dataIntegritySweepReset,
   deleteDataset,
+  deleteVersionTag,
   dispatchCooldown,
   dispatchManifest,
   doctorFix,
@@ -3867,6 +3868,105 @@ Examples:
       if (!("skipped" in result) && result.visibility.status === "failed") process.exit(1);
       // The unpublish stands, but the data plane may keep serving the dataset (ADR 0173).
       if (!("skipped" in result) && result.gate_purge_error) process.exit(1);
+    },
+  );
+
+addApplyOption(
+  reworkCommand
+    .command("delete-version-tag")
+    .description(
+      "Remove a tag, release and archive created before first publication. Dry run by default.",
+    )
+    .argument("<dataset-id>", "Dataset id (e.g., nm001234)")
+    .argument("[tag]", "Version tag (e.g., v1.0.0)")
+    .option("--reason <reason>", "Why the tag is being deleted (required with --apply)"),
+  "Actually delete (default is a dry run)",
+  ["--execute"],
+)
+  .option(YES_OPTION, YES_DESCRIPTION)
+  .option(NO_OPTION, NO_DESCRIPTION)
+  .option("--json", "Output raw JSON")
+  .addHelpText(
+    "after",
+    `
+Use this when a Version-bump merge tagged a never-published dataset and its
+publication request reports version_already_released. The command refuses
+datasets with publication evidence or a DOI. DOIs and published versions
+are never touched. Run without a tag to list candidates.
+
+  $ nemar admin rework delete-version-tag nm001234`,
+  )
+  .action(
+    async (
+      datasetId: string,
+      tag: string | undefined,
+      options: { reason?: string; apply?: boolean; json?: boolean } & ConfirmOptions,
+    ) => {
+      const dryRun = !options.apply;
+      if (!dryRun && !tag) {
+        console.error("A tag is required with --apply");
+        process.exitCode = 1;
+        return;
+      }
+      if (!dryRun && !options.reason) {
+        console.error("--reason is required with --apply");
+        process.exitCode = 1;
+        return;
+      }
+      if (!requireAuth()) return;
+      if (!dryRun) {
+        const decision = await confirm(
+          `Delete ${datasetId} ${tag}, its release and archive?`,
+          options,
+        );
+        if (decision !== "confirmed") return;
+      }
+
+      try {
+        const result = await deleteVersionTag(datasetId, { tag, reason: options.reason, dryRun });
+        if (options.json) {
+          await writeJson(result, 2);
+          return;
+        }
+        for (const item of result.tags) {
+          const commit = item.commit?.slice(0, 12) ?? "no tag ref";
+          const release = item.release_id === null ? "no release" : `release ${item.release_id}`;
+          console.log(`${item.tag}  ${commit}  ${release}`);
+        }
+        if (result.archive) {
+          console.log(`${result.archive.key}  ${result.archive.present ? "present" : "absent"}`);
+        }
+        if (result.dry_run) {
+          console.log("Nothing was changed. Re-run with --apply --reason <why>.");
+        }
+        for (const [stage, status] of Object.entries(result.stages ?? {})) {
+          console.log(`${stage}: ${status}`);
+        }
+        if (result.warning) console.error(result.warning);
+      } catch (error) {
+        const body = error instanceof ApiError ? error.rawBody : undefined;
+        if (typeof body === "object" && body !== null) {
+          const {
+            error: code,
+            evidence,
+            stages,
+            warning,
+            detail,
+          } = body as Record<string, unknown>;
+          console.error(typeof code === "string" ? code : errorDetail(error));
+          if (Array.isArray(evidence)) console.error(evidence.join(", "));
+          if (typeof stages === "object" && stages !== null) {
+            for (const [stage, status] of Object.entries(stages)) {
+              console.error(`${stage}: ${status}`);
+            }
+          }
+          if (typeof detail === "string") console.error(detail);
+          if (typeof warning === "string") console.error(warning);
+        } else {
+          console.error(errorDetail(error));
+        }
+        process.exitCode = 1;
+      }
     },
   );
 

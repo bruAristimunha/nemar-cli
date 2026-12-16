@@ -3099,8 +3099,9 @@ datasetCommand
 Description:
   Create a pull request that bumps the dataset version in
   dataset_description.json. The PR triggers CI checks (BIDS validation,
-  version check). On merge, GitHub Actions tags the release and
-  publishes a version DOI (if a concept DOI exists).
+  version check). Once the dataset has been published, a merge tags the
+  release and publishes a version DOI (if a concept DOI exists). Before
+  first publication, publication itself tags the version it publishes.
 
 Examples:
   $ nemar dataset release nm000104 --type patch
@@ -3375,7 +3376,7 @@ Examples:
       const prSpinner = ora("Creating pull request...").start();
       try {
         const prTitle = buildReleaseTitle(newVersion);
-        const prBody = `## Version Bump\n\nBumps ${datasetId} from ${currentVersion} to ${newVersion}.\n\nOn merge, CI will:\n- Tag the release (v${newVersion})\n- Publish a version DOI (if concept DOI exists)`;
+        const prBody = `## Version Bump\n\nBumps ${datasetId} from ${currentVersion} to ${newVersion}.\n\nOn merge, CI will:\n- Tag the release (v${newVersion}) if the dataset has been published; before the first publication, the publication tags it\n- Publish a version DOI (if a concept DOI exists)`;
 
         const prProc = spawn({
           cmd: [

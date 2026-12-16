@@ -24,6 +24,7 @@ const EXPECTED_ENTRIES: Record<string, number> = {
   // Version-DOI publish flow (bearer token)
   "POST /publish-version-doi": 1,
   "GET /version-doi-status": 1,
+  "GET /release-on-merge": 1,
 
   // Central manifest workflow callbacks (MANIFEST_CALLBACK_SECRET token)
   "POST /manifest-ready": 1,
@@ -88,7 +89,7 @@ describe("webhooks route inventory", () => {
   });
 
   test("entry total is pinned", () => {
-    expect(webhooks.routes.length).toBe(24);
+    expect(webhooks.routes.length).toBe(25);
   });
 
   // The webhooks router has NO router-level middleware: every route does its
