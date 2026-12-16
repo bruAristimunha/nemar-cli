@@ -358,6 +358,7 @@ import {
   verifyGhCli,
 } from "../lib/upload/preflight.js";
 import { datasetObjectsPrefix, s3Inventory } from "../lib/upload/remote-inventory.js";
+import { resolveResumeTargetStep } from "../lib/upload/resume.js";
 import {
   credentialsReceivedLine,
   leaseFromResponse,
@@ -724,6 +725,10 @@ export function createUploadCommand(): Command {
       String(DEFAULT_UPLOAD_ANNEX_JOBS),
     )
     .option(YES_OPTION, YES_DESCRIPTION)
+    .option(
+      "--resume <id>",
+      "Resume an interrupted upload into an existing unfinished private dataset (e.g. nm001314)",
+    )
     .option("--restart", "Clear upload progress and re-upload all files")
     .option("--no", NO_DESCRIPTION) // Long form only; -n conflicts with --name
     .option("--deposit-type <type>", "Attestation: 'owner' or 'redistribution' (non-interactive)")
@@ -862,6 +867,13 @@ Examples:
         process.exit(1);
       }
 
+      // #2946: resolve an unfinished private resume target from .nemar/config.json,
+      // explicit --resume <id>, or a git origin remote already pointing at nemarDatasets/<id>.
+      const resumeTarget = await resolveResumeTargetStep(absolutePath, options, config);
+      if (resumeTarget.status === "fail") {
+        process.exit(1);
+      }
+
       // #2140: a dataset that already exists has its remote main integrated
       // first (git annex merge, clean stop on conflict), so the identifier preflight and the
       // validation below read the tree that will be pushed. Every gate still runs after it.
@@ -910,7 +922,13 @@ Examples:
       await collectProvenance(absolutePath, options, resolvedLicense);
 
       // Step 4e: Show plan (resume banner or fresh) and honor --dry-run
-      const planResult = showUploadPlan(absolutePath, datasetName, manifest, options);
+      const planResult = showUploadPlan(
+        absolutePath,
+        datasetName,
+        manifest,
+        options,
+        resumeTarget.value.config,
+      );
       if (planResult.status === "stop") return;
       const { existingConfig } = planResult.value;
 

@@ -51,9 +51,11 @@ export function showUploadPlan(
   datasetName: string,
   manifest: DatasetAnalysis["manifest"],
   options: { jobs: string; annexJobs?: string; dryRun?: boolean },
+  resolvedConfig?: LocalDatasetConfig | null,
 ): StepOk<{ existingConfig: LocalDatasetConfig | null }> | StepStop {
   // Check for existing local config (resume scenario)
-  const existingConfig = readLocalConfig(absolutePath);
+  const existingConfig =
+    resolvedConfig !== undefined ? resolvedConfig : readLocalConfig(absolutePath);
 
   console.log();
   if (existingConfig) {
