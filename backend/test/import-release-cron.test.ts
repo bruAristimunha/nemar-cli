@@ -207,7 +207,8 @@ function releaseHeartbeats() {
   return db
     .query(
       `SELECT job_id, last_outcome FROM job_heartbeats
-       WHERE job_id IN ('import-release-sweep', 'tick-import-release') AND last_outcome IS NOT NULL
+       WHERE job_id IN ('import-release-sweep', 'publication-pending-sweep', 'tick-import-release')
+         AND last_outcome IS NOT NULL
        ORDER BY job_id`,
     )
     .all();
@@ -225,7 +226,7 @@ describe("scheduled() and the release sweep's own cron", () => {
     expect(HELD_IMPORT_SWEEP_CRON).not.toBe(AUTO_IMPORT_CRON);
   });
 
-  test("in production, releases the held mirror and records exactly one trigger and job", async () => {
+  test("in production, releases the held mirror and records the trigger and both release-cron jobs", async () => {
     const handed = await fire(HELD_IMPORT_SWEEP_CRON, "production");
     expect(handed).toHaveLength(2);
     expect(triedAt()).not.toBeNull();
@@ -234,9 +235,10 @@ describe("scheduled() and the release sweep's own cron", () => {
     expect(offHost).toEqual([]);
     expect(releaseHeartbeats()).toEqual([
       { job_id: "import-release-sweep", last_outcome: "ok" },
+      { job_id: "publication-pending-sweep", last_outcome: "ok" },
       { job_id: "tick-import-release", last_outcome: "ok" },
     ]);
-    expect(releaseTicks()).toEqual([{ jobs: 1, jobs_failed: 0 }]);
+    expect(releaseTicks()).toEqual([{ jobs: 2, jobs_failed: 0 }]);
   });
 
   for (const environment of ["staging", "development", "test"]) {
@@ -287,7 +289,7 @@ function state(id: string): string | undefined {
     .get(id)?.status;
 }
 
-describe("the 30-minute tick retries CI-pending publication requests", () => {
+describe("the release sweep's cron retries CI-pending publication requests", () => {
   test("caps releases, starts screens, and leaves other blocks alone", async () => {
     for (let i = 0; i < 12; i++)
       seedPending(
@@ -296,7 +298,7 @@ describe("the 30-minute tick retries CI-pending publication requests", () => {
       );
     seedPending("nm000720", "min_requirements_failed");
     seedPending("nm000721", "bids_validation_failed");
-    await fire(AUTO_IMPORT_CRON, "production");
+    await fire(HELD_IMPORT_SWEEP_CRON, "production");
     expect(
       Array.from({ length: 12 }, (_, i) => state(`nm000${700 + i}`)).filter(
         (s) => s === "requested",
@@ -318,7 +320,7 @@ describe("the 30-minute tick retries CI-pending publication requests", () => {
   test("shares the gate budget across pending rows", async () => {
     missingEthics = true;
     for (let i = 0; i < 25; i++) seedPending(`nm000${700 + i}`);
-    await fire(AUTO_IMPORT_CRON, "production");
+    await fire(HELD_IMPORT_SWEEP_CRON, "production");
     // Each completed gate costs a head plus five file reads. 100 reads allow
     // sixteen verdicts and a partial seventeenth, not twenty-five verdicts.
     expect(
@@ -335,8 +337,9 @@ describe("the 30-minute tick retries CI-pending publication requests", () => {
   test("a pending mirror skips CI but an inconsistent mirror row keeps the gate", async () => {
     seedPending("on000700", "bids_validation_pending", "openneuro");
     seedPending("on000701", "bids_validation_pending", null);
-    await fire(AUTO_IMPORT_CRON, "production");
+    await fire(HELD_IMPORT_SWEEP_CRON, "production");
     expect(state("on000700")).toBe("requested");
+    expect(state("on000701")).toBe("requested");
     expect(ciReads.some((p) => p.includes("/on000700/"))).toBe(false);
     expect(ciReads.some((p) => p.includes("/on000701/"))).toBe(true);
     expect(dispatches.filter((d) => d === "run-identifier-screen")).toHaveLength(2);
@@ -344,7 +347,7 @@ describe("the 30-minute tick retries CI-pending publication requests", () => {
 
   test("staging does not run the pending-publication job", async () => {
     seedPending("nm000700");
-    await fire(AUTO_IMPORT_CRON, "staging");
+    await fire(HELD_IMPORT_SWEEP_CRON, "staging");
     expect(state("nm000700")).toBe("blocked");
     expect(ciReads).toEqual([]);
     expect(

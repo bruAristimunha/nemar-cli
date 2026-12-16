@@ -34,7 +34,6 @@
  *
  *   job                                    stated D1 bound, and where it comes from
  *   auto-import (`autoImportTick`)          unstated
- *   pending publication sweep              unstated (50 rows, at most 10 screens and 100 gate reads)
  *   identifier-screen watchdog              unstated ("a few D1 statements" a row, two passes of 10 rows)
  *   pull-request review watchdog            unstated
  *   publication-review watchdog             unstated
@@ -59,7 +58,7 @@
  *   back-channel logout retry               unstated
  *
  * Sum of the stated bounds (computed, not measured): 20 + 181 + 800 + 100 = 1,101, against
- * D1_QUERIES_PER_INVOCATION (1,000), with 14 of the 18 jobs unstated. The 800 is a subrequest figure and so
+ * D1_QUERIES_PER_INVOCATION (1,000), with 13 of the 17 jobs unstated. The 800 is a subrequest figure and so
  * an upper bound on that job's D1 share, not its D1 count, and statements sent in one batch count as one
  * query. So the sum says only that the stated bounds do not, on their own, show the tick inside the D1
  * allowance (#2776). The observer's settle pass runs in the observer POST and on the daily tick through the
@@ -68,9 +67,12 @@
  * D1 queries and subrequests separately in `services/compute-pipeline-dispatch.ts`.
  *
  * THE RELEASE SWEEP'S OWN INVOCATION. The held-mirror release sweep (`sweepHeldImports` in
- * `services/import-release.ts`, ADR 0156) is not on the 30-minute tick: it runs on its own production-only
- * cron, `HELD_IMPORT_SWEEP_CRON` ("15,45 * * * *"), and its branch of `scheduled()` returns before any other
- * job starts, so it shares neither allowance with the jobs above. Its jobs, in the order it runs them:
+ * `services/import-release.ts`, ADR 0156) and the CI-pending publication sweep
+ * (`sweepBlockedBidsValidationRequests` with `{ ciPendingOnly: true }` in `services/publication-sweep.ts`)
+ * are not on the 30-minute tick: they run sequentially on their own production-only cron,
+ * `HELD_IMPORT_SWEEP_CRON` ("15,45 * * * *"), and that branch of `scheduled()` returns before any other
+ * job starts, so it shares neither allowance with the jobs above (and misses the 03:00 daily sweep). Its
+ * jobs, in the order it runs them:
  *
  *   job                                    stated D1 bound, and where it comes from
  *   BIDS release (`releaseBidsBlockedMirrors`) unstated (at most `BIDS_RELEASE_LIMIT` = 20 rows)
@@ -78,10 +80,24 @@
  *                                          release each, with an automatic acknowledgment for a screen that
  *                                          awaits one)
  *   lapsed re-dispatches                   unstated (at most `REDISPATCH_SWEEP_LIMIT` = 10 rows)
+ *   pending publication sweep              140 (estimated from its caps: 1 candidate select of at most 50
+ *                                          rows; 0 D1 statements for at most `MAX_GATE_READS_PER_SWEEP` = 100
+ *                                          GitHub gate reads; at most `MAX_SCREENED_UNBLOCKS_PER_SWEEP` = 10
+ *                                          screened unblocks at 2 updates each, or up to 5 if a dispatch fails
+ *                                          and mails, plus 1 rotation or re-block update on each of the other
+ *                                          40 rows = 61 on the workflow-runs path, plus up to ~80 for central
+ *                                          check sighting and `MAX_BIDS_REDISPATCHES_PER_SWEEP` = 10 stamp
+ *                                          reads/writes)
  *
- * Estimated from those row caps (not measured): about 8 statements a BIDS release, 15 a release and 10 a
- * re-dispatch, plus its three selects, so about 600 D1 queries, inside D1_QUERIES_PER_INVOCATION. Its
- * subrequests are counted beside the tick's in `services/compute-derivatives.ts`.
+ * Estimated from those row caps (not measured): `sweepHeldImports` spends about 8 statements a BIDS release,
+ * 15 a release and 10 a re-dispatch, plus its three selects (~600 D1 queries), and the pending publication
+ * sweep adds up to ~140 (61 without central check stamps), so about 740 D1 queries in all, inside
+ * D1_QUERIES_PER_INVOCATION (1,000). Beside that D1 estimate, the pending publication sweep makes at most
+ * 100 submission-gate reads, 50 workflow-run reads (or 100 ref and check-run reads when central check
+ * dispatch is on), 10 screen dispatches (plus up to 10 central BIDS re-dispatches) and up to 11 token
+ * requests: about 170 to 230 GitHub subrequests, or about 230 to 370 subrequests including its D1 queries.
+ * Together with `sweepHeldImports`'s ~1,250 subrequests (`services/compute-derivatives.ts`), the invocation
+ * spends about 1,620 subrequests against SUBREQUESTS_PER_INVOCATION (10,000).
  *
  * The table counts each statement once. The D1 guard (`lib/d1-guard.ts`) retries a read refused by a
  * transient condition, and every retry is one more D1 query against D1_QUERIES_PER_INVOCATION: a
