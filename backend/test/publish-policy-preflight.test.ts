@@ -20,6 +20,7 @@
 import type { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
+import { PUBLICATION_STEPS } from "../../shared/publication-steps";
 import { adminRoutes } from "../src/routes/admin";
 import {
   type BucketPolicy,
@@ -239,10 +240,17 @@ describe("publication S3 bucket-policy size preflight (#3187)", () => {
       expect(body.error).toContain(String(expectedProjectedBytes));
       expect(body.error).toContain(String(MAX_BUCKET_POLICY_BYTES));
 
-      // Admin alert mailed once.
+      // Admin alert mailed once under publication_full (distinct from dataset creation `full`).
       expect(sendsTo(calls, ADMIN_EMAIL).map((m) => m.subject)).toEqual([
-        "[NEMAR] ALERT: bucket policy full, dataset creation refused",
+        "[NEMAR] ALERT: bucket policy full, publication refused",
       ]);
+      const stamp = db
+        .query<{ resource_id: string }, []>(
+          "SELECT resource_id FROM audit_log WHERE action = 'storage_policy_alert'",
+        )
+        .all()
+        .map((r) => r.resource_id);
+      expect(stamp).toEqual(["publication_full"]);
     });
 
     // Request NEVER entered `approving` and `approved_by` was not mutated.
@@ -371,5 +379,287 @@ describe("publication S3 bucket-policy size preflight (#3187)", () => {
     const nr = candidate.Statement.find((s) => s.Sid === PUBLIC_ACCESS_SID)
       ?.NotResource as string[];
     expect(nr).toContain(closedDerivativesArn(BUCKET));
+  });
+
+  test("resume with s3_public_read pending refuses with 409 preserving last_error/updated_at, then succeeds once capacity is freed", async () => {
+    seedDataset(TARGET_DATASET, { visibility: "private", licenseTier: "permissive" });
+    seedDataset(OTHER_PRIVATE, { visibility: "private", licenseTier: "permissive" });
+    const priorUpdatedAt = "2026-12-15 00:00:00";
+    const priorError = "prior policy full error";
+    db.run(
+      `INSERT INTO publication_requests
+         (dataset_id, status, requested_by, requested_at, updated_at, last_error, steps_completed)
+       VALUES ('${TARGET_DATASET}', 'approving', ${ownerId}, datetime('now', '-2 hours'),
+               '${priorUpdatedAt}', '${priorError}', '["ci_check","enrichment_check"]')`,
+    );
+    markDatasetScreensClean(db, TARGET_DATASET);
+
+    const pad: string[] = [];
+    const build = () => rawPolicy([STAGING_PREFIX, "nm0005??", OTHER_PRIVATE, ...pad]);
+    while (
+      policyByteSize(removePrivateDataset(build(), BUCKET, TARGET_DATASET, [])) <=
+      MAX_BUCKET_POLICY_BYTES
+    ) {
+      pad.push(`on${String(pad.length * 10).padStart(6, "0")}`);
+    }
+    s3.setBucketPolicy(build());
+
+    // First resume while full: refused BEFORE mutating last_error or updated_at.
+    await withMailCapture(async () => {
+      const res = await app.request(
+        `/admin/publish/${TARGET_DATASET}/approve`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${ADMIN_KEY}`,
+            "Content-Type": "application/json",
+            "X-CLI-Version": "99.0.0",
+          },
+          body: JSON.stringify({ resume: true }),
+        },
+        makeEnv(),
+      );
+      expect(res.status).toBe(409);
+      const body = (await res.json()) as { code: string; projected_bytes: number };
+      expect(body.code).toBe("bucket_policy_full");
+      expect(body.projected_bytes).toBeGreaterThan(MAX_BUCKET_POLICY_BYTES);
+    });
+
+    const rowAfterRefusal = db
+      .query<{ status: string; last_error: string | null; updated_at: string }, [string]>(
+        "SELECT status, last_error, updated_at FROM publication_requests WHERE dataset_id = ?",
+      )
+      .get(TARGET_DATASET);
+    expect(rowAfterRefusal).toEqual({
+      status: "approving",
+      last_error: priorError,
+      updated_at: priorUpdatedAt,
+    });
+    expect(s3.log.filter((r) => r.method === "PUT")).toHaveLength(0);
+
+    // Free capacity, then resume: preflight passes and s3_public_read flips TARGET_DATASET public.
+    s3.setBucketPolicy(rawPolicy([STAGING_PREFIX, "nm0005??", OTHER_PRIVATE]));
+    // Mark all steps after s3_public_read already done so the run completes cleanly after s3_public_read.
+    const allExceptS3 = PUBLICATION_STEPS.filter((s) => s !== "s3_public_read");
+    db.query("UPDATE publication_requests SET steps_completed = ? WHERE dataset_id = ?").run(
+      JSON.stringify(allExceptS3),
+      TARGET_DATASET,
+    );
+
+    const resAfterFree = await app.request(
+      `/admin/publish/${TARGET_DATASET}/approve`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ADMIN_KEY}`,
+          "Content-Type": "application/json",
+          "X-CLI-Version": "99.0.0",
+        },
+        body: JSON.stringify({ resume: true }),
+      },
+      makeEnv(),
+      { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext,
+    );
+    expect(resAfterFree.status).toBe(200);
+    expect(isDatasetPrivate(s3.getBucketPolicy() as BucketPolicy, BUCKET, TARGET_DATASET)).toBe(
+      false,
+    );
+    expect(isDatasetPrivate(s3.getBucketPolicy() as BucketPolicy, BUCKET, OTHER_PRIVATE)).toBe(
+      true,
+    );
+  });
+
+  test("resume with s3_public_read already completed skips preflight completely (0 S3 policy GETs)", async () => {
+    seedDataset(TARGET_DATASET, { visibility: "private", licenseTier: "permissive" });
+    const doneSteps = PUBLICATION_STEPS.filter((s) => s !== "notify_user");
+    db.run(
+      `INSERT INTO publication_requests
+         (dataset_id, status, requested_by, requested_at, updated_at, steps_completed)
+       VALUES ('${TARGET_DATASET}', 'approving', ${ownerId}, datetime('now', '-2 hours'),
+               datetime('now', '-1 hour'), '${JSON.stringify(doneSteps)}')`,
+    );
+
+    // Even with a full policy in S3, preflight is skipped when s3_public_read is already done.
+    const pad: string[] = [];
+    const build = () => rawPolicy([STAGING_PREFIX, "nm0005??", ...pad]);
+    while (
+      policyByteSize(removePrivateDataset(build(), BUCKET, TARGET_DATASET, [])) <=
+      MAX_BUCKET_POLICY_BYTES
+    ) {
+      pad.push(`on${String(pad.length * 10).padStart(6, "0")}`);
+    }
+    s3.setBucketPolicy(build());
+
+    const res = await app.request(
+      `/admin/publish/${TARGET_DATASET}/approve`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ADMIN_KEY}`,
+          "Content-Type": "application/json",
+          "X-CLI-Version": "99.0.0",
+        },
+        body: JSON.stringify({ resume: true }),
+      },
+      makeEnv(),
+    );
+    expect(res.status).toBe(200);
+    // Zero S3 policy GETs or PUTs were issued.
+    expect(s3.log.filter((r) => r.method === "GET" && r.path.includes("policy"))).toHaveLength(0);
+    expect(s3.log.filter((r) => r.method === "PUT")).toHaveLength(0);
+  });
+
+  test("stepS3PublicRead returns non-retryable 409 without retrying if policy fills between preflight and stepS3PublicRead", async () => {
+    seedDataset(TARGET_DATASET, { visibility: "private", licenseTier: "permissive" });
+    const allExceptS3 = PUBLICATION_STEPS.filter((s) => s !== "s3_public_read");
+    db.run(
+      `INSERT INTO publication_requests
+         (dataset_id, status, requested_by, requested_at, updated_at, steps_completed)
+       VALUES ('${TARGET_DATASET}', 'approving', ${ownerId}, datetime('now', '-2 hours'),
+               datetime('now', '-1 hour'), '${JSON.stringify(allExceptS3)}')`,
+    );
+
+    const fittingPolicy = rawPolicy([STAGING_PREFIX, "nm0005??"]);
+    const pad: string[] = [];
+    const buildFull = () => rawPolicy([STAGING_PREFIX, "nm0005??", ...pad]);
+    while (
+      policyByteSize(removePrivateDataset(buildFull(), BUCKET, TARGET_DATASET, [])) <=
+      MAX_BUCKET_POLICY_BYTES
+    ) {
+      pad.push(`on${String(pad.length * 10).padStart(6, "0")}`);
+    }
+    const fullPolicy = buildFull();
+    const expectedProjectedBytes = policyByteSize(
+      removePrivateDataset(fullPolicy, BUCKET, TARGET_DATASET, []),
+    );
+
+    let policyGetCount = 0;
+    let putCount = 0;
+    const racingS3 = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (req.method === "GET" && url.searchParams.has("policy")) {
+          policyGetCount++;
+          // 1st GET (preflight) fits; 2nd GET (stepS3PublicRead) is full.
+          return Response.json(policyGetCount === 1 ? fittingPolicy : fullPolicy);
+        }
+        if (req.method === "PUT") {
+          putCount++;
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+
+    try {
+      await withMailCapture(async (calls) => {
+        const res = await app.request(
+          `/admin/publish/${TARGET_DATASET}/approve`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${ADMIN_KEY}`,
+              "Content-Type": "application/json",
+              "X-CLI-Version": "99.0.0",
+            },
+            body: JSON.stringify({ resume: true }),
+          },
+          { ...makeEnv(), S3_ENDPOINT_URL: `http://127.0.0.1:${racingS3.port}` },
+        );
+
+        expect(res.status).toBe(409);
+        const body = (await res.json()) as {
+          code: string;
+          step: string;
+          projected_bytes: number;
+          max_bytes: number;
+          step_results: Array<{ step: string; attempts: number }>;
+        };
+        expect(body.code).toBe("bucket_policy_full");
+        expect(body.step).toBe("s3_public_read");
+        expect(body.projected_bytes).toBe(expectedProjectedBytes);
+        expect(body.max_bytes).toBe(MAX_BUCKET_POLICY_BYTES);
+        // withRetry must NOT retry BucketPolicyFullError (exactly 1 preflight GET + 1 step GET).
+        expect(policyGetCount).toBe(2);
+        expect(putCount).toBe(0);
+        expect(sendsTo(calls, ADMIN_EMAIL).map((m) => m.subject)).toEqual([
+          "[NEMAR] ALERT: bucket policy full, publication refused",
+        ]);
+      });
+    } finally {
+      racingS3.stop(true);
+    }
+  });
+
+  test("preflight read failure (HTTP 500) falls through cleanly to stepS3PublicRead which fails closed", async () => {
+    seedDataset(TARGET_DATASET, { visibility: "private", licenseTier: "permissive" });
+    const allExceptS3 = PUBLICATION_STEPS.filter((s) => s !== "s3_public_read");
+    db.run(
+      `INSERT INTO publication_requests
+         (dataset_id, status, requested_by, requested_at, updated_at, steps_completed)
+       VALUES ('${TARGET_DATASET}', 'approving', ${ownerId}, datetime('now', '-2 hours'),
+               datetime('now', '-1 hour'), '${JSON.stringify(allExceptS3)}')`,
+    );
+
+    const pad: string[] = [];
+    const buildFull = () => rawPolicy([STAGING_PREFIX, "nm0005??", ...pad]);
+    while (
+      policyByteSize(removePrivateDataset(buildFull(), BUCKET, TARGET_DATASET, [])) <=
+      MAX_BUCKET_POLICY_BYTES
+    ) {
+      pad.push(`on${String(pad.length * 10).padStart(6, "0")}`);
+    }
+    const fullPolicy = buildFull();
+
+    let policyGetCount = 0;
+    let putCount = 0;
+    const flakyS3 = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (req.method === "GET" && url.searchParams.has("policy")) {
+          policyGetCount++;
+          // 1st GET (preflight) fails with HTTP 500; 2nd GET (stepS3PublicRead) returns full policy.
+          if (policyGetCount === 1) {
+            return new Response("Internal S3 Error", { status: 500 });
+          }
+          return Response.json(fullPolicy);
+        }
+        if (req.method === "PUT") {
+          putCount++;
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+
+    try {
+      await withMailCapture(async () => {
+        const res = await app.request(
+          `/admin/publish/${TARGET_DATASET}/approve`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${ADMIN_KEY}`,
+              "Content-Type": "application/json",
+              "X-CLI-Version": "99.0.0",
+            },
+            body: JSON.stringify({ resume: true }),
+          },
+          { ...makeEnv(), S3_ENDPOINT_URL: `http://127.0.0.1:${flakyS3.port}` },
+        );
+
+        // Preflight fell through on 500, and stepS3PublicRead failed closed with 409.
+        expect(res.status).toBe(409);
+        const body = (await res.json()) as { code: string; step: string };
+        expect(body.code).toBe("bucket_policy_full");
+        expect(body.step).toBe("s3_public_read");
+        expect(policyGetCount).toBe(2);
+        expect(putCount).toBe(0);
+      });
+    } finally {
+      flakyS3.stop(true);
+    }
   });
 });

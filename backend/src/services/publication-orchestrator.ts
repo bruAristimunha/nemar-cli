@@ -717,7 +717,13 @@ async function stepS3PublicRead(c: ApproveStepContext): Promise<RespondOutcome |
       await startStep("s3_public_read");
 
       const { attempts: s3PublicAttempts } = await withRetry(
-        () => markDatasetPublic(getS3Config(c.env), datasetId, policyWriteContext(c.env)),
+        () =>
+          markDatasetPublic(
+            getS3Config(c.env),
+            datasetId,
+            policyWriteContext(c.env),
+            "publication",
+          ),
         "s3_public_read",
       );
 
@@ -3313,12 +3319,18 @@ export async function runPublicationApproval(args: ApproveRunArgs): Promise<Resp
       preflight = await preflightDatasetPublicPolicy(getS3Config(env), datasetId, db);
     } catch (preflightErr) {
       console.error(
-        `${POLICY_FULL_TAG} publication policy preflight inconclusive for ${datasetId}, bucket policy unreadable: ${errorMessage(preflightErr)}`,
+        `${POLICY_FULL_TAG} publication policy preflight inconclusive for ${datasetId}, preflight failed: ${errorMessage(preflightErr)}`,
       );
     }
     if (preflight && !preflight.ok) {
-      const policyFullMessage = `Bucket policy full: making ${datasetId} public would write ${preflight.bytes} of ${preflight.capBytes} bytes (its wildcard carve-out expands into the ids it still covers); free space in the bucket policy before starting publication (#3187, ADR 0145)`;
-      await alertIfPolicyFull(env, new BucketPolicyFullError(policyFullMessage, preflight.bytes));
+      const cause = preflight.expandedWildcard
+        ? " (its wildcard carve-out expands into the ids it still covers)"
+        : "";
+      const policyFullMessage = `Bucket policy full: making ${datasetId} public would write ${preflight.bytes} of ${preflight.capBytes} bytes${cause}; free space in the bucket policy before starting publication (#3187, ADR 0145)`;
+      await alertIfPolicyFull(
+        env,
+        new BucketPolicyFullError(policyFullMessage, preflight.bytes, "publication"),
+      );
       return c.json(
         {
           error: policyFullMessage,

@@ -92,8 +92,8 @@ This does not replace the lasting design owed above: a later lasting policy desi
    The same safety invariant holds: a wildcard is only emitted when every id it matches is private, and `*` is never used inside the id.
    Removing one id from a covered thousand expands it into 27 entries (9 hundred wildcards, 9 decade wildcards, and 9 explicit ids), making preflighting before publication even more important.
 2. **Read-only publication size preflight before entering `approving`.**
-   Before `approvePublication` (`backend/src/services/publication-orchestrator.ts`) transitions a request into `approving`, if `s3_public_read` is in `stepsToRun`, it runs `preflightDatasetPublicPolicy` (`preflightPublicPolicySize` in `bucket-policy.ts`, using the exact same `removePrivateDataset` + `policyByteSize` builder and `closedDerivativesArn` fallback as `markDatasetPublic`).
-   If the projected policy exceeds `MAX_BUCKET_POLICY_BYTES` (20,480), the approval stops immediately with HTTP `409` (`code: "bucket_policy_full"`), reporting `projected_bytes` vs `max_bytes`, logging `[bucket-policy:full]`, and alerting admins — without transitioning the request to `approving`, writing to S3, or relaxing any access control.
+   Before `runPublicationApproval` (`backend/src/services/publication-orchestrator.ts`) transitions a request into `approving`, if `s3_public_read` is in `stepsToRun`, it runs `preflightDatasetPublicPolicy` (`preflightPublicPolicySize` / `planVisibilityTransition` in `bucket-policy.ts`, using the exact same planner and `closedDerivativesArn` fallback as `markDatasetPublic`).
+   If the projected policy exceeds `MAX_BUCKET_POLICY_BYTES` (20,480), the approval stops immediately with HTTP `409` (`code: "bucket_policy_full"`), reporting `projected_bytes` vs `max_bytes`, logging `[bucket-policy:full]`, and alerting admins (`publication_full`, distinct daily stamp from `full` and `derivatives_full`) — without transitioning the request to `approving`, writing to S3, or relaxing any access control.
    Because `409` is non-retryable (`isRetryablePublishError`), neither the CLI nor the orchestrator retries automatically; if `stepS3PublicRead` itself encounters `BucketPolicyFullError` (e.g., due to a concurrent write), it likewise answers `409`.
 3. **Reconciling an in-flight `approving` request stopped at `s3_public_read`.**
    If an approval was already in `approving` and stopped at `s3_public_read` before this preflight (or due to a concurrent write):
@@ -104,7 +104,7 @@ This does not replace the lasting design owed above: a later lasting policy desi
 
 ## Alternatives considered
 
-- **Compact to thousands (`???`) or with `*`:** a `*` inside the id would match ids of other lengths and is never safe; a thousand wildcard would be safe under the same all-private rule, but no hundred is even fully private today, so it would only add a reading path.
+- **Compact to thousands (`???`) or with `*`:** a `*` inside the id would match ids of other lengths and is never safe; a thousand wildcard would be safe under the same all-private rule, but no hundred is even fully private today, so it would only add a reading path. (Thousand-level `???` compaction was subsequently adopted in the 2026-12-16 amendment above for `#3209`.)
 - **Make published datasets' carve-outs public faster, or clean orphans:** necessary hygiene, but does not bound the policy.
 - **Return to an allow-list:** it hit the same cap at about 149 public datasets (#673).
 

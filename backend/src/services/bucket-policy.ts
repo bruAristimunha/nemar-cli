@@ -664,6 +664,62 @@ export function hasHeadroomForNewDataset(
 }
 
 /**
+ * Planned outcome of a single dataset visibility transition (`makePrivate`:
+ * true to carve out as private, false to make public). Shared by the read-only
+ * publication preflight (#3187) and `transitionDatasetVisibility` in s3.ts so
+ * the candidate policy, no-op fast path, byte count, and wildcard-expansion
+ * diagnosis can never drift.
+ */
+export interface VisibilityTransitionPlan {
+  /** Candidate policy document that would be written. */
+  next: BucketPolicy;
+  /** True when the live policy already matches the target dataset + derivative state, so no PUT is needed. */
+  noWriteNeeded: boolean;
+  /** Projected UTF-8 byte size of `next` (or `currentBytes` when `noWriteNeeded` is true). */
+  bytes: number;
+  /** Current UTF-8 byte size of the live policy (0 when null). */
+  currentBytes: number;
+  /** True when `next` fell back to `closedDerivativesArn` to stay under the cap (ADR 0145). */
+  derivativesClosed: boolean;
+  /** True when making `datasetId` public expands a wildcard carve-out (`?`, `??`, `???`). */
+  expandedWildcard: boolean;
+}
+
+/**
+ * Compute the exact candidate policy and size for a dataset visibility
+ * transition without performing any I/O.
+ */
+export function planVisibilityTransition(
+  policy: BucketPolicy | null,
+  bucket: string,
+  datasetId: string,
+  makePrivate: boolean,
+  derivativeIds?: Iterable<string>,
+): VisibilityTransitionPlan {
+  const currentBytes = policy ? policyByteSize(policy) : 0;
+  const currentlyPrivate = isDatasetPrivate(policy, bucket, datasetId);
+  const next = makePrivate
+    ? addPrivateDataset(policy, bucket, datasetId, derivativeIds)
+    : removePrivateDataset(policy, bucket, datasetId, derivativeIds);
+  const noWriteNeeded =
+    currentlyPrivate === makePrivate &&
+    derivativeStateKey(policy, bucket) === derivativeStateKey(next, bucket);
+  const bytes = noWriteNeeded ? currentBytes : policyByteSize(next);
+  const stmt = policy?.Statement.find((s) => s.Sid === PUBLIC_ACCESS_SID);
+  const hasExplicitArn = stmt
+    ? toArray(stmt.NotResource).includes(prefixArn(bucket, datasetId))
+    : false;
+  return {
+    next,
+    noWriteNeeded,
+    bytes,
+    currentBytes,
+    derivativesClosed: areDerivativesClosed(next, bucket),
+    expandedWildcard: !makePrivate && currentlyPrivate && !hasExplicitArn,
+  };
+}
+
+/**
  * Result of a read-only bucket-policy size preflight for making a dataset
  * public (#3187).
  */
@@ -680,14 +736,16 @@ export interface PublicPolicyPreflight {
   noWriteNeeded: boolean;
   /** True when the candidate policy fell back to `closedDerivativesArn` to stay under the cap (ADR 0145). */
   derivativesClosed: boolean;
+  /** True when making `datasetId` public expands a wildcard carve-out (`?`, `??`, `???`). */
+  expandedWildcard: boolean;
 }
 
 /**
  * Read-only size preflight for making `datasetId` public (#3187).
  *
- * Uses the exact same `removePrivateDataset` + `policyByteSize` builder as
+ * Delegates to `planVisibilityTransition` — the exact same planner used by
  * `transitionDatasetVisibility` (including derivative carve-out fallback to
- * `closedDerivativesArn` per ADR 0145), so the projected byte count matches
+ * `closedDerivativesArn` per ADR 0145) — so the projected byte count matches
  * the actual write byte-for-byte.
  */
 export function preflightPublicPolicySize(
@@ -696,19 +754,15 @@ export function preflightPublicPolicySize(
   datasetId: string,
   derivativeIds?: Iterable<string>,
 ): PublicPolicyPreflight {
-  const currentBytes = policy ? policyByteSize(policy) : 0;
-  const next = removePrivateDataset(policy, bucket, datasetId, derivativeIds);
-  const noWriteNeeded =
-    !isDatasetPrivate(policy, bucket, datasetId) &&
-    derivativeStateKey(policy, bucket) === derivativeStateKey(next, bucket);
-  const bytes = noWriteNeeded ? currentBytes : policyByteSize(next);
+  const plan = planVisibilityTransition(policy, bucket, datasetId, false, derivativeIds);
   return {
-    ok: noWriteNeeded || bytes <= MAX_BUCKET_POLICY_BYTES,
-    bytes,
-    currentBytes,
+    ok: plan.noWriteNeeded || plan.bytes <= MAX_BUCKET_POLICY_BYTES,
+    bytes: plan.bytes,
+    currentBytes: plan.currentBytes,
     capBytes: MAX_BUCKET_POLICY_BYTES,
-    noWriteNeeded,
-    derivativesClosed: areDerivativesClosed(next, bucket),
+    noWriteNeeded: plan.noWriteNeeded,
+    derivativesClosed: plan.derivativesClosed,
+    expandedWildcard: plan.expandedWildcard,
   };
 }
 
@@ -726,11 +780,12 @@ export interface PolicyWriteContext {
 }
 
 /**
- * What a refused write was doing: a dataset visibility transition (a create,
- * a publication, a revert), or a rewrite of the derivative carve-outs alone (a
- * license-tier change, the administrator's rewrite). The alert says which.
+ * What a refused write was doing: a dataset creation/revert (`dataset`), a
+ * publication approval (`publication`), or a rewrite of the derivative
+ * carve-outs alone (`derivatives`: a license-tier change, the administrator's
+ * rewrite). The alert says which.
  */
-export type PolicyWriteSource = "dataset" | "derivatives";
+export type PolicyWriteSource = "dataset" | "publication" | "derivatives";
 
 /**
  * A policy write refused because the policy it would write is over AWS's cap

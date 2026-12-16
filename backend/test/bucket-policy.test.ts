@@ -586,5 +586,36 @@ describe("headroom and the near-cap guard", () => {
     const alreadyPublic = preflightPublicPolicySize(over, BUCKET, "nm999999", []);
     expect(alreadyPublic.ok).toBe(true);
     expect(alreadyPublic.noWriteNeeded).toBe(true);
+    expect(alreadyPublic.expandedWildcard).toBe(false);
+
+    // Wildcard vs explicit detection.
+    expect(preflightOver.expandedWildcard).toBe(true);
+    const explicitOnly = preflightPublicPolicySize(
+      rawPolicy([STAGING_PREFIX, "nm000543"]),
+      BUCKET,
+      "nm000543",
+      [],
+    );
+    expect(explicitOnly.ok).toBe(true);
+    expect(explicitOnly.expandedWildcard).toBe(false);
+  });
+
+  test("preflightPublicPolicySize handles null policy with empty and non-empty derivativeIds", () => {
+    const empty = preflightPublicPolicySize(null, BUCKET, "nm000543", []);
+    expect(empty.ok).toBe(true);
+    expect(empty.noWriteNeeded).toBe(true);
+    expect(empty.bytes).toBe(0);
+    expect(empty.currentBytes).toBe(0);
+    expect(empty.expandedWildcard).toBe(false);
+
+    const withDerivs = preflightPublicPolicySize(null, BUCKET, "nm000543", ["nm000543"]);
+    expect(withDerivs.ok).toBe(true);
+    expect(withDerivs.noWriteNeeded).toBe(false);
+    expect(withDerivs.currentBytes).toBe(0);
+    expect(withDerivs.bytes).toBe(
+      policyByteSize(removePrivateDataset(null, BUCKET, "nm000543", ["nm000543"])),
+    );
+    expect(withDerivs.bytes).toBeGreaterThan(0);
+    expect(withDerivs.expandedWildcard).toBe(false);
   });
 });

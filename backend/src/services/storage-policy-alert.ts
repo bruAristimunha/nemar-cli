@@ -1,13 +1,15 @@
 /**
  * Admin alerts about the shared S3 bucket policy (#2497, ADR 0145).
  *
- * Six conditions, each logged with a stable tag every time and mailed to
+ * Seven conditions, each logged with a stable tag every time and mailed to
  * the admins at most once a day:
  *
  *  - `near_cap`: a policy write left it above 80% of AWS's 20,480-byte cap,
  *    escalated under its own stamp above 95%, so each level mails once a day;
  *  - `full`: a dataset creation was refused because one more carve-out would
  *    not fit;
+ *  - `publication_full`: a publication approval was refused because making the
+ *    dataset public would exceed the cap (#3187);
  *  - `rollback_incomplete`: a creation whose carve-out failed could not be
  *    rolled back completely (keyed per dataset, so each leftover is mailed);
  *  - `derivatives_closed`: a write put the closed derivative entry in place
@@ -62,6 +64,7 @@ function isEscalated(bytes: number, capBytes: number): boolean {
 export type StoragePolicyAlert =
   | { condition: "near_cap"; bytes: number; capBytes: number }
   | { condition: "full"; bytes: number; capBytes: number }
+  | { condition: "publication_full"; bytes: number; capBytes: number }
   | { condition: "rollback_incomplete"; datasetId: string; leftovers: string[] }
   | { condition: "derivatives_closed"; bytes: number; exactBytes: number; capBytes: number }
   | { condition: "derivatives_full"; bytes: number; capBytes: number }
@@ -99,6 +102,15 @@ function describe(alert: StoragePolicyAlert): {
         lines: [
           `One more private carve-out would make the policy ${alert.bytes} of ${alert.capBytes} bytes.`,
           "No dataset was created; creations keep being refused until space is freed.",
+        ],
+      };
+    case "publication_full":
+      return {
+        subject: "[NEMAR] ALERT: bucket policy full, publication refused",
+        headline: "Publication is refused: the S3 bucket policy is full",
+        lines: [
+          `Making this dataset public would make the policy ${alert.bytes} of ${alert.capBytes} bytes.`,
+          "Nothing was written and the approval did not start; free space in the bucket policy before resuming publication.",
         ],
       };
     case "derivatives_closed":
@@ -243,8 +255,14 @@ export async function notifyIfPolicyNearCap(env: Bindings, bytes: number | null)
 export async function alertIfPolicyFull(env: Bindings, err: unknown): Promise<void> {
   if (!(err instanceof BucketPolicyFullError)) return;
   console.error(`${POLICY_FULL_TAG} ${err.message}`);
+  const condition =
+    err.source === "derivatives"
+      ? "derivatives_full"
+      : err.source === "publication"
+        ? "publication_full"
+        : "full";
   await notifyStoragePolicyAlert(env, {
-    condition: err.source === "derivatives" ? "derivatives_full" : "full",
+    condition,
     bytes: err.bytes,
     capBytes: MAX_BUCKET_POLICY_BYTES,
   });

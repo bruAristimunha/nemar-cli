@@ -19,17 +19,17 @@ import {
   POLICY_DERIVATIVES_CLOSED_TAG,
   POLICY_NEAR_CAP_TAG,
   type PolicyWriteContext,
+  type PolicyWriteSource,
   type PublicPolicyPreflight,
-  addPrivateDataset,
   areDerivativesClosed,
   derivativeStateKey,
   isDatasetPrivate,
   isDerivativesPrivate,
   isPolicyNearCap,
   listDerivativeCarveOuts,
+  planVisibilityTransition,
   policyByteSize,
   preflightPublicPolicySize,
-  removePrivateDataset,
   withDerivativeCarveOuts,
   withExactDerivativeCarveOuts,
 } from "./bucket-policy.js";
@@ -1835,11 +1835,12 @@ export async function getBucketPolicy(options: PresignedUrlOptions): Promise<Buc
 
 /**
  * A visibility transition refused because the policy it would write is over
- * AWS's cap (#2497, ADR 0145). Making one id of a wildcard-covered decade or
- * hundred public expands the wildcard into explicit entries (up to about 17
- * for a hundred), so a removal can grow the policy too. Callers with an env
- * pass it to `alertIfPolicyFull` (storage-policy-alert.ts). Declared in
- * bucket-policy.ts, so the alert module needs no import of this one.
+ * AWS's cap (#2497, ADR 0145). Making one id of a wildcard-covered decade,
+ * hundred, or thousand public expands the wildcard into explicit entries (up to
+ * 17 net new entries for a hundred, or 26 for a thousand), so a removal can
+ * grow the policy too. Callers with an env pass it to `alertIfPolicyFull`
+ * (storage-policy-alert.ts). Declared in bucket-policy.ts, so the alert module
+ * needs no import of this one.
  */
 export { BucketPolicyFullError, type PolicyWriteContext, type PublicPolicyPreflight };
 
@@ -1966,6 +1967,7 @@ async function transitionDatasetVisibility(
   datasetId: string,
   makePrivate: boolean,
   ctx: PolicyWriteContext,
+  source: PolicyWriteSource = "dataset",
 ): Promise<number | null> {
   if (!isValidDatasetId(datasetId)) {
     throw new Error(`Invalid dataset ID for bucket policy: "${datasetId}"`);
@@ -1978,38 +1980,32 @@ async function transitionDatasetVisibility(
   let lastSeen: boolean | null = null;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const current = await getBucketPolicy(options);
-
-    const next = makePrivate
-      ? addPrivateDataset(current, bucket, datasetId, derivativeIds)
-      : removePrivateDataset(current, bucket, datasetId, derivativeIds);
+    const plan = planVisibilityTransition(current, bucket, datasetId, makePrivate, derivativeIds);
 
     // Fast path: already in the desired state, derivative entries included.
     // Avoids a needless policy rewrite (and the concurrent-write race it would
     // invite) on idempotent calls, e.g. deleting an already-public dataset.
-    if (
-      isDatasetPrivate(current, bucket, datasetId) === makePrivate &&
-      derivativeStateKey(current, bucket) === derivativeStateKey(next, bucket)
-    ) {
+    if (plan.noWriteNeeded) {
       return null;
     }
 
-    // Price the write before making it: a removal from a covered decade or
-    // hundred expands the wildcard and can push the policy over the cap. The
-    // derivative entries are already at their smallest form (the closed
-    // entry) when the exact ones did not fit.
-    const nextBytes = policyByteSize(next);
-    if (nextBytes > MAX_BUCKET_POLICY_BYTES) {
-      const cause = makePrivate
-        ? ""
-        : " (its wildcard carve-out expands into the ids it still covers)";
+    // Price the write before making it: a removal from a covered decade,
+    // hundred, or thousand expands the wildcard (up to 26 net new entries) and
+    // can push the policy over the cap. The derivative entries are already at
+    // their smallest form (the closed entry) when the exact ones did not fit.
+    if (plan.bytes > MAX_BUCKET_POLICY_BYTES) {
+      const cause = plan.expandedWildcard
+        ? " (its wildcard carve-out expands into the ids it still covers)"
+        : "";
       throw new BucketPolicyFullError(
-        `Bucket policy full: making ${datasetId} ${makePrivate ? "private" : "public"} would write ${nextBytes} of ${MAX_BUCKET_POLICY_BYTES} bytes${cause}; free space in the bucket policy first (#2497, ADR 0145)`,
-        nextBytes,
+        `Bucket policy full: making ${datasetId} ${makePrivate ? "private" : "public"} would write ${plan.bytes} of ${MAX_BUCKET_POLICY_BYTES} bytes${cause}; free space in the bucket policy first (#2497, ADR 0145)`,
+        plan.bytes,
+        source,
       );
     }
     let written: number;
     try {
-      written = await putBucketPolicy(options, next);
+      written = await putBucketPolicy(options, plan.next);
     } catch (putErr) {
       const msg = putErr instanceof Error ? putErr.message : String(putErr);
       throw new Error(
@@ -2017,12 +2013,12 @@ async function transitionDatasetVisibility(
           `(attempt ${attempt}/${MAX_ATTEMPTS}): ${msg}`,
       );
     }
-    if (areDerivativesClosed(next, bucket)) {
+    if (plan.derivativesClosed) {
       await reportDerivativesClosed(
         ctx,
         bucket,
         written,
-        exactBytesOf(next, bucket, derivativeIds),
+        exactBytesOf(plan.next, bucket, derivativeIds),
       );
     }
 
@@ -2084,8 +2080,9 @@ export async function markDatasetPublic(
   options: PresignedUrlOptions,
   datasetId: string,
   ctx: PolicyWriteContext,
+  source: PolicyWriteSource = "dataset",
 ): Promise<void> {
-  await transitionDatasetVisibility(options, datasetId, false, ctx);
+  await transitionDatasetVisibility(options, datasetId, false, ctx, source);
 }
 
 /**
