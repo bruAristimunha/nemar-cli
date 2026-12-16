@@ -17,7 +17,7 @@ import {
 const FILE = "0206_compute_stamp_merge_drop.sql";
 const SQL = readFileSync(join(MIGRATIONS_DIR, FILE), "utf-8");
 const before = migrationFiles().filter((file) => file < FILE);
-const pool = d1PoolForFile(1);
+const pool = d1PoolForFile(1, { empty: true });
 
 const DATASET = "xx000104";
 const TIME = "2026-12-01 00:00:00";

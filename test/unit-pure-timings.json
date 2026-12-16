@@ -1343,7 +1343,8 @@
     "backend/test/release-on-merge-route.test.ts": 1331,
     "backend/test/version-tag-delete-route.test.ts": 1369,
     "test/admin-output-streams.unit.test.ts": 280,
-    "test/attestation-note.unit.test.ts": 48
+    "test/attestation-note.unit.test.ts": 48,
+    "backend/test/miniflare-d1-template.test.ts": 2717
   },
   "version": 1
 }

@@ -20,14 +20,13 @@ import {
 import type { Bindings } from "../src/types/bindings";
 import { CAPTURE_EMAIL, withMailCapture } from "./helpers/cloudflare-email";
 import { cleanScreenReportBody } from "./helpers/identifier-screen";
-import { applyMigrations, d1PoolForFile, migrationFiles } from "./helpers/miniflare-d1";
+import { d1PoolForFile } from "./helpers/miniflare-d1";
 import { MINIFLARE_RESET_BUDGET_MS } from "./helpers/miniflare-lifecycle";
 
 const DATASET = "nm000470";
 
 async function seededD1(): Promise<D1Database> {
   const d1 = (await pool.next()) as unknown as D1Database;
-  await applyMigrations(d1, migrationFiles());
   await d1
     .prepare(
       `INSERT INTO users (id, username, email, password_hash, status, role, email_verified)

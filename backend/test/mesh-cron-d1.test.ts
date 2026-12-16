@@ -35,7 +35,7 @@ import {
 } from "../src/services/mesh/store";
 import type { Bindings } from "../src/types/bindings";
 import { CAPTURE_EMAIL, subjects, withMailCapture } from "./helpers/cloudflare-email";
-import { applyMigrations, migrationFiles } from "./helpers/miniflare-d1";
+import { startMiniflareWithD1Template } from "./helpers/miniflare-d1";
 import {
   MINIFLARE_START_BUDGET_MS,
   keepMiniflareForFile,
@@ -79,18 +79,22 @@ beforeAll(() => {
  * The file's Miniflare with twelve databases. Each test takes the next one in its `beforeEach`; the
  * start resets the count, because a replacement instance has all twelve untouched.
  */
+const d1Databases = Object.fromEntries(
+  Array.from({ length: DB_COUNT }, (_, i) => [`DB${i + 1}`, `mesh-cron-${i + 1}`]),
+);
 const kept = keepMiniflareForFile({
-  start: async () => {
+  start: () => {
     counter = 0;
-    return {
-      mf: new Miniflare({
-        modules: true,
-        script: "export default { fetch() { return new Response('ok'); } }",
-        d1Databases: Object.fromEntries(
-          Array.from({ length: DB_COUNT }, (_, i) => [`DB${i + 1}`, `mesh-cron-${i + 1}`]),
-        ),
-      }),
-    };
+    return startMiniflareWithD1Template(
+      Object.values(d1Databases),
+      (d1Persist) =>
+        new Miniflare({
+          d1Persist,
+          modules: true,
+          script: "export default { fetch() { return new Response('ok'); } }",
+          d1Databases,
+        }),
+    );
   },
   probe: async ({ mf }) => selectOne(await mf.getD1Database("DB1")),
 });
@@ -104,7 +108,6 @@ beforeEach(async () => {
   counter += 1;
   if (counter > DB_COUNT) throw new Error("raise DB_COUNT");
   db = (await kept.current.mf.getD1Database(`DB${counter}`)) as unknown as D1Database;
-  await applyMigrations(db, migrationFiles());
   nlm.files.clear();
   nlm.headStatus.clear();
   nlm.getOverride = null;

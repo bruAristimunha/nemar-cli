@@ -31,7 +31,7 @@ import {
 import type { Bindings } from "../src/types/bindings";
 import { CAPTURE_EMAIL, sendsTo, withMailCapture } from "./helpers/cloudflare-email";
 import { SCREENED_HEAD } from "./helpers/identifier-screen";
-import { applyMigrations, d1PoolForFile, migrationFiles } from "./helpers/miniflare-d1";
+import { d1PoolForFile } from "./helpers/miniflare-d1";
 import {
   evidenceFor,
   goodPublicationReport,
@@ -42,11 +42,11 @@ const DATASET = "nm000490";
 const OTHER_HEAD = "d".repeat(40);
 
 /**
- * On 2026-12-12, with one yes process per core and a 1-minute load average of 53.37–152.79,
- * getting a database, applying the migrations and seeding it took at most 4,985.21 ms over five
- * runs of the file. The hook budget is four times that maximum, rounded up to a multiple of 5 s.
+ * On 2026-12-15, with one yes process per two cores and a 1-minute load average of 27.35–46.99,
+ * getting and seeding a copied database took at most 32.50 ms over five runs of the file.
+ * The hook budget is four times that maximum, rounded up to a multiple of 5 s.
  */
-const SEED_BUDGET_MS = 20_000;
+const SEED_BUDGET_MS = 5_000;
 
 const pool = d1PoolForFile(24);
 let d1: D1Database;
@@ -59,7 +59,6 @@ let dispatches: Record<string, unknown>[] = [];
 
 async function seededD1(): Promise<D1Database> {
   const d1 = (await pool.next()) as unknown as D1Database;
-  await applyMigrations(d1, migrationFiles());
   await d1
     .prepare(
       `INSERT INTO users (id, username, email, password_hash, status, role, email_verified)

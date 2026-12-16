@@ -24,7 +24,7 @@ import {
   withMailCapture,
 } from "./helpers/cloudflare-email";
 import { MESH_SOURCE_2026, loadMeshFixture } from "./helpers/mesh-mirror";
-import { applyMigrations, migrationFiles } from "./helpers/miniflare-d1";
+import { startMiniflareWithD1Template } from "./helpers/miniflare-d1";
 import {
   MINIFLARE_START_BUDGET_MS,
   keepMiniflareForFile,
@@ -50,18 +50,22 @@ let db: D1Database;
  * The file's Miniflare with twenty databases. Each test takes the next one in its `beforeEach`; the
  * start resets the count, because a replacement instance has all twenty untouched.
  */
+const d1Databases = Object.fromEntries(
+  Array.from({ length: DB_COUNT }, (_, i) => [`DB${i + 1}`, `mesh-alert-${i + 1}`]),
+);
 const kept = keepMiniflareForFile({
-  start: async () => {
+  start: () => {
     counter = 0;
-    return {
-      mf: new Miniflare({
-        modules: true,
-        script: "export default { fetch() { return new Response('ok'); } }",
-        d1Databases: Object.fromEntries(
-          Array.from({ length: DB_COUNT }, (_, i) => [`DB${i + 1}`, `mesh-alert-${i + 1}`]),
-        ),
-      }),
-    };
+    return startMiniflareWithD1Template(
+      Object.values(d1Databases),
+      (d1Persist) =>
+        new Miniflare({
+          d1Persist,
+          modules: true,
+          script: "export default { fetch() { return new Response('ok'); } }",
+          d1Databases,
+        }),
+    );
   },
   probe: async ({ mf }) => selectOne(await mf.getD1Database("DB1")),
 });
@@ -70,7 +74,6 @@ beforeEach(async () => {
   counter += 1;
   if (counter > DB_COUNT) throw new Error("raise DB_COUNT");
   db = (await kept.current.mf.getD1Database(`DB${counter}`)) as unknown as D1Database;
-  await applyMigrations(db, migrationFiles());
   for (const email of [ADMIN_A, ADMIN_B]) {
     await db
       .prepare(
