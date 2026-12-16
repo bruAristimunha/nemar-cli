@@ -1,7 +1,7 @@
 {
-  "provenance": "Printed by the image: `apptainer exec --containall --cleanenv --no-home --no-mount bind-paths <its SIF> nemar-recipe version`, run on 2026-12-07 against the SIF of the CUDA image of nemar-process v0.1.10 (the SIF is ghcr.io/nemarorg/nemar-python-sif@sha256:19fe83faa7d87de80f40848aa423a3504e0e9e1b01007d86c9ab5c0dbf9af346, signed by the image workflow and verified with cosign before the run; its file SHA-256 302f60b63a8e1299eea6034df8eb05061866ce97ce26bd450ce7e95001ea115c matches the workflow's). image is that image's digest-pinned reference and source_commit the commit it was built from (workflow run 47885800924). version is the printed object, unedited.",
-  "image": "ghcr.io/nemarorg/nemar-python@sha256:ce3b9a491646ff600e3f04485e10994f53ef9d866eb8d5e7ed12d2306064fcdd",
-  "source_commit": "8df99f0e8905f55a9aec446a50a761fd17616139",
+  "provenance": "The owner posted this CPU image's nemar-recipe version output verbatim at https://github.com/nemarOrg/nemar-cli/issues/3146#issuecomment-7753991865. The nemar-process v0.1.12 image was built by workflow run 49640786505 from the tagged version commit after release merge 26b1398. image is the digest-only form of the reference from the comment, source_commit is the workflow's checkout, and version is the printed object, unedited.",
+  "image": "ghcr.io/nemarorg/nemar-python@sha256:8fd1328b6454dbb6d3d9fc334808a5f9617165c92c82db91a03bad6ba19217ef",
+  "source_commit": "daea39a5d4e2f3d255084077cc288bad0243572d",
   "version": {
     "amica15_sha256": "ada316d3cd8819a5e506b51b48eb464eccba133b81d4efbf63f977e680bb6b1a",
     "checkpoints": {
@@ -28,7 +28,8 @@
         {
           "checkpoint": "quality",
           "steps": [
-            "qc"
+            "qc",
+            "signal"
           ]
         }
       ],
@@ -79,9 +80,9 @@
         }
       ]
     },
-    "common": "1.0.0-b2",
-    "eegprep": "0.5.0+172b4d483ba64782a42a27fcc928162a39708db7",
-    "flavor": "cuda",
+    "common": "1.0.0-b3",
+    "eegprep": "0.6.0+67ee52f33b7566f96b15b3549a1a0949cf9f1e51",
+    "flavor": "cpu",
     "inputs": {
       "nemar-floor": [
         "bids",
@@ -95,8 +96,8 @@
     "numpy": "2.5.4",
     "python": "3.12.16",
     "recipes": {
-      "nemar-floor": "1.0.0-b5",
-      "nemar-ica": "1.0.0-b5"
+      "nemar-floor": "1.0.0-b6",
+      "nemar-ica": "1.0.0-b6"
     }
   }
 }
