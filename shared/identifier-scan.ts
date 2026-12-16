@@ -23,9 +23,11 @@
  * identification, the recording identification and the start date and time of the 256-byte
  * header. The EDF+/BDF+ reader separately screens the annotation channels.
  *
- * Policy owned here, not by a library (make-versus-take). A birth date is an identifier
- * unless it is year-only (1 January in any common layout; a token that can be read two ways is
- * year-only only if every reading is 1 January). A name, a record number and an age over 89 are
+ * Policy owned here, not by a library (make-versus-take). A birth date in an EDF/BDF patient
+ * field is an identifier unless it is coarsened to the year (1 January in any common layout; a
+ * token that can be read two ways is year-only only if every reading is 1 January) or to the
+ * month (day 1 of a recognized month with a four-digit year under every reading, e.g. EDF+
+ * `01-MMM-yyyy` or ISO `yyyy-mm-01`). A name, a record number and an age over 89 are
  * identifiers. An acquisition date is NOT an identifier on its own: it is reported at review
  * severity as a DATE kind and never blocks, because it names nobody unless something else
  * links the recording to a person.
@@ -576,6 +578,23 @@ function isYearOnly(candidates: DateParts[]): boolean {
 }
 
 /**
+ * Coarsened to the year or to the month: either year-only (1 January under every reading),
+ * or an unambiguous first-of-month date with a four-digit year — specifically EDF+ `01-MMM-yyyy`
+ * (recognized English 3-letter month, any case) or ISO `yyyy-mm-01`. Ambiguous numeric tokens
+ * (`01.03.1990`, `01/03/1990`, `01031990`), unknown/localized months (`month === 0`), dayless
+ * year-month forms (`day === 0`), loose single-digit matches (`1 MAR-2023` from `hand=1 MAR-2023`),
+ * and two-digit years (`year < 1900`, which bypass the >89y check) are not month-coarsened.
+ */
+function isYearOrMonthCoarsened(match: DateMatch): boolean {
+  if (isYearOnly(match.candidates)) return true;
+  if (!/^(?:01-[A-Za-z]{3}-\d{4}|\d{4}-\d{2}-01)$/.test(match.text)) return false;
+  return (
+    match.candidates.length > 0 &&
+    match.candidates.every((c) => c.day === 1 && c.month >= 1 && c.year >= 1900)
+  );
+}
+
+/**
  * Every calendar date inside some text, in any common layout, with every reading of each.
  * Matches need no whitespace around them, only no neighboring digit or letter, so `dob=14.03.1993`,
  * `*14.03.1993`, `(14.03.1993)`, `14.03.1993.` and `14MAR1993` are all found. Layouts: day,
@@ -848,9 +867,9 @@ export function scanEdfHeader(bytes: Uint8Array): Finding[] {
     birthFlagged.add(field);
     add("edf-patient-birthdate", "identifier", field, text);
   };
-  // Any date anywhere in the field that is not year-only is a birth date.
+  // Any date anywhere in the field that is finer than a year- or month-coarsened date is a birth date.
   for (const d of patientDates)
-    if (!isYearOnly(d.candidates)) flagBirth("patient.birthdate", d.text);
+    if (!isYearOrMonthCoarsened(d)) flagBirth("patient.birthdate", d.text);
 
   const sexWords = ["m", "f", "x", "male", "female"];
   const structuredSlots =

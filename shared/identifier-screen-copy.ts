@@ -142,9 +142,9 @@ export const KIND_COPY: Record<FindingKind, Copy> = {
     "edf-patient-freetext",
   ),
   "edf-patient-birthdate": kind(
-    "The patient field of an EDF/BDF header holds a birth date finer than the year.",
+    "The patient field of an EDF/BDF header holds a birth date finer than month precision.",
     HEADER,
-    "Replace the birth date with its year only (1 January), or blank it, and upload again.",
+    "Coarsen the birth date to the first of the month (01-MMM-yyyy) or year (01-JAN-yyyy), or blank it with X, and upload again.",
     "edf-patient-birthdate",
   ),
   "edf-recording-startdate": kind(

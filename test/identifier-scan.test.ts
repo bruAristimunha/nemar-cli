@@ -75,12 +75,13 @@ describe("EDF/BDF header: clean headers", () => {
     expect(kinds(buildHeader({ patient: "S_01 M X X_X weight=71.5 hand=1" }))).toEqual([]);
   });
 
-  test("a birth date reduced to year only is clean; any other day is not", () => {
+  test("a birth date coarsened to year or month (01-MMM-yyyy) is clean; any other day is not", () => {
     expect(kinds(buildHeader({ patient: "S_01 M 01-JAN-1990 X_X" }))).toEqual([]);
+    expect(kinds(buildHeader({ patient: "S_01 M 01-FEB-1990 X_X" }))).toEqual([]);
     expect(kinds(buildHeader({ patient: "S_01 M 02-JAN-1990 X_X" }))).toEqual([
       "edf-patient-birthdate",
     ]);
-    expect(kinds(buildHeader({ patient: "S_01 M 01-FEB-1990 X_X" }))).toEqual([
+    expect(kinds(buildHeader({ patient: "S_01 M 02-FEB-1990 X_X" }))).toEqual([
       "edf-patient-birthdate",
     ]);
   });
@@ -1070,6 +1071,87 @@ describe("a redaction marker is not a name", () => {
     expect(kinds(buildHeader({ patient: "X X X Redacted" }))).toEqual([]);
     expect(kinds(buildHeader({ patient: "X X X removed_Hollberry" }))).toEqual([
       "edf-patient-name",
+    ]);
+  });
+});
+
+describe("month-coarsened birth dates (01-MMM-yyyy)", () => {
+  const pat = (patient: string) => scanEdfHeader(buildHeader({ patient }));
+  const patKinds = (patient: string) => pat(patient).map((f) => f.kind);
+
+  test("01-MMM-yyyy is allowed across all twelve months, in any letter case, structured or free-text", () => {
+    const months = [
+      "JAN",
+      "FEB",
+      "MAR",
+      "APR",
+      "MAY",
+      "JUN",
+      "JUL",
+      "AUG",
+      "SEP",
+      "OCT",
+      "NOV",
+      "DEC",
+    ];
+    for (const m of months) {
+      expect(patKinds(`S_01 M 01-${m}-1990 X_X`), m).toEqual([]);
+    }
+    expect(patKinds("S_01 F 01-Mar-1995 X_X")).toEqual([]);
+    expect(patKinds("S_01 F 01-mar-1995 X_X")).toEqual([]);
+    expect(patKinds("M 01-MAR-1990")).toEqual([]);
+    expect(patKinds("S_01 F 1990-03-01 X_X")).toEqual([]);
+  });
+
+  test("non-first-of-month exact birth dates are still flagged as direct identifiers", () => {
+    for (const date of [
+      "02-JAN-1990",
+      "02-MAR-1990",
+      "14-MAR-1990",
+      "15-AUG-1990",
+      "31-DEC-1990",
+      "1990-03-02",
+      "1990-03-14",
+    ]) {
+      const found = pat(`S_01 M ${date} X_X`);
+      expect(
+        found.map((f) => `${f.kind}/${f.severity}`),
+        date,
+      ).toEqual(["edf-patient-birthdate/identifier"]);
+    }
+  });
+
+  test("ambiguous numeric dates, two-digit years, and localized months are still flagged", () => {
+    for (const date of [
+      "01.03.1990",
+      "01/03/1990",
+      "03/01/1990",
+      "01 03 1990",
+      "01031990",
+      "01-MAR-90",
+      "01-MAR-25",
+      "01-Dez-1993",
+      "01.Okt.1993",
+      "1 MAR-1990",
+    ]) {
+      expect(patKinds(`S_01 M ${date} X_X`), date).toContain("edf-patient-birthdate");
+    }
+  });
+
+  test("age-over-89 rule is still enforced for month-coarsened birth dates", () => {
+    for (const patient of ["P01 M 01-MAR-1930 X", "P01 F 01-DEC-1935 X", "P01 M 1930-06-01 X"]) {
+      const found = pat(patient);
+      expect(
+        found.map((f) => `${f.kind}/${f.severity}`),
+        patient,
+      ).toEqual(["edf-patient-age/identifier"]);
+    }
+  });
+
+  test("acquisition dates remain year-only (01-MMM-yyyy recording/header dates are still reported)", () => {
+    expect(kinds(buildHeader({ startdate: "01.03.23" }))).toEqual(["edf-startdate"]);
+    expect(kinds(buildHeader({ recording: "Startdate 01-MAR-2023 X X X" }))).toEqual([
+      "edf-recording-startdate",
     ]);
   });
 });

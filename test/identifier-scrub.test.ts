@@ -156,6 +156,7 @@ describe("scrubbing a header", () => {
       "patient",
     ]);
     expect(scrubEdfHeader(buildHeader({ patient: "S_01 M 01-JAN-1993 X_X" })).changed).toBe(false);
+    expect(scrubEdfHeader(buildHeader({ patient: "S_01 M 01-MAR-1993 X_X" })).changed).toBe(false);
     expect(scrubEdfHeader(buildHeader({ patient: "01 M 25 X" })).changed).toBe(false);
   });
 
