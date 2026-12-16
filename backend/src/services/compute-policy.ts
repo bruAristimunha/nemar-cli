@@ -11,8 +11,8 @@
  *    account is an owner (so no caller, whatever route it came through, writes a version without
  *    one), and writes the version and its audit row in one batch, so a version never exists
  *    unaudited. The audit row is the shape of the event (who and which version), never the policy.
- *  - The read path is strict too, and fails closed. `getPolicy` parses a stored row with the same
- *    strict schema and throws `ComputePolicyUnreadable` for one it cannot parse; it never falls
+ *  - The read path accepts and discards the newer release keys and otherwise fails closed.
+ *    `getPolicy` throws `ComputePolicyUnreadable` for a row it cannot parse; it never falls
  *    back to the default for a row that exists (the default applies only when there is no row at
  *    all), because a corrupt row read as the default would quietly reopen limits the owner closed.
  *    A new policy key is therefore added as OPTIONAL, so an older stored row keeps parsing.
@@ -25,6 +25,7 @@
 import type { z } from "zod";
 import {
   type ComputePolicy,
+  ComputePolicyReadSchema,
   ComputePolicySchema,
   DEFAULT_COMPUTE_POLICY,
 } from "../../../shared/contract/compute.js";
@@ -70,17 +71,23 @@ export const POLICY_BY_VERSION_SQL = `SELECT version, policy_json, set_by, note,
   FROM compute_policy WHERE version = ?1`;
 
 function view(row: PolicyRow): PolicyView {
-  let parsed: z.SafeParseReturnType<unknown, ComputePolicy>;
+  let parsed: z.SafeParseReturnType<unknown, z.infer<typeof ComputePolicyReadSchema>>;
   try {
-    parsed = ComputePolicySchema.safeParse(JSON.parse(row.policy_json));
+    parsed = ComputePolicyReadSchema.safeParse(JSON.parse(row.policy_json));
   } catch {
     throw new ComputePolicyUnreadable(row.version);
   }
   if (!parsed.success) throw new ComputePolicyUnreadable(row.version);
+  const {
+    release: _release,
+    canary: _canary,
+    revoked: _revoked,
+    ...pipelines
+  } = parsed.data.pipelines;
   return {
     version: row.version,
     is_default: false,
-    policy: parsed.data,
+    policy: { ...parsed.data, pipelines },
     set_by: row.set_by,
     note: row.note,
     created_at: row.created_at,

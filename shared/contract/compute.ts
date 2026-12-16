@@ -1208,6 +1208,18 @@ export const ComputePolicySchema = z
   })
   .strict();
 
+/**
+ * Keep stored policies readable after a rollback from 0.10.78 (owner decision Q5, 2026-12-15).
+ * Readers discard these three keys. Writes deliberately use the strict ComputePolicySchema.
+ */
+export const ComputePolicyReadSchema = ComputePolicySchema.extend({
+  pipelines: ComputePolicySchema.shape.pipelines.extend({
+    release: z.unknown().optional(),
+    canary: z.unknown().optional(),
+    revoked: z.unknown().optional(),
+  }),
+});
+
 export type ComputePolicy = z.infer<typeof ComputePolicySchema>;
 
 const GIB = 1024 ** 3;

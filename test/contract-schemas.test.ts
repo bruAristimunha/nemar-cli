@@ -702,6 +702,10 @@ describe("old-CLI compatibility: no schema in the contract is strict", () => {
       side: "strict",
       valid: () => ({ ...computeModule.DEFAULT_COMPUTE_POLICY }),
     },
+    ComputePolicyReadSchema: {
+      side: "strict",
+      valid: () => ({ ...computeModule.DEFAULT_COMPUTE_POLICY }),
+    },
     ComputeCeilingSchema: {
       side: "strict",
       valid: () => ({ maxNodes: 1, maxCoresPerNode: 1, maxGpusPerNode: 0, maxMinutes: 1 }),
@@ -1513,7 +1517,7 @@ describe("old-CLI compatibility: no schema in the contract is strict", () => {
   ];
 
   test("the import guard flags every shape of taking a strict compute schema, and only those", () => {
-    expect(STRICT_NAMES).toHaveLength(38);
+    expect(STRICT_NAMES).toHaveLength(39);
     expect(IMPORT_PROBES.length).toBeGreaterThan(55);
     for (const [label, file, text, offends] of IMPORT_PROBES) {
       const found = strictComputeTakes(CONTRACT_DIR, file, text, STRICT_NAMES);
