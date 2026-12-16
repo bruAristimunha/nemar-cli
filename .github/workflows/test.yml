@@ -1064,16 +1064,6 @@ jobs:
       # (NEMAR_REQUIRE_PROCESS_OBSERVATION_DRIFT, NEMAR_REQUIRE_PROCESS_QUEUES and
       # NEMAR_REQUIRE_PROCESS_RECIPES below), which is
       # deliberate: a broken checkout must not quietly disable the comparison.
-      #
-      # PINNED, temporarily, to 7140f4e on nemar-process `dev`, the last commit before
-      # nemarOrg/nemar-process#178, which moved the eegprep the image installs (uv.lock) to 4e98308
-      # without moving a recipe version. This repository's registry still names eegprep 0.5.0+172b4d48
-      # (RECIPE_ENGINE in shared/compute-recipes.ts), so with `ref: dev` the recipe drift test fails on
-      # `nemar-floor.engine`. Restore `ref: dev` and remove this block when RECIPE_ENGINE moves
-      # (nemarOrg/nemar-cli#3146), and before adding both b6 versions to SEPARATED_RECIPES.
-      # The CI tier routing test requires `dev` once that list names nemar-floor 1.0.0-b6.
-      # While pinned, the observation, queue and recipe comparisons miss later nemar-process `dev`
-      # changes. A change there to a file listed below needs an updated pin.
       - name: Check out nemar-process's observation schema and fixtures
         uses: actions/checkout@v4
         with:
@@ -1092,7 +1082,7 @@ jobs:
             recipes/nemar_process/cli.py
             uv.lock
           sparse-checkout-cone-mode: false
-          ref: 7140f4e84ac6173f26122dc9d5f48989950e73c4
+          ref: dev
 
       # The deployed copies of onboard-openneuro.yml, run-pr-review.yml,
       # run-publication-review.yml and run-upstream-repull.yml, for the same reason
