@@ -380,7 +380,7 @@ describe("the recipe registry", () => {
     expect(r).toMatchObject({
       name: "nemar-floor",
       version: "1.0.0-b6",
-      engine: "eegprep@0.5.0+172b4d483ba64782a42a27fcc928162a39708db7",
+      engine: "eegprep@0.6.0+67ee52f33b7566f96b15b3549a1a0949cf9f1e51",
       partition: "shared",
       nodes: 1,
       cores: 4,

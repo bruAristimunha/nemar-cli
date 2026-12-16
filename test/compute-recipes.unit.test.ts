@@ -235,10 +235,9 @@ describe("the registry", () => {
 });
 
 /**
- * What the image `COMPUTE_RUNTIME_IMAGE` pins (the CUDA image of nemar-process v0.1.10) reports as
- * `nemar-recipe version`, as `test/fixtures/nemar-recipe-version.json` records it: versions, digests, inputs and
- * checkpoints. The image printed it (its `provenance` says how). The registry's tuple is a copy of it, and the inputs
- * the registry lists are the ones the recipe says it reads.
+ * What the nemar-process v0.1.12 CPU image reports as `nemar-recipe version`, as
+ * `test/fixtures/nemar-recipe-version.json` records it. The registry copies its recipe tuples, inputs and
+ * checkpoints. The device is chosen at runtime and is outside the recipe tuple.
  */
 const IMAGE_VERSION = JSON.parse(
   readFileSync(join(import.meta.dir, "fixtures", "nemar-recipe-version.json"), "utf8"),
@@ -255,17 +254,11 @@ const IMAGE_VERSION = JSON.parse(
 
 /**
  * The recipe versions the pinned image still prints while the registry has moved past them, or null when the
- * registry and the image agree. Card B6 (plan derivative-store-direct) merges the registry's `1.0.0-b6` before the
- * owner releases the image that carries it, and the fixture is that image's own output, never written by hand: until
- * the release, the image prints each recipe's newest retired version, with that version's map. The owner's release
- * regenerates the fixture from the new image and sets this back to null, in card B6's PR 2 (the one that adds both
- * b6 versions to `SEPARATED_RECIPES`) at the latest; the test below fails until both are done together, so the
- * allowance cannot outlive the move.
+ * registry and the image agree. During a version transition, the fixture may record a retired recipe version
+ * and its checkpoint map. Refresh the fixture from the released image's output and clear the allowance when
+ * that image reports the registry's versions.
  */
-const IMAGE_BEHIND_REGISTRY: Readonly<Record<string, string>> | null = Object.freeze({
-  "nemar-floor": "1.0.0-b5",
-  "nemar-ica": "1.0.0-b5",
-});
+const IMAGE_BEHIND_REGISTRY = null as Readonly<Record<string, string>> | null;
 
 describe("the registry's tuple is the image's (portable compute card Q1z)", () => {
   test("every recipe's version and engine equal the image's version output, and its inputs the image's (MUTATION: nemar-ica's version one step off)", () => {
@@ -300,8 +293,7 @@ describe("the registry's tuple is the image's (portable compute card Q1z)", () =
         })),
       ]).toEqual([recipe.name, IMAGE_VERSION.version.checkpoints[recipe.name]]);
     }
-    // The version output is the CUDA image's: the one image every recipe runs on.
-    expect(IMAGE_VERSION.version.flavor).toBe("cuda");
+    expect(IMAGE_VERSION.version.flavor).toBe("cpu");
     expect(IMAGE_VERSION.image).toMatch(/@sha256:[0-9a-f]{64}$/);
   });
 
