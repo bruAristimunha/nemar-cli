@@ -59,6 +59,8 @@ import {
 } from "../../../shared/repull-machine-clean.js";
 import { repullReviewWaiver, subjectOfPull } from "../../../shared/repull-review-waiver.js";
 import { type HoldReason, type RepullRow, SHA_RE } from "../../../shared/repull-state.js";
+import { repullScreenAttested } from "../../../shared/upstream-ack.js";
+import { SYSTEM_USER_ID } from "../lib/constants.js";
 import type { Bindings } from "../types/bindings.js";
 import { NEMAR_APP_ID, deriveContexts } from "./github/branch-protection.js";
 import { isScreenExempt, readStoredReport } from "./identifier-screen-stored.js";
@@ -246,7 +248,8 @@ export async function readDatasetFact(
  * screen of that head is `absent`. A verdict is read as `upstream-repull-screen.ts` reads it (a
  * run past its report deadline is `unreported`), and one whose stored report does not name `sha`
  * is `unreadable`, never `clear`. `review`, `not-screened`, `partially-screened` and
- * `clean-edf-only-others-unscreened` are `acknowledge`, acknowledged or not.
+ * `clean-edf-only-others-unscreened` are `acknowledge`, acknowledged or not. An `unchecked` screen
+ * can read as `attested` when the server's acknowledgment is still supported by the stored report.
  */
 export async function readScreenFact(
   db: D1Database,
@@ -271,8 +274,15 @@ export async function readScreenFact(
       return "unreported";
     case "error":
       return "error";
-    case "unchecked":
+    case "unchecked": {
+      if (screen.ack_at !== null && screen.ack_by === SYSTEM_USER_ID) {
+        const report = readStoredReport(screen.report);
+        if (report?.head === sha && repullScreenAttested(report, report.scan?.fif_short_keys)) {
+          return "attested";
+        }
+      }
       return "unchecked";
+    }
     default:
       break;
   }

@@ -15,7 +15,7 @@
  */
 
 import { KEY_SET_DIGEST_RE, type KeySet, keySetDigestWeb } from "./content-recovery-report";
-import { BIDS_PHOTO_FILE, type FindingKind } from "./identifier-scan";
+import { BIDS_PHOTO_FILE, DATE_KINDS, type FindingKind } from "./identifier-scan";
 import type { DatasetRecord, ScreenReport } from "./identifier-screen-report";
 import { EXCLUDED_NAME_CLASSES, excludedImageCount } from "./image-name-class";
 import { isScrubUncheckedAnnexKey } from "./import-scrub-unchecked";
@@ -622,6 +622,22 @@ export type Eligibility<T extends object = object> =
 function kindsOf(report: ScreenReport): FindingKind[] {
   const byKind = report.scan?.findings_by_kind ?? {};
   return (Object.keys(byKind) as FindingKind[]).filter((k) => (byKind[k] ?? 0) > 0);
+}
+
+/** A re-pull's only gap is the mirror import's attested set of unread FIF recordings. */
+export function repullScreenAttested(report: ScreenReport, attested: KeySet | undefined): boolean {
+  const { scan } = report;
+  return (
+    scan?.status === "unchecked" &&
+    scan.incomplete_reasons.every(isAttestedFifReason) &&
+    fifAttestationCovers(scan, attested) &&
+    Object.keys(scan.unscreened_formats ?? {}).length === 0 &&
+    (scan.side_reads_failed ?? 0) === 0 &&
+    (scan.companion_missing ?? 0) === 0 &&
+    (scan.edf_bdf_files_flagged ?? 0) === 0 &&
+    scan.bids_photo_files === 0 &&
+    kindsOf(report).every((kind) => DATE_KINDS.has(kind))
+  );
 }
 
 /**

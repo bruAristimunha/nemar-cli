@@ -81,6 +81,7 @@ import { REPULL_SCREEN_SQL } from "../src/services/upstream-repull-screen";
 import type { Bindings } from "../src/types/bindings";
 import { CAPTURE_EMAIL, type SentMail, withMailCapture } from "./helpers/cloudflare-email";
 import { freshDb, interceptingD1, realD1 } from "./helpers/d1";
+import { seedFifAttestation, shortFifScreen } from "./helpers/identifier-screen";
 import { seedReview } from "./helpers/pr-queue-fixtures";
 import {
   type CheckRunAnswer,
@@ -940,6 +941,100 @@ describe("the gates of an automatic pull request", () => {
     expect(next).toMatchObject({ examined: 1, held: { "merge-switch-off": 1 }, mergesSent: 0 });
     expect(githubRequests()).toEqual([]);
   });
+
+  function openRowWithAttestationPlan(datasetId = DS) {
+    return openRow(datasetId, {
+      counts: JSON.stringify({
+        unexplained: 0,
+        conflicts: 0,
+        corrections: 0,
+        copy_bytes: 1024,
+        fif_attestation_carried: 1,
+      }),
+    });
+  }
+
+  function storeShortFifScreen(id: number, report: ReturnType<typeof shortFifScreen>) {
+    db.run(
+      `INSERT INTO upstream_repull_screens (repull_id, pr, sha, status, report, reported_at)
+       VALUES (?, 'n0', ?, 'unchecked', ?, datetime('now'))`,
+      [id, HEAD, JSON.stringify(report)],
+    );
+  }
+
+  test("the tick acknowledges a covered unchecked screen before it reads the gates", async () => {
+    const id = openRowWithAttestationPlan();
+    const keys = await seedFifAttestation(db, DS);
+    storeShortFifScreen(id, shortFifScreen(DS, HEAD, keys));
+    const result = await tick();
+    expect(screens()[0]).toMatchObject({ ack_by: SYSTEM_USER_ID, ack_at: expect.any(String) });
+    expect(result).toMatchObject({ gatesCleared: 1, mergesSent: 0 });
+    expect(rowOf(id)).toMatchObject({ status: "gates_clear", gates_sha: HEAD, hold_reason: null });
+  });
+
+  test.each([
+    { cause: "dataset-ineligible", datasetId: "nm099999" },
+    { cause: "attestation-not-carried", race: "carry" },
+    { cause: "report-mismatch", reportHead: OTHER },
+    { cause: "attestation-missing", importStatus: "finalizing" },
+    { cause: "attestation-malformed", importDigest: "invalid-digest" },
+    { cause: "key-set-mismatch", importDigest: "b".repeat(64) },
+    { cause: "screen-ineligible", photos: 1 },
+    { cause: "screen-unavailable", race: "read" },
+    { cause: "screen-changed", race: "write" },
+  ])(
+    "the tick logs only $cause for an uncovered attestation",
+    async ({
+      cause,
+      datasetId = DS,
+      reportHead = HEAD,
+      importStatus,
+      importDigest,
+      photos,
+      race,
+    }) => {
+      const id = openRowWithAttestationPlan(datasetId);
+      const keys = await seedFifAttestation(db, datasetId);
+      storeShortFifScreen(id, shortFifScreen(datasetId, reportHead, keys, photos));
+      db.run("UPDATE import_jobs SET status = ?, scrub_unchecked_digest = ? WHERE dataset_id = ?", [
+        importStatus ?? "complete",
+        importDigest ?? keys.digest,
+        datasetId,
+      ]);
+      const d1 = interceptingD1(
+        realD1(db),
+        (sql) => {
+          if (!sql.startsWith("SELECT s.repull_id, s.pr, s.sha, s.status")) return;
+          if (race === "read") {
+            db.run("UPDATE upstream_repull_screens SET status = 'review' WHERE repull_id = ?", [
+              id,
+            ]);
+          }
+          if (race === "carry") {
+            db.run("UPDATE upstream_repulls SET counts = '{}' WHERE id = ?", [id]);
+          }
+        },
+        (statements) => {
+          if (race === "write" && statements[0]?.sql.startsWith("UPDATE upstream_repull_screens")) {
+            db.run("UPDATE upstream_repulls SET counts = '{}' WHERE id = ?", [id]);
+          }
+        },
+      );
+      const warnings: unknown[][] = [];
+      const warn = console.warn;
+      console.warn = (...args: unknown[]) => {
+        warnings.push(args);
+      };
+      try {
+        await tick(env({}, d1));
+      } finally {
+        console.warn = warn;
+      }
+      expect(warnings).toEqual([[`[repull-advance] ${cause}`]]);
+      expect(screens()[0]).toMatchObject({ ack_by: null, ack_at: null });
+      expect(auditsOf("repull_screen_acknowledged", id)).toEqual([]);
+    },
+  );
 
   test("a hold before the screen starts no gate work", async () => {
     const id = openRow();

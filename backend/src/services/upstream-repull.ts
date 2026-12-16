@@ -113,6 +113,7 @@ import {
   pullRequestOfGatesStatus,
 } from "../../../shared/repull-state.js";
 import { AUDIT_IF_PREVIOUS_CHANGED_SQL, auditLogParams } from "../db/audit-log.js";
+import { SYSTEM_USER_ID } from "../lib/constants.js";
 import type { Bindings } from "../types/bindings.js";
 import { isValidDatasetId } from "./datasetId.js";
 import { isScreenExempt, readStoredReport } from "./identifier-screen-stored.js";
@@ -1567,7 +1568,10 @@ export async function acknowledgeRepullScreen(
     return {
       status: 409,
       code: "already-acknowledged",
-      message: `This screen was acknowledged by administrator #${screen.ack_by} at ${screen.ack_at}; an acknowledgment is recorded once, and it counts only for that administrator.`,
+      message:
+        screen.ack_by === SYSTEM_USER_ID
+          ? `This screen was acknowledged by the server (attested FIF keys) at ${screen.ack_at}.`
+          : `This screen was acknowledged by administrator #${screen.ack_by} at ${screen.ack_at}; an acknowledgment is recorded once, and it counts only for that administrator.`,
       row,
       screen: view,
     };
@@ -1596,7 +1600,7 @@ export async function acknowledgeRepullScreen(
       return {
         status: 409,
         code: "already-acknowledged",
-        message: `This screen was acknowledged by administrator #${after.ack_by} at ${after.ack_at} while this request was checked.`,
+        message: `This screen was acknowledged by ${after.ack_by === SYSTEM_USER_ID ? "the server (attested FIF keys)" : `administrator #${after.ack_by}`} at ${after.ack_at} while this request was checked.`,
         row,
         screen: repullScreenView(after),
       };

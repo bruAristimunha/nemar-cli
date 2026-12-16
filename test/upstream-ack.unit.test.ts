@@ -14,7 +14,11 @@ import { join } from "node:path";
 import { nameClass as scriptNameClass } from "../scripts/dev/measure-queue-blockers";
 import { keySetDigestWeb } from "../shared/content-recovery-report";
 import type { FindingKind } from "../shared/identifier-scan";
-import { type ScreenReport, parseScreenReport } from "../shared/identifier-screen-report";
+import {
+  type DatasetRecord,
+  type ScreenReport,
+  parseScreenReport,
+} from "../shared/identifier-screen-report";
 import { EXCLUDED_NAME_CLASSES, excludedImageCount, nameClass } from "../shared/image-name-class";
 import type { LineageResult, LineageSource } from "../shared/license-lineage";
 import { ACKNOWLEDGMENT_MAX_LENGTH } from "../shared/publication-limits";
@@ -34,6 +38,7 @@ import {
   lineageEligibility,
   readD2Exclusions,
   reasonEligibility,
+  repullScreenAttested,
   screenEligibility,
   treeEligibility,
 } from "../shared/upstream-ack";
@@ -281,6 +286,57 @@ describe("attested FIF reads", () => {
       report: { version: 2, scanner: "identifier-scan@abcdef1", head: HEAD, scan },
       ...(attestedFif ? { attestedFif } : {}),
     });
+
+  test("a re-pull's screen with attested FIF dates alone passes", async () => {
+    const d = await digest();
+    const scan = { ...scanWith(d), findings_by_kind: { "fif-meas-date": 1 }, bids_photo_files: 0 };
+    const report = parseScreenReport({
+      version: 2,
+      scanner: "identifier-scan@abcdef1",
+      head: HEAD,
+      scan,
+    });
+    expect(repullScreenAttested(report, { count: 3, digest: d })).toBe(true);
+  });
+
+  const repullRefusals: Array<
+    [string, (scan: ReturnType<typeof scanWith>) => Partial<DatasetRecord>]
+  > = [
+    ["time", () => ({ incomplete_reasons: ["person-field-unread", "time"] })],
+    ["review status", () => ({ status: "review" })],
+    ["unscreened format", () => ({ unscreened_formats: { ".set": 1 } })],
+    [
+      "different digest",
+      (s) => ({ fif_short_keys: { ...s.fif_short_keys, digest: "a".repeat(64) } }),
+    ],
+    // Vary just the unkeyed count here to isolate this guard from the key-entry equality check.
+    ["unkeyed entry", (s) => ({ fif_short_keys: { ...s.fif_short_keys, unkeyed: 1 } })],
+    [
+      "short EDF reader",
+      () => ({ read_by_format: { fif, edf: { files: 2, read: 1, partial: 1, failed: 0 } } }),
+    ],
+    ["failed side read", () => ({ side_reads_failed: 1 })],
+    ["missing companion", () => ({ companion_missing: 1 })],
+    ["flagged EDF/BDF", () => ({ edf_bdf_files_flagged: 1 })],
+    ["BIDS photograph", () => ({ bids_photo_files: 1 })],
+    ["unknown photograph count", () => ({ bids_photo_files: undefined })],
+    ["non-date finding", () => ({ findings_by_kind: { "fif-subject-id": 1 } })],
+  ];
+  test.each(repullRefusals)(
+    "a re-pull's attested FIF screen holds with %s",
+    async (_reason, change) => {
+      const d = await digest();
+      const base = scanWith(d);
+      const scan = { ...base, bids_photo_files: 0, ...change(base) };
+      const report: ScreenReport = {
+        version: 2,
+        scanner: "identifier-scan@abcdef1",
+        head: HEAD,
+        scan,
+      };
+      expect(repullScreenAttested(report, { count: 3, digest: d })).toBe(false);
+    },
+  );
 
   test("a person field or corrupt read passes only with the attested FIF set", async () => {
     const d = await digest();

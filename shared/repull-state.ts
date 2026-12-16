@@ -368,6 +368,8 @@ export const REPULL_COUNT_KEYS = [
   "nemar_owned_edits_left",
   "merged_outside_tool",
   "merged_unscreened_head",
+  // 1 when the planner carried the unchecked FIF attestation note and provenance key into N.0.0.
+  "fif_attestation_carried",
 ] as const;
 
 /**
