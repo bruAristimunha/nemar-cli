@@ -91,7 +91,7 @@ export function openMigratedDb(
       );
     }
     db.exec(
-      `CREATE TABLE ${APPLIED_MIGRATIONS_TABLE} (file TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+      "CREATE TABLE _applied_migrations (file TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')))",
     );
   }
   const recorded = new Set(

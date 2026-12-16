@@ -1344,7 +1344,8 @@
     "backend/test/version-tag-delete-route.test.ts": 1369,
     "test/admin-output-streams.unit.test.ts": 280,
     "test/attestation-note.unit.test.ts": 48,
-    "backend/test/miniflare-d1-template.test.ts": 2717
+    "backend/test/miniflare-d1-template.test.ts": 2717,
+    "test/hand-written-test-schema.unit.test.ts": 110
   },
   "version": 1
 }
