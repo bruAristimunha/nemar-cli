@@ -908,6 +908,7 @@
     "test/dataset-reindex-signal-defaults.test.ts": 432,
     "test/dataset-reindex.test.ts": 17,
     "test/dataset-release-mirror-major.test.ts": 4090,
+    "test/dataset-screen-s3-headers.test.ts": 1500,
     "test/dataset-screen.test.ts": 2887,
     "test/dataset-self-service.unit.test.ts": 22,
     "test/dataset-summary-text.test.ts": 406,
