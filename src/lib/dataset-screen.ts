@@ -203,6 +203,7 @@ async function gitText(root: string, args: readonly string[]): Promise<string | 
 }
 
 interface Repository {
+  /** Whether git marks this as a partial clone (`remote.*.promisor` or `extensions.partialClone`). */
   partialClone: boolean;
   /** The shared git directory, where `annex/objects` lives (a linked worktree shares it). */
   commonDir: string;
@@ -493,7 +494,7 @@ export async function localScannerId(
 
 export interface LocalScreen {
   /** Local clone configuration only; never sent as a screen report fact. */
-  partialClone?: boolean;
+  partialClone: boolean;
   report: ScreenReport;
   /** Local display only. These details never enter the report. */
   constantNames: (ConstantNameDetails & { field: string })[];

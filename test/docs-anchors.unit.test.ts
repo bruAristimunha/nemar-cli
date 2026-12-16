@@ -238,6 +238,11 @@ describe("the generated reference", () => {
     );
   });
 
+  test("the local partial-clone entry uses its human label rather than its member name", () => {
+    expect(generated).toContain("- **a partial clone.**");
+    expect(generated).not.toContain("partialCloneHistory");
+  });
+
   test("every walked entry is rendered: its anchor is a heading id, once, with its words", () => {
     const ids = headingIds(generated);
     const missing: string[] = [];
