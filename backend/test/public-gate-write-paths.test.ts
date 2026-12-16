@@ -185,6 +185,11 @@ const RAISING_ONLY: Readonly<Record<string, number>> = {
 
 /** `UPDATE datasets SET ${...}`: a column list interpolated from elsewhere, read and judged by hand. */
 const DYNAMIC: Readonly<Record<string, { count: number; reason: string }>> = {
+  "routes/datasets/upload.ts": {
+    count: 2,
+    reason:
+      "the resume and PUT updates interpolate `ATTESTATION_SET_SQL`, which only sets attestation",
+  },
   "services/anonymity.ts": {
     count: 1,
     reason:

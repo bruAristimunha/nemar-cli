@@ -49,6 +49,7 @@ import {
   APPROVAL_CLAIM_CLEAR_SQL,
   approvalInFlightSql,
 } from "../../services/approval-dispatch";
+import { reconcileAttestationUpstream } from "../../services/attestation-upstream";
 import { centralCheckDispatchOn } from "../../services/central-check-dispatch";
 import { isValidDatasetId } from "../../services/datasetId";
 import { testS3EndpointOverride } from "../../services/environment";
@@ -436,13 +437,19 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       );
     }
 
-    // License evidence comes first (ADR 0139, decision 7, amendment of 2026-11-28): a lineage that
-    // needs the depositor's evidence, which no recorded permission covers, refuses the request
-    // before anything is written, deployed, reviewed or mailed, with the outcome's message. Only
-    // the deterministic lineage fact refuses; `unresolved`, a lineage that could not be computed in
-    // time and any fault let the request through as before (an administrator decides). The datasets
-    // the review does not apply to (OpenNeuro mirrors, exemplars) are not asked.
-    if (repoName && publicationReviewApplies(dataset)) {
+    const reviewRepo = publicationReviewApplies(dataset) ? repoName : undefined;
+    const upstream = reviewRepo
+      ? await reconcileAttestationUpstream(c.env, {
+          datasetId,
+          repo: reviewRepo,
+          userId: currentUser.id,
+        })
+      : null;
+    // License evidence before the request: an uncovered evidence requirement refuses with the
+    // outcome's message before the request is recorded or any check is dispatched. An unresolved
+    // lineage, a timeout or another fault leaves the decision with the administrator. This gate
+    // applies to the same datasets as the review.
+    if (reviewRepo) {
       const gate = await licenseEvidenceGate(c.env, datasetId);
       if (gate.kind === "refuse") {
         return c.json(
@@ -857,6 +864,9 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       // ECHOED like `anonymous`: a depositor whose note was dropped on the way would otherwise see
       // a success that reads the same as a request the reviewer will read it with.
       resubmission_note_recorded: resubmissionNote !== null,
+      ...(upstream?.kind === "set"
+        ? { upstream_source_derived: { previous: upstream.previous, current: upstream.current } }
+        : {}),
       identifier_screen: screen,
       request_notice: publicationRequestNotice(datasetId),
     });

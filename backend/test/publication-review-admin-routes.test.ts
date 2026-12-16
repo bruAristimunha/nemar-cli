@@ -1420,6 +1420,7 @@ describe("GET /admin/publish/:id/review", () => {
       applies: true,
       gate: "enforced",
       outcome: "fail",
+      attestation_upstream: null,
     });
     // The contract's keys and no others, at every level: no row is ever spread onto the wire.
     expect(Object.keys(d).sort()).toEqual(
@@ -1435,6 +1436,7 @@ describe("GET /admin/publish/:id/review", () => {
         "screen_acknowledgment",
         "block_reason",
         "resubmission_note",
+        "attestation_upstream",
         "previous_request_id",
         "previous_denial",
         "started_publishing",

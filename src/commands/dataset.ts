@@ -23,11 +23,13 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { spawn } from "bun";
 import chalk from "chalk";
 import { Command, Option } from "commander";
 import inquirer from "inquirer";
 import ora from "ora";
+import { upstreamSourceDerivedLine } from "../../shared/attestation-upstream.js";
 import { formatBytesCli } from "../../shared/bytes.js";
 import { accountCopy, fillCopy } from "../../shared/contract/account-copy.js";
 import {
@@ -5244,6 +5246,12 @@ Description:
   Once an administrator has recorded it (you will get a reply on the ticket),
   request publication again.
 
+  For a redistribution deposit, the upstream source in your deposit attestation
+  is set from dataset_description.json SourceDatasets when it names a source
+  SourceDatasets does not; the command says when it does, and NEMAR keeps the
+  value you attested at upload beside it, for the reviewers. To correct it,
+  correct SourceDatasets and request publication again.
+
 Exit status:
   0  the request was recorded (or is waiting on BIDS validation)
   ${LICENSE_EVIDENCE_EXIT_CODE}  refused: license evidence is needed first (nothing was recorded)
@@ -5299,6 +5307,15 @@ Examples:
         // The server did not confirm it (an older backend, or a note lost on the way): said, so
         // the depositor does not rely on a reviewer having read what was never stored.
         console.log(chalk.yellow(`  ${RESUBMISSION_NOTE_NOT_CONFIRMED}`));
+      }
+      const derived = result.upstream_source_derived;
+      if (typeof derived?.current === "string") {
+        const previous =
+          typeof derived.previous === "string"
+            ? plain(stripVTControlCharacters(derived.previous))
+            : "";
+        const current = plain(stripVTControlCharacters(derived.current));
+        console.log(chalk.dim(`  ${upstreamSourceDerivedLine(previous || null, current)}`));
       }
       // Printed from the server's ECHO, not from the flag that was typed. A
       // request whose body never arrived would otherwise succeed with a

@@ -8,6 +8,7 @@
 
 import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
+import { ATTESTATION_UPSTREAM_MAX } from "../../../../shared/attestation-upstream.js";
 import type { AccountKind } from "../../../../shared/contract/user.js";
 import type { UploaderPreflight } from "../../../../shared/identifier-screen-report.js";
 import { authMiddleware } from "../../middleware/auth";
@@ -124,7 +125,7 @@ const attestationSchema = z
     // not an attestation; the CLI aborts the upload before ever sending false.
     deidentified: z.literal(true),
     no_duplicate: z.boolean().optional(),
-    upstream_source: z.string().max(500).optional(),
+    upstream_source: z.string().max(ATTESTATION_UPSTREAM_MAX).optional(),
   })
   .superRefine((a, ctx) => {
     if (a.deposit_type === "redistribution" && a.no_duplicate !== true) {
@@ -191,6 +192,31 @@ function attestationJson(
     // the report contract. Absent when none was sent: absent is "no preflight on record".
     ...(preflight ? { identifier_preflight: preflight } : {}),
   });
+}
+
+// "The upload preflight screens on the uploader's machine, refuses direct identifiers,
+// records its verdict with the attestation, and is never trusted".
+// "Deposit attestation is recorded, not assumed" keeps the first attested source across resumes.
+export const ATTESTATION_SET_SQL = `attestation = (
+  SELECT CASE
+    WHEN json_valid(attestation) AND json_type(attestation, '$.upstream_source_attested') IS NOT NULL
+    THEN json_set(replacement, '$.upstream_source_attested', json_extract(attestation, '$.upstream_source_attested'))
+    ELSE replacement
+  END
+  FROM (
+    SELECT CASE
+      WHEN ? = 0 AND json_valid(attestation) AND json_type(attestation, '$.identifier_preflight') = 'object'
+      THEN json_set(?, '$.identifier_preflight', json(json_extract(attestation, '$.identifier_preflight')))
+      ELSE ?
+    END AS replacement
+  )
+)`;
+
+function attestationSetParams(
+  column: string,
+  preflight: UploaderPreflight | null,
+): [number, string, string] {
+  return [preflight ? 1 : 0, column, column];
 }
 
 // Sandbox file size limit: 10MB total in production (sandbox is for exercising
@@ -517,8 +543,8 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
         if (attestationColumn) {
           try {
             await db
-              .prepare("UPDATE datasets SET attestation = ? WHERE dataset_id = ?")
-              .bind(attestationColumn, datasetId)
+              .prepare(`UPDATE datasets SET ${ATTESTATION_SET_SQL} WHERE dataset_id = ?`)
+              .bind(...attestationSetParams(attestationColumn, preflight.preflight), datasetId)
               .run();
             attestationStored = true;
           } catch (err) {
@@ -1004,9 +1030,15 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
       // the read above and this write cannot be overwritten, and there is one guard to test.
       const result = await db
         .prepare(
-          "UPDATE datasets SET attestation = ? WHERE dataset_id = ? AND visibility = 'private' AND first_published_at IS NULL",
+          `UPDATE datasets SET ${ATTESTATION_SET_SQL} WHERE dataset_id = ? AND visibility = 'private' AND first_published_at IS NULL`,
         )
-        .bind(attestationJson(attestation, preflight.preflight), datasetId)
+        .bind(
+          ...attestationSetParams(
+            attestationJson(attestation, preflight.preflight),
+            preflight.preflight,
+          ),
+          datasetId,
+        )
         .run();
       if ((result.meta?.changes ?? 0) !== 1) {
         return c.json(

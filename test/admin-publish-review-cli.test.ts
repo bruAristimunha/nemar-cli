@@ -445,6 +445,27 @@ function expectInOrder(text: string, markers: string[]): void {
 }
 
 describe("show", () => {
+  test.each([
+    { name: "10.5281/zenodo.11048928", attested: "10.5281/zenodo.11048928" },
+    { name: "not set", attested: null },
+  ])("prints derived upstream and the upload value ($name)", async ({ attested }) => {
+    seedRich("nm000480");
+    h.db.run("UPDATE datasets SET attestation = ? WHERE dataset_id = ?", [
+      JSON.stringify({
+        deposit_type: "redistribution",
+        upstream_source_attested: attested,
+        upstream_source: "10.5281/zenodo.11048929",
+        upstream_source_derived_at: "2026-12-14T00:00:00.000Z",
+      }),
+      "nm000480",
+    ]);
+    const r = await h.cli(["admin", "dataset", "publish", "show", "nm000480"]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain(
+      `Upstream source: 10.5281/zenodo.11048929 (set from SourceDatasets on 2026-12-14T00:00:00.000Z; attested at upload: ${attested ?? "not set"})`,
+    );
+  });
+
   test("prints the screen, the headline, the gate, the reasons with their cures, the questions, the facts, the findings and summary under their labels, the evidence, what was shown, the standing line and the next command", async () => {
     const { requestId } = seedRich("nm000480");
     const detail = await detailOf("nm000480");

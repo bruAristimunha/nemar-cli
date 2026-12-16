@@ -170,6 +170,7 @@ export interface PublishRequestResponse {
   // Whether the note sent with the request was recorded (ADR 0139, decision 5). Echoed like
   // `anonymous`; absent from an older backend, which means unknown, never "dropped".
   resubmission_note_recorded?: boolean;
+  upstream_source_derived?: { previous: string | null; current: string };
   identifier_screen?: IdentifierScreenView;
   request_notice?: string[];
 }
