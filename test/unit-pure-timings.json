@@ -1341,7 +1341,8 @@
     "test/attestation-upstream.unit.test.ts": 55,
     "backend/test/publish-request-attestation-upstream.test.ts": 2544,
     "backend/test/release-on-merge-route.test.ts": 1331,
-    "backend/test/version-tag-delete-route.test.ts": 1369
+    "backend/test/version-tag-delete-route.test.ts": 1369,
+    "test/admin-output-streams.unit.test.ts": 280
   },
   "version": 1
 }

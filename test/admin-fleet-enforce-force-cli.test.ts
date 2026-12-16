@@ -130,16 +130,16 @@ test("fleet revalidate forwards --force when applying after a green check", asyn
   ]);
 });
 
-test("bulk fleet revalidate applies enforcement without forwarding --force", async () => {
+test("bulk fleet revalidate forwards --force only on the enforce apply", async () => {
   const { exit, stdout, requests } = await invokeFleet(
     ["revalidate", "--all", "--force", "--enforce", "--apply"],
     BULK_DATASET,
   );
   const enforce = `/admin/datasets/${BULK_DATASET}/enforce`;
   expect(exit).toBe(0);
-  expect(stdout).toContain("locked=1");
   expect(requests.filter(({ path }) => path.startsWith(enforce))).toEqual([
     { method: "POST", path: enforce, body: { dry_run: true } },
-    { method: "POST", path: enforce, body: { dry_run: false } },
+    { method: "POST", path: `${enforce}?force=true`, body: { dry_run: false } },
   ]);
+  expect(stdout).toContain("locked=1");
 }, 110_000);
