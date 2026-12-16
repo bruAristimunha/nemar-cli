@@ -592,6 +592,8 @@ describe("dateFindingCount and dateWarningLines", () => {
       "nifti-dicom-date",
       "nirx-header-date",
       "snirf-measurement-date",
+      "tsv-gz-date",
+      "xdf-header-date",
     ]);
     // Text in a date slot that is not a date is a different kind, and does not warn.
     expect(dateWarningLines({ findings_by_kind: { "edf-startdate-unparsed": 5 } })).toEqual([]);

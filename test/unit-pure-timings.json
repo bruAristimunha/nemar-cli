@@ -1133,6 +1133,8 @@
     "test/readers-nirx.test.ts": 118,
     "test/readers-person-fields.test.ts": 7,
     "test/readers-snirf.test.ts": 108,
+    "test/readers-tsv-gz.test.ts": 600,
+    "test/readers-xdf.test.ts": 600,
     "test/readers-zip.test.ts": 867,
     "test/readme-badge-plan.test.ts": 4,
     "test/reaudit-loop.test.ts": 85,
