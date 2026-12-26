@@ -254,6 +254,34 @@ function arraysEqualStrings(a: unknown, b: unknown): boolean {
   return a.every((v, idx) => typeof v === "string" && v === b[idx]);
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function authorsMatch(metaAuthors: unknown, descAuthors: string[]): boolean {
+  if (Array.isArray(metaAuthors)) {
+    return arraysEqualStrings(metaAuthors, descAuthors);
+  }
+  if (isPlainObject(metaAuthors)) {
+    return arraysEqualStrings(Object.keys(metaAuthors), descAuthors);
+  }
+  return false;
+}
+
+function syncAuthorsPreservingEntries(
+  metaAuthors: unknown,
+  descAuthors: string[],
+): string[] | Record<string, unknown> {
+  if (isPlainObject(metaAuthors)) {
+    const out: Record<string, unknown> = {};
+    for (const name of descAuthors) {
+      out[name] = Object.prototype.hasOwnProperty.call(metaAuthors, name) ? metaAuthors[name] : {};
+    }
+    return out;
+  }
+  return descAuthors;
+}
+
 function parseChannelsTsvTypes(tsvPath: string): Map<string, number> | null {
   try {
     const text = readFileSync(tsvPath, "utf-8");
@@ -440,7 +468,13 @@ export function runPublishCheck(
     if (typeof desc.Name === "string" && meta.name !== desc.Name) {
       driftFields.push("name");
     }
-    if (Array.isArray(desc.Authors) && !arraysEqualStrings(meta.authors, desc.Authors)) {
+    if (
+      Array.isArray(desc.Authors) &&
+      !authorsMatch(
+        meta.authors,
+        desc.Authors.filter((a): a is string => typeof a === "string"),
+      )
+    ) {
       driftFields.push("authors");
     }
     if (typeof desc.License === "string" && meta.license !== desc.License) {
@@ -451,7 +485,12 @@ export function runPublishCheck(
       if (options.fix) {
         const updated: Record<string, unknown> = { ...meta };
         if (typeof desc.Name === "string") updated.name = desc.Name;
-        if (Array.isArray(desc.Authors)) updated.authors = desc.Authors;
+        if (Array.isArray(desc.Authors)) {
+          updated.authors = syncAuthorsPreservingEntries(
+            meta.authors,
+            desc.Authors.filter((a): a is string => typeof a === "string"),
+          );
+        }
         if (typeof desc.License === "string") updated.license = desc.License;
         mkdirSync(dirname(metadataPath), { recursive: true });
         writeFileSync(metadataPath, `${JSON.stringify(updated, null, 2)}\n`, "utf-8");

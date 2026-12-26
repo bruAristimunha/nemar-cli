@@ -184,4 +184,38 @@ describe("runPublishCheck", () => {
     const parsed = JSON.parse(proc.stdout.toString()) as { ok: boolean };
     expect(parsed.ok).toBe(true);
   }, 60000);
+
+  test("preserves object-form authors with orcid and affiliations on --fix", () => {
+    const dir = makeTempDataset();
+    writeCleanDataset(dir);
+    writeFileSync(
+      join(dir, ".nemar", "metadata.json"),
+      JSON.stringify(
+        {
+          name: "Auditory Oddball EEG Recordings in Healthy Adults",
+          authors: {
+            "Grace Hopper": { orcid: "0000-0001-2345-6789", affiliations: ["USN"] },
+            "Ada Lovelace": { orcid: "0000-0002-3456-7890", affiliations: ["Analytical Lab"] },
+          },
+          license: "CC-BY-4.0",
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+
+    const before = runPublishCheck(dir);
+    expect(before.ok).toBe(false);
+    expect(before.findings.some((f) => f.code === "metadata_parity_mismatch")).toBe(true);
+
+    const after = runPublishCheck(dir, { fix: true });
+    expect(after.ok).toBe(true);
+    const synced = JSON.parse(readFileSync(join(dir, ".nemar", "metadata.json"), "utf-8")) as {
+      authors: Record<string, { orcid?: string; affiliations?: string[] }>;
+    };
+    expect(Object.keys(synced.authors)).toEqual(["Ada Lovelace", "Grace Hopper"]);
+    expect(synced.authors["Ada Lovelace"]?.orcid).toBe("0000-0002-3456-7890");
+    expect(synced.authors["Grace Hopper"]?.affiliations).toEqual(["USN"]);
+  });
 });
