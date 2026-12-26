@@ -127,7 +127,7 @@ only the owner changes one, in a reviewed pull request that edits that test.
 The derivative store's two switches, `COMPUTE_DERIVATIVES_CRON` (automatic keying and copying) and `COMPUTE_PRODUCT_DIRECT` (a pipeline product uploaded straight into the public S3 store, ADR 0175), are the owner's too: they stay out of every table of `backend/wrangler-sccn.toml` (`backend/test/compute-derivatives-cron-switch-flag.test.ts`, `backend/test/compute-product-direct-flag.test.ts`).
 Compute crons are production-only (ADR 0118).
 
-`CENTRAL_CHECK_DISPATCH` is the owner's switch. `backend/test/central-check-dispatch-flag.test.ts` fails any other change.
+`CENTRAL_CHECK_DISPATCH` is the owner's switch, `"1"` in production's `[vars]` since 2026-12-26 (ADR 0182). `backend/test/central-check-dispatch-flag.test.ts` fails any other change.
 
 `PR_MERGE_TAG_SWEEP_DISPATCH_ENABLED` is the owner's; `backend/test/pr-merge-tag-sweep-switch-flag.test.ts` fails a change that sets it.
 
