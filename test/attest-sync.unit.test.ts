@@ -102,4 +102,42 @@ describe("syncNemarMetadata", () => {
     expect(second.changed).toBe(false);
     expect(second.fields).toEqual([]);
   });
+
+  test("preserves object-form authors entries when syncing or reordering", () => {
+    const dir = makeTempDir();
+    mkdirSync(join(dir, ".nemar"), { recursive: true });
+    writeFileSync(
+      join(dir, "dataset_description.json"),
+      JSON.stringify({
+        Name: "Object Authors Dataset",
+        Authors: ["Ada Lovelace", "Grace Hopper", "Alan Turing"],
+        License: "CC-BY-4.0",
+      }),
+      "utf-8",
+    );
+    writeFileSync(
+      join(dir, ".nemar", "metadata.json"),
+      JSON.stringify({
+        name: "Object Authors Dataset",
+        authors: {
+          "Grace Hopper": { orcid: "0000-0001-2345-6789", affiliations: ["USN"] },
+          "Ada Lovelace": { orcid: "0000-0002-3456-7890", affiliations: ["Analytical Lab"] },
+        },
+        license: "CC-BY-4.0",
+      }),
+      "utf-8",
+    );
+
+    const res = syncNemarMetadata(dir);
+    expect(res.changed).toBe(true);
+    expect(res.fields).toEqual(["authors"]);
+
+    const written = JSON.parse(readFileSync(res.path, "utf-8")) as {
+      authors: Record<string, { orcid?: string; affiliations?: string[] }>;
+    };
+    expect(Object.keys(written.authors)).toEqual(["Ada Lovelace", "Grace Hopper", "Alan Turing"]);
+    expect(written.authors["Ada Lovelace"]?.orcid).toBe("0000-0002-3456-7890");
+    expect(written.authors["Grace Hopper"]?.affiliations).toEqual(["USN"]);
+    expect(written.authors["Alan Turing"]).toEqual({});
+  });
 });

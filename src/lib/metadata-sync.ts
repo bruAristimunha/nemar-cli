@@ -21,6 +21,37 @@ function sameStringArray(a: unknown, b: unknown): boolean {
   return a.every((v, idx) => typeof v === "string" && v === b[idx]);
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function authorsMatch(metaAuthors: unknown, descAuthors: unknown[]): boolean {
+  if (Array.isArray(metaAuthors)) {
+    return sameStringArray(metaAuthors, descAuthors);
+  }
+  if (isPlainObject(metaAuthors)) {
+    return sameStringArray(Object.keys(metaAuthors), descAuthors);
+  }
+  return false;
+}
+
+function syncAuthorsPreservingEntries(
+  metaAuthors: unknown,
+  descAuthors: unknown[],
+): unknown[] | Record<string, unknown> {
+  if (isPlainObject(metaAuthors)) {
+    const out: Record<string, unknown> = {};
+    for (const entry of descAuthors) {
+      if (typeof entry !== "string") continue;
+      out[entry] = Object.prototype.hasOwnProperty.call(metaAuthors, entry)
+        ? metaAuthors[entry]
+        : {};
+    }
+    return out;
+  }
+  return descAuthors;
+}
+
 /**
  * Sync `name`, `authors`, and `license` from `dataset_description.json` into
  * `.nemar/metadata.json`. Returns `changed: false` when `dataset_description.json`
@@ -64,8 +95,8 @@ export function syncNemarMetadata(datasetDir: string): MetadataSyncResult {
     next.name = desc.Name;
     fields.push("name");
   }
-  if (Array.isArray(desc.Authors) && !sameStringArray(existing.authors, desc.Authors)) {
-    next.authors = desc.Authors;
+  if (Array.isArray(desc.Authors) && !authorsMatch(existing.authors, desc.Authors)) {
+    next.authors = syncAuthorsPreservingEntries(existing.authors, desc.Authors);
     fields.push("authors");
   }
   if (typeof desc.License === "string" && existing.license !== desc.License) {

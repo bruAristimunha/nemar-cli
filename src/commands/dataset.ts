@@ -6646,8 +6646,8 @@ datasetCommand
         process.exit(1);
       }
       const attestation = {
-        deposit_type: options.depositType,
-        key_status: options.keyStatus,
+        deposit_type: options.depositType as "owner" | "redistribution",
+        key_status: options.keyStatus as "destroyed" | "retained",
         deidentified: true as const,
         ...(options.duplicate === false ? { no_duplicate: true } : {}),
         ...(options.upstreamSource ? { upstream_source: options.upstreamSource } : {}),
