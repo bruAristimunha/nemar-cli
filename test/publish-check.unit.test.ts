@@ -218,4 +218,25 @@ describe("runPublishCheck", () => {
     expect(synced.authors["Ada Lovelace"]?.orcid).toBe("0000-0002-3456-7890");
     expect(synced.authors["Grace Hopper"]?.affiliations).toEqual(["USN"]);
   });
+
+  test("treats metadata name-only drift as non-blocking warning", () => {
+    const dir = makeTempDataset();
+    writeCleanDataset(dir);
+    writeFileSync(
+      join(dir, ".nemar", "metadata.json"),
+      JSON.stringify({
+        name: "Server Webhook Name",
+        authors: ["Ada Lovelace", "Grace Hopper"],
+        license: "CC-BY-4.0",
+      }),
+      "utf-8",
+    );
+
+    const res = runPublishCheck(dir);
+    expect(res.ok).toBe(true);
+    expect(res.summary.errors).toBe(0);
+    expect(res.summary.warnings).toBe(1);
+    expect(res.findings[0]?.code).toBe("metadata_parity_mismatch");
+    expect(res.findings[0]?.severity).toBe("warning");
+  });
 });

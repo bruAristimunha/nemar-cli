@@ -496,12 +496,16 @@ export function runPublishCheck(
         writeFileSync(metadataPath, `${JSON.stringify(updated, null, 2)}\n`, "utf-8");
         fixed.push(`Synced .nemar/metadata.json (${driftFields.join(", ")})`);
       } else {
+        const blockingFields = driftFields.filter((f) => f !== "name");
+        const isNameOnly = blockingFields.length === 0;
         findings.push({
           code: "metadata_parity_mismatch",
-          severity: "error",
+          severity: isNameOnly ? "warning" : "error",
           path: ".nemar/metadata.json",
-          fixable: true,
-          message: `.nemar/metadata.json differs from dataset_description.json on: ${driftFields.join(", ")}. Run with --fix to sync.`,
+          fixable: !isNameOnly,
+          message: isNameOnly
+            ? ".nemar/metadata.json differs from dataset_description.json on: name (may be overwritten by server metadata webhook)."
+            : `.nemar/metadata.json differs from dataset_description.json on: ${driftFields.join(", ")}. Run with --fix to sync.`,
         });
       }
     } else if (!metaExists && options.fix) {
