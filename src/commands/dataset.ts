@@ -323,6 +323,7 @@ import { checkPrerequisitesForCommand } from "../lib/prerequisites.js";
 import { DownloadProgressTracker } from "../lib/progress.js";
 import { promotionAmounts } from "../lib/promotion-progress.js";
 import { promptForProvenance } from "../lib/provenance.js";
+import { runPublishCheck } from "../lib/publish-check.js";
 import {
   ciPendingHeadline,
   ciPendingHint,
@@ -5362,6 +5363,48 @@ async function settleResubmissionNote(
 }
 
 publishCommand
+  .command("check")
+  .description("Run deterministic local pre-submission checks before requesting publication")
+  .argument("[path]", "Path to local dataset directory", ".")
+  .option("--json", "Output structured JSON result")
+  .option("--fix", "Sync .nemar/metadata.json and generate missing LICENSE text")
+  .option("--anonymous", "Check submission minimums under anonymous-release rules")
+  .action((targetPath: string, options: { json?: boolean; fix?: boolean; anonymous?: boolean }) => {
+    const resolved = resolve(targetPath);
+    const result = runPublishCheck(resolved, {
+      fix: options.fix === true,
+      anonymous: options.anonymous === true,
+    });
+    if (options.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      for (const action of result.fixed) {
+        console.log(chalk.green(`  Fixed: ${action}`));
+      }
+      if (result.ok) {
+        console.log(chalk.green(`Pre-submission checks passed for ${resolved}`));
+      } else {
+        console.log(
+          chalk.red(
+            `Pre-submission checks failed (${result.summary.errors} error(s), ${result.summary.warnings} warning(s))`,
+          ),
+        );
+        for (const finding of result.findings) {
+          const prefix =
+            finding.severity === "error"
+              ? chalk.red("ERROR")
+              : finding.severity === "warning"
+                ? chalk.yellow("WARN")
+                : chalk.dim("INFO");
+          const loc = finding.path ? ` [${finding.path}]` : "";
+          console.log(`  ${prefix} ${finding.code}${loc}: ${finding.message}`);
+        }
+      }
+    }
+    if (!result.ok) process.exit(1);
+  });
+
+publishCommand
   .command("request")
   .description("Request publication of a dataset")
   .argument("<dataset-id>", "Dataset ID (e.g., nm000104)")
@@ -5443,143 +5486,166 @@ Examples:
     "Tell the reviewer what changed, or why a denial was wrong (at most 2000 characters)",
   )
   .option("--note-file <path>", "Read the note from a file instead of the command line")
-  .action(async (datasetId, options: { anonymous?: boolean } & NoteOptions) => {
-    requireAuth();
+  .option("--skip-check", "Skip local pre-submission checks before sending the request")
+  .action(
+    async (datasetId, options: { anonymous?: boolean; skipCheck?: boolean } & NoteOptions) => {
+      requireAuth();
 
-    // Settled before the spinner starts, so a question at a terminal is not drawn over by it.
-    const note = await settleResubmissionNote(datasetId, options);
-
-    const spinner = ora(
-      options.anonymous
-        ? `Requesting anonymous release for ${datasetId}...`
-        : `Requesting publication for ${datasetId}...`,
-    ).start();
-
-    try {
-      const result = await requestPublication(datasetId, { anonymous: options.anonymous, note });
-      spinner.succeed(result.message);
-      if (note !== undefined && result.resubmission_note_recorded === true) {
-        console.log(chalk.dim(`  ${RESUBMISSION_NOTE_RECORDED}`));
-      } else if (note !== undefined) {
-        // The server did not confirm it (an older backend, or a note lost on the way): said, so
-        // the depositor does not rely on a reviewer having read what was never stored.
-        console.log(chalk.yellow(`  ${RESUBMISSION_NOTE_NOT_CONFIRMED}`));
-      }
-      const derived = result.upstream_source_derived;
-      if (typeof derived?.current === "string") {
-        const previous =
-          typeof derived.previous === "string"
-            ? plain(stripVTControlCharacters(derived.previous))
-            : "";
-        const current = plain(stripVTControlCharacters(derived.current));
-        console.log(chalk.dim(`  ${upstreamSourceDerivedLine(previous || null, current)}`));
-      }
-      // Printed from the server's ECHO, not from the flag that was typed. A
-      // request whose body never arrived would otherwise succeed with a
-      // message indistinguishable from a correct one, and the depositor would
-      // find out when their name appeared on the published record.
-      const anonymityUnconfirmed = options.anonymous === true && result.anonymous !== true;
-      if (anonymityUnconfirmed) {
-        printAnonymousNotConfirmed(datasetId);
-      } else if (result.anonymous === true) {
-        console.log(
-          chalk.dim(
-            "\n  Your identity will be withheld: the repository stays private, the DOI stays\n" +
-              "  reserved, and NEMAR names nobody until you publish without --anonymous.",
-          ),
-        );
-      }
-      // Epic #1610 phase 4: the screen's state as the backend worded it.
-      const screen = result.identifier_screen;
-      if (screen) {
-        console.log();
-        for (const line of identifierScreenLines(screen)) console.log(line);
-      }
-      // What happens next, in neutral words that name no finding, verdict or
-      // date warning (ADR 0090, amendment "what an accepted request is told"): the screen runs after
-      // this request and its verdict is bound to a commit, so the outcome is
-      // read from `publish status` or the mail, never guessed at here. Made
-      // from the shared definition rather than read off the response, so every
-      // accepted request prints it whatever the Worker's version; a refused
-      // one threw above and prints its own text.
-      console.log();
-      for (const line of publicationRequestNotice(datasetId)) console.log(`  ${line}`);
-      // An anonymous release that was not confirmed would be published under
-      // the real name, so a script must not read this run as a success.
-      if (anonymityUnconfirmed) process.exit(1);
-    } catch (error) {
-      if (isCiPendingBlock(error)) {
-        // Not an error: the request IS recorded, and the server re-checks it
-        // and continues once BIDS validation passes. Said in the info style and
-        // left to exit 0, so a script does not retry it and a depositor does
-        // not read it as a rejection. A validation FAILURE is a different
-        // reason and takes the error path below.
-        spinner.info(ciPendingHeadline(error.blockReason));
-        // The command to run again takes its `--anonymous` from what was
-        // typed, never from the server's echo, which may be missing.
-        for (const line of ciPendingHint(datasetId, options.anonymous === true)) {
-          console.log(line);
-        }
-        const ciUrl = ciUrlOf(error);
-        if (ciUrl) console.log(`  CI: ${ciUrl}`);
-        // What was recorded, not what was typed: the recorded request is the
-        // one an administrator later approves.
-        const recorded = (error.rawBody as { anonymous?: unknown } | undefined)?.anonymous;
-        if (options.anonymous && recorded !== true) {
-          printAnonymousNotConfirmed(datasetId);
+      if (!options.skipCheck && existsSync(join(process.cwd(), "dataset_description.json"))) {
+        const localCheck = runPublishCheck(process.cwd(), {
+          anonymous: options.anonymous === true,
+        });
+        if (!localCheck.ok) {
+          console.log(
+            chalk.red(
+              `Local pre-submission check failed (${localCheck.summary.errors} error(s)). Fix or pass --skip-check.`,
+            ),
+          );
+          for (const finding of localCheck.findings) {
+            const loc = finding.path ? ` [${finding.path}]` : "";
+            console.log(`  - ${finding.code}${loc}: ${finding.message}`);
+          }
           process.exit(1);
         }
-        return;
       }
-      if (error instanceof ApiError && error.code === LICENSE_EVIDENCE_NEEDED) {
-        // ADR 0139, decision 7 (amendment of 2026-11-28): license evidence comes before the
-        // request. Nothing was recorded; the server's message says what to send, from whom and
-        // where, and to request again once it is recorded. Its own exit code, so a script can tell.
-        const body = (error.rawBody ?? {}) as { evidence_request?: unknown };
-        spinner.fail(licenseEvidenceRefusalHeadline(datasetId));
-        if (typeof body.evidence_request === "string") {
-          console.log(`\n  ${chalk.yellow("License evidence:")}`);
-          console.log(`    ${plain(body.evidence_request)}`);
-        } else {
-          console.log(chalk.dim(`  ${plain(error.message)}`));
+
+      // Settled before the spinner starts, so a question at a terminal is not drawn over by it.
+      const note = await settleResubmissionNote(datasetId, options);
+
+      const spinner = ora(
+        options.anonymous
+          ? `Requesting anonymous release for ${datasetId}...`
+          : `Requesting publication for ${datasetId}...`,
+      ).start();
+
+      try {
+        const result = await requestPublication(datasetId, { anonymous: options.anonymous, note });
+        spinner.succeed(result.message);
+        if (note !== undefined && result.resubmission_note_recorded === true) {
+          console.log(chalk.dim(`  ${RESUBMISSION_NOTE_RECORDED}`));
+        } else if (note !== undefined) {
+          // The server did not confirm it (an older backend, or a note lost on the way): said, so
+          // the depositor does not rely on a reviewer having read what was never stored.
+          console.log(chalk.yellow(`  ${RESUBMISSION_NOTE_NOT_CONFIRMED}`));
         }
-        console.log(
-          chalk.dim("\n  Check the lineage of a local copy: nemar dataset license-check --help"),
-        );
-        process.exit(LICENSE_EVIDENCE_EXIT_CODE);
-      }
-      if (error instanceof ApiError) {
-        spinner.fail(error.message);
-        console.log(chalk.dim(`  ${error.message}`));
-        if (error.statusCode === 409) {
-          console.log(chalk.dim("  Use 'nemar dataset publish resend' to remind admins."));
-        } else if (error.statusCode === 403) {
-          console.log(chalk.dim("  Only the dataset owner can request publication."));
-        } else if (error.statusCode === 422) {
-          // Submission-minimums rejection (#1087): print each stated reason
-          // and the policy it comes from, so the fix is actionable here.
-          const details = error.details as { reasons?: string[]; policy_url?: string } | undefined;
-          if (details?.reasons?.length) {
-            console.log(`\n  ${chalk.red("Not accepted for publication:")}`);
-            for (const reason of details.reasons) {
-              console.log(`    ${chalk.red("-")} ${reason}`);
-            }
-            if (details.policy_url) {
-              console.log(chalk.dim(`\n  Policy: ${details.policy_url}`));
-            }
-            console.log(
-              chalk.dim("  Fix the items above, then re-run 'nemar dataset publish request'."),
-            );
+        const derived = result.upstream_source_derived;
+        if (typeof derived?.current === "string") {
+          const previous =
+            typeof derived.previous === "string"
+              ? plain(stripVTControlCharacters(derived.previous))
+              : "";
+          const current = plain(stripVTControlCharacters(derived.current));
+          console.log(chalk.dim(`  ${upstreamSourceDerivedLine(previous || null, current)}`));
+        }
+        // Printed from the server's ECHO, not from the flag that was typed. A
+        // request whose body never arrived would otherwise succeed with a
+        // message indistinguishable from a correct one, and the depositor would
+        // find out when their name appeared on the published record.
+        const anonymityUnconfirmed = options.anonymous === true && result.anonymous !== true;
+        if (anonymityUnconfirmed) {
+          printAnonymousNotConfirmed(datasetId);
+        } else if (result.anonymous === true) {
+          console.log(
+            chalk.dim(
+              "\n  Your identity will be withheld: the repository stays private, the DOI stays\n" +
+                "  reserved, and NEMAR names nobody until you publish without --anonymous.",
+            ),
+          );
+        }
+        // Epic #1610 phase 4: the screen's state as the backend worded it.
+        const screen = result.identifier_screen;
+        if (screen) {
+          console.log();
+          for (const line of identifierScreenLines(screen)) console.log(line);
+        }
+        // What happens next, in neutral words that name no finding, verdict or
+        // date warning (ADR 0090, amendment "what an accepted request is told"): the screen runs after
+        // this request and its verdict is bound to a commit, so the outcome is
+        // read from `publish status` or the mail, never guessed at here. Made
+        // from the shared definition rather than read off the response, so every
+        // accepted request prints it whatever the Worker's version; a refused
+        // one threw above and prints its own text.
+        console.log();
+        for (const line of publicationRequestNotice(datasetId)) console.log(`  ${line}`);
+        // An anonymous release that was not confirmed would be published under
+        // the real name, so a script must not read this run as a success.
+        if (anonymityUnconfirmed) process.exit(1);
+      } catch (error) {
+        if (isCiPendingBlock(error)) {
+          // Not an error: the request IS recorded, and the server re-checks it
+          // and continues once BIDS validation passes. Said in the info style and
+          // left to exit 0, so a script does not retry it and a depositor does
+          // not read it as a rejection. A validation FAILURE is a different
+          // reason and takes the error path below.
+          spinner.info(ciPendingHeadline(error.blockReason));
+          // The command to run again takes its `--anonymous` from what was
+          // typed, never from the server's echo, which may be missing.
+          for (const line of ciPendingHint(datasetId, options.anonymous === true)) {
+            console.log(line);
           }
+          const ciUrl = ciUrlOf(error);
+          if (ciUrl) console.log(`  CI: ${ciUrl}`);
+          // What was recorded, not what was typed: the recorded request is the
+          // one an administrator later approves.
+          const recorded = (error.rawBody as { anonymous?: unknown } | undefined)?.anonymous;
+          if (options.anonymous && recorded !== true) {
+            printAnonymousNotConfirmed(datasetId);
+            process.exit(1);
+          }
+          return;
         }
-      } else {
-        spinner.fail("Failed to request publication");
-        const msg = error instanceof Error ? error.message : String(error);
-        console.log(chalk.dim(`  Error details: ${msg}`));
+        if (error instanceof ApiError && error.code === LICENSE_EVIDENCE_NEEDED) {
+          // ADR 0139, decision 7 (amendment of 2026-11-28): license evidence comes before the
+          // request. Nothing was recorded; the server's message says what to send, from whom and
+          // where, and to request again once it is recorded. Its own exit code, so a script can tell.
+          const body = (error.rawBody ?? {}) as { evidence_request?: unknown };
+          spinner.fail(licenseEvidenceRefusalHeadline(datasetId));
+          if (typeof body.evidence_request === "string") {
+            console.log(`\n  ${chalk.yellow("License evidence:")}`);
+            console.log(`    ${plain(body.evidence_request)}`);
+          } else {
+            console.log(chalk.dim(`  ${plain(error.message)}`));
+          }
+          console.log(
+            chalk.dim("\n  Check the lineage of a local copy: nemar dataset license-check --help"),
+          );
+          process.exit(LICENSE_EVIDENCE_EXIT_CODE);
+        }
+        if (error instanceof ApiError) {
+          spinner.fail(error.message);
+          console.log(chalk.dim(`  ${error.message}`));
+          if (error.statusCode === 409) {
+            console.log(chalk.dim("  Use 'nemar dataset publish resend' to remind admins."));
+          } else if (error.statusCode === 403) {
+            console.log(chalk.dim("  Only the dataset owner can request publication."));
+          } else if (error.statusCode === 422) {
+            // Submission-minimums rejection (#1087): print each stated reason
+            // and the policy it comes from, so the fix is actionable here.
+            const details = error.details as
+              | { reasons?: string[]; policy_url?: string }
+              | undefined;
+            if (details?.reasons?.length) {
+              console.log(`\n  ${chalk.red("Not accepted for publication:")}`);
+              for (const reason of details.reasons) {
+                console.log(`    ${chalk.red("-")} ${reason}`);
+              }
+              if (details.policy_url) {
+                console.log(chalk.dim(`\n  Policy: ${details.policy_url}`));
+              }
+              console.log(
+                chalk.dim("  Fix the items above, then re-run 'nemar dataset publish request'."),
+              );
+            }
+          }
+        } else {
+          spinner.fail("Failed to request publication");
+          const msg = error instanceof Error ? error.message : String(error);
+          console.log(chalk.dim(`  Error details: ${msg}`));
+        }
+        process.exit(1);
       }
-      process.exit(1);
-    }
-  });
+    },
+  );
 
 publishCommand
   .command("status")
