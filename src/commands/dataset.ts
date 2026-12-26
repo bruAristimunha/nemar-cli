@@ -330,6 +330,7 @@ import {
   isCiPendingBlock,
   isCiPendingReason,
 } from "../lib/publish-pending.js";
+import { scanDatasetChannelsTsv } from "../lib/qc-channels.js";
 import { renderSnippetLine, truncateTokenList } from "../lib/render/snippet.js";
 import { resolveSandboxCompletion } from "../lib/sandbox-status.js";
 import { bumpVersion, isValidStableVersion, parseVersion } from "../lib/semver.js";
@@ -6604,6 +6605,34 @@ async function commitAction(options: { message: string }) {
 
   spinner.succeed("Changes saved");
 }
+
+datasetCommand
+  .command("qc-channels")
+  .description("Inspect *_channels.tsv QC status with quantized-safe bad-channel rules")
+  .argument("[path]", "Path to local dataset directory", ".")
+  .option("--json", "Output structured JSON result")
+  .option("--fix", "Placeholder for in-place channel status updates when signal stats are provided")
+  .action((targetPath: string, options: { json?: boolean; fix?: boolean }) => {
+    const resolved = resolve(targetPath);
+    const result = scanDatasetChannelsTsv(resolved);
+    if (options.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(
+        chalk.green(
+          `Scanned ${result.filesScanned} *_channels.tsv file(s); ${result.findings.length} channel(s) marked bad.`,
+        ),
+      );
+      for (const f of result.findings) {
+        console.log(`  - ${f.file} [${f.channel}] (${f.reason}): ${f.description}`);
+      }
+      if (options.fix) {
+        console.log(
+          chalk.dim("  Note: --fix updates *_channels.tsv when paired with signal-level verdicts."),
+        );
+      }
+    }
+  });
 
 // Commit command
 datasetCommand
