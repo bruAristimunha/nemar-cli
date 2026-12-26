@@ -52,6 +52,11 @@ jobs:
   # install can take about 28 minutes on its own (.github/actions/install-git-annex); that shard
   # is then cut at its limit, and it surfaces as a cancelled shard and the issue.
   #
+  # TEN SHARDS SINCE 2026-12-26 (#2930). The table had gone stale, so shard 1 held over 530 files,
+  # and its runner was shut down after 507 to 532 of them on four nights read, whatever file came
+  # next: one bun process seems to run the runner out of memory near that count. Ten shards on a
+  # refreshed table keep every slice well under it. The limit stays at 33 minutes.
+  #
   # Each file runs in exactly one shard, so sharding adds no sign-ins against the auth email
   # budget of auth-passwordless.test.ts; a shard rerun does.
   #
@@ -72,7 +77,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     env:
       TEST_API_URL: https://nemar-api-dev.sccn-org.workers.dev
       TEST_ADMIN_API_KEY: ${{ secrets.TEST_ADMIN_API_KEY }}
@@ -250,7 +255,7 @@ jobs:
       actions: read
     env:
       # The number of entries in nightly-shard's `matrix.shard`; the test pins the two together.
-      SHARD_TOTAL: "6"
+      SHARD_TOTAL: "10"
       SHARDS_RESULT: ${{ needs.nightly-shard.result }}
     steps:
       # Best-effort: when the job list cannot be read, the table says so for every shard and the
