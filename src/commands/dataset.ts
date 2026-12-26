@@ -330,6 +330,7 @@ import {
   isCiPendingBlock,
   isCiPendingReason,
 } from "../lib/publish-pending.js";
+import { runPublishPreflight } from "../lib/publish-preflight.js";
 import { renderSnippetLine, truncateTokenList } from "../lib/render/snippet.js";
 import { resolveSandboxCompletion } from "../lib/sandbox-status.js";
 import { bumpVersion, isValidStableVersion, parseVersion } from "../lib/semver.js";
@@ -5360,6 +5361,38 @@ async function settleResubmissionNote(
   const read = readResubmissionNote(value);
   return read.ok ? (read.note ?? undefined) : undefined;
 }
+
+publishCommand
+  .command("preflight")
+  .description("Run stateless local pre-send document and evidence audit")
+  .argument("[path]", "Path to local dataset directory", ".")
+  .option("--json", "Output structured JSON result")
+  .action((targetPath: string, options: { json?: boolean }) => {
+    const resolved = resolve(targetPath);
+    const result = runPublishPreflight(resolved);
+    if (options.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else if (result.findings.length === 0) {
+      console.log(chalk.green(`Preflight audit passed cleanly for ${resolved}`));
+    } else {
+      const label = result.ok ? chalk.yellow : chalk.red;
+      console.log(
+        label(
+          `Preflight audit finished (${result.summary.errors} error(s), ${result.summary.warnings} warning(s), ${result.summary.info} info).`,
+        ),
+      );
+      for (const f of result.findings) {
+        const tag =
+          f.severity === "error"
+            ? chalk.red("ERROR")
+            : f.severity === "warning"
+              ? chalk.yellow("WARN")
+              : chalk.dim("INFO");
+        console.log(`  ${tag} ${f.code} [${f.path}]: ${f.message}`);
+      }
+    }
+    if (!result.ok) process.exit(1);
+  });
 
 publishCommand
   .command("request")
