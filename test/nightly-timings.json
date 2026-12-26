@@ -427,6 +427,7 @@
     "backend/test/mail-ticket-cascades.test.ts": 61,
     "backend/test/mail-ticket-reads-migration.test.ts": 10,
     "backend/test/mail-unsubscribe-route-d1.test.ts": 451,
+    "backend/test/maintenance-jobs.test.ts": 2500,
     "backend/test/maintenance.test.ts": 221,
     "backend/test/manifest-answer-memo.test.ts": 8,
     "backend/test/manifest-canary-authenticated.test.ts": 10089,
