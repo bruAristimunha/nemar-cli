@@ -48,10 +48,12 @@ import {
   derivativePublicPrefix,
   derivativeRecordsPrefix,
 } from "../../../shared/contract/derivatives.js";
+import { type RunnerFactVerdict, runnerFactCheck } from "../lib/runner-fact-scan.js";
 import type { Bindings } from "../types/bindings.js";
 import { DERIVATIVE_OBJECT_PREFIX } from "./compute-derivative-constants.js";
 import type { ComputeBucket } from "./compute-s3.js";
 import {
+  derivativeRequestSignal,
   fetchS3Object,
   headDerivativeChecksum,
   listDerivativeObjects,
@@ -656,6 +658,80 @@ export async function hashStoreObject(env: StoreEnv, ref: StoreRef): Promise<Sto
     }
   }
   return { kind: "ok", size, sha256: hash.digest("hex") };
+}
+
+/**
+ * What one read of a public text file found: `checked` with the runner-fact verdict of its bytes, given only when
+ * their size and SHA-256 are the expected ones; `mismatch` when they are not, or when the object is served under a
+ * content encoding (nothing is said of facts, because the bytes are not the product's); `absent`; or `later` when the store cannot be reached.
+ */
+export type PublicTextRead =
+  | { kind: "checked"; verdict: RunnerFactVerdict }
+  | { kind: "mismatch" }
+  | { kind: "absent" }
+  | { kind: "later" };
+
+/**
+ * Read one public `.json` or `.tsv` file once, hashing its bytes and checking them for a runner fact as they stream
+ * (`runnerFactCheck`): never the whole file in memory, unless it is a small one. The whole read, its body included,
+ * is abandoned after `DERIVATIVE_REQUEST_TIMEOUT_MS`.
+ * A refusal other than an absence, a body cut short of the length S3 stated (the runtime's own error), and a read
+ * that is abandoned throw: nothing is known of the file, and the caller tries again. A body of another size than
+ * expected is not read to its end.
+ */
+export async function checkPublicText(
+  env: StoreEnv,
+  ref: StoreRef,
+  expected: { size: number; sha256: string },
+): Promise<PublicTextRead> {
+  if (ref.store !== "public" || !/\.(json|tsv)$/.test(ref.key)) {
+    throw new RangeError("not a public text file");
+  }
+  const options = publicOptions(env);
+  if (options === null) return { kind: "later" };
+  const response = await fetchS3Object(options, ref.key, {
+    method: "GET",
+    signal: derivativeRequestSignal(),
+  });
+  if (response.status === 404) {
+    await release(() => response.body);
+    return { kind: "absent" };
+  }
+  if (!response.ok) {
+    await release(() => response.body);
+    throw new StoreReadError(response.status);
+  }
+  // The upload's address signs no Content-Encoding, so an uploader may have set one. The bytes are then not what a
+  // client reads: this runtime decodes some encodings and hands over others as they are.
+  const encoding = response.headers.get("Content-Encoding");
+  if (encoding !== null && encoding.trim().toLowerCase() !== "identity") {
+    await release(() => response.body);
+    return { kind: "mismatch" };
+  }
+  const stated = objectSizeOf(response);
+  if (stated !== null && stated !== expected.size) {
+    await release(() => response.body);
+    return { kind: "mismatch" };
+  }
+  const hash = createHash("sha256");
+  const check = runnerFactCheck(ref.key, expected.size);
+  let size = 0;
+  if (response.body !== null) {
+    const reader = response.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > expected.size) {
+        await reader.cancel().catch(() => undefined);
+        return { kind: "mismatch" };
+      }
+      hash.update(value);
+      check.push(value);
+    }
+  }
+  if (size !== expected.size || hash.digest("hex") !== expected.sha256) return { kind: "mismatch" };
+  return { kind: "checked", verdict: check.finish() };
 }
 
 /**

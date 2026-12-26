@@ -638,6 +638,7 @@
     "backend/test/review-ruleset-routes.test.ts": 5379,
     "backend/test/review-ruleset-wiring.test.ts": 624,
     "backend/test/review-ruleset.test.ts": 11061,
+    "backend/test/runner-fact-scan.test.ts": 4000,
     "backend/test/s3-endpoint-override-fence.test.ts": 5,
     "backend/test/s3-fetch-no-cache.test.ts": 27,
     "backend/test/s3-key-reserved-chars.test.ts": 10,
