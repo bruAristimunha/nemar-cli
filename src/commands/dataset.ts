@@ -129,6 +129,7 @@ import {
   listCollaborators,
   listDatasets,
   listManifestVersions,
+  recordDepositAttestation,
   removeCollaborator,
   requestDatasetAccess,
   resolveSourceId,
@@ -293,6 +294,7 @@ import {
   updateLicenseInDescription,
 } from "../lib/license.js";
 import { diffManifests } from "../lib/manifest-diff.js";
+import { syncNemarMetadata } from "../lib/metadata-sync.js";
 import {
   downloadWithAwsCli,
   downloadWithHttps,
@@ -6593,6 +6595,15 @@ async function commitAction(options: { message: string }) {
     process.exit(1);
   }
 
+  const syncResult = syncNemarMetadata(cwd);
+  if (syncResult.changed) {
+    console.log(
+      chalk.dim(
+        `  Synced .nemar/metadata.json from dataset_description.json (${syncResult.fields.join(", ")})`,
+      ),
+    );
+  }
+
   const spinner = ora("Saving changes...").start();
   const result = await saveDataset(cwd, options.message);
 
@@ -6604,6 +6615,63 @@ async function commitAction(options: { message: string }) {
 
   spinner.succeed("Changes saved");
 }
+
+datasetCommand
+  .command("attest")
+  .description("Record or update the deposit attestation for a dataset")
+  .argument("<dataset-id>", "Dataset ID (e.g., nm000104)")
+  .option("--upstream-source <url>", "Upstream source URL or DOI for redistribution deposits")
+  .option("--deposit-type <type>", "Deposit type: owner or redistribution", "redistribution")
+  .option("--key-status <status>", "Key status: destroyed or retained", "destroyed")
+  .option("--no-duplicate", "Assert this dataset is not a duplicate")
+  .option("--json", "Output JSON response")
+  .action(
+    async (
+      datasetId: string,
+      options: {
+        upstreamSource?: string;
+        depositType: string;
+        keyStatus: string;
+        duplicate: boolean;
+        json?: boolean;
+      },
+    ) => {
+      requireAuth();
+      if (options.depositType !== "owner" && options.depositType !== "redistribution") {
+        console.log(chalk.red("Error: --deposit-type must be 'owner' or 'redistribution'"));
+        process.exit(1);
+      }
+      if (options.keyStatus !== "destroyed" && options.keyStatus !== "retained") {
+        console.log(chalk.red("Error: --key-status must be 'destroyed' or 'retained'"));
+        process.exit(1);
+      }
+      const attestation = {
+        deposit_type: options.depositType,
+        key_status: options.keyStatus,
+        deidentified: true as const,
+        ...(options.duplicate === false ? { no_duplicate: true } : {}),
+        ...(options.upstreamSource ? { upstream_source: options.upstreamSource } : {}),
+      };
+      try {
+        const res = await recordDepositAttestation(datasetId, { attestation });
+        if (options.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(
+            chalk.green(`Attestation recorded for ${datasetId} (recorded=${res.recorded})`),
+          );
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (options.json) {
+          console.log(JSON.stringify({ recorded: false, error: msg }, null, 2));
+        } else {
+          console.log(chalk.red(`Failed to record attestation for ${datasetId}: ${msg}`));
+        }
+        process.exit(1);
+      }
+    },
+  );
 
 // Commit command
 datasetCommand
