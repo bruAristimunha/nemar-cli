@@ -38,8 +38,12 @@ export interface RunnerFactCheck {
   finish(): RunnerFactVerdict;
 }
 
-/** The largest file given whole to the contract's own check. */
-export const RUNNER_FACT_WHOLE_MAX_BYTES = 512 * 1024;
+/**
+ * The largest file given whole to the contract's own check. A parsed document can take many times its bytes
+ * (empty arrays do), and a caller may check a few small files at once, so it is kept near the size of a real
+ * recording's record (36 KB).
+ */
+export const RUNNER_FACT_WHOLE_MAX_BYTES = 64 * 1024;
 
 /**
  * The most memory, as `NAME_COST` and `OBJECT_COST` count it, that the names of the open objects may take in ONE

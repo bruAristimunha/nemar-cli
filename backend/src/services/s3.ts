@@ -3536,21 +3536,45 @@ export async function presignDerivativePut(
  */
 export const DERIVATIVE_REQUEST_TIMEOUT_MS = 60_000;
 
-/** A fresh abort signal for one derivative-folder request. */
-export function derivativeRequestSignal(): AbortSignal {
+/** {@link DERIVATIVE_REQUEST_TIMEOUT_MS}, or a test's shorter limit. */
+export function derivativeRequestLimitMs(): number {
   const shorter = (globalThis as { NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS?: unknown })
     .NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS;
-  return AbortSignal.timeout(
-    typeof shorter === "number" && shorter > 0 && shorter < DERIVATIVE_REQUEST_TIMEOUT_MS
-      ? shorter
-      : DERIVATIVE_REQUEST_TIMEOUT_MS,
-  );
+  return typeof shorter === "number" && shorter > 0 && shorter < DERIVATIVE_REQUEST_TIMEOUT_MS
+    ? shorter
+    : DERIVATIVE_REQUEST_TIMEOUT_MS;
 }
 
-/** What a checksum-mode HEAD says of a derivative file. */
+/** A fresh abort signal for one derivative-folder request. */
+export function derivativeRequestSignal(): AbortSignal {
+  return AbortSignal.timeout(derivativeRequestLimitMs());
+}
+
+/**
+ * Whether an object is served under a content encoding: a `Content-Encoding` other than none or `identity`. The
+ * address an upload is signed for does not cover that header, so an uploader may have set one, and a client then
+ * reads other bytes than the ones stored: this runtime decodes some encodings and hands over others as they are.
+ */
+export function isContentEncoded(headers: Headers): boolean {
+  const encoding = headers.get("Content-Encoding");
+  return encoding !== null && encoding.trim().toLowerCase() !== "identity";
+}
+
+/** What a checksum-mode HEAD says of a derivative file; `encoded` as {@link isContentEncoded} says. */
 export type DerivativeHead =
-  | { kind: "ok"; size: number; sha256: string | null }
+  | { kind: "ok"; size: number; sha256: string | null; encoded: boolean }
   | { kind: "absent" };
+
+/** S3 refused a HEAD of a derivative file with something other than its absence. */
+export class DerivativeHeadError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`a derivative HEAD answered HTTP ${status}`);
+    this.name = "DerivativeHeadError";
+    this.status = status;
+  }
+}
 
 const base64ToHex = (b64: string): string | null => {
   try {
@@ -3581,7 +3605,7 @@ export async function headDerivativeChecksum(
   const response = await fetchSignedNoStore(signed, derivativeRequestSignal());
   await response.body?.cancel().catch(() => undefined);
   if (response.status === 404) return { kind: "absent" };
-  if (!response.ok) throw new Error(`a derivative HEAD answered HTTP ${response.status}`);
+  if (!response.ok) throw new DerivativeHeadError(response.status);
   const length = response.headers.get("Content-Length");
   if (length === null || !/^[0-9]+$/.test(length)) {
     throw new Error("a derivative HEAD answered no length");
@@ -3591,6 +3615,7 @@ export async function headDerivativeChecksum(
     kind: "ok",
     size: Number(length),
     sha256: checksum === null ? null : base64ToHex(checksum),
+    encoded: isContentEncoded(response.headers),
   };
 }
 

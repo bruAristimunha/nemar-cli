@@ -36,6 +36,7 @@ import {
   computeBucketOf,
   derivativeFileRef,
   effectiveDerivativeLocation,
+  hashStoreObject,
   headStoreObject,
   jobOutputRef,
   legacyDerivativeLocation,
@@ -642,4 +643,69 @@ describe("checkPublicText", () => {
       seams.NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS = undefined;
     }
   }, 10_000);
+});
+
+describe("a long read of a public object", () => {
+  const seams = globalThis as { NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS?: unknown };
+  const refOf = (name: string) =>
+    jobOutputRef({ id: JOB }, product, `product/${name}`, NO_PRIVATE_FULL);
+  const expectedOf = (parts: string[]) => ({
+    size: parts.length,
+    sha256: createHash("sha256").update(parts.join("")).digest("hex"),
+  });
+
+  /** Read a body that sends `parts` 100 ms apart and then ends, or never does; the request limit is 300 ms. */
+  async function dripped<T>(
+    parts: string[],
+    ends: boolean,
+    read: (env: StoreEnv) => Promise<T>,
+  ): Promise<T | string> {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            async start(controller) {
+              for (const part of parts) {
+                controller.enqueue(new TextEncoder().encode(part));
+                await Bun.sleep(100);
+              }
+              if (ends) controller.close();
+            },
+          }),
+        ),
+    });
+    seams.NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS = 300;
+    try {
+      const env = envOf({ S3_ENDPOINT_URL: `http://127.0.0.1:${server.port}/${PUBLIC_BUCKET}` });
+      return await read(env).catch((err: Error) => err.name);
+    } finally {
+      seams.NEMAR_DERIVATIVE_REQUEST_TIMEOUT_MS = undefined;
+      server.stop(true);
+    }
+  }
+
+  test("hashStoreObject: a slow body is read to its end, however long, and one that stops is given up (MUTATION: limit the whole read; no limit)", async () => {
+    const read = (env: StoreEnv) => hashStoreObject(env, refOf("big.bin"));
+    // 1.8 s, six times the limit: a hash has no limit in all
+    const parts = Array.from({ length: 18 }, () => "a");
+    expect(await dripped(parts, true, read)).toEqual({ kind: "ok", ...expectedOf(parts) });
+    expect(await dripped(["a"], false, read)).toBe("TimeoutError");
+    expect(await dripped([], false, read)).toBe("TimeoutError");
+  }, 10_000);
+
+  test("checkPublicText: a slow body passes, one that stops is given up, and so is one that never ends (MUTATION: limit the whole read as one request; no limit in all)", async () => {
+    const parts = ["[", ...Array.from({ length: 7 }, () => " "), "]"];
+    const check = (env: StoreEnv) => checkPublicText(env, refOf("a.json"), expectedOf(parts));
+    expect(await dripped(parts, true, check)).toEqual({
+      kind: "checked",
+      verdict: { kind: "clean" },
+    });
+    expect(await dripped(["["], false, check)).toBe("TimeoutError");
+    // steady, but over five request limits
+    const endless = Array.from({ length: 30 }, () => " ");
+    const long = (env: StoreEnv) => checkPublicText(env, refOf("a.json"), expectedOf(endless));
+    expect(await dripped(endless, true, long)).toBe("TimeoutError");
+  }, 15_000);
 });

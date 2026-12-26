@@ -6,7 +6,8 @@
  * Real code, no mocks: the contract's check is the expected value of every comparison.
  *
  * A LONGER RUN. The generated documents are seeded, and a difference prints the seed and the document's number:
- * `RUNNER_FACT_SEED=7 RUNNER_FACT_DOCUMENTS=100000 bun test backend/test/runner-fact-scan.test.ts`.
+ * `RUNNER_FACT_SEED=7 RUNNER_FACT_DOCUMENTS=100000 RUNNER_FACT_LARGE_DOCUMENTS=5000 bun test
+ * backend/test/runner-fact-scan.test.ts`.
  *
  * CI TIER: unit-pure. Offline: it reads the fixtures from disk.
  */
@@ -27,7 +28,12 @@ import {
   runnerFactCheck,
   wholeRunnerFactVerdict,
 } from "../src/lib/runner-fact-scan";
-import { generatedFile, pieces, seededRandom } from "./helpers/runner-fact-documents";
+import {
+  generatedFile,
+  generatedLargeFile,
+  pieces,
+  seededRandom,
+} from "./helpers/runner-fact-documents";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
@@ -108,6 +114,32 @@ describe("the same verdict as the contract", () => {
     ] as const) {
       expect([kind, (seen[kind] ?? 0) >= share * documents]).toEqual([kind, true]);
     }
+  }, 600_000);
+
+  test("on seeded documents of 32 to 600 KiB, about the size where the stream takes over", () => {
+    const seed = Number(process.env.RUNNER_FACT_SEED ?? 20261226);
+    const documents = Number(process.env.RUNNER_FACT_LARGE_DOCUMENTS ?? 60);
+    const random = seededRandom(seed);
+    const seen: Record<string, number> = {};
+    for (let n = 0; n < documents; n++) {
+      const size = 1024 * (32 + Math.floor(random() * (random() < 0.5 ? 64 : 568)));
+      const { path, bytes } = generatedLargeFile(random, size);
+      const whole = wholeRunnerFactVerdict(path, bytes);
+      // as a caller reads it, and as a stream whatever its size
+      for (const check of [runnerFactCheck(path, bytes.length), new RunnerFactScan(path)]) {
+        for (const piece of pieces(random, bytes, 65536)) check.push(piece);
+        const verdict = check.finish();
+        if (!Bun.deepEquals(verdict, whole)) {
+          throw new Error(
+            `seed ${seed}, large document ${n} (${bytes.length} bytes): the contract answers ${JSON.stringify(whole)}, the check ${JSON.stringify(verdict)}`,
+          );
+        }
+      }
+      const kind = whole.kind === "unreadable" ? whole.reason : whole.kind;
+      seen[kind] = (seen[kind] ?? 0) + 1;
+    }
+    console.log(`[runner-fact-scan] seed=${seed} large=${documents} ${JSON.stringify(seen)}`);
+    for (const kind of ["clean", "fact", "not JSON"]) expect(seen[kind] ?? 0).toBeGreaterThan(0);
   }, 600_000);
 
   test("on every pair of bytes, and every edge of the longer sequences, as UTF-8", () => {

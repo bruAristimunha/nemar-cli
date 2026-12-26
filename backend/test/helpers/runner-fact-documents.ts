@@ -120,12 +120,16 @@ function quoted(random: Random, value: string): string {
   return `${out}"`;
 }
 
-/** Writes one JSON document; `facts` lets it name runner facts, `faults` is the chance of a malformed part. */
+/**
+ * Writes one JSON document; `facts` lets it name runner facts, `faults` is the chance of a malformed part, and
+ * `repeats` that of a repeated name being written.
+ */
 class JsonWriter {
   constructor(
     private readonly random: Random,
     private readonly facts: boolean,
     private readonly faults: number,
+    private readonly repeats = 0.15,
   ) {}
 
   document(): string {
@@ -177,7 +181,7 @@ class JsonWriter {
       }
       const name = this.name();
       // Most repeats are left out, or no larger document would be without one.
-      if (names.has(name) && random() < 0.85) continue;
+      if (names.has(name) && random() >= this.repeats) continue;
       names.add(name);
       parts.push(`${this.space()}${quoted(random, name)}${this.space()}:${value}`);
     }
@@ -227,9 +231,33 @@ export function generatedFile(random: Random): { path: string; bytes: Uint8Array
   };
 }
 
-/** The file cut into pieces, mostly a few bytes long, some of them empty. */
-export function pieces(random: Random, bytes: Uint8Array): Uint8Array[] {
-  const most = pick(random, [1, 2, 9, 9, 64, 4096]);
+/**
+ * One generated product file of about `size` bytes, as a real large one is: an array of many documents that are clean,
+ * in half of the files with one more, somewhere, that may hold a fact, a repeated name or a fault; and one file in five
+ * damaged.
+ */
+export function generatedLargeFile(
+  random: Random,
+  size: number,
+): { path: string; bytes: Uint8Array } {
+  const clean = new JsonWriter(random, false, 0, 0);
+  const items: string[] = [];
+  for (let length = 0; length < size; ) {
+    const item = clean.document();
+    items.push(item);
+    length += item.length + 1;
+  }
+  if (random() < 0.5) {
+    const odd = new JsonWriter(random, true, random() < 0.3 ? 0.05 : 0, random() < 0.3 ? 0.5 : 0);
+    items[below(random, items.length)] = odd.document();
+  }
+  const bytes = new TextEncoder().encode(`[${items.join()}]`);
+  return { path: "x.json", bytes: random() < 0.2 ? damaged(random, bytes) : bytes };
+}
+
+/** The file cut into pieces, mostly a few bytes long unless `longest` says, some of them empty. */
+export function pieces(random: Random, bytes: Uint8Array, longest?: number): Uint8Array[] {
+  const most = longest ?? pick(random, [1, 2, 9, 9, 64, 4096]);
   const out: Uint8Array[] = [];
   for (let at = 0; at < bytes.length; ) {
     const length = random() < 0.05 ? 0 : 1 + below(random, most);
