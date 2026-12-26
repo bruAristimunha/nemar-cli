@@ -6608,28 +6608,26 @@ async function commitAction(options: { message: string }) {
 
 datasetCommand
   .command("qc-channels")
-  .description("Inspect *_channels.tsv QC status with quantized-safe bad-channel rules")
+  .description("Inspect and fix *_channels.tsv QC status from real EDF/BDF/BrainVision signals")
   .argument("[path]", "Path to local dataset directory", ".")
   .option("--json", "Output structured JSON result")
-  .option("--fix", "Placeholder for in-place channel status updates when signal stats are provided")
+  .option("--fix", "Update *_channels.tsv in place with detected bad-channel status")
   .action((targetPath: string, options: { json?: boolean; fix?: boolean }) => {
     const resolved = resolve(targetPath);
-    const result = scanDatasetChannelsTsv(resolved);
+    const result = scanDatasetChannelsTsv(resolved, { fix: options.fix === true });
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
     } else {
       console.log(
         chalk.green(
-          `Scanned ${result.filesScanned} *_channels.tsv file(s); ${result.findings.length} channel(s) marked bad.`,
+          `Scanned ${result.filesScanned} *_channels.tsv file(s) (${result.recordingsInspected} recording(s) inspected); ${result.findings.length} bad channel(s) detected.`,
         ),
       );
       for (const f of result.findings) {
         console.log(`  - ${f.file} [${f.channel}] (${f.reason}): ${f.description}`);
       }
-      if (options.fix) {
-        console.log(
-          chalk.dim("  Note: --fix updates *_channels.tsv when paired with signal-level verdicts."),
-        );
+      if (result.updatedFiles.length > 0) {
+        console.log(chalk.green(`  Updated ${result.updatedFiles.length} *_channels.tsv file(s).`));
       }
     }
   });

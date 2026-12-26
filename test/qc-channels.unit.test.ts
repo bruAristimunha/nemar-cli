@@ -98,4 +98,95 @@ describe("qc-channels detector", () => {
     expect(scan.filesScanned).toBe(1);
     expect(scan.findings.length).toBe(2);
   });
+
+  test("scans real EDF binary and updates *_channels.tsv with --fix", () => {
+    const dir = makeTempDir();
+    const numSignals = 2;
+    const samplesPerRec = 50;
+    const numRecs = 4;
+    const headerBytes = 256 + numSignals * 256;
+    const buf = Buffer.alloc(headerBytes + numRecs * numSignals * samplesPerRec * 2);
+
+    buf.write("0       ", 0, "ascii");
+    buf.write(String(headerBytes).padEnd(8, " "), 184, "ascii");
+    buf.write(String(numRecs).padEnd(8, " "), 236, "ascii");
+    buf.write("1       ".padEnd(8, " "), 244, "ascii");
+    buf.write(String(numSignals).padEnd(4, " "), 252, "ascii");
+    buf.write("Cz              ", 256, "ascii");
+    buf.write("FlatCh          ", 256 + 16, "ascii");
+
+    const sprOffset = 256 + numSignals * (16 + 80 + 8 + 8 + 8 + 8 + 8 + 80);
+    buf.write(String(samplesPerRec).padEnd(8, " "), sprOffset, "ascii");
+    buf.write(String(samplesPerRec).padEnd(8, " "), sprOffset + 8, "ascii");
+
+    let offset = headerBytes;
+    for (let r = 0; r < numRecs; r += 1) {
+      for (let s = 0; s < samplesPerRec; s += 1) {
+        buf.writeInt16LE(Math.round(Math.sin((r * samplesPerRec + s) * 0.2) * 1000), offset);
+        offset += 2;
+      }
+      for (let s = 0; s < samplesPerRec; s += 1) {
+        buf.writeInt16LE(0, offset);
+        offset += 2;
+      }
+    }
+
+    writeFileSync(join(dir, "sub-01_task-rest_eeg.edf"), buf);
+    writeFileSync(
+      join(dir, "sub-01_task-rest_channels.tsv"),
+      "name\ttype\tunits\tstatus\tstatus_description\nCz\tEEG\tuV\tgood\tn/a\nFlatCh\tEEG\tuV\tgood\tn/a\n",
+      "utf-8",
+    );
+
+    const res = scanDatasetChannelsTsv(dir, { fix: true });
+    expect(res.recordingsInspected).toBe(1);
+    expect(res.updatedFiles).toEqual(["sub-01_task-rest_channels.tsv"]);
+    expect(res.findings.some((f) => f.channel === "FlatCh" && f.reason === "flat")).toBe(true);
+    expect(readFileSync(join(dir, "sub-01_task-rest_channels.tsv"), "utf-8")).toContain(
+      "FlatCh\tEEG\tuV\tbad\t",
+    );
+  });
+
+  test("scans real BrainVision .vhdr/.eeg pair and marks flat channel bad", () => {
+    const dir = makeTempDir();
+    const numChannels = 2;
+    const totalSamples = 200;
+    const data = Buffer.alloc(totalSamples * numChannels * 4);
+    for (let s = 0; s < totalSamples; s += 1) {
+      data.writeFloatLE(Math.sin(s * 0.25) * 10, s * 8);
+      data.writeFloatLE(0, s * 8 + 4);
+    }
+
+    writeFileSync(join(dir, "sub-01_task-bv_eeg.eeg"), data);
+    writeFileSync(
+      join(dir, "sub-01_task-bv_eeg.vhdr"),
+      [
+        "[Common Infos]",
+        "DataFile=sub-01_task-bv_eeg.eeg",
+        "DataFormat=BINARY",
+        "DataOrientation=MULTIPLEXED",
+        "NumberOfChannels=2",
+        "SamplingInterval=100000",
+        "[Binary Infos]",
+        "BinaryFormat=IEEE_FLOAT_32",
+        "[Channel Infos]",
+        "Ch1=Pz,,1,uV",
+        "Ch2=DeadCh,,1,uV",
+      ].join("\n"),
+      "utf-8",
+    );
+    writeFileSync(
+      join(dir, "sub-01_task-bv_channels.tsv"),
+      "name\ttype\tunits\nPz\tEEG\tuV\nDeadCh\tEEG\tuV\n",
+      "utf-8",
+    );
+
+    const res = scanDatasetChannelsTsv(dir, { fix: true });
+    expect(res.recordingsInspected).toBe(1);
+    expect(res.updatedFiles).toEqual(["sub-01_task-bv_channels.tsv"]);
+    expect(res.findings.some((f) => f.channel === "DeadCh" && f.reason === "flat")).toBe(true);
+    expect(readFileSync(join(dir, "sub-01_task-bv_channels.tsv"), "utf-8")).toContain(
+      "DeadCh\tEEG\tuV\tbad\t",
+    );
+  });
 });
