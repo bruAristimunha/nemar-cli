@@ -306,8 +306,10 @@ invocation_logs = true
 # Environment variables
 [vars]
 ENVIRONMENT = "production"
-# Owner's switch. Flip only in a reviewed PR that updates its flag test.
-CENTRAL_CHECK_DISPATCH = "0"
+# Owner's switch: the App webhook dispatches every dataset check to the public nemarDatasets/.github (ADR 0182).
+# Turned on by the owner on 2026-12-26. Flip only in a reviewed PR that updates its flag test; once Actions
+# are disabled on dataset repositories, "0" alone does not restore validation (ADR 0182, Rollout and rollback).
+CENTRAL_CHECK_DISPATCH = "1"
 # The daily job deletes the staged copy (`prepublish/<id>/`) of a dataset published 14 days ago (ADR 0194).
 # Turned on by the owner on 2026-12-25, for release 0.10.82; what it deletes can be brought back for 30 days.
 # Production only: the job refuses elsewhere. backend/test/prepublish-switch-flag.test.ts pins this line.
