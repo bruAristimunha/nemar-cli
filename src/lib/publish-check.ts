@@ -211,8 +211,6 @@ function isFlattenedAnnexPointer(filePath: string): boolean {
     }
     const content = readFileSync(filePath, "utf-8").trim();
     return (
-      content.startsWith("../.git/annex/objects/") ||
-      content.startsWith("../../.git/annex/objects/") ||
       content.startsWith(".git/annex/objects/") ||
       /^(\.\.\/)+\.git\/annex\/objects\//.test(content) ||
       content.startsWith("/annex/objects/")
@@ -323,7 +321,7 @@ export function runPublishCheck(
     findings.push({
       code,
       severity: "error",
-      path: isEthics ? "dataset_description.json" : "dataset_description.json",
+      path: "dataset_description.json",
       message: isEthics
         ? `${sentence} See ${ETHICS_RECOMMENDATION_DOCS_URL}`
         : `${sentence} Policy: ${SUBMISSION_POLICY_URL}`,
