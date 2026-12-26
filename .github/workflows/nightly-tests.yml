@@ -42,8 +42,8 @@ jobs:
   # test/unit-pure-timings.json, and the nightly logs for the rest) put the whole suite at about
   # 92 minutes serial, and those tables predicted the 379 files to within 1 percent.
   #
-  # SIX SHARDS AND 33 MINUTES. bun cuts the path-sorted file list into contiguous slices of about
-  # equal duration (`--timings`). On the seeded table the slowest slice is about 19.4 minutes with
+  # SIX SHARDS AND 33 MINUTES, the first sizing (ten since 2026-12-26, below).
+  # bun cuts the path-sorted file list into contiguous slices of about equal duration (`--timings`). On the seeded table the slowest slice is about 19.4 minutes with
   # 5 shards and 15.8 with 6, so 6 keeps the expected shard at most 20 minutes with room for the
   # suite to grow (it went from 935 to 1305 files in three weeks). Limit: 16 expected x 1.5 = 24
   # (1440 s), plus a normal setup with a warm git-annex cache that waits the full 390 s for the
@@ -55,7 +55,8 @@ jobs:
   # TEN SHARDS SINCE 2026-12-26 (#2930). The table had gone stale, so shard 1 held over 530 files,
   # and its runner was shut down after 530 to 532 of them on three nights read (on a fourth it hit
   # the time limit after 507): one bun process seems to run the runner out of memory near that
-  # count. Ten shards on a refreshed table keep every slice well under it. The limit stays at 33.
+  # count. Ten shards on a refreshed table put about 406 files in the largest slice and 14 minutes
+  # in the slowest. If a shard is shut down again, count its files first. The limit stays at 33.
   #
   # Each file runs in exactly one shard, so sharding adds no sign-ins against the auth email
   # budget of auth-passwordless.test.ts; a shard rerun does.
