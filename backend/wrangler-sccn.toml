@@ -944,8 +944,8 @@ HOST_PREFIXED_SESSION_COOKIE = "1"
 # nemarDatasets/.github writes to s3://nemar (hardcoded), so with
 # S3_BUCKET=nemar-dev it would land manifests in the wrong bucket. Inline
 # generation targets env.S3_BUCKET (nemar-dev) and is fine for the small staging
-# exemplars (the file-count timeout wall does not bite). Phase 5 adds an
-# s3_bucket dispatch param that lets the central workflow follow the bucket.
+# exemplars (the file-count timeout wall does not bite). The workflow ignores the
+# s3_bucket it is sent, so triggerManifestGeneration refuses here (#1451).
 # Redeploy to change.
 MANIFEST_VIA_CENTRAL_WORKFLOW = "false"
 # Auto-import flag (#775). Dev has no cron triggers, so this never runs in dev;
