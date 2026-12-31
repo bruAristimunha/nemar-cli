@@ -54,9 +54,14 @@ import { normalizeDoiKey } from "./never-data-paper.js";
  * must be empty), its members read at most 8 at a time and judged in list order, and a data-like
  * figshare article with no figshare license completed from its DataCite `rightsList` only when
  * every entry is a recognized license, ADR 0139 decision 7, amendment of 2026-12-14 (#2880, #2949);
+ * version 10: direct Kaggle dataset URLs, a GitHub NOASSERTION license read from the repository's
+ * root license file when it states one data license, an OSF frozen registration
+ * (`/v2/registrations/<guid>/`) read when `/v2/nodes/<guid>/` is absent, additional institutional
+ * Dataverse and university figshare portals and DOIs, and Hugging Face Datasets and GIN G-Node
+ * repositories;
  * the cache key carries it, so a record of an older version is never served.
  */
-export const RESOLVER_VERSION = "license-lineage/9";
+export const RESOLVER_VERSION = "license-lineage/10";
 
 /** The User-Agent of every registry request. It carries no contact details on purpose. */
 export const LICENSE_CHECK_USER_AGENT = "nemar-license-check/1";
@@ -208,6 +213,8 @@ export const RESOLVERS = [
   "dataverse",
   "rda",
   "github",
+  "huggingface",
+  "gin",
 ] as const;
 export type Resolver = (typeof RESOLVERS)[number];
 
@@ -257,16 +264,19 @@ export const RESOLVER_READ: Record<Resolver, string> = {
     "OpenNeuro: the snapshot's dataset_description.json License, read through its GraphQL API; the title, creators and publisher are DataCite's.",
   physionet:
     "PhysioNet: the published project's license name, access policy and title, read through its API.",
-  osf: "OSF: the node's license (name and URL) and title, and each child component's license, read through its API when DataCite holds no DOI or no rights for it, or registers it as a project; for a node whose license is Other, the license file (license.txt or LICENSE) in its OSF Storage root, recognized only when it states one exact Creative Commons, Open Data Commons or SPDX license name or URL.",
+  osf: "OSF: the node's or frozen registration's license (name and URL) and title, and each child component's license, read through its API when DataCite holds no DOI or no rights for it, or registers it as a project; for a node or registration whose license is Other, the license file (license.txt or LICENSE) in its OSF Storage root, recognized only when it states one exact Creative Commons, Open Data Commons or SPDX license name or URL.",
   figshare:
-    "figshare: for a figshare collection, each member article's license, read through its API (the collection's own license is not the data's); for a figshare article URL, the article's type and license; for a journal contribution, its files' names and sizes.",
+    "figshare: for a figshare collection, each member article's license, read through its API (the collection's own license is not the data's); for a figshare article URL or university figshare portal record, the article's type and license; for a journal contribution, its files' names and sizes.",
   kaggle:
-    "Kaggle: the dataset's license name, read through Kaggle's API when DataCite holds no rights for a Kaggle DOI.",
+    "Kaggle: the dataset's license name, read through Kaggle's API for a direct Kaggle dataset URL or when DataCite holds no rights for a Kaggle DOI.",
   dataverse:
-    "Dataverse (Recherche Data Gouv, DANS Data Stations, DataverseNL, Harvard Dataverse): the dataset version's license name and URL, custom terms and restricted files, read through the installation's API when DataCite holds no rights.",
+    "Dataverse (Recherche Data Gouv, DANS Data Stations, DataverseNL, Harvard Dataverse and verified institutional installations): the dataset version's license name and URL, custom terms and restricted files, read through the installation's API when DataCite holds no rights.",
   rda: "Research Data Australia: the record's licence statements, read through its API when DataCite holds no rights and its landing page is there.",
   github:
-    "GitHub: the repository's license as GitHub detects it (license.spdx_id), read through GitHub's API; only a data license (Creative Commons, CC0, Open Data Commons, Etalab 2.0) is read as the data's, a code license is not.",
+    "GitHub: the repository's license as GitHub detects it (license.spdx_id), or its root license file when spdx_id is NOASSERTION and the file states one exact data license, read through GitHub's API; only a data license (Creative Commons, CC0, Open Data Commons, Etalab 2.0) is read as the data's, a code license is not.",
+  huggingface:
+    "Hugging Face: the dataset card's license (cardData.license) on a public, non-gated dataset repository, read through Hugging Face's API; only a data license is read as the data's.",
+  gin: "GIN (G-Node): the single license file in a public repository's root, read through GIN's API and recognized only when it states one exact data license.",
 };
 
 const READ_SOURCES = `The upstream sources declared in dataset_description.json (SourceDatasets), .nemar/metadata.json (IsDerivedFrom and IsIdenticalTo), the deposit attestation and the README (data-repository DOIs and OpenNeuro, Zenodo, PhysioNet or OSF URLs only; a DOI cut short in the text is dropped). Then, per source: ${Object.values(
@@ -743,7 +753,10 @@ export type SourceRef =
   | { kind: "openneuro_latest"; ds: string; origin: SourceOrigin }
   | { kind: "physionet"; slug: string; version: string | null; origin: SourceOrigin }
   | { kind: "figshare_article"; id: string; version: string | null; origin: SourceOrigin }
+  | { kind: "kaggle_dataset"; owner: string; slug: string; origin: SourceOrigin }
   | { kind: "github"; owner: string; repo: string; origin: SourceOrigin }
+  | { kind: "huggingface"; owner: string; repo: string; origin: SourceOrigin }
+  | { kind: "gin"; owner: string; repo: string; origin: SourceOrigin }
   | { kind: "url"; url: string; origin: SourceOrigin };
 
 /** NEMAR's own DOI prefix (EZID shoulder `doi:10.82901/NEMAR.`, backend/src/services/ezid.ts). */
@@ -787,15 +800,35 @@ const KNOWN_URLS_IN_TEXT =
   /https?:\/\/(?:www\.)?(?:openneuro\.org\/datasets\/ds\d{6}(?:\/versions\/[0-9][\w.-]*)?|zenodo\.org\/(?:records?|deposit)\/\d+|physionet\.org\/(?:content|files)\/[a-z0-9][a-z0-9-]*(?:\/\d[\w.]*)?|osf\.io\/[a-z0-9]{5}(?![a-z0-9]))/gi;
 
 /**
- * A figshare article URL on any figshare host (`https://plos.figshare.com/articles/dataset/<slug>/
- * 7708514`, `https://figshare.com/articles/7708514/2`): its article id and version, or null. The
- * id is the last all-digit path segment after `articles/`, unless the last two are digits, which
- * are then the id and the version.
+ * Verified university figshare portal hosts whose items live on `api.figshare.com/v2/articles/<id>`.
+ * Closed allowlist: an arbitrary host with `/articles/<id>` is never read as figshare.
+ */
+export const FIGSHARE_PORTAL_HOSTS: ReadonlySet<string> = new Set([
+  "outputs.ncl.ac.uk",
+  "data.ncl.ac.uk",
+  "rdr.ucl.ac.uk",
+  "kilthub.cmu.edu",
+  "orda.shef.ac.uk",
+  "figshare.shef.ac.uk",
+  "data.dtu.dk",
+  "hub.hku.hk",
+]);
+
+/**
+ * A figshare article URL on any figshare.com host (`https://plos.figshare.com/articles/dataset/<slug>/
+ * 7708514`, `https://figshare.com/articles/7708514/2`) or a verified university figshare portal
+ * ({@link FIGSHARE_PORTAL_HOSTS}): its article id and version, or null. The id is the last
+ * all-digit path segment after `articles/`, unless the last two are digits, which are then the id
+ * and the version.
  */
 export function figshareArticleOfUrl(url: string): { id: string; version: string | null } | null {
-  const m = /^https?:\/\/(?:[a-z0-9-]+\.)*figshare\.com\/articles\/([^?#]+)/i.exec(url.trim());
+  const m = /^https?:\/\/([a-z0-9.-]+)\/articles\/([^?#]+)/i.exec(url.trim());
   if (!m) return null;
-  const segs = m[1].split("/").filter((x) => x !== "");
+  const host = m[1].toLowerCase();
+  const isFigshare =
+    host === "figshare.com" || host.endsWith(".figshare.com") || FIGSHARE_PORTAL_HOSTS.has(host);
+  if (!isFigshare) return null;
+  const segs = m[2].split("/").filter((x) => x !== "");
   const digits = (x: string | undefined) => x !== undefined && /^\d{1,12}$/.test(x);
   const n = segs.length;
   if (n >= 2 && digits(segs[n - 1]) && digits(segs[n - 2])) {
@@ -834,6 +867,62 @@ const GITHUB_RESERVED_PATHS: ReadonlySet<string> = new Set([
   "apps",
   "login",
 ]);
+
+/**
+ * A direct Kaggle dataset URL (`https://www.kaggle.com/datasets/<owner>/<slug>`, optional `/data`
+ * or query/fragment, but not a specific `/versions/<n>` view, which Kaggle's public dataset-view
+ * endpoint does not serve separately): its owner and slug, or null.
+ */
+export function kaggleDatasetOfUrl(url: string): { owner: string; slug: string } | null {
+  const m =
+    /^https?:\/\/(?:www\.)?kaggle\.com\/datasets\/([A-Za-z0-9_-]{1,100})\/([A-Za-z0-9_-]{1,200})(?:\/(?:data\/?)?)?(?=[?#]|$)/i.exec(
+      url.trim(),
+    );
+  return m ? { owner: m[1], slug: m[2] } : null;
+}
+
+/**
+ * A Hugging Face dataset repository URL (`https://huggingface.co/datasets/<owner>/<repo>`, with
+ * any tree/blob path, query or fragment after it, or `.git`): its owner and repository, or null.
+ */
+export function huggingfaceDatasetOfUrl(url: string): { owner: string; repo: string } | null {
+  const m =
+    /^https?:\/\/(?:www\.)?huggingface\.co\/datasets\/([A-Za-z0-9][A-Za-z0-9._-]{0,99})\/([A-Za-z0-9._-]{1,100})(?=[/?#]|$)/i.exec(
+      url.trim(),
+    );
+  if (!m) return null;
+  const repo = m[2].replace(/\.git$/i, "");
+  if (repo === "" || repo === "." || repo === "..") return null;
+  return { owner: m[1], repo };
+}
+
+/** GIN site paths in the owner's place that are not a user or an organization. */
+const GIN_RESERVED_PATHS: ReadonlySet<string> = new Set([
+  "explore",
+  "user",
+  "org",
+  "api",
+  "assets",
+  "avatars",
+  "admin",
+  "repo",
+]);
+
+/**
+ * A GIN (G-Node) repository URL (`https://gin.g-node.org/<owner>/<repo>`, with any path, query or
+ * fragment after it, or `.git`): its owner and repository, or null.
+ */
+export function ginRepoOfUrl(url: string): { owner: string; repo: string } | null {
+  const m =
+    /^https?:\/\/(?:www\.)?gin\.g-node\.org\/([A-Za-z0-9][A-Za-z0-9._-]{0,99})\/([A-Za-z0-9._-]{1,100})(?=[/?#]|$)/i.exec(
+      url.trim(),
+    );
+  if (!m) return null;
+  const repo = m[2].replace(/\.git$/i, "");
+  if (repo === "" || repo === "." || repo === "..") return null;
+  if (GIN_RESERVED_PATHS.has(m[1].toLowerCase())) return null;
+  return { owner: m[1], repo };
+}
 
 /** The DataCite DOI of an OSF node URL (`https://osf.io/rmafj` -> `10.17605/osf.io/rmafj`), or null. */
 export function osfDoiOfUrl(url: string): string | null {
@@ -885,8 +974,14 @@ export function refFromIdentifier(
     const version = fs.version ?? (/^\d{1,6}$/.test(hint) ? hint : null);
     return { kind: "figshare_article", id: fs.id, version, origin };
   }
+  const kg = kaggleDatasetOfUrl(t);
+  if (kg) return { kind: "kaggle_dataset", ...kg, origin };
   const gh = githubRepoOfUrl(t);
   if (gh) return { kind: "github", ...gh, origin };
+  const hf = huggingfaceDatasetOfUrl(t);
+  if (hf) return { kind: "huggingface", ...hf, origin };
+  const gin = ginRepoOfUrl(t);
+  if (gin) return { kind: "gin", ...gin, origin };
   const pn = PHYSIONET_URL.exec(t);
   if (pn) {
     return {
@@ -988,8 +1083,14 @@ export function refKey(ref: SourceRef): string {
       return `physionet:${ref.slug}:${ref.version ?? ""}`;
     case "figshare_article":
       return `figshare:${ref.id}:${ref.version ?? ""}`;
+    case "kaggle_dataset":
+      return `kaggle:${ref.owner.toLowerCase()}/${ref.slug.toLowerCase()}`;
     case "github":
       return `github:${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`;
+    case "huggingface":
+      return `huggingface:${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`;
+    case "gin":
+      return `gin:${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`;
     case "url":
       return `url:${ref.url}`;
   }
@@ -1258,6 +1359,10 @@ export interface RegistryBases {
   rda: string;
   /** GitHub's API origin; a repository is at `/repos/<owner>/<repo>`. */
   github: string;
+  /** Hugging Face's origin; a dataset's metadata is at `/api/datasets/<owner>/<repo>`. */
+  huggingface: string;
+  /** GIN G-Node's origin; a repository is at `/api/v1/repos/<owner>/<repo>`. */
+  gin: string;
   /** OSF's file server (WaterButler); a file is at `/v1/resources/<guid>/providers/osfstorage/<id>`. */
   osfFiles: string;
 }
@@ -1275,6 +1380,8 @@ export const DEFAULT_BASES: RegistryBases = {
   dataverse: "https://",
   rda: "https://researchdata.edu.au",
   github: "https://api.github.com",
+  huggingface: "https://huggingface.co",
+  gin: "https://gin.g-node.org",
   osfFiles: "https://files.osf.io",
 };
 
@@ -2854,15 +2961,21 @@ type OsfLicenseFile =
   | { kind: "unknown" }
   | { kind: "failed"; status: SourceStatus; at: string };
 
+type OsfCollection = "nodes" | "registrations";
+
 /**
- * The license file in an OSF project's storage root (`/v2/nodes/<guid>/files/osfstorage/`), read
- * from OSF's file server when there is exactly one ({@link LICENSE_FILE_NAME}) of at most
- * {@link MAX_LICENSE_FILE_BYTES}, and identified by {@link licenseStatedInFile}. Two license files,
- * one too long, a list with more pages and no license file on this one, or a file whose license is
- * not stated exactly leave the license unknown.
+ * The license file in an OSF project's or registration's storage root
+ * (`/v2/<collection>/<guid>/files/osfstorage/`), read from OSF's file server when there is exactly
+ * one ({@link LICENSE_FILE_NAME}) of at most {@link MAX_LICENSE_FILE_BYTES}, and identified by
+ * {@link licenseStatedInFile}. Two license files, one too long, a list with more pages and no
+ * license file on this one, or a file whose license is not stated exactly leave the license unknown.
  */
-async function osfLicenseFile(guid: string, o: FetchContext): Promise<OsfLicenseFile> {
-  const listUrl = `${o.bases.osf}/v2/nodes/${encodeURIComponent(guid)}/files/osfstorage/?page[size]=100`;
+async function osfLicenseFile(
+  guid: string,
+  o: FetchContext,
+  collection: OsfCollection = "nodes",
+): Promise<OsfLicenseFile> {
+  const listUrl = `${o.bases.osf}/v2/${collection}/${encodeURIComponent(guid)}/files/osfstorage/?page[size]=100`;
   const list = await o.get(listUrl);
   if (list.kind === "absent") return { kind: "failed", status: "not_found", at: listUrl };
   if (list.kind === "failed") return { kind: "failed", status: list.status, at: listUrl };
@@ -2920,9 +3033,17 @@ async function resolveOsf(
     ...failedRecord(doi, status, at),
     ...(registered ? {} : { doi_registered: false as const }),
   });
-  const url = `${o.bases.osf}/v2/nodes/${encodeURIComponent(guid)}/?embed=license`;
-  const got = await o.get(url);
-  if (got.kind === "absent") return fail("not_found", url);
+  let collection: OsfCollection = "nodes";
+  let url = `${o.bases.osf}/v2/nodes/${encodeURIComponent(guid)}/?embed=license`;
+  let got = await o.get(url);
+  if (got.kind === "absent") {
+    const regUrl = `${o.bases.osf}/v2/registrations/${encodeURIComponent(guid)}/?embed=license`;
+    const regGot = await o.get(regUrl);
+    if (regGot.kind === "absent") return fail("not_found", url);
+    collection = "registrations";
+    url = regUrl;
+    got = regGot;
+  }
   if (got.kind === "failed") return fail(got.status, url);
   const body = got.body;
   if (!isRecord(body) || !isRecord(body.data) || !isRecord(body.data.attributes)) {
@@ -2939,7 +3060,7 @@ async function resolveOsf(
   const ownEntries: Array<DeclaredLicense | null> = [own.declared];
   let licenseFileUnknown = false;
   if (own.other) {
-    const lf = await osfLicenseFile(guid, o);
+    const lf = await osfLicenseFile(guid, o, collection);
     if (lf.kind === "failed") return fail(lf.status, lf.at);
     if (lf.kind === "unknown") licenseFileUnknown = true;
     if (lf.kind === "license") {
@@ -2960,7 +3081,7 @@ async function resolveOsf(
     ...(registered ? {} : { doi_registered: false as const }),
   };
   if (licenseFileUnknown) return unknownLicense(base);
-  const childUrl = `${o.bases.osf}/v2/nodes/${encodeURIComponent(guid)}/children/?embed=license&page[size]=${MAX_OSF_CHILDREN}&related_counts=children`;
+  const childUrl = `${o.bases.osf}/v2/${collection}/${encodeURIComponent(guid)}/children/?embed=license&page[size]=${MAX_OSF_CHILDREN}&related_counts=children`;
   const ch = await o.get(childUrl);
   if (ch.kind === "absent") return fail("not_found", childUrl);
   if (ch.kind === "failed") return fail(ch.status, childUrl);
@@ -3015,6 +3136,40 @@ const KAGGLE_UNREAD_LICENSE = /^other\b.*\bdescription\b/i;
 const KAGGLE_DATABASE_LICENSE = /\bcontents\s*:/i;
 const KAGGLE_ODBL_DBCL = /^database:\s*open database,\s*contents:\s*database contents$/i;
 
+function kaggleRecordFromView(
+  id: string,
+  url: string,
+  b: Record<string, unknown>,
+  described: Described,
+): SourceRecord {
+  const creator = text(b.creatorName) ?? text(b.ownerName);
+  const base = {
+    id,
+    resolver: "kaggle" as const,
+    resource_type: "Dataset",
+    title: described.title ?? text(b.title),
+    creators: described.creators.length > 0 ? described.creators : creator ? [creator] : [],
+    publisher: described.publisher ?? "Kaggle",
+    evidence_url: url,
+  };
+  if (b.isPrivate === true) return unknownLicense(base);
+  const name = declaredValue(b.licenseName) ?? declaredValue(b.licenseNameNullable);
+  // Kaggle states no license: the record stands as DataCite's did, with none.
+  if (name === null) return withLicense(base, [], [], true, []);
+  if (KAGGLE_UNREAD_LICENSE.test(name)) return unknownLicense(base);
+  if (/©|\(c\)|copyright/i.test(name)) return unknownLicense(base);
+  if (KAGGLE_DATABASE_LICENSE.test(name) && !KAGGLE_ODBL_DBCL.test(name.trim())) {
+    return unknownLicense(base);
+  }
+  return withLicense(
+    base,
+    [normalizeLicense(name)],
+    [name],
+    true,
+    declaredList([declared(name, null)]),
+  );
+}
+
 async function resolveKaggle(
   doi: string,
   id: string,
@@ -3034,36 +3189,35 @@ async function resolveKaggle(
   const b = got.body;
   // The dataset Kaggle answered must be the one the DOI names.
   if (!isRecord(b) || String(b.id) !== id) return failedRecord(doi, "unparseable", url);
-  const base = {
-    id: doi,
-    resolver: "kaggle" as const,
-    resource_type: "Dataset",
-    title: described.title ?? text(b.title),
-    creators: described.creators,
-    publisher: described.publisher ?? "Kaggle",
-    evidence_url: url,
-  };
-  const name = declaredValue(b.licenseName) ?? declaredValue(b.licenseNameNullable);
-  // Kaggle states no license: the record stands as DataCite's did, with none.
-  if (name === null) return withLicense(base, [], [], true, []);
-  if (KAGGLE_UNREAD_LICENSE.test(name)) return unknownLicense(base);
-  if (/©|\(c\)|copyright/i.test(name)) return unknownLicense(base);
-  if (KAGGLE_DATABASE_LICENSE.test(name) && !KAGGLE_ODBL_DBCL.test(name.trim())) {
-    return unknownLicense(base);
+  return kaggleRecordFromView(doi, url, b, described);
+}
+
+async function resolveKaggleDataset(
+  owner: string,
+  slug: string,
+  o: FetchContext,
+): Promise<SourceRecord> {
+  const html = `https://www.kaggle.com/datasets/${owner}/${slug}`;
+  const url = `${o.bases.kaggle}/api/v1/datasets/view/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}`;
+  const got = await o.get(url);
+  if (got.kind === "absent") return failedRecord(html, "not_found", url);
+  if (got.kind === "failed") return failedRecord(html, got.status, url);
+  const b = got.body;
+  if (!isRecord(b) || (typeof b.id !== "number" && typeof b.id !== "string")) {
+    return failedRecord(html, "unparseable", url);
   }
-  return withLicense(
-    base,
-    [normalizeLicense(name)],
-    [name],
-    true,
-    declaredList([declared(name, null)]),
-  );
+  const ref =
+    typeof b.ref === "string" && /^[A-Za-z0-9_-]{1,100}\/[A-Za-z0-9_-]{1,200}$/.test(b.ref)
+      ? `https://www.kaggle.com/datasets/${b.ref}`
+      : html;
+  return kaggleRecordFromView(ref, url, b, NOT_DESCRIBED);
 }
 
 /**
  * The Dataverse installations whose API is read, by host: Recherche Data Gouv (`10.57745`), the
- * DANS Data Stations (`10.17026`), DataverseNL and Harvard Dataverse. Only a DataCite landing page
- * on one of these hosts is followed; no other host is ever fetched from a record's URL.
+ * DANS Data Stations (`10.17026`), DataverseNL, Harvard Dataverse, and verified institutional
+ * installations. Only a DataCite landing page on one of these hosts is followed; no other host is
+ * ever fetched from a record's URL.
  */
 export const DATAVERSE_HOSTS: ReadonlySet<string> = new Set([
   "entrepot.recherche.data.gouv.fr",
@@ -3075,6 +3229,22 @@ export const DATAVERSE_HOSTS: ReadonlySet<string> = new Set([
   "dataverse.harvard.edu",
   // DR-NTU (Data), Nanyang Technological University (`10.21979`): three queued datasets' upstream.
   "researchdata.ntu.edu.sg",
+  // Borealis (Canadian Dataverse Repository, `10.5683`).
+  "borealisdata.ca",
+  // Texas Data Repository (`10.18738`).
+  "dataverse.tdl.org",
+  // heiDATA, Heidelberg University (`10.11588`).
+  "heidata.uni-heidelberg.de",
+  // Edmond, Max Planck Digital Library (`10.17617`).
+  "edmond.mpg.de",
+  // DataverseNO (`10.18710`).
+  "dataverse.no",
+  // Jülich DATA (`10.26165`).
+  "data.fz-juelich.de",
+  // IIT Dataverse (`10.48557`).
+  "dataverse.iit.it",
+  // CORA.RDR (`10.34810`).
+  "dataverse.csuc.cat",
 ]);
 
 /** A Dataverse landing page: its host and the persistent id, as the installation registered it. */
@@ -3202,6 +3372,80 @@ async function resolveRda(
   );
 }
 
+/**
+ * Institutional figshare DOI shapes (`figshare+`, UCL, CMU KiltHub, Sheffield ORDA, DTU Data,
+ * HKU DataHub, Newcastle University) whose DataCite records sometimes carry an empty `rightsList`
+ * while `api.figshare.com/v2/articles/<id>` holds the item's license.
+ */
+const FIGSHARE_PORTAL_DOI =
+  /^10\.(?:6084\/m9\.figshare\.|25452\/figshare\.plus\.|5522\/04\/|1184\/r1\/|15131\/shef\.data\.|11583\/dtu\.|25442\/hku\.|25405\/data\.ncl\.|17634\/\d+-)(\d+)(?:\.v(\d+))?$/;
+
+/**
+ * Complete an empty-rights DataCite `Dataset` hosted on figshare or a university figshare portal
+ * from `api.figshare.com/v2/articles/<id>`. Returns null when figshare lists no license, so the
+ * empty-rights DataCite record stands as before.
+ */
+async function resolveFigshareEmptyRights(
+  doi: string,
+  landing: string,
+  described: Described,
+  o: FetchContext,
+): Promise<SourceRecord | null> {
+  const fromDoi = FIGSHARE_PORTAL_DOI.exec(doi);
+  const fromUrl = fromDoi ? null : figshareArticleOfUrl(landing);
+  const id = fromDoi?.[1] ?? fromUrl?.id ?? null;
+  const version = fromDoi?.[2] ?? fromUrl?.version ?? null;
+  if (id === null) return null;
+  const url = `${o.bases.figshare}/v2/articles/${id}${version ? `/versions/${version}` : ""}`;
+  const got = await o.get(url);
+  if (got.kind === "absent") return failedRecord(doi, "not_found", url);
+  if (got.kind === "failed") return failedRecord(doi, got.status, url);
+  const a = got.body;
+  if (!isRecord(a)) return failedRecord(doi, "unparseable", url);
+  const base = {
+    id: doi,
+    resolver: "figshare" as const,
+    resource_type: "Dataset",
+    title: described.title ?? text(a.title),
+    creators: described.creators,
+    publisher: described.publisher ?? "figshare",
+    evidence_url: url,
+  };
+  if (a.is_metadata_record === true) return unknownLicense(base);
+  const lic = isRecord(a.license) ? a.license : null;
+  const texts = [lic?.url, lic?.name].filter(
+    (t): t is string => typeof t === "string" && t.trim() !== "",
+  );
+  if (texts.length === 0) return null;
+  let value = normalizeLicense(texts[0]);
+  for (const t of texts.slice(1)) {
+    if (value.license !== "other") break;
+    value = normalizeLicense(t);
+  }
+  return withLicense(
+    base,
+    [value],
+    [texts[0]],
+    true,
+    declaredList([declared(lic?.name, lic?.url)]),
+  );
+}
+
+/** Decode a base64-encoded UTF-8 file of at most `cap` decoded bytes; null on malformed or oversized input. */
+function decodeBase64Utf8(b64: string, cap: number): string | null {
+  try {
+    const clean = b64.replace(/\s+/g, "");
+    if (Math.floor((clean.length * 3) / 4) > cap + 3) return null;
+    const bin = atob(clean);
+    if (bin.length === 0 || bin.length > cap) return null;
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 /** The repository APIs that complete a DataCite Dataset with no rights, by DOI or landing page. */
 async function resolveRepositoryLicense(
   doi: string,
@@ -3211,17 +3455,23 @@ async function resolveRepositoryLicense(
 ): Promise<SourceRecord | null> {
   const kaggle = KAGGLE_DOI.exec(doi);
   if (kaggle) return resolveKaggle(doi, kaggle[1], described, o);
+  const gin = doi.startsWith("10.12751/") ? ginRepoOfUrl(landing) : null;
+  if (gin) return resolveGinForDoi(doi, gin.owner, gin.repo, described, o);
   return (
     (await resolveDataverse(doi, landing, described, o)) ??
+    (await resolveFigshareEmptyRights(doi, landing, described, o)) ??
     (await resolveRda(doi, landing, described, o))
   );
 }
 
 /**
  * A GitHub repository named as a source (ADR 0139 decision 7, amendment of 2026-11-28): its license
- * as GitHub detects it (`license.spdx_id`, from `/repos/<owner>/<repo>`). A repository with no
- * detected license, or one GitHub cannot name (`NOASSERTION`), leaves the license unknown
- * (`unresolved`); a private or missing repository answers 404, and a rate limit is a failed fetch.
+ * as GitHub detects it (`license.spdx_id`, from `/repos/<owner>/<repo>`). When GitHub detects a
+ * license file it cannot classify (`spdx_id === "NOASSERTION"`), `/repos/<owner>/<repo>/license` is
+ * read and identified by {@link licenseStatedInFile}, accepted only when it states one exact data
+ * license ({@link DATA_LICENSE_FAMILIES}). A repository with no license (`license === null`), a
+ * code license, or an unrecognized license file leaves the license unknown (`unresolved`); a
+ * private or missing repository answers 404, and a rate limit is a failed fetch.
  */
 async function resolveGitHub(owner: string, repo: string, o: FetchContext): Promise<SourceRecord> {
   const html = `https://github.com/${owner}/${repo}`;
@@ -3247,7 +3497,43 @@ async function resolveGitHub(owner: string, repo: string, o: FetchContext): Prom
   };
   const lic = isRecord(b.license) ? b.license : null;
   const spdx = lic !== null ? declaredValue(lic.spdx_id) : null;
-  if (spdx === null || spdx === "NOASSERTION") return unknownLicense(base);
+  if (spdx === null) return unknownLicense(base);
+  if (spdx === "NOASSERTION") {
+    const licUrl = `${url}/license`;
+    const lf = await o.get(licUrl);
+    if (lf.kind === "failed") return failedRecord(base.id, lf.status, licUrl);
+    if (lf.kind === "absent" || !isRecord(lf.body)) return unknownLicense(base);
+    const lb = lf.body;
+    if (
+      lb.encoding !== "base64" ||
+      typeof lb.content !== "string" ||
+      typeof lb.size !== "number" ||
+      lb.size <= 0 ||
+      lb.size > MAX_LICENSE_FILE_BYTES
+    ) {
+      return unknownLicense(base);
+    }
+    const decoded = decodeBase64Utf8(lb.content, MAX_LICENSE_FILE_BYTES);
+    const stated = decoded !== null ? await licenseStatedInFile(decoded) : null;
+    if (stated === null || !DATA_LICENSE_FAMILIES.has(stated.license)) {
+      return unknownLicense(base);
+    }
+    const fileName = declaredValue(lb.name) ?? "LICENSE";
+    const fileHtml =
+      typeof lb.html_url === "string" && lb.html_url.startsWith("https://github.com/")
+        ? lb.html_url
+        : licUrl;
+    return withLicense(
+      { ...base, evidence_url: licUrl },
+      [stated],
+      [fileHtml],
+      true,
+      declaredList([
+        declared(lic?.name ?? "Other", null),
+        declared(`${fileName} in the repository root`, fileHtml),
+      ]),
+    );
+  }
   const rec = withLicense(
     base,
     [normalizeLicense(spdx)],
@@ -3258,6 +3544,172 @@ async function resolveGitHub(owner: string, repo: string, o: FetchContext): Prom
   // A code license (MIT, BSD, Apache, GPL, the Unlicense) on a repository licenses its code; it is
   // not shown to be the data's, so the license is not known and an administrator decides.
   return isDataLicenseId(spdx) ? rec : withoutLicense(rec);
+}
+
+/**
+ * A Hugging Face dataset repository named as a source: its dataset card's `license`
+ * (`/api/datasets/<owner>/<repo>`). Private, disabled or gated datasets (which require an access
+ * gate or data use agreement), missing licenses, and code licenses leave the license unknown
+ * (`unresolved`); only data licenses ({@link isDataLicenseId}) resolve.
+ */
+async function resolveHuggingFace(
+  owner: string,
+  repo: string,
+  o: FetchContext,
+): Promise<SourceRecord> {
+  const html = `https://huggingface.co/datasets/${owner}/${repo}`;
+  const url = `${o.bases.huggingface}/api/datasets/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const got = await o.get(url);
+  if (got.kind === "absent") return failedRecord(html, "not_found", url);
+  if (got.kind === "failed") return failedRecord(html, got.status, url);
+  const b = got.body;
+  if (!isRecord(b) || typeof b.id !== "string") return failedRecord(html, "unparseable", url);
+  const id = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(b.id)
+    ? `https://huggingface.co/datasets/${b.id}`
+    : html;
+  const author = text(b.author) ?? text(b.id.split("/")[0]);
+  const base = {
+    id,
+    resolver: "huggingface" as const,
+    resource_type: "Dataset",
+    title: text(b.id),
+    creators: author === null ? [] : [author],
+    publisher: "Hugging Face",
+    evidence_url: url,
+  };
+  if (
+    b.private === true ||
+    b.disabled === true ||
+    (b.gated !== undefined && b.gated !== null && b.gated !== false)
+  ) {
+    return unknownLicense(base);
+  }
+  const card = isRecord(b.cardData) ? b.cardData : null;
+  const rawLic = card?.license;
+  const list =
+    typeof rawLic === "string"
+      ? [rawLic]
+      : Array.isArray(rawLic) && rawLic.every((x): x is string => typeof x === "string")
+        ? rawLic
+        : [];
+  const cleaned = list.map((x) => declaredValue(x)).filter((x): x is string => x !== null);
+  if (cleaned.length === 0) return unknownLicense(base);
+  const rec = withLicense(
+    base,
+    cleaned.map((x) => normalizeLicense(x)),
+    cleaned,
+    true,
+    declaredList(cleaned.map((x) => declared(x, null))),
+  );
+  return cleaned.every((x) => isDataLicenseId(x)) ? rec : withoutLicense(rec);
+}
+
+/**
+ * A GIN (G-Node) repository's root license file (`/api/v1/repos/<owner>/<repo>` and `/contents`),
+ * identified by {@link licenseStatedInFile} and accepted only when there is a single root license
+ * file ({@link LICENSE_FILE_NAME}) of at most {@link MAX_LICENSE_FILE_BYTES} stating one exact
+ * data license ({@link DATA_LICENSE_FAMILIES}).
+ */
+async function resolveGinCore(
+  id: string,
+  owner: string,
+  repo: string,
+  described: Described,
+  o: FetchContext,
+): Promise<{ kind: "record"; record: SourceRecord } | { kind: "no_file"; base: SourceRecord }> {
+  const repoUrl = `${o.bases.gin}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const got = await o.get(repoUrl);
+  if (got.kind === "absent")
+    return { kind: "record", record: failedRecord(id, "not_found", repoUrl) };
+  if (got.kind === "failed")
+    return { kind: "record", record: failedRecord(id, got.status, repoUrl) };
+  const b = got.body;
+  if (!isRecord(b) || typeof b.full_name !== "string") {
+    return { kind: "record", record: failedRecord(id, "unparseable", repoUrl) };
+  }
+  const owned = isRecord(b.owner)
+    ? (text(b.owner.full_name) ?? text(b.owner.username) ?? text(b.owner.login))
+    : null;
+  const canonicalId = id.startsWith("10.")
+    ? id
+    : typeof b.html_url === "string" && b.html_url.startsWith("https://gin.g-node.org/")
+      ? b.html_url.replace(/\/$/, "")
+      : id;
+  const baseObj = {
+    id: canonicalId,
+    resolver: "gin" as const,
+    resource_type: id.startsWith("10.") ? "Dataset" : "Repository",
+    title: described.title ?? text(b.full_name),
+    creators: described.creators.length > 0 ? described.creators : owned === null ? [] : [owned],
+    publisher: described.publisher ?? "G-Node",
+    evidence_url: repoUrl,
+  };
+  if (b.private === true) return { kind: "record", record: unknownLicense(baseObj) };
+  const listUrl = `${repoUrl}/contents`;
+  const list = await o.get(listUrl);
+  if (list.kind === "absent") return { kind: "no_file", base: unknownLicense(baseObj) };
+  if (list.kind === "failed")
+    return { kind: "record", record: failedRecord(canonicalId, list.status, listUrl) };
+  if (!Array.isArray(list.body))
+    return { kind: "record", record: failedRecord(canonicalId, "unparseable", listUrl) };
+  const files = list.body.filter(
+    (f): f is Record<string, unknown> =>
+      isRecord(f) &&
+      f.type === "file" &&
+      typeof f.name === "string" &&
+      LICENSE_FILE_NAME.test(f.name),
+  );
+  if (files.length === 0) return { kind: "no_file", base: unknownLicense(baseObj) };
+  if (files.length > 1) return { kind: "record", record: unknownLicense(baseObj) };
+  const file = files[0];
+  const fileName = String(file.name);
+  if (typeof file.size !== "number" || file.size <= 0 || file.size > MAX_LICENSE_FILE_BYTES) {
+    return { kind: "record", record: unknownLicense(baseObj) };
+  }
+  const fileUrl = `${repoUrl}/contents/${encodeURIComponent(fileName)}`;
+  const lf = await o.get(fileUrl);
+  if (lf.kind === "absent") return { kind: "record", record: unknownLicense(baseObj) };
+  if (lf.kind === "failed")
+    return { kind: "record", record: failedRecord(canonicalId, lf.status, fileUrl) };
+  if (!isRecord(lf.body) || lf.body.encoding !== "base64" || typeof lf.body.content !== "string") {
+    return { kind: "record", record: unknownLicense(baseObj) };
+  }
+  const decoded = decodeBase64Utf8(lf.body.content, MAX_LICENSE_FILE_BYTES);
+  const stated = decoded !== null ? await licenseStatedInFile(decoded) : null;
+  if (stated === null || !DATA_LICENSE_FAMILIES.has(stated.license)) {
+    return { kind: "record", record: unknownLicense(baseObj) };
+  }
+  const fileHtml =
+    typeof lf.body.html_url === "string" && lf.body.html_url.startsWith("https://gin.g-node.org/")
+      ? lf.body.html_url
+      : fileUrl;
+  return {
+    kind: "record",
+    record: withLicense(
+      { ...baseObj, evidence_url: fileUrl },
+      [stated],
+      [fileHtml],
+      true,
+      declaredList([declared(`${fileName} in the repository root`, fileHtml)]),
+    ),
+  };
+}
+
+async function resolveGin(owner: string, repo: string, o: FetchContext): Promise<SourceRecord> {
+  const html = `https://gin.g-node.org/${owner}/${repo}`;
+  const res = await resolveGinCore(html, owner, repo, NOT_DESCRIBED, o);
+  return res.kind === "record" ? res.record : res.base;
+}
+
+async function resolveGinForDoi(
+  doi: string,
+  owner: string,
+  repo: string,
+  described: Described,
+  o: FetchContext,
+): Promise<SourceRecord | null> {
+  const res = await resolveGinCore(doi, owner, repo, described, o);
+  return res.kind === "record" ? res.record : null;
 }
 
 /** The data-license families: Creative Commons, CC0, the Open Data Commons, and Etalab 2.0. */
@@ -3450,12 +3902,13 @@ export function isValidCachedRecord(hit: unknown): hit is SourceRecord {
 }
 
 /**
- * The cache key prefix of a DOI's record. `doi4:` since a paper's files say whether they are data
- * (`contents`) and records can come from Kaggle, Dataverse or Research Data Australia (`doi3:`
- * added whether an OSF DOI is registered and what a Zenodo paper holds, `doi2:` the Zenodo concept
+ * The cache key prefix of a DOI's record. `doi5:` since empty-rights DataCite records can come
+ * from additional Dataverse installations, university figshare portals or GIN, and OSF DOIs fall
+ * back to `/v2/registrations/` (`doi4:` added `contents`, Kaggle, Dataverse and RDA; `doi3:`
+ * whether an OSF DOI is registered and what a Zenodo paper holds; `doi2:` the Zenodo concept
  * flag), so a record cached before them is read again rather than served without them.
  */
-const DOI_CACHE_KEY = "doi4:";
+const DOI_CACHE_KEY = "doi5:";
 
 async function cached(
   key: string,
@@ -3480,9 +3933,21 @@ async function resolveRef(
       return cached(`${DOI_CACHE_KEY}${ref.doi}`, cache, () => resolveDoiUncached(ref.doi, o));
     case "url":
       return failedRecord(ref.url, "no_doi", null);
+    case "kaggle_dataset":
+      return cached(`kaggle:${ref.owner.toLowerCase()}/${ref.slug.toLowerCase()}`, cache, () =>
+        resolveKaggleDataset(ref.owner, ref.slug, o),
+      );
     case "github":
       return cached(`github:${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`, cache, () =>
         resolveGitHub(ref.owner, ref.repo, o),
+      );
+    case "huggingface":
+      return cached(`huggingface:${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`, cache, () =>
+        resolveHuggingFace(ref.owner, ref.repo, o),
+      );
+    case "gin":
+      return cached(`gin:${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`, cache, () =>
+        resolveGin(ref.owner, ref.repo, o),
       );
     case "figshare_article":
       return cached(`figshare:${ref.id}:${ref.version ?? ""}`, cache, () =>
@@ -3649,8 +4114,11 @@ export function isLatestRef(ref: SourceRef): boolean {
     case "figshare_article":
     case "physionet":
       return ref.version === null;
+    case "kaggle_dataset":
     case "github":
-      // A repository is edited in place: it names no version.
+    case "huggingface":
+    case "gin":
+      // A repository or versionless dataset URL is edited in place: it names no version.
       return true;
     case "doi":
       return /^10\.6084\/m9\.figshare\.(?:c\.)?\d+$/.test(ref.doi);

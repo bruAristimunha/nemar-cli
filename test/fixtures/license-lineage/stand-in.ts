@@ -152,6 +152,8 @@ export function startStandIn(): StandIn {
       dataverse: `${origin}/dataverse/`,
       rda: `${origin}/rda`,
       github: `${origin}/github`,
+      huggingface: `${origin}/huggingface`,
+      gin: `${origin}/gin`,
       osfFiles: `${origin}/osffiles`,
     },
     origin,

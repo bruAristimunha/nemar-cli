@@ -15,6 +15,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  DATAVERSE_HOSTS,
+  FIGSHARE_PORTAL_HOSTS,
   LEGAL_CODE_DIGESTS,
   type LineageInputs,
   type LineageOutcome,
@@ -23,8 +25,12 @@ import {
   RESOLVER_VERSION,
   type ResolveOptions,
   type SourceRecord,
+  figshareArticleOfUrl,
+  ginRepoOfUrl,
   githubRepoOfUrl,
+  huggingfaceDatasetOfUrl,
   isAccessRightsUri,
+  kaggleDatasetOfUrl,
   licenseStatedInFile,
   lineageLines,
   mapCache,
@@ -185,7 +191,7 @@ describe("the ticket's twelve datasets", () => {
     const [, license, sources, outcome, extra] = row;
     const r = await run(inputs(license, sources, extra));
     expect(r.outcome).toBe(outcome);
-    expect(r.resolver_version).toBe("license-lineage/9");
+    expect(r.resolver_version).toBe("license-lineage/10");
     expect(standIn.misses).toEqual([]);
   });
 });
@@ -1090,7 +1096,7 @@ describe("Figshare collections of up to 100 members and the DataCite rightsList 
     expect(r1.sources[0]).toMatchObject({ resolver: null, status: "fetch_failed" });
     expect(r1.sources[0].evidence_url).toContain("990102");
     expect(count(`/dois/${memberDoi}`)).toBe(1);
-    expect(await cache.get(`${RESOLVER_VERSION}:doi4:${colDoi.toLowerCase()}`)).toBeUndefined();
+    expect(await cache.get(`${RESOLVER_VERSION}:doi5:${colDoi.toLowerCase()}`)).toBeUndefined();
     expect(store.size).toBe(0);
     const r2 = await run(inputs("CC-BY-4.0", [{ DOI: colDoi }]), { cache, retry: NO_RETRY });
     expect(r2.outcome).toBe("unresolved");
@@ -1138,5 +1144,424 @@ describe("Figshare collections of up to 100 members and the DataCite rightsList 
       license: "cc0",
       status: "resolved",
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Resolver version 10: direct Kaggle dataset URLs, GitHub NOASSERTION license
+// files, OSF frozen registrations, institutional Dataverse & university
+// figshare portals/DOIs, Hugging Face Datasets, and GIN G-Node repositories.
+// ---------------------------------------------------------------------------
+
+describe("resolver version 10 deterministic upstream license capture", () => {
+  const LICENSE_TXT = readFileSync(join(FIXTURES, "90-osffiles-license-pd9rv.txt"), "utf-8");
+
+  test("a direct Kaggle dataset URL without a DOI resolves through Kaggle's dataset view API", async () => {
+    expect(
+      kaggleDatasetOfUrl(
+        "https://www.kaggle.com/datasets/jemmaknig/tkrm-fatigue-multimodal-cognitive-fatigue-dataset/data?select=sub-01",
+      ),
+    ).toEqual({
+      owner: "jemmaknig",
+      slug: "tkrm-fatigue-multimodal-cognitive-fatigue-dataset",
+    });
+    // A versioned Kaggle web URL is not read through the unversioned dataset view endpoint.
+    expect(
+      kaggleDatasetOfUrl(
+        "https://www.kaggle.com/datasets/jemmaknig/tkrm-fatigue-multimodal-cognitive-fatigue-dataset/versions/2",
+      ),
+    ).toBeNull();
+    const r = await run(
+      inputs("CC-BY-4.0", [
+        {
+          URL: "https://www.kaggle.com/datasets/jemmaknig/tkrm-fatigue-multimodal-cognitive-fatigue-dataset",
+        },
+      ]),
+    );
+    expect(r.outcome).toBe("compatible_attribution");
+    expect(r.sources[0]).toMatchObject({
+      id: "https://www.kaggle.com/datasets/jemmaknig/tkrm-fatigue-multimodal-cognitive-fatigue-dataset",
+      resolver: "kaggle",
+      license: "cc-by",
+      license_version: "4.0",
+      status: "resolved",
+      resolved_latest: true,
+    });
+    expect(standIn.misses).toEqual([]);
+  });
+
+  test("a private direct Kaggle dataset or a 503 failure stays unresolved", async () => {
+    const view = JSON.parse(readFileSync(join(FIXTURES, "71-kaggle-view-12882200.json"), "utf-8"));
+    view.isPrivate = true;
+    standIn.override("kaggle /api/v1/datasets/view/", { status: 200, body: JSON.stringify(view) });
+    const priv = await run(
+      inputs("CC-BY-4.0", [
+        {
+          URL: "https://www.kaggle.com/datasets/jemmaknig/tkrm-fatigue-multimodal-cognitive-fatigue-dataset",
+        },
+      ]),
+    );
+    expect(priv.outcome).toBe("unresolved");
+    expect(priv.sources[0].license).toBeNull();
+    standIn.stop();
+    standIn = startStandIn();
+    standIn.override("kaggle /api/v1/datasets/view/", { status: 503 });
+    const failed = await run(
+      inputs("CC-BY-4.0", [
+        {
+          URL: "https://www.kaggle.com/datasets/jemmaknig/tkrm-fatigue-multimodal-cognitive-fatigue-dataset",
+        },
+      ]),
+      { retry: NO_RETRY },
+    );
+    expect(failed.outcome).toBe("unresolved");
+    expect(failed.sources[0].status).toBe("fetch_failed");
+  });
+
+  test("a GitHub repository with spdx_id NOASSERTION reads an exact data license from /repos/<owner>/<repo>/license", async () => {
+    const cho = JSON.parse(
+      readFileSync(join(FIXTURES, "85-github-neurotechcenter-cho.json"), "utf-8"),
+    );
+    cho.license = { key: "other", name: "Other", spdx_id: "NOASSERTION" };
+    standIn.override("github /repos/neurotechcenter/CHO?", {
+      status: 200,
+      body: JSON.stringify(cho),
+    });
+    const b64 = Buffer.from(LICENSE_TXT, "utf-8").toString("base64");
+    standIn.override("github /repos/neurotechcenter/CHO/license?", {
+      status: 200,
+      body: JSON.stringify({
+        name: "LICENSE.txt",
+        size: Buffer.byteLength(LICENSE_TXT, "utf-8"),
+        encoding: "base64",
+        content: b64,
+        html_url: "https://github.com/neurotechcenter/CHO/blob/main/LICENSE.txt",
+      }),
+    });
+    const ok = await run(
+      inputs("CC-BY-NC-4.0", [{ URL: "https://github.com/neurotechcenter/CHO" }]),
+    );
+    expect(ok.outcome).toBe("compatible_nc");
+    expect(ok.sources[0]).toMatchObject({
+      resolver: "github",
+      license: "cc-by-nc",
+      license_version: "4.0",
+      status: "resolved",
+    });
+    expect(ok.sources[0].declared_licenses).toEqual([
+      { text: "Other", url: null },
+      {
+        text: "LICENSE.txt in the repository root",
+        url: "https://github.com/neurotechcenter/CHO/blob/main/LICENSE.txt",
+      },
+    ]);
+    expect(standIn.misses).toEqual([]);
+
+    // An edited clause in the NOASSERTION license file is rejected (unresolved).
+    const edited = LICENSE_TXT.replace(
+      "for NonCommercial purposes only; and",
+      "for NonCommercial purposes only, except EEG derivatives; and",
+    );
+    standIn.stop();
+    standIn = startStandIn();
+    standIn.override("github /repos/neurotechcenter/CHO?", {
+      status: 200,
+      body: JSON.stringify(cho),
+    });
+    standIn.override("github /repos/neurotechcenter/CHO/license?", {
+      status: 200,
+      body: JSON.stringify({
+        name: "LICENSE.txt",
+        size: Buffer.byteLength(edited, "utf-8"),
+        encoding: "base64",
+        content: Buffer.from(edited, "utf-8").toString("base64"),
+      }),
+    });
+    const rejected = await run(
+      inputs("CC-BY-NC-4.0", [{ URL: "https://github.com/neurotechcenter/CHO" }]),
+    );
+    expect(rejected.outcome).toBe("unresolved");
+    expect(rejected.sources[0].license).toBeNull();
+
+    // A transient 503 on /license leaves the record fetch_failed (uncached).
+    standIn.stop();
+    standIn = startStandIn();
+    standIn.override("github /repos/neurotechcenter/CHO?", {
+      status: 200,
+      body: JSON.stringify(cho),
+    });
+    standIn.override("github /repos/neurotechcenter/CHO/license?", { status: 503 });
+    const transient = await run(
+      inputs("CC-BY-NC-4.0", [{ URL: "https://github.com/neurotechcenter/CHO" }]),
+      { retry: NO_RETRY },
+    );
+    expect(transient.outcome).toBe("unresolved");
+    expect(transient.sources[0].status).toBe("fetch_failed");
+  });
+
+  test("an OSF frozen registration resolves through /v2/registrations/<guid>/ when /v2/nodes/<guid>/ returns 404", async () => {
+    const guid = "froz1";
+    const doi = `10.17605/osf.io/${guid}`;
+    standIn.override(`datacite /dois/${doi}?`, { status: 404 });
+    standIn.override(`osf /v2/nodes/${guid}/?embed=license`, { status: 404 });
+    standIn.override(`osf /v2/registrations/${guid}/?embed=license`, {
+      status: 200,
+      body: JSON.stringify({
+        data: {
+          id: guid,
+          type: "registrations",
+          attributes: { title: "Frozen EEG Registration" },
+          relationships: {
+            license: { data: { id: "563c1cf88c5e4a3877f9e96a", type: "licenses" } },
+          },
+          embeds: {
+            license: {
+              data: {
+                id: "563c1cf88c5e4a3877f9e96a",
+                type: "licenses",
+                attributes: {
+                  name: "CC-By Attribution 4.0 International",
+                  url: "https://creativecommons.org/licenses/by/4.0/legalcode",
+                },
+              },
+            },
+          },
+        },
+      }),
+    });
+    standIn.override(`osf /v2/registrations/${guid}/children/`, {
+      status: 200,
+      body: JSON.stringify({ data: [], links: { next: null } }),
+    });
+    const r = await run(inputs("CC-BY-4.0", [{ URL: `https://osf.io/${guid}` }]));
+    expect(r.outcome).toBe("compatible_attribution");
+    expect(r.sources[0]).toMatchObject({
+      resolver: "osf",
+      license: "cc-by",
+      license_version: "4.0",
+      doi_registered: false,
+      status: "resolved",
+    });
+    expect(r.sources[0].evidence_url).toContain(`/v2/registrations/${guid}/`);
+    expect(standIn.misses).toEqual([]);
+  });
+
+  test("institutional Dataverse hosts and university figshare portals/DOIs resolve empty-rights records", async () => {
+    expect(DATAVERSE_HOSTS.has("borealisdata.ca")).toBe(true);
+    expect(DATAVERSE_HOSTS.has("heidata.uni-heidelberg.de")).toBe(true);
+    expect(DATAVERSE_HOSTS.has("edmond.mpg.de")).toBe(true);
+    expect(FIGSHARE_PORTAL_HOSTS.has("outputs.ncl.ac.uk")).toBe(true);
+    expect(FIGSHARE_PORTAL_HOSTS.has("kilthub.cmu.edu")).toBe(true);
+    expect(
+      figshareArticleOfUrl(
+        "https://outputs.ncl.ac.uk/articles/dataset/EEG_resting_state/24501234/1",
+      ),
+    ).toEqual({ id: "24501234", version: "1" });
+    expect(figshareArticleOfUrl("https://notfigshare.com/articles/24501234")).toBeNull();
+
+    // Borealis Dataverse (`10.5683`) empty-rights DataCite record completed via Dataverse API.
+    const dvDoi = "10.5683/sp3/eeg123";
+    standIn.override(`datacite /dois/${dvDoi}?`, {
+      status: 200,
+      body: JSON.stringify({
+        data: {
+          attributes: {
+            url: "https://borealisdata.ca/citation?persistentId=doi:10.5683/SP3/EEG123",
+            types: { resourceTypeGeneral: "Dataset" },
+            titles: [{ title: "Borealis EEG Dataset" }],
+            creators: [{ name: "Borealis Author" }],
+            publisher: "Borealis",
+            rightsList: [],
+          },
+        },
+      }),
+    });
+    const dvFixture = JSON.parse(
+      readFileSync(join(FIXTURES, "77-dataverse-dans-zym-vewk.json"), "utf-8"),
+    );
+    standIn.override("dataverse /borealisdata.ca/api/datasets/:persistentId/", {
+      status: 200,
+      body: JSON.stringify(dvFixture),
+    });
+    const dvRes = await run(inputs("CC0-1.0", [{ DOI: dvDoi }]));
+    expect(dvRes.outcome).toBe("compatible");
+    expect(dvRes.sources[0]).toMatchObject({ resolver: "dataverse", license: "cc0" });
+
+    // University figshare DOI (`10.1184/r1/24501234.v1`, CMU KiltHub) with empty DataCite rights.
+    const fsDoi = "10.1184/r1/24501234.v1";
+    standIn.override(`datacite /dois/${fsDoi}?`, {
+      status: 200,
+      body: JSON.stringify({
+        data: {
+          attributes: {
+            url: "https://kilthub.cmu.edu/articles/dataset/CMU_EEG/24501234/1",
+            types: { resourceTypeGeneral: "Dataset" },
+            titles: [{ title: "CMU EEG Dataset" }],
+            creators: [{ name: "CMU Author" }],
+            publisher: "Carnegie Mellon University",
+            rightsList: [],
+          },
+        },
+      }),
+    });
+    standIn.override("figshare /v2/articles/24501234/versions/1?", {
+      status: 200,
+      body: JSON.stringify({
+        id: 24501234,
+        defined_type_name: "dataset",
+        doi: fsDoi,
+        title: "CMU EEG Dataset",
+        license: { name: "CC BY 4.0", url: "https://creativecommons.org/licenses/by/4.0/" },
+      }),
+    });
+    const fsRes = await run(inputs("CC-BY-4.0", [{ DOI: fsDoi }]));
+    expect(fsRes.outcome).toBe("compatible_attribution");
+    expect(fsRes.sources[0]).toMatchObject({
+      id: fsDoi,
+      resolver: "figshare",
+      license: "cc-by",
+      status: "resolved",
+    });
+    expect(standIn.misses).toEqual([]);
+  });
+
+  test("Hugging Face Datasets resolves public data licenses and rejects gated or code-licensed datasets", async () => {
+    expect(
+      huggingfaceDatasetOfUrl("https://huggingface.co/datasets/Neuromatch/eeg-bench/tree/main"),
+    ).toEqual({ owner: "Neuromatch", repo: "eeg-bench" });
+    expect(huggingfaceDatasetOfUrl("https://huggingface.co/Neuromatch/eeg-model")).toBeNull();
+
+    standIn.override("huggingface /api/datasets/Neuromatch/eeg-bench?", {
+      status: 200,
+      body: JSON.stringify({
+        id: "Neuromatch/eeg-bench",
+        author: "Neuromatch",
+        private: false,
+        gated: false,
+        cardData: { license: "cc-by-4.0" },
+      }),
+    });
+    const ok = await run(
+      inputs("CC-BY-4.0", [{ URL: "https://huggingface.co/datasets/Neuromatch/eeg-bench" }]),
+    );
+    expect(ok.outcome).toBe("compatible_attribution");
+    expect(ok.sources[0]).toMatchObject({
+      id: "https://huggingface.co/datasets/Neuromatch/eeg-bench",
+      resolver: "huggingface",
+      license: "cc-by",
+      license_version: "4.0",
+      status: "resolved",
+      resolved_latest: true,
+    });
+    expect(standIn.misses).toEqual([]);
+
+    // A gated dataset requires user agreement / click-through and must stay unresolved.
+    standIn.stop();
+    standIn = startStandIn();
+    standIn.override("huggingface /api/datasets/Neuromatch/eeg-bench?", {
+      status: 200,
+      body: JSON.stringify({
+        id: "Neuromatch/eeg-bench",
+        author: "Neuromatch",
+        private: false,
+        gated: "auto",
+        cardData: { license: "cc-by-4.0" },
+      }),
+    });
+    const gated = await run(
+      inputs("CC-BY-4.0", [{ URL: "https://huggingface.co/datasets/Neuromatch/eeg-bench" }]),
+    );
+    expect(gated.outcome).toBe("unresolved");
+    expect(gated.sources[0].license).toBeNull();
+
+    // A software license (`mit`) on Hugging Face is shown in declared_licenses but stays unresolved.
+    standIn.stop();
+    standIn = startStandIn();
+    standIn.override("huggingface /api/datasets/Neuromatch/eeg-bench?", {
+      status: 200,
+      body: JSON.stringify({
+        id: "Neuromatch/eeg-bench",
+        author: "Neuromatch",
+        private: false,
+        gated: false,
+        cardData: { license: "mit" },
+      }),
+    });
+    const codeLic = await run(
+      inputs("CC-BY-4.0", [{ URL: "https://huggingface.co/datasets/Neuromatch/eeg-bench" }]),
+    );
+    expect(codeLic.outcome).toBe("unresolved");
+    expect(codeLic.sources[0]).toMatchObject({
+      resolver: "huggingface",
+      license: null,
+      declared_licenses: [{ text: "mit", url: null }],
+    });
+  });
+
+  test("GIN G-Node repositories resolve a single root data-license file and fail closed otherwise", async () => {
+    expect(ginRepoOfUrl("https://gin.g-node.org/G-Node/multimodal-eeg.git")).toEqual({
+      owner: "G-Node",
+      repo: "multimodal-eeg",
+    });
+    expect(ginRepoOfUrl("https://gin.g-node.org/explore/repos")).toBeNull();
+
+    standIn.override("gin /api/v1/repos/G-Node/multimodal-eeg?", {
+      status: 200,
+      body: JSON.stringify({
+        full_name: "G-Node/multimodal-eeg",
+        html_url: "https://gin.g-node.org/G-Node/multimodal-eeg",
+        private: false,
+        owner: { username: "G-Node" },
+      }),
+    });
+    standIn.override("gin /api/v1/repos/G-Node/multimodal-eeg/contents?", {
+      status: 200,
+      body: JSON.stringify([
+        { name: "dataset_description.json", type: "file", size: 240 },
+        { name: "LICENSE", type: "file", size: 12 },
+      ]),
+    });
+    standIn.override("gin /api/v1/repos/G-Node/multimodal-eeg/contents/LICENSE?", {
+      status: 200,
+      body: JSON.stringify({
+        name: "LICENSE",
+        encoding: "base64",
+        content: Buffer.from("CC-BY-4.0\n", "utf-8").toString("base64"),
+        html_url: "https://gin.g-node.org/G-Node/multimodal-eeg/src/master/LICENSE",
+      }),
+    });
+    const ok = await run(
+      inputs("CC-BY-4.0", [{ URL: "https://gin.g-node.org/G-Node/multimodal-eeg" }]),
+    );
+    expect(ok.outcome).toBe("compatible_attribution");
+    expect(ok.sources[0]).toMatchObject({
+      id: "https://gin.g-node.org/G-Node/multimodal-eeg",
+      resolver: "gin",
+      license: "cc-by",
+      license_version: "4.0",
+      status: "resolved",
+      resolved_latest: true,
+    });
+    expect(standIn.misses).toEqual([]);
+
+    // A transient 503 on GIN contents is fetch_failed (uncached).
+    standIn.stop();
+    standIn = startStandIn();
+    standIn.override("gin /api/v1/repos/G-Node/multimodal-eeg?", {
+      status: 200,
+      body: JSON.stringify({
+        full_name: "G-Node/multimodal-eeg",
+        html_url: "https://gin.g-node.org/G-Node/multimodal-eeg",
+        private: false,
+        owner: { username: "G-Node" },
+      }),
+    });
+    standIn.override("gin /api/v1/repos/G-Node/multimodal-eeg/contents?", { status: 503 });
+    const failed = await run(
+      inputs("CC-BY-4.0", [{ URL: "https://gin.g-node.org/G-Node/multimodal-eeg" }]),
+      { retry: NO_RETRY },
+    );
+    expect(failed.outcome).toBe("unresolved");
+    expect(failed.sources[0].status).toBe("fetch_failed");
   });
 });

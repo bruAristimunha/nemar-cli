@@ -7445,6 +7445,8 @@ function licenseCheckBases(): RegistryBases {
     dataverse: env.NEMAR_LICENSE_DATAVERSE_URL || DEFAULT_BASES.dataverse,
     rda: env.NEMAR_LICENSE_RDA_URL || DEFAULT_BASES.rda,
     github: env.NEMAR_LICENSE_GITHUB_URL || DEFAULT_BASES.github,
+    huggingface: env.NEMAR_LICENSE_HUGGINGFACE_URL || DEFAULT_BASES.huggingface,
+    gin: env.NEMAR_LICENSE_GIN_URL || DEFAULT_BASES.gin,
     osfFiles: env.NEMAR_LICENSE_OSF_FILES_URL || DEFAULT_BASES.osfFiles,
   };
 }
